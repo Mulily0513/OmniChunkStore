@@ -1,0 +1,96 @@
+/* Copyright (c) 2023-2024 ChinaUnicom
+ * omnistore is licensed under Mulan PSL v2.
+ */
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace observability {
+
+class Metrics {
+public:
+    explicit Metrics(const std::string& bind_address);
+    ~Metrics();
+
+    Metrics(const Metrics&) = delete;
+    Metrics& operator=(const Metrics&) = delete;
+
+    void observe_request(const char* operation,
+                         uint64_t elapsed_us,
+                         uint64_t bytes,
+                         int result) noexcept;
+
+    void observe_stage(const char* operation,
+                       const char* stage,
+                       uint64_t elapsed_us,
+                       int result) noexcept;
+
+    void observe_transport_connect(const char* transport,
+                                   uint64_t elapsed_us,
+                                   bool success) noexcept;
+
+    void observe_transport_event(const char* transport,
+                                 const char* event) noexcept;
+
+    void observe_transport_pool_lookup(const char* transport,
+                                       bool hit) noexcept;
+
+    void observe_raft_snapshot(uint64_t pool_id,
+                               uint64_t pg_id,
+                               uint64_t entry_queue_depth,
+                               uint64_t append_queue_depth,
+                               uint64_t task_queue_depth,
+                               uint64_t commit_lag,
+                               uint64_t apply_lag,
+                               int state) noexcept;
+
+    void observe_raft_leader_change(int state) noexcept;
+
+    void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
+
+    // Samples the current SPDK reactor and, when configured, the bdev queue.
+    // SPDK owns the counters; this method only exports the latest deltas.
+    void observe_spdk() noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> _impl;
+};
+
+// The data path is created after SPDK starts and is torn down asynchronously.
+// A process-local pointer keeps instrumentation optional without threading a
+// metrics object through every PG/Raft callback.
+void set_global(Metrics* metrics) noexcept;
+void observe_request(const char* operation,
+                     uint64_t elapsed_us,
+                     uint64_t bytes,
+                     int result) noexcept;
+void observe_stage(const char* operation,
+                   const char* stage,
+                   uint64_t elapsed_us,
+                   int result) noexcept;
+
+void observe_transport_connect(const char* transport,
+                               uint64_t elapsed_us,
+                               bool success) noexcept;
+void observe_transport_event(const char* transport, const char* event) noexcept;
+void observe_transport_pool_lookup(const char* transport, bool hit) noexcept;
+void observe_raft_snapshot(uint64_t pool_id,
+                           uint64_t pg_id,
+                           uint64_t entry_queue_depth,
+                           uint64_t append_queue_depth,
+                           uint64_t task_queue_depth,
+                           uint64_t commit_lag,
+                           uint64_t apply_lag,
+                           int state) noexcept;
+void observe_raft_leader_change(int state) noexcept;
+void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
+void observe_spdk() noexcept;
+
+// Set once during OSD startup. The name is intentionally not a Prometheus
+// label: bdev names are deployment data and must not create unbounded series.
+void set_spdk_bdev_name(const char* bdev_name) noexcept;
+
+} // namespace observability

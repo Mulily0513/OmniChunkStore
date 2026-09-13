@@ -1,0 +1,530 @@
+/* Copyright (c) 2023-2024 ChinaUnicom
+ * omnistore is licensed under Mulan PSL v2.
+ */
+#pragma once
+
+#include "transport/rpc/rpc_channel.h"
+#include "transport/rpc/rpc_controller.h"
+#include "transport/tcp/protocol.h"
+
+#include <google/protobuf/message.h>
+
+#include <spdk/thread.h>
+
+#include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <boost/property_tree/ptree.hpp>
+
+namespace msg::tcp {
+
+class client : public std::enable_shared_from_this<client> {
+public:
+    struct options {
+        std::chrono::milliseconds connect_timeout{std::chrono::seconds{5}};
+    };
+
+    static std::shared_ptr<options> make_options(boost::property_tree::ptree& conf) {
+        auto result = std::make_shared<options>();
+        if (auto value = conf.get_optional<int64_t>("msg_tcp_connect_timeout_ms")) {
+            result->connect_timeout = std::chrono::milliseconds{*value};
+        }
+        return result;
+    }
+
+    class connection final
+      : public std::enable_shared_from_this<connection>
+      , public msg::rpc_connection {
+    public:
+        connection(const int fd, std::string peer_address, ::spdk_thread* callback_thread)
+          : _fd(fd)
+          , _peer_address(std::move(peer_address))
+          , _callback_thread(callback_thread) {}
+
+        connection(const connection&) = delete;
+        connection& operator=(const connection&) = delete;
+
+        ~connection() override {
+            stop();
+        }
+
+        void start() {
+            _writer = std::thread([this] { write_requests(); });
+            _reader = std::thread([this] { read_responses(); });
+        }
+
+    bool is_running() const noexcept {
+        return _running.load(std::memory_order_acquire);
+    }
+
+        bool is_terminated() const noexcept override {
+            return !is_running();
+        }
+
+        const std::string& peer_address() const noexcept {
+            return _peer_address;
+        }
+
+        void stop() noexcept {
+            _running.store(false, std::memory_order_release);
+            _write_cv.notify_all();
+            close_socket();
+            fail_pending("connection terminated");
+
+            if (_reader.joinable() && std::this_thread::get_id() != _reader.get_id()) {
+                _reader.join();
+            }
+            if (_writer.joinable() && std::this_thread::get_id() != _writer.get_id()) {
+                _writer.join();
+            }
+        }
+
+        void CallMethod(
+          const ::google::protobuf::MethodDescriptor* method,
+          ::google::protobuf::RpcController* controller,
+          const ::google::protobuf::Message* request,
+          ::google::protobuf::Message* response,
+          ::google::protobuf::Closure* done) override {
+            if (!method || !controller || !request || !response || !done) {
+                if (controller) {
+                    controller->SetFailed("invalid rpc call");
+                }
+                if (done) {
+                    done->Run();
+                }
+                return;
+            }
+
+            pending_call call{controller, response, done};
+            const auto request_id = _next_request_id.fetch_add(1, std::memory_order_relaxed);
+            std::string body;
+            if (!request->SerializeToString(&body)) {
+                controller->SetFailed("serialize request failed");
+                done->Run();
+                return;
+            }
+
+            const auto service_name = method->service()->full_name();
+            const auto method_name = method->name();
+            if (service_name.size() > rpc_max_service_len ||
+                method_name.size() > rpc_max_method_len ||
+                body.size() > rpc_max_body_len) {
+                controller->SetFailed("rpc request is too large");
+                done->Run();
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lk(_pending_mutex);
+                if (!_running.load(std::memory_order_acquire)) {
+                    controller->SetFailed("connection terminated");
+                    done->Run();
+                    return;
+                }
+                _pending.emplace(request_id, call);
+            }
+
+            const auto header = make_header(
+              0,
+              request_id,
+              static_cast<uint32_t>(service_name.size()),
+              static_cast<uint32_t>(method_name.size()),
+              static_cast<uint32_t>(body.size()));
+
+            std::string frame;
+            frame.reserve(sizeof(header) + service_name.size() + method_name.size() + body.size());
+            frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
+            frame.append(service_name);
+            frame.append(method_name);
+            frame.append(body);
+
+            {
+                std::lock_guard<std::mutex> lk(_write_mutex);
+                if (!_running.load(std::memory_order_acquire)) {
+                    pending_call failed{};
+                    {
+                        std::lock_guard<std::mutex> pending_lk(_pending_mutex);
+                        auto it = _pending.find(request_id);
+                        if (it != _pending.end()) {
+                            failed = it->second;
+                            _pending.erase(it);
+                        }
+                    }
+                    if (failed.done) {
+                        failed.controller->SetFailed("connection terminated");
+                        failed.done->Run();
+                    }
+                    return;
+                }
+                _write_queue.emplace_back(std::move(frame));
+            }
+            _write_cv.notify_one();
+        }
+
+    private:
+        struct pending_call {
+            ::google::protobuf::RpcController* controller{nullptr};
+            ::google::protobuf::Message* response{nullptr};
+            ::google::protobuf::Closure* done{nullptr};
+        };
+
+        void read_responses() noexcept {
+            while (_running.load(std::memory_order_acquire)) {
+                rpc_frame_header header{};
+                if (!read_full(_fd, &header, sizeof(header))) {
+                    break;
+                }
+
+                uint16_t flags{};
+                uint64_t request_id{};
+                uint32_t service_len{};
+                uint32_t method_len{};
+                uint32_t body_len{};
+                uint32_t status{};
+                if (!decode_header(
+                      header,
+                      &flags,
+                      &request_id,
+                      &service_len,
+                      &method_len,
+                      &body_len,
+                      &status) ||
+                    (flags & rpc_flag_response) == 0 ||
+                    service_len != 0 || method_len != 0) {
+                    break;
+                }
+
+                std::string body(body_len, '\0');
+                if (body_len > 0 && !read_full(_fd, body.data(), body.size())) {
+                    break;
+                }
+
+                pending_call call{};
+                {
+                    std::lock_guard<std::mutex> lk(_pending_mutex);
+                    auto it = _pending.find(request_id);
+                    if (it == _pending.end()) {
+                        continue;
+                    }
+                    call = it->second;
+                    _pending.erase(it);
+                }
+
+                dispatch_completion(
+                  std::move(call),
+                  status,
+                  body,
+                  status != 0 ? "remote rpc failed" : "parse rpc response failed");
+            }
+
+            bool expected = true;
+            _running.compare_exchange_strong(expected, false);
+            _write_cv.notify_all();
+            fail_pending("connection closed");
+            close_socket();
+        }
+
+        void write_requests() noexcept {
+            while (true) {
+                std::string frame;
+                {
+                    std::unique_lock<std::mutex> lk(_write_mutex);
+                    _write_cv.wait(lk, [this] {
+                        return !_running.load(std::memory_order_acquire) || !_write_queue.empty();
+                    });
+                    if (!_running.load(std::memory_order_acquire)) {
+                        _write_queue.clear();
+                        return;
+                    }
+                    frame = std::move(_write_queue.front());
+                    _write_queue.pop_front();
+                }
+
+                if (!write_full(_fd, frame.data(), frame.size())) {
+                    _running.store(false, std::memory_order_release);
+                    _write_cv.notify_all();
+                    fail_pending("send rpc request failed");
+                    close_socket();
+                    return;
+                }
+            }
+        }
+
+        void close_socket() noexcept {
+            bool expected = false;
+            if (!_socket_closed.compare_exchange_strong(expected, true)) {
+                return;
+            }
+            ::shutdown(_fd, SHUT_RDWR);
+            ::close(_fd);
+        }
+
+        struct completion_context {
+            std::shared_ptr<connection> owner{};
+            pending_call call{};
+            uint32_t status{0};
+            std::string body{};
+            std::string error{};
+        };
+
+        static void run_completion(void* arg) noexcept {
+            auto context = std::unique_ptr<completion_context>{
+              static_cast<completion_context*>(arg)};
+            context->owner->complete_call(
+              std::move(context->call),
+              context->status,
+              std::move(context->body),
+              context->error.c_str());
+        }
+
+        void complete_call(
+          pending_call call,
+          const uint32_t status,
+          std::string body,
+          const char* error) noexcept {
+            if (status != 0) {
+                call.controller->SetFailed(error);
+            } else if (!body.empty() &&
+                       !call.response->ParseFromArray(body.data(), static_cast<int>(body.size()))) {
+                call.controller->SetFailed(error);
+            }
+            call.done->Run();
+        }
+
+        void dispatch_completion(
+          pending_call call,
+          const uint32_t status,
+          std::string body,
+          const char* error) noexcept {
+            if (!_callback_thread) {
+                complete_call(std::move(call), status, std::move(body), error);
+                return;
+            }
+
+            auto context = std::make_unique<completion_context>();
+            context->owner = shared_from_this();
+            context->call = std::move(call);
+            context->status = status;
+            context->body = std::move(body);
+            context->error = error;
+            auto* raw_context = context.release();
+            if (::spdk_thread_send_msg(
+                  _callback_thread,
+                  run_completion,
+                  raw_context) != 0) {
+                // The target SPDK thread is shutting down.  There is no safe
+                // callback thread left.  The controller, response, and
+                // closure are non-owning pointers into the caller's request
+                // stack, so invoking them from this reader thread can race
+                // with request teardown and crash the process.  The owning
+                // client is already shutting down; discard the context and
+                // let the shutdown path finish without a user callback.
+                auto abandoned = std::unique_ptr<completion_context>{raw_context};
+                if (abandoned) {
+                    SPDK_WARNLOG(
+                      "drop RPC completion for %s: callback thread unavailable\n",
+                      _peer_address.c_str());
+                }
+            }
+        }
+
+        void fail_pending(const char* reason) noexcept {
+            std::vector<pending_call> pending;
+            {
+                std::lock_guard<std::mutex> lk(_pending_mutex);
+                for (const auto& [_, call] : _pending) {
+                    pending.push_back(call);
+                }
+                _pending.clear();
+            }
+            for (auto& call : pending) {
+                dispatch_completion(std::move(call), 1, {}, reason);
+            }
+        }
+
+        int _fd{-1};
+        std::string _peer_address{};
+        ::spdk_thread* _callback_thread{nullptr};
+        std::atomic<bool> _running{true};
+        std::atomic<bool> _socket_closed{false};
+        std::atomic<uint64_t> _next_request_id{1};
+        std::mutex _write_mutex{};
+        std::condition_variable _write_cv{};
+        std::deque<std::string> _write_queue{};
+        std::mutex _pending_mutex{};
+        std::unordered_map<uint64_t, pending_call> _pending{};
+        std::thread _writer{};
+        std::thread _reader{};
+    };
+
+    using connection_callback = std::function<void(bool, std::shared_ptr<connection>)>;
+
+    client(std::string name, ::spdk_thread* thread, std::shared_ptr<options> opts)
+      : _name(std::move(name))
+      , _thread(thread)
+      , _opts(std::move(opts)) {}
+
+    client(const client&) = delete;
+    client& operator=(const client&) = delete;
+
+    ~client() noexcept {
+        stop();
+    }
+
+    void start(std::optional<std::function<void()>> on_start_cb = std::nullopt) {
+        _started.store(true, std::memory_order_release);
+        if (on_start_cb) {
+            (*on_start_cb)();
+        }
+    }
+
+    bool is_start() const noexcept {
+        return _started.load(std::memory_order_acquire);
+    }
+
+    void stop(std::optional<std::function<void()>> on_stop_cb = std::nullopt) noexcept {
+        std::vector<std::shared_ptr<connection>> connections;
+        {
+            std::lock_guard<std::mutex> lk(_connections_mutex);
+            for (auto& connection : _connections) {
+                connections.push_back(connection);
+            }
+            _connections.clear();
+        }
+        for (auto& connection : connections) {
+            connection->stop();
+        }
+        _started.store(false, std::memory_order_release);
+        if (on_stop_cb) {
+            (*on_stop_cb)();
+        }
+    }
+
+    void emplace_connection(
+      std::string address,
+      const uint16_t port,
+      connection_callback callback) {
+        const auto fd = connect_socket(address, port);
+        if (fd < 0) {
+            callback(false, nullptr);
+            return;
+        }
+
+        auto connection_ptr = std::make_shared<connection>(fd, address, _thread);
+        connection_ptr->start();
+        {
+            std::lock_guard<std::mutex> lk(_connections_mutex);
+            _connections.push_back(connection_ptr);
+        }
+        callback(true, std::move(connection_ptr));
+    }
+
+    void remove_connection(
+      std::shared_ptr<connection> connection_ptr,
+      std::function<void(bool)> callback) {
+        if (!connection_ptr) {
+            callback(false);
+            return;
+        }
+        connection_ptr->stop();
+        {
+            std::lock_guard<std::mutex> lk(_connections_mutex);
+            _connections.erase(
+              std::remove(_connections.begin(), _connections.end(), connection_ptr),
+              _connections.end());
+        }
+        callback(true);
+    }
+
+private:
+    int connect_socket(const std::string& address, const uint16_t port) const noexcept {
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* result = nullptr;
+        const auto port_string = std::to_string(port);
+        if (::getaddrinfo(address.c_str(), port_string.c_str(), &hints, &result) != 0) {
+            return -1;
+        }
+
+        int fd = -1;
+        for (auto* entry = result; entry != nullptr; entry = entry->ai_next) {
+            fd = ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
+            if (fd < 0) {
+                continue;
+            }
+            int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            const auto flags = ::fcntl(fd, F_GETFL, 0);
+            if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+                ::close(fd);
+                fd = -1;
+                continue;
+            }
+
+            auto connect_result = ::connect(fd, entry->ai_addr, entry->ai_addrlen);
+            if (connect_result != 0 && errno == EINPROGRESS) {
+                pollfd poll_descriptor{fd, POLLOUT, 0};
+                const auto timeout = static_cast<int>(
+                  std::max<int64_t>(1, _opts ? _opts->connect_timeout.count() : 1));
+                connect_result = ::poll(&poll_descriptor, 1, timeout);
+                if (connect_result > 0 && (poll_descriptor.revents & POLLOUT) != 0) {
+                    int socket_error = 0;
+                    socklen_t socket_error_len = sizeof(socket_error);
+                    if (::getsockopt(
+                          fd,
+                          SOL_SOCKET,
+                          SO_ERROR,
+                          &socket_error,
+                          &socket_error_len) != 0 ||
+                        socket_error != 0) {
+                        connect_result = -1;
+                    } else {
+                        connect_result = 0;
+                    }
+                } else {
+                    connect_result = -1;
+                }
+            }
+            if (connect_result == 0 && ::fcntl(fd, F_SETFL, flags) == 0) {
+                break;
+            }
+            ::close(fd);
+            fd = -1;
+        }
+        ::freeaddrinfo(result);
+        return fd;
+    }
+
+    std::string _name{};
+    ::spdk_thread* _thread{nullptr};
+    std::shared_ptr<options> _opts{};
+    std::atomic<bool> _started{false};
+    std::mutex _connections_mutex{};
+    std::vector<std::shared_ptr<connection>> _connections{};
+};
+
+} // namespace msg::tcp

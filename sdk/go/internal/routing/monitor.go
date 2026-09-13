@@ -1,0 +1,127 @@
+package routing
+
+import (
+	"fmt"
+	"math"
+
+	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/status"
+)
+
+// MonitorError represents an application-level error returned inside the
+// Monitor protobuf response. Transport failures are returned directly by the
+// gRPC client.
+type MonitorError struct {
+	Status uint32
+}
+
+func (e *MonitorError) Error() string {
+	return fmt.Sprintf("Monitor RPC failed: status=%d", e.Status)
+}
+
+// NewGetClusterMapRequest builds the protobuf request used by the Monitor
+// control-plane gRPC endpoint.
+func NewGetClusterMapRequest(poolID uint64) (*monitorpb.Request, error) {
+	if poolID == 0 || poolID > math.MaxInt32 {
+		return nil, fmt.Errorf("pool id %d does not fit the monitor protocol", poolID)
+	}
+	return &monitorpb.Request{
+		Union: &monitorpb.Request_GetClusterMapRequest{
+			GetClusterMapRequest: &monitorpb.GetClusterMapRequest{
+				GomRequest: &monitorpb.GetOsdMapRequest{
+					Osdid:          -1,
+					Currentversion: -1,
+				},
+				GpmRequest: &monitorpb.GetPgMapRequest{
+					PoolVersions: map[int32]int64{int32(poolID): -1},
+				},
+			},
+		},
+	}, nil
+}
+
+// DecodeGetClusterMapResponse converts a typed Monitor protobuf response into
+// the SDK's transport-neutral cluster map. The SDK only needs the live OSD
+// endpoints and the PG replica membership; versioning and pool names remain
+// Monitor implementation details.
+func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (ClusterMap, error) {
+	if poolID == 0 || poolID > math.MaxInt32 {
+		return ClusterMap{}, fmt.Errorf("pool id %d does not fit the monitor protocol", poolID)
+	}
+	if response == nil {
+		return ClusterMap{}, fmt.Errorf("Monitor returned an empty response")
+	}
+	cluster := response.GetGetClusterMapResponse()
+	if cluster == nil || cluster.GetGomResponse() == nil || cluster.GetGpmResponse() == nil {
+		return ClusterMap{}, fmt.Errorf("monitor response does not contain a cluster map")
+	}
+
+	osdResponse := cluster.GetGomResponse()
+	if osdResponse.GetErrorcode() == monitorpb.OsdMapErrorCode_noOsdsExist {
+		return ClusterMap{}, &MonitorError{Status: status.StatusOSDDown}
+	}
+	if osdResponse.GetErrorcode() != monitorpb.OsdMapErrorCode_ok {
+		return ClusterMap{}, &MonitorError{Status: status.StatusRetryLater}
+	}
+
+	pgResponse := cluster.GetGpmResponse()
+	poolKey := int32(poolID)
+	switch pgResponse.GetErrorcode()[poolKey] {
+	case monitorpb.GetPgMapErrorCode_PgMapclusterNoPools:
+		return ClusterMap{}, &MonitorError{Status: status.StatusNotFound}
+	case monitorpb.GetPgMapErrorCode_pgMapclientVersionHigher,
+		monitorpb.GetPgMapErrorCode_PgMapSameVersion:
+		return ClusterMap{}, &MonitorError{Status: status.StatusRetryLater}
+	}
+
+	result := ClusterMap{
+		OSDMapEpoch: uint64(osdResponse.GetOsdmapversion()),
+		OSDs:        make(map[int32]OSD, len(osdResponse.GetOsds())),
+	}
+	if version, ok := pgResponse.GetPoolidPgmapversion()[poolKey]; ok && version >= 0 {
+		result.PGMapEpoch = uint64(version)
+	}
+	for _, info := range osdResponse.GetOsds() {
+		if info == nil {
+			continue
+		}
+		osd := OSD{
+			ID:      info.GetOsdid(),
+			Address: info.GetAddress(),
+			In:      info.GetIsin(),
+			Up:      info.GetIsup(),
+			Shards:  make(map[uint32]Shard, len(info.GetShardedPorts())),
+		}
+		for shardID, shardInfo := range info.GetShardedPorts() {
+			if shardInfo == nil {
+				continue
+			}
+			rpcPort := shardInfo.GetPort()
+			if rpcPort == 0 || rpcPort > math.MaxUint16 {
+				return ClusterMap{}, fmt.Errorf("osd %d shard %d has invalid rpc port %d", osd.ID, shardID, rpcPort)
+			}
+			osd.Shards[shardID] = Shard{ID: shardID, Port: uint16(rpcPort)}
+		}
+		result.OSDs[osd.ID] = osd
+	}
+
+	pgInfos, ok := pgResponse.GetPgs()[poolKey]
+	if !ok || pgInfos == nil {
+		return ClusterMap{}, &MonitorError{Status: status.StatusNotFound}
+	}
+	result.PGs = make([]PG, 0, len(pgInfos.GetPi()))
+	for _, info := range pgInfos.GetPi() {
+		if info == nil {
+			continue
+		}
+		replicas := append([]int32(nil), info.GetOsdid()...)
+		result.PGs = append(result.PGs, PG{
+			PoolID:       poolKey,
+			ID:           info.GetPgid(),
+			State:        uint32(info.GetState()),
+			PrimaryShard: info.GetCoreindex(),
+			Replicas:     replicas,
+		})
+	}
+	return result, nil
+}

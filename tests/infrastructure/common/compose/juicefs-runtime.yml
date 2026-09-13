@@ -1,0 +1,28 @@
+# This file is the shared JuiceFS runtime used by integration and performance
+# tests. It only provides the Redis metadata service; each test category owns
+# its own test container and data volumes.
+
+x-juicefs-logging: &juicefs-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  juicefs-meta:
+    image: redis:7-alpine
+    hostname: juicefs-meta
+    command: ["redis-server", "--appendonly", "yes"]
+    logging: *juicefs-logging
+    volumes:
+      - juicefs-meta-data:/data
+    networks:
+      - omnistore-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+volumes:
+  juicefs-meta-data:

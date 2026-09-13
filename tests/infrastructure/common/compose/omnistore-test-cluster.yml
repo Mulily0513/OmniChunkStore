@@ -1,0 +1,113 @@
+services:
+  omnistore-monitor-1:
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-monitor-cluster.json
+      - -id=monitor1
+      - -max-core=1
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.11
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 172.30.0.11 2379"]
+
+  omnistore-monitor-2:
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-monitor-cluster.json
+      - -id=monitor2
+      - -max-core=1
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.12
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 172.30.0.12 2379"]
+
+  omnistore-monitor-3:
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-monitor-cluster.json
+      - -id=monitor3
+      - -max-core=1
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.13
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 172.30.0.13 2379"]
+
+  omnistore-osd-1:
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-1.json
+        data=/var/lib/omnistore/osd-1
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-1/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.21
+
+  omnistore-osd-2:
+    depends_on:
+      omnistore-osd-1:
+        condition: service_started
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-2.json
+        data=/var/lib/omnistore/osd-2
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-2/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.22
+
+  omnistore-osd-3:
+    depends_on:
+      omnistore-osd-2:
+        condition: service_started
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-3.json
+        data=/var/lib/omnistore/osd-3
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-3/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    networks:
+      omnistore-net:
+        ipv4_address: 172.30.0.23
+
+  omnistore-client:
+    command: ["-conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-client.json", "-op=listpools"]
+    networks:
+      omnistore-net:
+
+networks:
+  omnistore-net:
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

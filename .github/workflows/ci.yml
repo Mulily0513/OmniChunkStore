@@ -1,0 +1,92 @@
+name: OmniChunkStore CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: omnichunkstore-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # GitHub-hosted runners are amd64. The local Docker Desktop setup defaults
+  # to arm64, so select the native CI image explicitly instead of relying on
+  # emulation.
+  OMNISTORAGE_PLATFORM: linux/amd64
+  CMAKE_BUILD_PARALLEL_LEVEL: "2"
+  DOCKER_BUILDKIT: "1"
+  COMPOSE_DOCKER_CLI_BUILD: "1"
+  BUILDKIT_PROGRESS: plain
+
+jobs:
+  unit:
+    name: Unit tests (Docker)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Check Docker
+        run: |
+          docker version
+          docker compose version
+          df -h .
+
+      - name: Run unit tests
+        run: make unit
+
+      - name: Report Docker disk usage
+        if: always()
+        run: |
+          docker system df || true
+          df -h .
+
+  integration:
+    name: Integration tests (Docker)
+    needs: unit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # A fresh runner must build both the OmniChunkStore binaries and the
+      # JuiceFS integration image instead of reusing a developer's cache.
+      OMNISTORE_TEST_BUILD_IMAGES: "1"
+      OMNISTORE_TEST_BUILD: "1"
+      JUICEFS_REPOSITORY: https://github.com/Mulily0513/juicefs.git
+      JUICEFS_REF: omnistore-integration
+
+    steps:
+      - name: Check out OmniChunkStore
+        uses: actions/checkout@v4
+
+      - name: Check Docker and disk space
+        run: |
+          docker version
+          docker compose version
+          df -h .
+
+      - name: Run integration tests
+        run: make integration
+
+      - name: Upload integration diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnichunkstore-integration-${{ github.run_id }}
+          path: tests/results/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Report Docker disk usage
+        if: always()
+        run: |
+          docker system df || true
+          df -h .

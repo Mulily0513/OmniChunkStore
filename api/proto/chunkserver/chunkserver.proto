@@ -1,0 +1,110 @@
+/* Copyright (c) 2023-2024 ChinaUnicom
+ * omnistore is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+syntax = "proto3";
+option cc_generic_services = true;
+
+// Stable data-plane contract used by the OmniStore SDK and other storage clients.
+package osd;
+
+message write_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    uint64 offset = 4;
+    bytes data = 5;
+    // W3C Trace Context propagated from the SDK into the data plane.
+    string traceparent = 6;
+}
+
+message write_reply {
+    int32 state = 1;
+}
+
+message read_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    uint64 offset = 4;
+    uint64 length = 5;
+    string traceparent = 6;
+}
+
+message read_reply {
+    int32 state = 1;
+    bytes data = 2;
+}
+
+message delete_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    string traceparent = 4;
+}
+
+message delete_reply {
+    int32 state = 1;
+    bytes str = 2;
+}
+
+message stat_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    string traceparent = 4;
+}
+
+message stat_reply {
+    int32 state = 1;
+    uint32 size = 2;
+}
+
+message list_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes prefix = 3;
+    bytes marker = 4;
+    uint32 limit = 5;
+    string traceparent = 6;
+}
+
+message list_entry {
+    bytes object_name = 1;
+    uint32 size = 2;
+}
+
+message list_reply {
+    int32 state = 1;
+    repeated list_entry entries = 2;
+    bool has_more = 3;
+}
+
+// Routing discovery is part of the data-plane contract because clients use it
+// to reach the PG leader after Monitor returns the PG membership.
+message get_leader_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+}
+
+message get_leader_reply {
+    int32 state = 1;
+    int32 leader_id = 2;
+    bytes leader_addr = 3;
+    int32 leader_port = 4;
+}
+
+service rpc_service_osd {
+    rpc process_write(write_request) returns (write_reply);
+    rpc process_read(read_request) returns (read_reply);
+    rpc process_delete(delete_request) returns (delete_reply);
+    rpc process_stat(stat_request) returns (stat_reply);
+    rpc process_list(list_request) returns (list_reply);
+    rpc get_leader(get_leader_request) returns (get_leader_reply);
+}

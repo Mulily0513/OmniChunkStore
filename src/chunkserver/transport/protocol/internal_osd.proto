@@ -1,0 +1,135 @@
+/* Copyright (c) 2023-2024 ChinaUnicom
+ * omnistore is licensed under Mulan PSL v2.
+ * You can use this software according to the terms and conditions of the Mulan PSL v2.
+ * You may obtain a copy of Mulan PSL v2 at:
+ *          http://license.coscl.org.cn/MulanPSL2
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+ * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+ * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+ * See the Mulan PSL v2 for more details.
+ */
+syntax = "proto3";
+option cc_generic_services = true;
+
+package osd;
+
+import "node_msg.proto";
+import "chunkserver.proto";
+
+message write_cmd {
+    bytes object_name = 1;
+    uint64 offset = 2;
+    // The on-disk Raft log is 4 KiB aligned, while the logical object write
+    // may be shorter (for example, the final JuiceFS block).
+    uint64 data_size = 3;
+}
+
+message read_cmd {
+    bytes object_name = 1;
+    uint64 offset = 2;
+    uint64 length = 3;
+}
+
+message delete_cmd {
+    bytes object_name = 1;
+}
+
+message bench_request {
+    bytes req = 1;
+}
+
+message bench_response {
+    bytes resp = 1;
+}
+
+message pg_leader_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+}
+
+message pg_leader_response {
+    int32 state = 1;
+    int32 leader_id = 2;
+    bytes leader_addr = 3;
+    int32 leader_port = 4;
+}
+
+message create_pg_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    int64 vision_id = 3;
+}
+
+message create_pg_response {
+    int32 state = 1;
+}
+
+message add_node_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    raft_node_info node = 3;
+}
+
+message add_node_response {
+    int32 state = 1;
+    repeated int32 new_nodes = 2;
+}
+
+message remove_node_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    raft_node_info node = 3;
+}
+
+message remove_node_response {
+    int32 state = 1;
+    repeated int32 new_nodes = 2;
+}
+
+message change_nodes_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    repeated raft_node_info new_nodes = 3;
+}
+
+message change_nodes_response {
+    int32 state = 1;
+    repeated int32 new_nodes = 2;
+}
+
+message write_ring_slot {
+    uint32 slot_index = 1;
+    uint64 remote_addr = 2;
+    uint32 remote_key = 3;
+    uint32 slot_size = 4;
+}
+
+message acquire_write_ring_request {
+    uint32 slot_count = 1;
+    uint32 slot_size = 2;
+    uint64 lease_us = 3;
+}
+
+message acquire_write_ring_response {
+    int32 state = 1;
+    uint64 queue_id = 2;
+    uint64 lease_us = 3;
+    repeated write_ring_slot slots = 4;
+}
+
+message commit_ring_write_request {
+    uint64 queue_id = 1;
+    uint32 slot_index = 2;
+    uint32 serialized_size = 3;
+}
+
+service internal_rpc_service_osd {
+    rpc process_rpc_bench(bench_request) returns (bench_response);
+    rpc process_get_leader(pg_leader_request) returns (pg_leader_response);
+    rpc process_create_pg(create_pg_request) returns (create_pg_response);
+    rpc process_add_node(add_node_request) returns (add_node_response);
+    rpc process_remove_node(remove_node_request) returns (remove_node_response);
+    rpc process_change_nodes(change_nodes_request) returns (change_nodes_response);
+    rpc process_acquire_write_ring(acquire_write_ring_request) returns (acquire_write_ring_response);
+    rpc process_commit_ring_write(commit_ring_write_request) returns (write_reply);
+}

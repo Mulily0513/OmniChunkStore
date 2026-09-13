@@ -1,0 +1,81 @@
+package routing
+
+import (
+	"testing"
+
+	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/status"
+)
+
+func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
+	request, err := NewGetClusterMapRequest(7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clusterRequest := request.GetGetClusterMapRequest()
+	if clusterRequest == nil || clusterRequest.GetGomRequest().GetOsdid() != -1 ||
+		clusterRequest.GetGpmRequest().GetPoolVersions()[7] != -1 {
+		t.Fatalf("unexpected monitor request: %+v", clusterRequest)
+	}
+
+	response := &monitorpb.Response{
+		Union: &monitorpb.Response_GetClusterMapResponse{
+			GetClusterMapResponse: &monitorpb.GetClusterMapResponse{
+				GomResponse: &monitorpb.GetOsdMapResponse{
+					Errorcode:     monitorpb.OsdMapErrorCode_ok,
+					Osdmapversion: 11,
+					Osds: []*monitorpb.OsdDynamicInfo{{
+						Osdid:   3,
+						Address: "10.0.0.3",
+						Isin:    true,
+						Isup:    true,
+						ShardedPorts: map[uint32]*monitorpb.ShardCore{
+							2: {Coreid: 4, Port: 12000},
+						},
+					}},
+				},
+				GpmResponse: &monitorpb.GetPgMapResponse{
+					Errorcode:          map[int32]monitorpb.GetPgMapErrorCode{7: monitorpb.GetPgMapErrorCode_pgMapGetOk},
+					PoolidPgmapversion: map[int32]int64{7: 12},
+					Pgs: map[int32]*monitorpb.PGInfos{7: {Pi: []*monitorpb.PGInfo{{
+						Pgid:      0,
+						State:     1,
+						Coreindex: 2,
+						Osdid:     []int32{3},
+					}}}},
+				},
+			},
+		},
+	}
+	clusterMap, err := DecodeGetClusterMapResponse(response, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if clusterMap.OSDMapEpoch != 11 || clusterMap.PGMapEpoch != 12 || len(clusterMap.PGs) != 1 {
+		t.Fatalf("unexpected cluster map: %+v", clusterMap)
+	}
+	osd := clusterMap.OSDs[3]
+	if osd.Address != "10.0.0.3" || !osd.Up || !osd.In ||
+		osd.Shards[2].Port != 12000 {
+		t.Fatalf("unexpected OSD: %+v", osd)
+	}
+	if clusterMap.PGs[0].PrimaryShard != 2 || len(clusterMap.PGs[0].Replicas) != 1 {
+		t.Fatalf("unexpected PG: %+v", clusterMap.PGs[0])
+	}
+}
+
+func TestDecodeMonitorClusterMapMapsNoOSDsToRetryableStatus(t *testing.T) {
+	response := &monitorpb.Response{
+		Union: &monitorpb.Response_GetClusterMapResponse{
+			GetClusterMapResponse: &monitorpb.GetClusterMapResponse{
+				GomResponse: &monitorpb.GetOsdMapResponse{Errorcode: monitorpb.OsdMapErrorCode_noOsdsExist},
+				GpmResponse: &monitorpb.GetPgMapResponse{},
+			},
+		},
+	}
+	_, err := DecodeGetClusterMapResponse(response, 1)
+	monitorStatus, ok := err.(*MonitorError)
+	if !ok || monitorStatus.Status != status.StatusOSDDown {
+		t.Fatalf("error = %T %v, want OSD down status", err, err)
+	}
+}

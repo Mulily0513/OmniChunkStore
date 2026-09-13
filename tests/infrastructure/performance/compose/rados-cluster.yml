@@ -1,0 +1,225 @@
+# Three-node Ceph RADOS baseline for Docker Desktop performance tests.
+# Keep the container topology aligned with the OmniStore benchmark:
+# three MON containers, three OSD containers, Redis metadata, and a separate
+# JuiceFS benchmark client supplied by rados-performance-services.yml.
+
+x-rados-logging: &rados-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+x-ceph-image: &ceph-image
+  image: ${OMNISTORE_RADOS_IMAGE:-quay.io/ceph/demo@sha256:659d544229628da837210a566b09455d749f94b74198fd6b37a963770b5b9828}
+  platform: ${OMNISTORE_RADOS_PLATFORM:-linux/amd64}
+  privileged: true
+  shm_size: 1gb
+  logging: *rados-logging
+  entrypoint: ["/bin/bash", "/workspace/OmniChunkStore/tests/infrastructure/performance/scripts/ceph-node.sh"]
+
+services:
+  ceph-cluster-bootstrap:
+    <<: *ceph-image
+    command: ["bootstrap"]
+    restart: "no"
+    environment:
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+    networks:
+      - omnistore-rados-net
+
+  ceph-mon-1: &ceph-mon
+    <<: *ceph-image
+    hostname: ceph-mon-1
+    command: ["monitor"]
+    environment:
+      CEPH_NODE_NAME: ceph-mon-1
+      CEPH_MON_IP: ${OMNISTORE_RADOS_MON_1_IP:-172.33.0.21}
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-mon-1-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_MON_1_IP:-172.33.0.21}
+    depends_on:
+      ceph-cluster-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "ceph quorum_status >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ceph-mon-2:
+    <<: *ceph-mon
+    hostname: ceph-mon-2
+    environment:
+      CEPH_NODE_NAME: ceph-mon-2
+      CEPH_MON_IP: ${OMNISTORE_RADOS_MON_2_IP:-172.33.0.22}
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-mon-2-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_MON_2_IP:-172.33.0.22}
+    depends_on:
+      ceph-cluster-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "ceph quorum_status >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ceph-mon-3:
+    <<: *ceph-mon
+    hostname: ceph-mon-3
+    environment:
+      CEPH_NODE_NAME: ceph-mon-3
+      CEPH_MON_IP: ${OMNISTORE_RADOS_MON_3_IP:-172.33.0.23}
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-mon-3-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_MON_3_IP:-172.33.0.23}
+    depends_on:
+      ceph-cluster-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "ceph quorum_status >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ceph-osd-1: &ceph-osd
+    <<: *ceph-image
+    hostname: ceph-osd-1
+    command: ["osd"]
+    environment:
+      CEPH_OSD_ID: "0"
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-osd-1-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_OSD_1_IP:-172.33.0.31}
+    depends_on:
+      ceph-mon-1:
+        condition: service_healthy
+      ceph-mon-2:
+        condition: service_healthy
+      ceph-mon-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "ceph osd stat | grep -Eq '3 osds: 3 up.*3 in'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ceph-osd-2:
+    <<: *ceph-osd
+    hostname: ceph-osd-2
+    environment:
+      CEPH_OSD_ID: "1"
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-osd-2-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_OSD_2_IP:-172.33.0.32}
+    depends_on:
+      ceph-mon-1:
+        condition: service_healthy
+      ceph-mon-2:
+        condition: service_healthy
+      ceph-mon-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "ceph osd stat | grep -Eq '3 osds: 3 up.*3 in'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  ceph-osd-3:
+    <<: *ceph-osd
+    hostname: ceph-osd-3
+    environment:
+      CEPH_OSD_ID: "2"
+      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+    volumes:
+      - ../../../..:/workspace:ro
+      - ceph-rados-config:/etc/ceph
+      - ceph-rados-osd-3-data:/var/lib/ceph
+    networks:
+      omnistore-rados-net:
+        ipv4_address: ${OMNISTORE_RADOS_OSD_3_IP:-172.33.0.33}
+    depends_on:
+      ceph-mon-1:
+        condition: service_healthy
+      ceph-mon-2:
+        condition: service_healthy
+      ceph-mon-3:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "ceph osd stat | grep -Eq '3 osds: 3 up.*3 in'"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+
+  juicefs-meta:
+    image: redis:7-alpine
+    hostname: juicefs-meta
+    command: ["redis-server", "--appendonly", "yes"]
+    logging: *rados-logging
+    volumes:
+      - juicefs-rados-meta-data:/data
+    networks:
+      - omnistore-rados-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+volumes:
+  ceph-rados-config:
+  ceph-rados-mon-1-data:
+  ceph-rados-mon-2-data:
+  ceph-rados-mon-3-data:
+  ceph-rados-osd-1-data:
+  ceph-rados-osd-2-data:
+  ceph-rados-osd-3-data:
+  juicefs-rados-meta-data:
+
+networks:
+  omnistore-rados-net:
+    ipam:
+      config:
+        - subnet: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}

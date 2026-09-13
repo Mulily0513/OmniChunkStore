@@ -1,0 +1,38 @@
+groups:
+  - name: omnistore-availability
+    rules:
+      - alert: OmniStoreMonitorRequestErrors
+        expr: omnistore:monitor_request_error_ratio > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: OmniStore Monitor request error ratio is high
+      - alert: OmniStoreMonitorP95LatencyHigh
+        expr: omnistore:monitor_request_p95_seconds > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: OmniStore Monitor request p95 latency is high
+      - alert: OmniStoreMonitorStageP95LatencyHigh
+        expr: omnistore:monitor_stage_p95_seconds > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: OmniStore Monitor stage p95 latency is high
+      - alert: OmniStoreChunkServerStageP95LatencyHigh
+        expr: omnistore:chunkserver_stage_p95_seconds{stage=~"rpc_dispatch|object_lock|raft_commit|raft_wait|appendentries_rpc|log_append|raft_apply|localstore|backend_io|metadata_sync"} > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: OmniStore ChunkServer stage p95 latency is high
+      - alert: OmniStoreChunkServerRequestErrors
+        expr: omnistore:chunkserver_request_error_ratio > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: OmniStore ChunkServer request error ratio is high

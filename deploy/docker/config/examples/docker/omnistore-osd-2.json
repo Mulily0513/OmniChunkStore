@@ -1,0 +1,23 @@
+{
+  "transport": "tcp",
+  "osd_address": "omnistore-osd-2",
+  "tcp_bind_address": "0.0.0.0",
+  "tcp_advertise_address": "omnistore-osd-2",
+  "metrics_address": "0.0.0.0",
+  "metrics_port": 9100,
+  "log_level": "notice",
+  "msg_tcp_listen_backlog": 1024,
+  "msg_tcp_connect_timeout_ms": 5000,
+  "monitors": ["monitor1", "monitor2", "monitor3"],
+  "mon_host": ["omnistore-monitor-1", "omnistore-monitor-2", "omnistore-monitor-3"],
+  "osd_data_dir": "/var/lib/omnistore",
+  "osd_local_dir": "/var/lib/omnistore/osd-2",
+  "bdev_type": "uring",
+  "osd_no_huge": true,
+  "osd_mem_size_mb": 2048,
+  "osd_iobuf_small_pool_count": 1024,
+  "osd_iobuf_large_pool_count": 64,
+  "raft_heartbeat_period_time_msec": 1000,
+  "raft_lease_time_msec": 2000,
+  "raft_election_timeout_msec": 2000
+}

@@ -1,0 +1,87 @@
+# JuiceFS integration-test services.
+# Layer this file with deploy/docker/compose/runtime.yml,
+# common/compose/build-cache.yml, common/compose/omnistore-test-cluster.yml, and
+# common/compose/juicefs-runtime.yml.
+
+x-juicefs-logging: &juicefs-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  juicefs-test:
+    build:
+      # Paths are resolved relative to the first Compose file, which is
+      # deploy/docker/compose/runtime.yml in the test runner.
+      context: ../../../..
+      dockerfile: OmniChunkStore/tests/infrastructure/integration/dockerfiles/juicefs-integration-test.Dockerfile
+    image: omnistorage-juicefs-test:local
+    hostname: juicefs-test
+    init: true
+    logging: *juicefs-logging
+    working_dir: /workspace/juicefs
+    environment:
+      JFS_METADATA_URL: redis://juicefs-meta:6379/1
+      OMNISTORE_JUICEFS_ENDPOINT: "omnistore://pool?pool-id=1&mon=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333"
+      GOTOOLCHAIN: local
+    volumes:
+      - ../../../..:/workspace
+      - juicefs-go-mod-cache:/go/pkg/mod
+      - juicefs-go-build-cache:/root/.cache/go-build
+      - juicefs-test-data:/workspace/testdata
+    networks:
+      - omnistore-net
+    depends_on:
+      juicefs-meta:
+        condition: service_healthy
+      omnistore-monitor-1:
+        condition: service_healthy
+    command: ["bash"]
+    stdin_open: true
+    tty: true
+
+  juicefs-e2e:
+    profiles: ["e2e"]
+    build:
+      context: ../../../..
+      dockerfile: OmniChunkStore/tests/infrastructure/integration/dockerfiles/juicefs-integration-test.Dockerfile
+    image: omnistorage-juicefs-test:local
+    hostname: juicefs-e2e
+    init: true
+    logging: *juicefs-logging
+    working_dir: /workspace/juicefs
+    environment:
+      JFS_METADATA_URL: redis://juicefs-meta:6379/2
+      OMNISTORE_JUICEFS_ENDPOINT: "omnistore://pool?pool-id=1&mon=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333"
+      GOTOOLCHAIN: local
+    volumes:
+      - ../../../..:/workspace
+      - juicefs-go-mod-cache:/go/pkg/mod
+      - juicefs-go-build-cache:/root/.cache/go-build
+      - juicefs-e2e-data:/workspace/testdata
+      - juicefs-mount-data:/mnt/jfs
+    networks:
+      - omnistore-net
+    depends_on:
+      juicefs-meta:
+        condition: service_healthy
+      omnistore-monitor-1:
+        condition: service_healthy
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    command: ["bash"]
+    stdin_open: true
+    tty: true
+
+volumes:
+  juicefs-go-mod-cache:
+  juicefs-go-build-cache:
+  juicefs-test-data:
+  juicefs-e2e-data:
+  juicefs-mount-data:

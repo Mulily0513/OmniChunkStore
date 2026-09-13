@@ -1,0 +1,181 @@
+name: omnistorage
+
+x-juicefs-logging: &juicefs-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  juicefs-meta:
+    image: redis:7-alpine
+    hostname: juicefs-meta
+    command: ["redis-server", "--appendonly", "yes"]
+    logging: *juicefs-logging
+    volumes:
+      - juicefs-demo-meta:/data
+    networks:
+      - omnistore-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  juicefs-pool-init:
+    image: omnistorage-build:local
+    platform: ${OMNISTORAGE_PLATFORM:-linux/arm64}
+    init: true
+    working_dir: /workspace
+    environment:
+      CMAKE_BUILD_PARALLEL_LEVEL: ${CMAKE_BUILD_PARALLEL_LEVEL:-4}
+      OMNISTORE_TEST_POOL_TIMEOUT_SEC: ${OMNISTORE_JUICEFS_POOL_TIMEOUT_SEC:-180}
+      OMNISTORE_JUICEFS_PG_COUNT: ${OMNISTORE_JUICEFS_PG_COUNT:-8}
+      OMNISTORE_JUICEFS_PG_SIZE: ${OMNISTORE_JUICEFS_PG_SIZE:-3}
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - go-build-cache:/root/.cache/go-build
+      - go-mod-cache:/go/pkg/mod
+    networks:
+      - omnistore-net
+    depends_on:
+      omnistore-monitor-1:
+        condition: service_healthy
+      omnistore-monitor-2:
+        condition: service_healthy
+      omnistore-monitor-3:
+        condition: service_healthy
+      omnistore-osd-1:
+        condition: service_started
+      omnistore-osd-2:
+        condition: service_started
+      omnistore-osd-3:
+        condition: service_started
+    entrypoint: ["bash", "-lc"]
+    command:
+      - |
+        set -euo pipefail
+        client=/workspace/OmniChunkStore/build/bin/admin
+        source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
+        config=/tmp/omnistore-client.json
+        sed 's#"mon_rpc_address": "[^"]*"#"mon_rpc_address": "omnistore-monitor-1"#' "$${source_config}" >"$${config}"
+        for attempt in $$(seq 1 "$${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"); do
+          output="$$("$${client}" -conf="$${config}" -op=createpool -poolname=juicefs -pgcount="$${OMNISTORE_JUICEFS_PG_COUNT}" -pgsize="$${OMNISTORE_JUICEFS_PG_SIZE}" -failure_domain=osd 2>&1 || true)"
+          if grep -Eiq 'pool .* created|pool already exists' <<<"$${output}"; then
+            echo "$${output}"
+            break
+          fi
+          if (( attempt == 1 || attempt % 15 == 0 )); then
+            echo "[juicefs] waiting for the default pool (attempt $${attempt}/$${OMNISTORE_TEST_POOL_TIMEOUT_SEC}): $${output}" >&2
+          fi
+          sleep 1
+        done
+        if ! grep -Eiq 'pool .* created|pool already exists' <<<"$${output}"; then
+          echo "$${output}" >&2
+          exit 1
+        fi
+
+        # Creating a pool only publishes the desired PG map. Wait until all
+        # OSDs are up/in and every PG is active before starting JuiceFS.
+        for attempt in $$(seq 1 "$${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"); do
+          osd_output="$$("$${client}" -conf="$${config}" -op=getosdmap 2>&1 || true)"
+          pg_output="$$("$${client}" -conf="$${config}" -op=getpgmap 2>&1 || true)"
+          ready_osds="$$(awk '$$3 == "up" && $$4 == "in" { count++ } END { print count + 0 }' <<<"$${osd_output}")"
+          active_pgs="$$(awk '$$2 ~ /active/ { count++ } END { print count + 0 }' <<<"$${pg_output}")"
+          if [[ "$${ready_osds}" -ge 3 && "$${active_pgs}" -ge "$${OMNISTORE_JUICEFS_PG_COUNT}" ]]; then
+            echo "$${osd_output}"
+            echo "$${pg_output}"
+            exit 0
+          fi
+          if (( attempt == 1 || attempt % 15 == 0 )); then
+            echo "[juicefs] waiting for data plane: $${ready_osds}/3 OSDs up/in, $${active_pgs}/$${OMNISTORE_JUICEFS_PG_COUNT} PGs active (attempt $${attempt}/$${OMNISTORE_TEST_POOL_TIMEOUT_SEC})" >&2
+          fi
+          sleep 1
+        done
+        echo "$${osd_output}" >&2
+        echo "$${pg_output}" >&2
+        exit 1
+    restart: "no"
+
+  juicefs-client:
+    build:
+      context: ../../../..
+      dockerfile: OmniChunkStore/deploy/docker/images/juicefs-demo.Dockerfile
+    image: omnichunkstore-juicefs:local
+    platform: ${OMNISTORAGE_PLATFORM:-linux/arm64}
+    hostname: juicefs-client
+    init: true
+    logging: *juicefs-logging
+    working_dir: /workspace/juicefs
+    environment:
+      JFS_METADATA_URL: ${OMNISTORE_JUICEFS_METADATA_URL:-redis://juicefs-meta:6379/1}
+      OMNISTORE_JUICEFS_ENDPOINT: ${OMNISTORE_JUICEFS_ENDPOINT:-omnistore://pool?pool-id=1&mon=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}
+      JFS_FOREGROUND: "1"
+    volumes:
+      - ../../../../:/workspace
+      - juicefs-demo-state:/var/lib/juicefs
+      - juicefs-demo-cache:/var/cache/juicefs
+      - juicefs-demo-mount:/mnt/juicefs
+    networks:
+      - omnistore-net
+    depends_on:
+      juicefs-meta:
+        condition: service_healthy
+      juicefs-pool-init:
+        condition: service_completed_successfully
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        metadata="$${JFS_METADATA_URL}"
+        endpoint="$${OMNISTORE_JUICEFS_ENDPOINT}"
+        mkdir -p /mnt/juicefs /var/cache/juicefs /var/lib/juicefs
+        if [[ ! -f /var/lib/juicefs/.formatted ]]; then
+          juicefs format \
+            --storage omnistore \
+            --bucket "$${endpoint}" \
+            --block-size 4M \
+            --trash-days 0 \
+            "$${metadata}" omnichunkstore
+          touch /var/lib/juicefs/.formatted
+        fi
+        exec juicefs mount \
+          --no-usage-report \
+          --cache-dir /var/cache/juicefs \
+          "$${metadata}" /mnt/juicefs
+    healthcheck:
+      test: ["CMD-SHELL", "mountpoint -q /mnt/juicefs"]
+      interval: 3s
+      timeout: 2s
+      retries: 30
+
+volumes:
+  # Reuse the same dependency/build caches as the integration suites.  The
+  # demo shares the host-mounted build tree, so its cache must not be scoped
+  # to a one-off Compose project name.
+  omnistore-deps:
+    name: ${OMNISTORE_JUICEFS_DEPS_VOLUME:-omnistorage_omnistore-deps}
+    external: true
+  go-build-cache:
+    name: ${OMNISTORE_JUICEFS_GO_BUILD_CACHE_VOLUME:-omnistorage_go-build-cache}
+    external: true
+  go-mod-cache:
+    name: ${OMNISTORE_JUICEFS_GO_MOD_CACHE_VOLUME:-omnistorage_go-mod-cache}
+    external: true
+  juicefs-demo-meta:
+    name: ${OMNISTORE_JUICEFS_META_VOLUME:-omnichunkstore-juicefs-meta}
+  juicefs-demo-state:
+    name: ${OMNISTORE_JUICEFS_STATE_VOLUME:-omnichunkstore-juicefs-state}
+  juicefs-demo-cache:
+    name: ${OMNISTORE_JUICEFS_CACHE_VOLUME:-omnichunkstore-juicefs-cache}
+  juicefs-demo-mount:
+    name: ${OMNISTORE_JUICEFS_MOUNT_VOLUME:-omnichunkstore-juicefs-mount}

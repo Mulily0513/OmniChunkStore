@@ -1,0 +1,17 @@
+groups:
+  - name: omnistore-latency
+    rules:
+      - record: omnistore:monitor_request_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, operation) (rate(omnistore_monitor_request_duration_seconds_bucket[5m])))
+      - record: omnistore:monitor_request_error_ratio
+        expr: sum(rate(omnistore_monitor_requests_total{result!="ok"}[5m])) / clamp_min(sum(rate(omnistore_monitor_requests_total[5m])), 1)
+      - record: omnistore:monitor_stage_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, operation, stage) (rate(omnistore_monitor_stage_duration_seconds_bucket[5m])))
+      - record: omnistore:chunkserver_stage_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, operation, stage) (rate(omnistore_chunkserver_stage_duration_seconds_bucket[5m])))
+      - record: omnistore:chunkserver_request_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, operation) (rate(omnistore_chunkserver_request_duration_seconds_bucket[5m])))
+      - record: omnistore:chunkserver_request_error_ratio
+        expr: sum(rate(omnistore_chunkserver_requests_total{result!="ok"}[5m])) / clamp_min(sum(rate(omnistore_chunkserver_requests_total[5m])), 1)
+      - record: omnistore:sdk_stage_p95_seconds
+        expr: histogram_quantile(0.95, sum by (le, operation, stage) (rate(omnistore_sdk_stage_duration_seconds_bucket[5m])))

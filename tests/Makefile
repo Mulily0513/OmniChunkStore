@@ -1,0 +1,45 @@
+SHELL := /bin/bash
+
+PROJECT_NAME ?= omnistorage
+COMPOSE_FILE ?= $(CURDIR)/../deploy/docker/compose/runtime.yml
+COMPOSE := docker compose -p $(PROJECT_NAME) -f $(COMPOSE_FILE)
+
+.PHONY: build unit integration integration-omnistore integration-juicefs robustness performance performance-rados
+
+build:
+	@$(COMPOSE) build omnistore-build build
+	@$(COMPOSE) run --rm --no-deps omnistore-build
+
+unit:
+	@$(MAKE) build
+	@$(COMPOSE) run --rm --no-deps build bash -lc '\
+		set -euo pipefail; \
+		test_dir=/workspace/OmniChunkStore/build/src/chunkserver/unit; \
+		for test_binary in test_itos test_md5 test_overload test_units test_varint; do \
+			echo "[unit] $${test_binary}"; \
+			"$${test_dir}/$${test_binary}"; \
+		done; \
+		cd /workspace/OmniChunkStore/src/monitor; \
+		go test -vet=off ./config ./log ./observability ./osdmanager ./placement ./coordination ./server; \
+		cd /workspace/OmniChunkStore/sdk/go; \
+		go test ./...'
+	@echo "[unit] passed"
+
+integration:
+	@$(MAKE) integration-omnistore
+	@$(MAKE) integration-juicefs
+
+integration-omnistore:
+	@./integration/omnistore/run.sh
+
+integration-juicefs:
+	@./integration/juicefs/run.sh
+
+robustness:
+	@./robustness/run.sh
+
+performance:
+	@./performance/juicefs/run.sh
+
+performance-rados:
+	@./performance/rados/run.sh

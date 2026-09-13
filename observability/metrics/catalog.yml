@@ -1,0 +1,120 @@
+# Stable metric names shared by Monitor, ChunkServer, and the Go SDK.
+# Keep labels bounded; never add object_id, chunk_id, request_id, or trace_id.
+
+metrics:
+  - name: omnistore_monitor_requests_total
+    type: counter
+    labels: [operation, result]
+    meaning: Number of Monitor requests completed.
+  - name: omnistore_monitor_request_duration_seconds
+    type: histogram
+    labels: [operation]
+    meaning: Monitor request end-to-end duration.
+  - name: omnistore_monitor_stage_duration_seconds
+    type: histogram
+    labels: [operation, stage, result]
+    meaning: Monitor duration for bounded handler stages.
+  - name: omnistore_monitor_requests_in_flight
+    type: gauge
+    labels: []
+    meaning: Monitor requests currently being processed.
+  - name: omnistore_monitor_cluster_io_bytes
+    type: gauge
+    labels: [direction]
+    meaning: Latest cluster I/O byte counters reported by OSDs.
+  - name: omnistore_monitor_cluster_iops
+    type: gauge
+    labels: [direction]
+    meaning: Latest cluster IOPS reported by OSDs.
+  - name: omnistore_sdk_requests_total
+    type: counter
+    labels: [operation, result]
+    meaning: Go SDK requests completed.
+  - name: omnistore_sdk_request_duration_seconds
+    type: histogram
+    labels: [operation]
+    meaning: Go SDK request duration including placement and retry.
+  - name: omnistore_sdk_stage_duration_seconds
+    type: histogram
+    labels: [operation, stage, result]
+    meaning: Go SDK placement and data RPC stage duration.
+  - name: omnistore_sdk_bytes_total
+    type: counter
+    labels: [operation, direction]
+    meaning: Bytes sent and received by the Go SDK.
+  - name: omnistore_sdk_retries_total
+    type: counter
+    labels: [operation]
+    meaning: Retry attempts performed by the Go SDK.
+  - name: omnistore_chunkserver_requests_total
+    type: counter
+    labels: [operation, result]
+    meaning: ChunkServer requests completed.
+  - name: omnistore_chunkserver_request_duration_seconds
+    type: histogram
+    labels: [operation]
+    meaning: ChunkServer request duration.
+  - name: omnistore_chunkserver_stage_duration_seconds
+    type: histogram
+    labels: [operation, stage, result]
+    meaning: ChunkServer duration for bounded request stages such as dispatch, lock, Raft wait/apply, AppendEntries RPC, localstore, backend I/O, and Raft log append.
+  - name: omnistore_chunkserver_bytes_total
+    type: counter
+    labels: [operation]
+    meaning: Bytes handled by ChunkServer requests.
+  - name: omnistore_chunkserver_transport_connections_total
+    type: counter
+    labels: [transport, event, result]
+    meaning: TCP/RDMA connection lifecycle events including connect, reconnect, and close.
+  - name: omnistore_chunkserver_transport_connect_duration_seconds
+    type: histogram
+    labels: [transport, result]
+    meaning: TCP/RDMA connection establishment latency.
+  - name: omnistore_chunkserver_transport_pool_lookups_total
+    type: counter
+    labels: [transport, result]
+    meaning: Connection-cache hit and miss counts.
+  - name: omnistore_chunkserver_raft_queue_depth
+    type: gauge
+    labels: [queue]
+    meaning: Aggregate local Raft entry, replication, and task queue depth.
+  - name: omnistore_chunkserver_raft_commit_lag
+    type: gauge
+    labels: []
+    meaning: Maximum local Raft current-index minus commit-index.
+  - name: omnistore_chunkserver_raft_apply_lag
+    type: gauge
+    labels: []
+    meaning: Maximum local Raft commit-index minus applied-index.
+  - name: omnistore_chunkserver_raft_latency_seconds
+    type: histogram
+    labels: [stage, result]
+    meaning: Raft AppendEntries, commit, and apply latency in seconds.
+  - name: omnistore_chunkserver_raft_groups
+    type: gauge
+    labels: [state]
+    meaning: Number of local Raft groups by follower, candidate, and leader state.
+  - name: omnistore_chunkserver_raft_leader_changes_total
+    type: counter
+    labels: [state]
+    meaning: Local Raft role transitions.
+  - name: omnistore_chunkserver_spdk_reactor_busy_ratio
+    type: gauge
+    labels: []
+    meaning: Latest sampled SPDK reactor busy ratio.
+  - name: omnistore_chunkserver_spdk_reactor_busy_tsc
+    type: gauge
+    labels: []
+    meaning: Aggregate SPDK reactor busy TSC counter.
+  - name: omnistore_chunkserver_spdk_reactor_idle_tsc
+    type: gauge
+    labels: []
+    meaning: Aggregate SPDK reactor idle TSC counter.
+  - name: omnistore_chunkserver_spdk_bdev_queue_depth
+    type: gauge
+    labels: []
+    meaning: Latest SPDK bdev queue-depth sample.
+  - name: omnistore_chunkserver_spdk_bdev_io_time_microseconds
+    type: gauge
+    labels: []
+    meaning: Cumulative SPDK bdev I/O time from SPDK bdev statistics.

@@ -1,0 +1,8 @@
+{
+  "monitors": ["monitor1", "monitor2", "monitor3"],
+  "mon_host": ["omnistore-monitor-1", "omnistore-monitor-2", "omnistore-monitor-3"],
+  "data_dir": "/tmp/omnistore-monitor",
+  "log_path": "/tmp/omnistore-monitor.log",
+  "log_level": "info",
+  "election_master_key": "omnistore_monitor_election"
+}

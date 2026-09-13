@@ -1,0 +1,256 @@
+name: omnistorage
+
+x-build-service: &build-service
+  image: omnistorage-build:local
+  build:
+    context: ..
+    dockerfile: images/omnistore-build.Dockerfile
+  platform: ${OMNISTORAGE_PLATFORM:-linux/arm64}
+  logging:
+    driver: json-file
+    options:
+      max-size: "100m"
+      max-file: "3"
+  init: true
+  working_dir: /workspace
+  environment:
+    CMAKE_BUILD_PARALLEL_LEVEL: ${CMAKE_BUILD_PARALLEL_LEVEL:-4}
+    OMNISTORE_OSD_DISK_SIZE: ${OMNISTORE_OSD_DISK_SIZE:-${OMNISTORE_AIO_DISK_SIZE:-2G}}
+    OMNISTORE_DEPS_INSTALL_DIR: /workspace/.cache/omnistore-deps
+    OMNISTORE_CORE_LOCK_DIR: /workspace/.cache/omnistore-core-locks
+    # Go SDK and protobuf generation should use the same failover proxies as
+    # the JuiceFS test image; Docker Desktop can intermittently time out on
+    # proxy.golang.org.
+    GOPROXY: ${GOPROXY:-https://goproxy.cn|https://goproxy.io|direct}
+  volumes:
+    - ../../../../:/workspace
+    - omnistore-deps:/workspace/.cache/omnistore-deps
+    - go-build-cache:/root/.cache/go-build
+    - go-mod-cache:/go/pkg/mod
+  stdin_open: true
+  tty: true
+
+services:
+  build:
+    <<: *build-service
+    command: ["bash"]
+
+  omnistore-build:
+    <<: *build-service
+    networks:
+      omnistore-net:
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        cd /workspace/OmniChunkStore/tools/protocol-gen
+        ./build.sh -t cpp
+        if ! command -v protoc-gen-gogo >/dev/null 2>&1; then
+          GOBIN=/usr/local/bin go install github.com/gogo/protobuf/protoc-gen-gogo@v1.3.2
+        fi
+        ./build.sh -t golang
+        export PKG_CONFIG_PATH="$${OMNISTORE_DEPS_INSTALL_DIR}/lib/pkgconfig:$${OMNISTORE_DEPS_INSTALL_DIR}/lib64/pkgconfig:$${OMNISTORE_DEPS_INSTALL_DIR}/share/pkgconfig"
+        cmake \
+          -S /workspace/OmniChunkStore \
+          -B /workspace/OmniChunkStore/build \
+          -U "pkgcfg_lib_spdk_*" \
+          -U "spdk_*" \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DDEPS_INSTALL_DIR=/workspace/.cache/omnistore-deps \
+          -DOMNISTORE_DEPS_SKIP_BUILD=OFF
+        cmake --build /workspace/OmniChunkStore/build --parallel "$${CMAKE_BUILD_PARALLEL_LEVEL}"
+
+  omnistore-monitor-1:
+    <<: *build-service
+    hostname: omnistore-monitor-1
+    networks:
+      - omnistore-net
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-monitor-cluster.json
+      - -id=monitor1
+      - -max-core=1
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - go-build-cache:/root/.cache/go-build
+      - go-mod-cache:/go/pkg/mod
+      - omnistore-monitor-1-data:/tmp/omnistore-monitor
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2379"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  omnistore-monitor-2:
+    <<: *build-service
+    hostname: omnistore-monitor-2
+    networks:
+      - omnistore-net
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-monitor-cluster.json
+      - -id=monitor2
+      - -max-core=1
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - go-build-cache:/root/.cache/go-build
+      - go-mod-cache:/go/pkg/mod
+      - omnistore-monitor-2-data:/tmp/omnistore-monitor
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2379"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  omnistore-monitor-3:
+    <<: *build-service
+    hostname: omnistore-monitor-3
+    networks:
+      - omnistore-net
+    command:
+      - /workspace/OmniChunkStore/build/bin/monitor
+      - -conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-monitor-cluster.json
+      - -id=monitor3
+      - -max-core=1
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - go-build-cache:/root/.cache/go-build
+      - go-mod-cache:/go/pkg/mod
+      - omnistore-monitor-3-data:/tmp/omnistore-monitor
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 2379"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  omnistore-osd-1:
+    <<: *build-service
+    hostname: omnistore-osd-1
+    environment:
+      OMNISTORE_CORE_ID: "${OMNISTORE_OSD_1_CORE_ID:-0}"
+      OMNISTORE_OSD_CORE_SIZE: "${OMNISTORE_OSD_CORE_SIZE:-1}"
+      OMNISTORE_OSD_DISK_SIZE: ${OMNISTORE_OSD_DISK_SIZE:-${OMNISTORE_AIO_DISK_SIZE:-2G}}
+    shm_size: 1gb
+    networks:
+      - omnistore-net
+    depends_on:
+      omnistore-monitor-1:
+        condition: service_healthy
+      omnistore-monitor-2:
+        condition: service_healthy
+      omnistore-monitor-3:
+        condition: service_healthy
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-1.json
+        data=/var/lib/omnistore/osd-1
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-1/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - omnistore-osd-1-data:/var/lib/omnistore
+
+  omnistore-osd-2:
+    <<: *build-service
+    hostname: omnistore-osd-2
+    environment:
+      OMNISTORE_CORE_ID: "${OMNISTORE_OSD_2_CORE_ID:-1}"
+      OMNISTORE_OSD_CORE_SIZE: "${OMNISTORE_OSD_CORE_SIZE:-1}"
+      OMNISTORE_OSD_DISK_SIZE: ${OMNISTORE_OSD_DISK_SIZE:-${OMNISTORE_AIO_DISK_SIZE:-2G}}
+    shm_size: 1gb
+    networks:
+      - omnistore-net
+    depends_on:
+      omnistore-osd-1:
+        condition: service_started
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-2.json
+        data=/var/lib/omnistore/osd-2
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-2/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - omnistore-osd-2-data:/var/lib/omnistore
+
+  omnistore-osd-3:
+    <<: *build-service
+    hostname: omnistore-osd-3
+    environment:
+      OMNISTORE_CORE_ID: "${OMNISTORE_OSD_3_CORE_ID:-2}"
+      OMNISTORE_OSD_CORE_SIZE: "${OMNISTORE_OSD_CORE_SIZE:-1}"
+      OMNISTORE_OSD_DISK_SIZE: ${OMNISTORE_OSD_DISK_SIZE:-${OMNISTORE_AIO_DISK_SIZE:-2G}}
+    shm_size: 1gb
+    networks:
+      - omnistore-net
+    depends_on:
+      omnistore-osd-2:
+        condition: service_started
+    command:
+      - bash
+      - -lc
+      - |
+        set -euo pipefail
+        osd=/workspace/OmniChunkStore/build/bin/chunkserver
+        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-3.json
+        data=/var/lib/omnistore/osd-3
+        mkdir -p "$${data}"
+        if [ ! -f "$${data}/core_size" ]; then
+          printf '/var/lib/omnistore/osd-3/file\n' > "$${data}/disk"
+          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
+          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+        fi
+        exec "$${osd}" -C "$${conf}" -N 0
+    volumes:
+      - ../../../../:/workspace
+      - omnistore-deps:/workspace/.cache/omnistore-deps
+      - omnistore-osd-3-data:/var/lib/omnistore
+
+  omnistore-client:
+    <<: *build-service
+    shm_size: 1gb
+    networks:
+      omnistore-net:
+    depends_on:
+      omnistore-monitor-1:
+        condition: service_healthy
+    entrypoint: ["/workspace/OmniChunkStore/build/bin/admin"]
+    command: ["-conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json", "-op=listpools"]
+
+volumes:
+  omnistore-deps:
+  go-build-cache:
+  go-mod-cache:
+  omnistore-monitor-1-data:
+  omnistore-monitor-2-data:
+  omnistore-monitor-3-data:
+  omnistore-osd-1-data:
+  omnistore-osd-2-data:
+  omnistore-osd-3-data:
+
+networks:
+  omnistore-net:

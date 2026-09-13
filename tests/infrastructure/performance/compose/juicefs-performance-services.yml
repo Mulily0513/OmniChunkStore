@@ -1,0 +1,66 @@
+# JuiceFS performance-test services.
+# Layer this file with deploy/docker/compose/runtime.yml,
+# common/compose/build-cache.yml, common/compose/omnistore-test-cluster.yml, and
+# common/compose/juicefs-runtime.yml.
+
+x-performance-logging: &performance-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  juicefs-performance:
+    profiles: ["e2e"]
+    build:
+      # Paths are resolved relative to the first Compose file, which is
+      # deploy/docker/compose/runtime.yml in the test runner.
+      context: ../../../..
+      dockerfile: OmniChunkStore/tests/infrastructure/performance/dockerfiles/juicefs-performance-test.Dockerfile
+    image: omnistorage-juicefs-performance:local
+    hostname: juicefs-performance
+    init: true
+    logging: *performance-logging
+    working_dir: /workspace/juicefs
+    environment:
+      JFS_METADATA_URL: ${OMNISTORE_PERF_METADATA_URL:-redis://juicefs-meta:6379/3}
+      OMNISTORE_JUICEFS_ENDPOINT: ${OMNISTORE_JUICEFS_ENDPOINT:-omnistore://pool?pool-id=1&mon=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}
+      OMNISTORE_PERF_VOLUME_NAME: ${OMNISTORE_PERF_VOLUME_NAME:-omnistore-performance}
+      OMNISTORE_PERF_THREADS: ${OMNISTORE_PERF_THREADS:-4}
+      OMNISTORE_PERF_BIG_FILE_SIZE: ${OMNISTORE_PERF_BIG_FILE_SIZE:-64M}
+      OMNISTORE_PERF_SMALL_FILE_SIZE: ${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K}
+      OMNISTORE_PERF_SMALL_FILE_COUNT: ${OMNISTORE_PERF_SMALL_FILE_COUNT:-100}
+      OMNISTORE_PERF_BENCH_BLOCK_SIZE: ${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}
+      OMNISTORE_PERF_FORMAT_BLOCK_SIZE: ${OMNISTORE_PERF_FORMAT_BLOCK_SIZE:-4M}
+      GOTOOLCHAIN: local
+      SKIP_DROP_CACHES: "true"
+    volumes:
+      - ../../../..:/workspace
+      # Reuse the bounded shared caches declared by the common test layer.
+      # Keeping these names aligned avoids downloading the full JuiceFS module
+      # graph on every performance run and prevents one cache volume per run.
+      - juicefs-go-mod-cache:/go/pkg/mod
+      - juicefs-go-build-cache:/root/.cache/go-build
+      - juicefs-performance-cache:/var/cache/juicefs
+      - juicefs-performance-mount:/mnt/jfs
+    networks:
+      - omnistore-net
+    depends_on:
+      juicefs-meta:
+        condition: service_healthy
+      omnistore-monitor-1:
+        condition: service_healthy
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    command: ["bash"]
+    stdin_open: true
+    tty: true
+
+volumes:
+  juicefs-performance-cache:
+  juicefs-performance-mount:

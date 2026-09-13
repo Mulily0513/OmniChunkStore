@@ -1,0 +1,23 @@
+# Shared build caches used by local integration tests and CI.
+#
+# Cluster data volumes remain project-scoped and are removed after every run.
+# Build and Go dependency caches intentionally outlive a test run: they are
+# inputs to the compiled binaries and must not be recreated independently for
+# each suite. Set the corresponding OMNISTORE_TEST_*_VOLUME variable to use a
+# different cache location in CI.
+volumes:
+  omnistore-deps:
+    name: ${OMNISTORE_TEST_DEPS_VOLUME:-omnistorage_omnistore-deps}
+    external: true
+  go-build-cache:
+    name: ${OMNISTORE_TEST_GO_BUILD_CACHE_VOLUME:-omnistorage_go-build-cache}
+    external: true
+  go-mod-cache:
+    name: ${OMNISTORE_TEST_GO_MOD_CACHE_VOLUME:-omnistorage_go-mod-cache}
+    external: true
+  juicefs-go-mod-cache:
+    name: ${OMNISTORE_TEST_JUICEFS_GO_MOD_CACHE_VOLUME:-omnistore-test-juicefs-go-mod-cache}
+    external: true
+  juicefs-go-build-cache:
+    name: ${OMNISTORE_TEST_JUICEFS_GO_BUILD_CACHE_VOLUME:-omnistore-test-juicefs-go-build-cache}
+    external: true

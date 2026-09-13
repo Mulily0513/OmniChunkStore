@@ -1,0 +1,7 @@
+{
+  "transport": "tcp",
+  "monitors": ["monitor1", "monitor2", "monitor3"],
+  "mon_host": ["172.30.0.11", "172.30.0.12", "172.30.0.13"],
+  "mon_rpc_address": "172.30.0.11",
+  "mon_rpc_port": 3333
+}

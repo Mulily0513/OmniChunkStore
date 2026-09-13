@@ -1,0 +1,7 @@
+{
+  "transport": "tcp",
+  "monitors": ["monitor1", "monitor2", "monitor3"],
+  "mon_host": ["omnistore-monitor-1", "omnistore-monitor-2", "omnistore-monitor-3"],
+  "mon_rpc_address": "omnistore-monitor-1",
+  "mon_rpc_port": 3333
+}

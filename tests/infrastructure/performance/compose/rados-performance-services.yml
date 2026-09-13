@@ -1,0 +1,82 @@
+# JuiceFS performance client using the native Ceph RADOS backend.
+
+x-rados-client-logging: &rados-client-logging
+  driver: json-file
+  options:
+    max-size: "100m"
+    max-file: "3"
+
+services:
+  juicefs-rados-performance:
+    profiles: ["e2e"]
+    build:
+      context: ../../../..
+      dockerfile: OmniChunkStore/tests/infrastructure/performance/dockerfiles/juicefs-rados-performance-test.Dockerfile
+    image: omnistorage-juicefs-rados-performance:local
+    hostname: juicefs-rados-performance
+    init: true
+    logging: *rados-client-logging
+    working_dir: /workspace/juicefs
+    environment:
+      JFS_METADATA_URL: ${OMNISTORE_PERF_METADATA_URL:-redis://juicefs-meta:6379/3}
+      OMNISTORE_PERF_STORAGE: ceph
+      OMNISTORE_JUICEFS_ENDPOINT: ceph://juicefs
+      OMNISTORE_PERF_ACCESS_KEY: ceph
+      OMNISTORE_PERF_SECRET_KEY: client.admin
+      OMNISTORE_PERF_JUICEFS_BUILD_TAGS: ceph
+      OMNISTORE_PERF_VOLUME_NAME: ${OMNISTORE_PERF_VOLUME_NAME:-juicefs-rados-performance}
+      OMNISTORE_PERF_THREADS: ${OMNISTORE_PERF_THREADS:-4}
+      OMNISTORE_PERF_BIG_FILE_SIZE: ${OMNISTORE_PERF_BIG_FILE_SIZE:-64M}
+      OMNISTORE_PERF_SMALL_FILE_SIZE: ${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K}
+      OMNISTORE_PERF_SMALL_FILE_COUNT: ${OMNISTORE_PERF_SMALL_FILE_COUNT:-100}
+      OMNISTORE_PERF_BENCH_BLOCK_SIZE: ${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}
+      OMNISTORE_PERF_FORMAT_BLOCK_SIZE: ${OMNISTORE_PERF_FORMAT_BLOCK_SIZE:-4M}
+      CEPH_CONF: /etc/ceph/ceph.conf
+      CEPH_ADMIN_SOCKET: none
+      CEPH_LOG_FILE: none
+      GOTOOLCHAIN: local
+      SKIP_DROP_CACHES: "true"
+    volumes:
+      - ../../../..:/workspace
+      - ceph-rados-config:/etc/ceph:ro
+      - juicefs-go-mod-cache:/go/pkg/mod
+      - juicefs-go-build-cache:/root/.cache/go-build
+      - juicefs-rados-performance-cache:/var/cache/juicefs
+      - juicefs-rados-performance-mount:/mnt/jfs
+    networks:
+      - omnistore-rados-net
+    depends_on:
+      juicefs-meta:
+        condition: service_healthy
+      ceph-mon-1:
+        condition: service_healthy
+      ceph-mon-2:
+        condition: service_healthy
+      ceph-mon-3:
+        condition: service_healthy
+      ceph-osd-1:
+        condition: service_healthy
+      ceph-osd-2:
+        condition: service_healthy
+      ceph-osd-3:
+        condition: service_healthy
+    privileged: true
+    cap_add:
+      - SYS_ADMIN
+    devices:
+      - /dev/fuse:/dev/fuse
+    security_opt:
+      - apparmor:unconfined
+    command: ["bash"]
+    stdin_open: true
+    tty: true
+
+volumes:
+  juicefs-go-mod-cache:
+    external: true
+    name: ${OMNISTORE_TEST_JUICEFS_GO_MOD_CACHE_VOLUME:-omnistore-test-juicefs-go-mod-cache}
+  juicefs-go-build-cache:
+    external: true
+    name: ${OMNISTORE_TEST_JUICEFS_GO_BUILD_CACHE_VOLUME:-omnistore-test-juicefs-go-build-cache}
+  juicefs-rados-performance-cache:
+  juicefs-rados-performance-mount:

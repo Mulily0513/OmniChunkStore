@@ -1,0 +1,452 @@
+/* Copyright (c) 2023-2024 ChinaUnicom
+ * omnistore is licensed under Mulan PSL v2.
+ */
+#include "metrics.h"
+
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <limits>
+#include <mutex>
+#include <unordered_map>
+#include <string>
+#include <cstring>
+
+#include "prometheus/counter.h"
+#include "prometheus/exposer.h"
+#include "prometheus/gauge.h"
+#include "prometheus/histogram.h"
+#include "prometheus/registry.h"
+
+#include <spdk/bdev.h>
+#include <spdk/thread.h>
+
+namespace observability {
+
+struct Metrics::Impl {
+    explicit Impl(const std::string& bind_address)
+      : exposer(std::make_unique<prometheus::Exposer>(bind_address))
+      , registry(std::make_shared<prometheus::Registry>())
+      , requests(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_requests_total")
+          .Help("ChunkServer requests completed.")
+          .Register(*registry))
+      , duration(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_request_duration_seconds")
+          .Help("ChunkServer request duration in seconds.")
+          .Register(*registry))
+      , stage_duration(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_stage_duration_seconds")
+          .Help("ChunkServer request stage duration in seconds.")
+          .Register(*registry))
+      , raft_latency(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_raft_latency_seconds")
+          .Help("Latency of the critical Raft replication and apply stages in seconds.")
+          .Register(*registry))
+      , bytes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_bytes_total")
+          .Help("Bytes handled by ChunkServer requests.")
+          .Register(*registry))
+      , transport_connections(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_transport_connections_total")
+          .Help("Transport connection attempts and lifecycle events.")
+          .Register(*registry))
+      , transport_connect_duration(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_transport_connect_duration_seconds")
+          .Help("Transport connection establishment duration in seconds.")
+          .Register(*registry))
+      , transport_pool_lookups(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_transport_pool_lookups_total")
+          .Help("Transport connection-cache lookups.")
+          .Register(*registry))
+      , raft_queue_depth(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_queue_depth")
+          .Help("Current aggregate queue depth across local Raft groups.")
+          .Register(*registry))
+      , raft_commit_lag(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_commit_lag")
+          .Help("Maximum current-index minus commit-index across local Raft groups.")
+          .Register(*registry))
+      , raft_apply_lag(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_apply_lag")
+          .Help("Maximum commit-index minus applied-index across local Raft groups.")
+          .Register(*registry))
+      , raft_leaders(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_groups")
+          .Help("Local Raft groups by role.")
+          .Register(*registry))
+      , raft_leader_changes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_raft_leader_changes_total")
+          .Help("Raft role transitions observed by the ChunkServer.")
+          .Register(*registry))
+      , spdk_reactor_busy_ratio(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_spdk_reactor_busy_ratio")
+          .Help("Aggregate SPDK reactor busy ratio sampled from SPDK thread stats.")
+          .Register(*registry))
+      , spdk_reactor_busy_tsc(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_spdk_reactor_busy_tsc")
+          .Help("Latest aggregate SPDK reactor busy TSC counter.")
+          .Register(*registry))
+      , spdk_reactor_idle_tsc(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_spdk_reactor_idle_tsc")
+          .Help("Latest aggregate SPDK reactor idle TSC counter.")
+          .Register(*registry))
+      , spdk_bdev_queue_depth(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_spdk_bdev_queue_depth")
+          .Help("Latest SPDK bdev queue-depth sample.")
+          .Register(*registry))
+      , spdk_bdev_io_time_us(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_spdk_bdev_io_time_microseconds")
+          .Help("Cumulative SPDK bdev I/O time in microseconds.")
+          .Register(*registry)) {
+        exposer->RegisterCollectable(registry);
+    }
+
+    std::unique_ptr<prometheus::Exposer> exposer;
+    std::shared_ptr<prometheus::Registry> registry;
+    prometheus::Family<prometheus::Counter>* requests;
+    prometheus::Family<prometheus::Histogram>* duration;
+    prometheus::Family<prometheus::Histogram>* stage_duration;
+    prometheus::Family<prometheus::Histogram>* raft_latency;
+    prometheus::Family<prometheus::Counter>* bytes;
+    prometheus::Family<prometheus::Counter>* transport_connections;
+    prometheus::Family<prometheus::Histogram>* transport_connect_duration;
+    prometheus::Family<prometheus::Counter>* transport_pool_lookups;
+    prometheus::Family<prometheus::Gauge>* raft_queue_depth;
+    prometheus::Family<prometheus::Gauge>* raft_commit_lag;
+    prometheus::Family<prometheus::Gauge>* raft_apply_lag;
+    prometheus::Family<prometheus::Gauge>* raft_leaders;
+    prometheus::Family<prometheus::Counter>* raft_leader_changes;
+    prometheus::Family<prometheus::Gauge>* spdk_reactor_busy_ratio;
+    prometheus::Family<prometheus::Gauge>* spdk_reactor_busy_tsc;
+    prometheus::Family<prometheus::Gauge>* spdk_reactor_idle_tsc;
+    prometheus::Family<prometheus::Gauge>* spdk_bdev_queue_depth;
+    prometheus::Family<prometheus::Gauge>* spdk_bdev_io_time_us;
+
+    struct raft_snapshot {
+        uint64_t entry_queue_depth{0};
+        uint64_t append_queue_depth{0};
+        uint64_t task_queue_depth{0};
+        uint64_t commit_lag{0};
+        uint64_t apply_lag{0};
+        int state{0};
+    };
+    std::mutex raft_mutex;
+    std::unordered_map<uint64_t, raft_snapshot> raft_snapshots;
+
+    struct reactor_sample {
+        uint64_t busy_tsc{0};
+        uint64_t idle_tsc{0};
+    };
+    std::mutex spdk_mutex;
+    std::unordered_map<uint64_t, reactor_sample> reactor_samples;
+};
+
+namespace {
+std::atomic<Metrics*> global_metrics{nullptr};
+std::mutex bdev_name_mutex;
+std::string spdk_bdev_name;
+
+const char* result_name(int result) noexcept {
+    return result == 0 ? "ok" : "error";
+}
+} // namespace
+
+Metrics::Metrics(const std::string& bind_address)
+  : _impl(std::make_unique<Impl>(bind_address)) {}
+
+Metrics::~Metrics() = default;
+
+namespace {
+const prometheus::Histogram::BucketBoundaries k_duration_buckets{
+  0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0,
+};
+
+const char* transport_name(const char* transport) noexcept {
+    return transport && transport[0] != '\0' ? transport : "unknown";
+}
+
+const char* raft_state_name(const int state) noexcept {
+    switch (state) {
+    case 1: return "follower";
+    case 2: return "candidate";
+    case 3: return "leader";
+    default: return "unknown";
+    }
+}
+}
+
+void Metrics::observe_request(const char* operation,
+                              const uint64_t elapsed_us,
+                              const uint64_t bytes,
+                              const int result) noexcept {
+    if (!_impl || !operation) {
+        return;
+    }
+    try {
+        const std::string operation_name(operation);
+        _impl->requests->Add({{"operation", operation_name}, {"result", result_name(result)}}).Increment();
+        _impl->duration->Add(
+          {{"operation", operation_name}},
+          k_duration_buckets)
+          .Observe(
+          static_cast<double>(elapsed_us) / 1'000'000.0);
+        if (bytes > 0) {
+            _impl->bytes->Add({{"operation", operation_name}}).Increment(static_cast<double>(bytes));
+        }
+    } catch (...) {
+        // Metrics must never change the success or failure of a storage RPC.
+    }
+}
+
+void Metrics::observe_stage(const char* operation,
+                            const char* stage,
+                            const uint64_t elapsed_us,
+                            const int result) noexcept {
+    if (!_impl || !operation || !stage) {
+        return;
+    }
+    try {
+        _impl->stage_duration->Add(
+          {{"operation", operation}, {"stage", stage}, {"result", result_name(result)}},
+          k_duration_buckets)
+          .Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+
+        // Keep the generic stage metric for request-level debugging and also
+        // expose the three Raft latency dimensions as a stable, low-cardinality
+        // metric for dashboards and alerts.
+        const char* raft_stage = nullptr;
+        if (std::strcmp(stage, "appendentries_rpc") == 0) {
+            raft_stage = "appendentries";
+        } else if (std::strcmp(stage, "raft_commit") == 0) {
+            raft_stage = "commit";
+        } else if (std::strcmp(stage, "raft_apply") == 0) {
+            raft_stage = "apply";
+        }
+        if (raft_stage) {
+            _impl->raft_latency->Add(
+              {{"stage", raft_stage}, {"result", result_name(result)}},
+              k_duration_buckets)
+              .Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+        }
+    } catch (...) {
+        // Metrics must never change the success or failure of a storage RPC.
+    }
+}
+
+void Metrics::observe_transport_connect(const char* transport,
+                                        const uint64_t elapsed_us,
+                                        const bool success) noexcept {
+    if (!_impl) return;
+    try {
+        const auto result = success ? "ok" : "error";
+        const auto name = transport_name(transport);
+        _impl->transport_connections->Add({{"transport", name}, {"event", "connect"}, {"result", result}}).Increment();
+        _impl->transport_connect_duration->Add({{"transport", name}, {"result", result}}, k_duration_buckets)
+          .Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_transport_event(const char* transport, const char* event) noexcept {
+    if (!_impl || !event) return;
+    try {
+        _impl->transport_connections->Add({{"transport", transport_name(transport)}, {"event", event}, {"result", "ok"}}).Increment();
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_transport_pool_lookup(const char* transport, const bool hit) noexcept {
+    if (!_impl) return;
+    try {
+        _impl->transport_pool_lookups->Add({{"transport", transport_name(transport)}, {"result", hit ? "hit" : "miss"}}).Increment();
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_raft_snapshot(const uint64_t pool_id,
+                                    const uint64_t pg_id,
+                                    const uint64_t entry_queue_depth,
+                                    const uint64_t append_queue_depth,
+                                    const uint64_t task_queue_depth,
+                                    const uint64_t commit_lag,
+                                    const uint64_t apply_lag,
+                                    const int state) noexcept {
+    if (!_impl) return;
+    try {
+        std::lock_guard lock(_impl->raft_mutex);
+        _impl->raft_snapshots[(pool_id << 32) ^ pg_id] = {
+          entry_queue_depth, append_queue_depth, task_queue_depth, commit_lag, apply_lag, state};
+
+        uint64_t entry = 0;
+        uint64_t append = 0;
+        uint64_t task = 0;
+        uint64_t max_commit = 0;
+        uint64_t max_apply = 0;
+        std::unordered_map<int, uint64_t> role_counts;
+        for (const auto& [_, snapshot] : _impl->raft_snapshots) {
+            entry += snapshot.entry_queue_depth;
+            append += snapshot.append_queue_depth;
+            task += snapshot.task_queue_depth;
+            max_commit = std::max(max_commit, snapshot.commit_lag);
+            max_apply = std::max(max_apply, snapshot.apply_lag);
+            role_counts[snapshot.state]++;
+        }
+        _impl->raft_queue_depth->Add({{"queue", "entry"}}).Set(static_cast<double>(entry));
+        _impl->raft_queue_depth->Add({{"queue", "append"}}).Set(static_cast<double>(append));
+        _impl->raft_queue_depth->Add({{"queue", "task"}}).Set(static_cast<double>(task));
+        _impl->raft_commit_lag->Add({}).Set(static_cast<double>(max_commit));
+        _impl->raft_apply_lag->Add({}).Set(static_cast<double>(max_apply));
+        for (const int role : {0, 1, 2, 3}) {
+            _impl->raft_leaders->Add({{"state", raft_state_name(role)}})
+              .Set(static_cast<double>(role_counts[role]));
+        }
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_raft_leader_change(const int state) noexcept {
+    if (!_impl) return;
+    try {
+        _impl->raft_leader_changes->Add({{"state", raft_state_name(state)}}).Increment();
+    } catch (...) {
+    }
+}
+
+void Metrics::remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id) noexcept {
+    if (!_impl) return;
+    try {
+        std::lock_guard lock(_impl->raft_mutex);
+        _impl->raft_snapshots.erase((pool_id << 32) ^ pg_id);
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_spdk() noexcept {
+    if (!_impl) return;
+    try {
+        spdk_thread_stats stats{};
+        if (spdk_thread_get_stats(&stats) != 0) return;
+        auto* thread = spdk_get_thread();
+        if (!thread) return;
+        const auto thread_id = spdk_thread_get_id(thread);
+        std::lock_guard lock(_impl->spdk_mutex);
+        auto& previous = _impl->reactor_samples[thread_id];
+        if (stats.busy_tsc >= previous.busy_tsc && stats.idle_tsc >= previous.idle_tsc) {
+            uint64_t busy_delta = stats.busy_tsc - previous.busy_tsc;
+            uint64_t idle_delta = stats.idle_tsc - previous.idle_tsc;
+            const uint64_t total_delta = busy_delta + idle_delta;
+            if (total_delta != 0) {
+                _impl->spdk_reactor_busy_ratio->Add({}).Set(
+                  static_cast<double>(busy_delta) / static_cast<double>(total_delta));
+            }
+        }
+        previous = {stats.busy_tsc, stats.idle_tsc};
+
+        uint64_t total_busy = 0;
+        uint64_t total_idle = 0;
+        for (const auto& [_, sample] : _impl->reactor_samples) {
+            total_busy += sample.busy_tsc;
+            total_idle += sample.idle_tsc;
+        }
+        _impl->spdk_reactor_busy_tsc->Add({}).Set(static_cast<double>(total_busy));
+        _impl->spdk_reactor_idle_tsc->Add({}).Set(static_cast<double>(total_idle));
+
+        std::string bdev_name_copy;
+        {
+            std::lock_guard bdev_lock(bdev_name_mutex);
+            bdev_name_copy = spdk_bdev_name;
+        }
+        if (!bdev_name_copy.empty()) {
+            auto* bdev = spdk_bdev_get_by_name(bdev_name_copy.c_str());
+            if (bdev) {
+                if (spdk_bdev_get_qd_sampling_period(bdev) == 0) {
+                    spdk_bdev_set_qd_sampling_period(bdev, 1000);
+                }
+                const auto queue_depth = spdk_bdev_get_qd(bdev);
+                if (queue_depth != std::numeric_limits<uint64_t>::max()) {
+                    _impl->spdk_bdev_queue_depth->Add({}).Set(static_cast<double>(queue_depth));
+                }
+                _impl->spdk_bdev_io_time_us->Add({}).Set(static_cast<double>(spdk_bdev_get_io_time(bdev)));
+            }
+        }
+    } catch (...) {
+    }
+}
+
+void set_global(Metrics* metrics) noexcept {
+    global_metrics.store(metrics, std::memory_order_release);
+}
+
+void observe_request(const char* operation,
+                     const uint64_t elapsed_us,
+                     const uint64_t bytes,
+                     const int result) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) {
+        metrics->observe_request(operation, elapsed_us, bytes, result);
+    }
+}
+
+void observe_stage(const char* operation,
+                   const char* stage,
+                   const uint64_t elapsed_us,
+                   const int result) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) {
+        metrics->observe_stage(operation, stage, elapsed_us, result);
+    }
+}
+
+void observe_transport_connect(const char* transport, const uint64_t elapsed_us, const bool success) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_connect(transport, elapsed_us, success);
+}
+
+void observe_transport_event(const char* transport, const char* event) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_event(transport, event);
+}
+
+void observe_transport_pool_lookup(const char* transport, const bool hit) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_pool_lookup(transport, hit);
+}
+
+void observe_raft_snapshot(const uint64_t pool_id,
+                           const uint64_t pg_id,
+                           const uint64_t entry_queue_depth,
+                           const uint64_t append_queue_depth,
+                           const uint64_t task_queue_depth,
+                           const uint64_t commit_lag,
+                           const uint64_t apply_lag,
+                           const int state) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_snapshot(pool_id, pg_id, entry_queue_depth, append_queue_depth,
+                                                task_queue_depth, commit_lag, apply_lag, state);
+}
+
+void observe_raft_leader_change(const int state) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_leader_change(state);
+}
+
+void remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->remove_raft_snapshot(pool_id, pg_id);
+}
+
+void observe_spdk() noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_spdk();
+}
+
+void set_spdk_bdev_name(const char* bdev_name) noexcept {
+    try {
+        std::lock_guard lock(bdev_name_mutex);
+        spdk_bdev_name = bdev_name ? bdev_name : "";
+    } catch (...) {
+    }
+}
+
+} // namespace observability

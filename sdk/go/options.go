@@ -1,0 +1,26 @@
+package omnistore
+
+import (
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// Config contains transport-independent client configuration.
+type Config struct {
+	Monitors       []string
+	PoolID         uint64
+	DialTimeout    time.Duration
+	RequestTimeout time.Duration
+	// MaxRetries is the number of retries after the first attempt. A value of
+	// zero still performs one request.
+	MaxRetries int
+	// MetricsRegisterer enables SDK metrics when supplied. The SDK never
+	// creates an HTTP endpoint or registers against the process-global
+	// registry by itself.
+	MetricsRegisterer prometheus.Registerer
+	// TracerProvider optionally scopes SDK spans to the caller's provider. If
+	// nil, the current OpenTelemetry global provider is used.
+	TracerProvider trace.TracerProvider
+}

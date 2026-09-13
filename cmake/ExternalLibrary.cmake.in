@@ -1,0 +1,187 @@
+# Copyright (c) 2023-2024 ChinaUnicom
+# omnistore is licensed under Mulan PSL v2.
+# You can use this software according to the terms and conditions of the Mulan PSL v2.
+# You may obtain a copy of Mulan PSL v2 at:
+#          http://license.coscl.org.cn/MulanPSL2
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
+# EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
+# MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
+# See the Mulan PSL v2 for more details.
+
+cmake_minimum_required(VERSION 3.12.0)
+project(build-deps LANGUAGES CXX)
+cmake_host_system_information(
+  RESULT build_concurrency_factor
+  QUERY NUMBER_OF_LOGICAL_CORES)
+set(info_dir --infodir=@OMNISTORE_DEPS_INSTALL_DIR@/share/info)
+include(ExternalProject)
+
+find_package(absl QUIET CONFIG)
+
+message("COMPILE_spdk")
+
+set(c_flags "@BASE_C_FLAGS@ @CMAKE_C_FLAGS_BUILD_TYPE@")
+set(cxx_flags "@BASE_CXX_FLAGS@ @CMAKE_CXX_FLAGS_BUILD_TYPE@ -std=c++20")
+set(ld_flags "@BASE_LD_FLAGS@")
+set(default_depends "")
+
+set(common_cmake_args
+  -DCMAKE_CXX_STANDARD=@CMAKE_CXX_STANDARD@
+  -DCMAKE_CXX_EXTENSIONS=@CMAKE_CXX_EXTENSIONS@
+  -DCMAKE_C_COMPILER=@CMAKE_C_COMPILER@
+  -DCMAKE_CXX_COMPILER=@CMAKE_CXX_COMPILER@
+  -DCMAKE_C_COMPILER_LAUNCHER=@CMAKE_C_COMPILER_LAUNCHER@
+  -DCMAKE_CXX_COMPILER_LAUNCHER=@CMAKE_CXX_COMPILER_LAUNCHER@
+  "-DCMAKE_C_FLAGS=@BASE_C_FLAGS@"
+  "-DCMAKE_C_FLAGS_@BUILD_TYPE@=@CMAKE_C_FLAGS_BUILD_TYPE@"
+  "-DCMAKE_CXX_FLAGS=@BASE_CXX_FLAGS@ -std=c++20"
+  "-DCMAKE_CXX_FLAGS_@BUILD_TYPE@=@CMAKE_CXX_FLAGS_BUILD_TYPE@"
+  "-DCMAKE_EXE_LINKER_FLAGS=@CMAKE_EXE_LINKER_FLAGS@"
+  "-DCMAKE_SHARED_LINKER_FLAGS=@CMAKE_SHARED_LINKER_FLAGS@"
+  "-DCMAKE_MODULE_LINKER_FLAGS=@CMAKE_MODULE_LINKER_FLAGS@"
+  -DCMAKE_BUILD_TYPE=@CMAKE_BUILD_TYPE@
+  -DCMAKE_PREFIX_PATH=@OMNISTORE_DEPS_INSTALL_DIR@
+  -DCMAKE_INSTALL_PREFIX=@OMNISTORE_DEPS_INSTALL_DIR@
+  -DCMAKE_INSTALL_RPATH=@OMNISTORE_DEPS_INSTALL_DIR@/lib
+  -DCMAKE_SKIP_BUILD_RPATH=OFF
+  -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON
+  -DCMAKE_POSITION_INDEPENDENT_CODE=@CMAKE_POSITION_INDEPENDENT_CODE@
+  -DCMAKE_VERBOSE_MAKEFILE=@CMAKE_VERBOSE_MAKEFILE@
+)
+# pkgconfig
+set(ENV{PKG_CONFIG_PATH}  @PKG_CONFIG_PATH@)
+set(cmake_build_env)
+
+# autotools
+set(base_env
+  CC=@CMAKE_C_COMPILER@
+  CXX=@CMAKE_CXX_COMPILER@
+  PKG_CONFIG_PATH=@PKG_CONFIG_PATH@
+)
+# For a libtool project
+set(build_env
+  ${base_env}
+  CFLAGS=${c_flags}
+  CXXFLAGS=${cxx_flags}
+  "LDFLAGS=${ld_flags}"
+)
+
+if (@CMAKE_BUILD_TYPE@ MATCHES "Debug")
+  set(spdk_debug "--enable-debug")
+  set(spdk_asan "--enable-asan")
+  set(spdk_ubsan "--enable-ubsan")
+else()
+  set(spdk_debug "")
+  set(spdk_asan "")
+  set(spdk_ubsan "")
+endif()
+
+# DPDK's native Arm CPU detection does not recognize every Arm host
+# implementer (including Apple Silicon). Use its portable Arm baseline for
+# local ARM64 builds so SPDK can be compiled reproducibly.
+set(spdk_build_args "")
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+  set(spdk_build_args "DPDKBUILD_FLAGS=-Dplatform=generic")
+endif()
+
+ExternalProject_Add(liburing
+  GIT_REPOSITORY https://github.com/axboe/liburing.git
+  GIT_TAG liburing-2.6
+  GIT_SHALLOW TRUE
+  UPDATE_COMMAND ""
+  BUILD_IN_SOURCE ON
+  INSTALL_DIR    @OMNISTORE_DEPS_INSTALL_DIR@
+  CONFIGURE_COMMAND <SOURCE_DIR>/configure --prefix=<INSTALL_DIR>
+  BUILD_COMMAND
+    make -C <SOURCE_DIR> -j${build_concurrency_factor}
+  INSTALL_COMMAND
+    make -C <SOURCE_DIR> install
+  )
+
+ExternalProject_Add(spdk
+  GIT_REPOSITORY https://gitee.com/wuxingyi/spdk.git
+  GIT_TAG v24.05.x
+  # Keep submodule fetches aligned with the SPDK features we actually build.
+  GIT_SUBMODULES
+    dpdk
+    isa-l
+    isa-l-crypto
+  GIT_SUBMODULES_RECURSE OFF
+  UPDATE_COMMAND ""
+  BUILD_IN_SOURCE ON
+  INSTALL_DIR    @OMNISTORE_DEPS_INSTALL_DIR@
+  CONFIGURE_COMMAND
+    <SOURCE_DIR>/configure
+      --without-nvme-cuse
+      --without-crypto
+      --without-vfio-user
+      --without-xnvme
+      --without-ocf
+      --disable-tests --disable-unit-tests --disable-examples --disable-apps --with-rdma --with-uring=@OMNISTORE_DEPS_INSTALL_DIR@/liburing --without-uring-zns
+      --prefix=<INSTALL_DIR>
+      ${spdk_debug} ${spdk_asan} ${spdk_ubsan}
+  BUILD_COMMAND
+    make -j${build_concurrency_factor} ${spdk_build_args}
+  INSTALL_COMMAND
+    make install
+    COMMAND ${CMAKE_COMMAND} -E make_directory @OMNISTORE_DEPS_INSTALL_DIR@/liburing
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing.h @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.h
+    COMMAND ${CMAKE_COMMAND} -E copy_directory @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.a @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.a
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.so.2.6 @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.so
+  DEPENDS liburing
+  )
+
+ExternalProject_Add(prometheus_cpp
+  GIT_REPOSITORY https://github.com/jupp0r/prometheus-cpp.git
+  GIT_TAG v1.2.4
+  GIT_SHALLOW TRUE
+  GIT_SUBMODULES 3rdparty/civetweb
+  UPDATE_COMMAND ""
+  INSTALL_DIR @OMNISTORE_DEPS_INSTALL_DIR@
+  CMAKE_ARGS
+    ${common_cmake_args}
+    -DENABLE_PULL=ON
+    -DENABLE_PUSH=OFF
+    -DENABLE_COMPRESSION=OFF
+    -DENABLE_TESTING=OFF
+    -DUSE_THIRDPARTY_LIBRARIES=ON
+    -DGENERATE_PKGCONFIG=ON
+  DEPENDS ${default_depends}
+  )
+
+ExternalProject_Add(opentelemetry_cpp
+  GIT_REPOSITORY https://github.com/open-telemetry/opentelemetry-cpp.git
+  GIT_TAG v1.18.0
+  GIT_SHALLOW TRUE
+  GIT_SUBMODULES third_party/opentelemetry-proto
+  GIT_SUBMODULES_RECURSE OFF
+  UPDATE_COMMAND ""
+  INSTALL_DIR @OMNISTORE_DEPS_INSTALL_DIR@
+  CMAKE_ARGS
+    ${common_cmake_args}
+    -DCMAKE_MODULE_PATH=@PROJECT_SOURCE_DIR@/cmake
+    -DOPENTELEMETRY_INSTALL=ON
+    -DWITH_OTLP_GRPC=ON
+    -DWITH_OTLP_HTTP=OFF
+    -DWITH_EXAMPLES=OFF
+    -DBUILD_TESTING=OFF
+  DEPENDS ${default_depends}
+  )
+
+if (absl_FOUND)
+  message("Using system absl from ${absl_DIR}")
+else ()
+  ExternalProject_Add(abseil
+    GIT_REPOSITORY  https://gitee.com/wuxingyi/abseil-cpp
+    GIT_TAG lts_2024_07_22
+    UPDATE_COMMAND ""
+    INSTALL_DIR    @OMNISTORE_DEPS_INSTALL_DIR@
+    BUILD_IN_SOURCE ON
+    CMAKE_COMMAND
+      ${CMAKE_COMMAND} -E env ${build_env} ${CMAKE_COMMAND}
+    DEPENDS ${default_depends}
+    CMAKE_ARGS
+      ${common_cmake_args}
+      -DABSL_ENABLE_INSTALL=ON)
+endif ()

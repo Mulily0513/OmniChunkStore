@@ -1,0 +1,44 @@
+build
+.vscode
+*.swp
+*.pb.cc
+*.pb.h
+*.pb.go
+tmp
+build.rel
+build.reldbg
+build.debug
+src/control-plane/omnistore-mon
+src/control-plane/omnistore-client
+src/control-plane/omnistore-fakeosd
+src/control-plane/omnistore-monitor
+src/control-plane/omnistore-admin
+src/monitor/omnistore-monitor
+src/monitor/omnistore-admin
+omnistore.json
+.vstart/
+core.*
+tests/results/
+
+# Compiled object files and libraries
+*.o
+*.a
+*.so
+*.so.*
+
+# Editor backup files
+*~
+*.bak
+*.orig
+
+# RPM build output
+*.rpm
+rpmbuild/
+
+# IDE configuration
+.idea/
+*.code-workspace
+
+# OS metadata
+.DS_Store
+Thumbs.db

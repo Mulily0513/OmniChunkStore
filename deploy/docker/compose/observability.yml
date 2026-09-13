@@ -1,0 +1,65 @@
+name: omnistorage
+
+services:
+  prometheus:
+    image: prom/prometheus:v2.53.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=6h
+      - --web.enable-lifecycle
+    volumes:
+      - ../../../../OmniChunkStore/observability/metrics/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../../../OmniChunkStore/observability/metrics/recording-rules.yml:/etc/prometheus/recording-rules.yml:ro
+      - ../../../../OmniChunkStore/observability/metrics/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - omnistore-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  omnistore-monitor-1:
+    environment:
+      OTEL_EXPORTER_JAEGER_ENDPOINT: http://omnistore-otel-collector:14268/api/traces
+  omnistore-monitor-2:
+    environment:
+      OTEL_EXPORTER_JAEGER_ENDPOINT: http://omnistore-otel-collector:14268/api/traces
+  omnistore-monitor-3:
+    environment:
+      OTEL_EXPORTER_JAEGER_ENDPOINT: http://omnistore-otel-collector:14268/api/traces
+
+  omnistore-osd-1:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://omnistore-otel-collector:4317
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+  omnistore-osd-2:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://omnistore-otel-collector:4317
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+  omnistore-osd-3:
+    environment:
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://omnistore-otel-collector:4317
+      OTEL_EXPORTER_OTLP_INSECURE: "true"
+
+  omnistore-otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.103.0
+    command: ["--config=/etc/otelcol-contrib/config.yaml"]
+    volumes:
+      - ../../../../OmniChunkStore/observability/traces/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
+    networks:
+      - omnistore-net
+    depends_on:
+      - jaeger
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.57
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+    networks:
+      - omnistore-net
