@@ -12,7 +12,7 @@
 #include <map>
 #include <memory>
 
-#include "raftgroup/raft.h"
+#include "pg/mutable/raftgroup/raft.h"
 #include "spdk/env.h"
 #include "runtime/utils.h"
 #include "runtime/core_sharded.h"

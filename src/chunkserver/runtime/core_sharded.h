@@ -28,9 +28,8 @@
 #include <spdk/log.h>
 
 class core_sharded;
-namespace {
-std::unique_ptr<core_sharded> g_core_sharded{nullptr};
-}
+// Shared by every translation unit; PG implementations live in separate libraries.
+extern std::unique_ptr<core_sharded> g_core_sharded;
 
 
 class core_context {

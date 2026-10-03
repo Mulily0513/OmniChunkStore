@@ -20,7 +20,7 @@ unit:
 	@$(COMPOSE) run --rm --no-deps build bash -lc '\
 		set -euo pipefail; \
 		test_dir=/workspace/OmniChunkStore/build/src/chunkserver/unit; \
-		for test_binary in test_itos test_md5 test_overload test_units test_varint; do \
+		for test_binary in test_itos test_md5 test_overload test_units test_varint test_pg_boundary; do \
 			echo "[unit] $${test_binary}"; \
 			"$${test_dir}/$${test_binary}"; \
 		done; \

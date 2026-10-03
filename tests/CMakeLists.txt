@@ -39,7 +39,7 @@ add_executable(localstore_demo_test
   integration/omnistore/localstore/test.cc
 )
 target_include_directories(localstore_demo_test PRIVATE ${COMMON_INCLUDE_DIRS})
-target_link_libraries(localstore_demo_test PRIVATE omnistore_localstore)
+target_link_libraries(localstore_demo_test PRIVATE omnistore_localstore raftgroup)
 
 add_executable(blobpool_test
   integration/omnistore/localstore/blobpool_test.cc

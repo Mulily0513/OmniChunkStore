@@ -4,9 +4,6 @@
 add_library(omnistore_chunkserver_service STATIC
   osd.cc
   osd_service.cc
-  partition_manager.cc
-  osd_stm.cc
-  data_statistics.cc
   mon_client.cc
 )
 
@@ -18,10 +15,9 @@ target_link_libraries(omnistore_chunkserver_service
     chunkserver_log
     monitor_client
     spdk::spdk
-    raft_msg
     chunkserver_protocol
     internal_osd
-    raftgroup
+    pg
     transport
     localstore
     omnistore_chunkserver_observability

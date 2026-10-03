@@ -228,15 +228,15 @@ osd_service::leader_endpoint osd_service::resolve_pg_leader(
         return endpoint;
     }
 
-    auto raft = _pm->get_pg(shard_id, pool_id, pg_id);
-    if(!raft){
+    auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
+    if(!pg){
         SPDK_WARNLOG("not find pg %lu.%lu\n", pool_id, pg_id);
         endpoint.state = err::RAFT_ERR_NOT_FOUND_PG;
         return endpoint;
     }
 
-    endpoint.leader_id = raft->raft_get_current_leader();
-    const auto raft_state = static_cast<int>(raft->raft_get_identity());
+    endpoint.leader_id = pg.leader_id();
+    const auto raft_state = pg.identity_for_diagnostics();
     const auto current_osd_id = _pm->get_current_node_id();
     SPDK_DEBUGLOG(
       osd,
@@ -300,31 +300,21 @@ void osd_service::process_stat(const uint64_t pool_id,
       shard_id,
       [this, pool_id, pg_id, object_name, done_holder, shard_id]() mutable {
         auto& done = *done_holder;
-        auto raft = _pm->get_pg(shard_id, pool_id, pg_id);
-        if (!raft) {
+        auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
+        if (!pg) {
             done(err::RAFT_ERR_NOT_FOUND_PG, 0);
             return;
         }
-        if (!raft->raft_is_leader()) {
-            done(err::RAFT_ERR_NOT_LEADER, 0);
-            return;
-        }
-
-        auto state = raft_state_to_errno(raft->raft_get_op_state());
+        auto state = pg.request_status();
         if (state != err::E_SUCCESS) {
             done(state, 0);
             return;
         }
 
-        auto stm = _pm->get_osd_stm(shard_id, pool_id, pg_id);
-        if (!stm || !stm->linearization()) {
-            done(err::RAFT_ERR_NOT_LEADER, 0);
-            return;
-        }
-
         uint32_t size{};
-        if (!stm->stat_obj(object_name, &size)) {
-            done(-ENOENT, 0);
+        state = pg.stat(object_name, &size);
+        if (state != err::E_SUCCESS) {
+            done(state, 0);
             return;
         }
         done(err::E_SUCCESS, size);
@@ -398,30 +388,24 @@ void osd_service::process_list(const uint64_t pool_id,
        done_holder, shard_id]() mutable {
         auto& done = *done_holder;
         SPDK_DEBUGLOG(osd, "process_list dispatched pool=%lu pg=%lu shard=%u\n", pool_id, pg_id, shard_id);
-        auto raft = _pm->get_pg(shard_id, pool_id, pg_id);
-        if (!raft) {
+        auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
+        if (!pg) {
             done(err::RAFT_ERR_NOT_FOUND_PG, {}, false);
             return;
         }
-        if (!raft->raft_is_leader()) {
-            done(err::RAFT_ERR_NOT_LEADER, {}, false);
-            return;
-        }
-
-        auto state = raft_state_to_errno(raft->raft_get_op_state());
+        auto state = pg.request_status();
         if (state != err::E_SUCCESS) {
             done(state, {}, false);
             return;
         }
 
-        auto stm = _pm->get_osd_stm(shard_id, pool_id, pg_id);
-        if (!stm || !stm->linearization()) {
-            done(err::RAFT_ERR_NOT_LEADER, {}, false);
+        bool has_more = false;
+        std::vector<list_entry> objects;
+        state = pg.list(prefix, marker, limit, &objects, &has_more);
+        if (state != err::E_SUCCESS) {
+            done(state, {}, false);
             return;
         }
-
-        bool has_more = false;
-        auto objects = stm->list_obj(prefix, marker, limit, &has_more);
         SPDK_DEBUGLOG(osd,
           "process_list complete pool=%lu pg=%lu shard=%u entries=%zu has_more=%d\n",
           pool_id,
@@ -606,32 +590,23 @@ void osd_service::process_ring_write(
     _pm->get_shard().invoke_on(
       shard_id,
       [this, request = std::move(request), response, done, shard_id]() mutable {
-        auto raft = _pm->get_pg(shard_id, request->pool_id(), request->pg_id());
-        if(!raft){
+        auto pg = _pm->get_mutable_pg(shard_id, request->pool_id(), request->pg_id());
+        if(!pg){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
             done->Run();
             return;
         }
-        if(!raft->raft_is_leader()){
-            SPDK_WARNLOG("node %d is not the leader of pg %lu.%lu\n",
-                               raft->raft_get_nodeid(), request->pool_id(), request->pg_id());
-            response->set_state(err::RAFT_ERR_NOT_LEADER);
-            done->Run();
-            return;
-        }
-
-        auto err_num = raft_state_to_errno(raft->raft_get_op_state());
+        auto err_num = pg.request_status();
         if(err_num != err::E_SUCCESS){
             SPDK_WARNLOG("hand osd request for pg %lu.%lu in node %d failed: %s\n",
-                               request->pool_id(), request->pg_id(), raft->raft_get_nodeid(), err::string_status(err_num));
+                               request->pool_id(), request->pg_id(), _pm->get_current_node_id(), err::string_status(err_num));
             response->set_state(err_num);
             done->Run();
             return;
         }
 
-        auto osd_stm_p = _pm->get_osd_stm(shard_id, request->pool_id(), request->pg_id());
-        if(!osd_stm_p){
+        if(!pg.has_state_machine()){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
             done->Run();
@@ -639,7 +614,7 @@ void osd_service::process_ring_write(
         }
         auto* request_ptr = request.get();
         auto* ring_done = new ring_write_done(std::move(request), done);
-        process(osd_stm_p, request_ptr, response, ring_done);
+        pg.process(request_ptr, response, ring_done);
       });
 }
 
@@ -678,137 +653,4 @@ void osd_service::process_commit_ring_write(
     }
 
     process_ring_write(std::move(write_req), response, done);
-}
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::write_request* request,
-        osd::write_reply* response,
-        google::protobuf::Closure* done){
-    osd_stm_p->write_and_wait(request, response, done);
-}
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::read_request* request,
-        osd::read_reply* response,
-        google::protobuf::Closure* done){
-
-    osd_stm_p->read_and_wait(request, response, done);
-}
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::delete_request* request,
-        osd::delete_reply* response,
-        google::protobuf::Closure* done){
-    osd_stm_p->delete_and_wait(request, response, done);
-}
-
-template<typename response_type>
-class membership_complete : public utils::context {
-public:
-    membership_complete(
-            response_type* response,
-            google::protobuf::Closure* done,
-            std::vector<int32_t> new_nodes)
-    : _response(response)
-    , _done(done)
-    , _new_nodes(std::move(new_nodes)){}
-
-    void finish(int r) override {
-        SPDK_INFOLOG(osd, "finish change  membership, r %d\n", r);
-        if(r == 0){
-            for(auto node_id : _new_nodes){
-                _response->add_new_nodes(node_id);
-            }
-        }
-        _response->set_state(r);
-        _done->Run();
-    }
-private:
-    response_type* _response;
-    google::protobuf::Closure* _done;
-    std::vector<int32_t> _new_nodes;
-};
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::add_node_request* request,
-        osd::add_node_response* response,
-        google::protobuf::Closure* done){
-    auto raft = osd_stm_p->get_raft();
-    uint32_t shard_id{};
-    if (!_pm->get_pg_shard(request->pool_id(), request->pg_id(), shard_id)) {
-        response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
-        done->Run();
-        return;
-    }
-
-    // A node removed from a PG no longer has a cached Raft connection.  The
-    // add path must restore that connection before the new node can be
-    // caught up and receive the configuration entry.
-    auto add_membership = [this, raft, request, response, done, shard_id](void *, int result) {
-        if (result != err::E_SUCCESS) {
-            response->set_state(result);
-            done->Run();
-            return;
-        }
-
-        std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
-        new_nodes.push_back(request->node().node_id());
-        auto *complete = new membership_complete<osd::add_node_response>(response, done, std::move(new_nodes));
-        raft->add_raft_membership(request->node(), complete);
-    };
-
-    _pm->get_pg_group().create_connect(
-      request->node().node_id(),
-      shard_id,
-      request->node().addr(),
-      request->node().port(),
-      std::move(add_membership));
-}
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::remove_node_request* request,
-        osd::remove_node_response* response,
-        google::protobuf::Closure* done){
-    auto raft = osd_stm_p->get_raft();
-    std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
-    auto it = new_nodes.begin();
-    bool found = false;
-    while(it != new_nodes.end()){
-        if(*it == request->node().node_id()){
-            found = true;
-            it = new_nodes.erase(it);
-        }else
-            it++;
-    }
-
-    if(!found){
-        response->set_state(err::RAFT_ERR_NO_FOUND_NODE);
-        done->Run();
-        return;
-    }
-
-    auto *complete = new membership_complete<osd::remove_node_response>(response, done, std::move(new_nodes));
-    raft->remove_raft_membership(request->node(), complete);
-}
-
-void osd_service::process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::change_nodes_request* request,
-        osd::change_nodes_response* response,
-        google::protobuf::Closure* done){
-    auto raft = osd_stm_p->get_raft();
-    std::vector<int32_t> new_nodes;
-    std::vector<raft_node_info> nodes;
-    for(int i = 0; i < request->new_nodes_size(); i++){
-        new_nodes.push_back(request->new_nodes(i).node_id());
-        nodes.emplace_back(request->new_nodes(i));
-    }
-
-    auto *complete = new membership_complete<osd::change_nodes_response>(response, done, std::move(new_nodes));
-    raft->change_raft_membership(std::move(nodes), complete);
 }

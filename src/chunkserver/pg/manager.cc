@@ -9,17 +9,101 @@
  * See the Mulan PSL v2 for more details.
  */
 
-#include "partition_manager.h"
+#include "pg/manager.h"
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include "localstore/blob_manager.h"
-#include "localstore/disk_log.h"
-#include "raftgroup/pg_group.h"
-#include "mon_client.h"
+#include "pg/mutable/raftgroup/disk_log.h"
+#include "pg/mutable/raftgroup/pg_group.h"
+#include "monitor_client/client.h"
+#include "pg/mutable/chunk_state_machine.h"
+#include "pg/mutable/raftgroup/raft_service.h"
 
 SPDK_LOG_REGISTER_COMPONENT(osd)
 
-bool partition_manager::get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_id){
+struct pg_manager::mutable_state {
+    pg_group_t groups;
+    std::vector<std::map<std::string, std::shared_ptr<chunk_state_machine>>> machines;
+    mutable_state(int node_id, std::shared_ptr<connect_cache> connections,
+                  int heartbeat_msec, int lease_msec, int election_msec)
+      : groups(node_id, connections,
+          heartbeat_msec == 0 ? DEFAULT_HEARTBEAT_TIMER_PERIOD_MSEC : heartbeat_msec,
+          lease_msec == 0 ? DEFAULT_LEASE_MAINTENANCE_GRACE : lease_msec,
+          election_msec == 0 ? DEFAULT_ELECTION_TIMER_PERIOD_MSEC : election_msec)
+      , machines(core_sharded::get_shard_cores().size()) {}
+};
+pg_manager::pg_manager(int node_id, std::shared_ptr<connect_cache> connections,
+                       int heartbeat_msec, int lease_msec, int election_msec)
+  : _mutable(std::make_unique<mutable_state>(node_id, connections, heartbeat_msec, lease_msec, election_msec))
+  , _node_id(node_id)
+  , _shard(core_sharded::get_core_sharded())
+  , _shard_cores(core_sharded::get_shard_cores()) {}
+pg_manager::~pg_manager() = default;
+mutable_pg pg_manager::get_mutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id) {
+    return mutable_pg(this, get_pg(shard_id, pool_id, pg_id), get_state_machine(shard_id, pool_id, pg_id));
+}
+std::unique_ptr<google::protobuf::Service> pg_manager::make_replication_service() {
+    return std::make_unique<raft_service<pg_manager>>(this);
+}
+pg_group_t& pg_manager::get_pg_group() { return _mutable->groups; }
+void pg_manager::create_peer_connection(int node_id, uint32_t shard_id,
+                                       const std::string& address, int port, utils::complete_fun complete) {
+    _mutable->groups.create_connect(node_id, shard_id, address, port, std::move(complete));
+}
+void pg_manager::remove_peer_connection(int node_id, utils::complete_fun complete) {
+    _mutable->groups.remove_connect(node_id, std::move(complete));
+}
+void pg_manager::load_pgs_map(std::map<uint64_t, std::vector<utils::pg_info_type>>& pools) {
+    _mutable->groups.load_pgs_map(pools);
+}
+
+std::shared_ptr<chunk_state_machine> pg_manager::get_state_machine(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id) {
+    std::string name = pg_id_to_name(pool_id, pg_id);
+    if(_mutable->machines[shard_id].count(name) == 0)
+        return nullptr;
+    return _mutable->machines[shard_id][name];
+}
+
+std::shared_ptr<raft_server_t> pg_manager::get_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id) {
+    std::string name = pg_id_to_name(pool_id, pg_id);
+    return _mutable->groups.get_pg(shard_id, name);
+}
+
+void pg_manager::add_state_machine(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, std::shared_ptr<chunk_state_machine> sm) {
+    auto name = pg_id_to_name(pool_id, pg_id);
+    _mutable->machines[shard_id][std::move(name)] = sm;
+}
+
+void pg_manager::remove_state_machine(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id) {
+    auto name = pg_id_to_name(pool_id, pg_id);
+    auto iter = _mutable->machines[shard_id].find(name);
+    if(iter == _mutable->machines[shard_id].end())
+        return;
+    auto stm = iter->second;
+    stm->stop(
+      [this, shard_id, name](void *, int){
+        _mutable->machines[shard_id].erase(name);
+      },
+      nullptr
+    );
+}
+
+int pg_manager::add_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, int64_t revision_id) {
+    std::string name = pg_id_to_name(pool_id, pg_id);
+    _shard_table[std::move(name)] = shard_revision{shard_id, revision_id};
+    return 0;
+}
+
+int pg_manager::remove_pg_shard(uint64_t pool_id, uint64_t pg_id) {
+    std::string name = pg_id_to_name(pool_id, pg_id);
+    auto ret = _shard_table.erase(std::move(name));
+    if(ret == 0)
+        return -EEXIST;
+    return 0;
+}
+
+
+bool pg_manager::get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_id){
     std::string name = pg_id_to_name(pool_id, pg_id);
     if(_shard_table.count(name) == 0)
         return false;
@@ -34,12 +118,12 @@ struct make_log_context{
     std::vector<utils::osd_info_t> osds;
     uint32_t shard_id;
     int64_t revision_id;
-    partition_manager* pm;
+    pg_manager* pm;
     pm_complete cb_fn;
     void *arg;
 };
 
-static void make_log_done(void *arg, struct disk_log* dlog, int rberrno){
+void pg_manager::make_log_done(void *arg, struct disk_log* dlog, int rberrno){
     make_log_context* mlc = (make_log_context*)arg;
 
     if(rberrno){
@@ -51,18 +135,18 @@ static void make_log_done(void *arg, struct disk_log* dlog, int rberrno){
 
     SPDK_INFOLOG(osd, "make_disk_log success  for pg %lu.%lu shard_id %u \n",
             mlc->pool_id, mlc->pg_id,  mlc->shard_id);
-    partition_manager* pm = mlc->pm;
-    auto sm = std::make_shared<osd_stm>();
+    pg_manager* pm = mlc->pm;
+    auto sm = std::make_shared<chunk_state_machine>();
     auto pg = pg_id_to_name(mlc->pool_id, mlc->pg_id);
     sm->set_pg(pg);
-    pm->add_osd_stm(mlc->pool_id, mlc->pg_id, mlc->shard_id, sm);
+    pm->add_state_machine(mlc->pool_id, mlc->pg_id, mlc->shard_id, sm);
     pm->get_pg_group().create_pg(sm, mlc->shard_id, mlc->pool_id, mlc->pg_id, std::move(mlc->osds),
-            dlog, pm->get_mon_client());
+            dlog, pm->_mon_client);
     mlc->cb_fn(mlc->arg, rberrno);
     delete mlc;
 }
 
-void partition_manager::create_pg(
+void pg_manager::create_pg(
         uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> osds,
         uint32_t shard_id, int64_t revision_id, pm_complete cb_fn, void *arg){
     if (get_pg_group().get_pg(shard_id, pool_id, pg_id)) {
@@ -77,7 +161,7 @@ void partition_manager::create_pg(
     make_disk_log(global_blobstore(shard_id), global_io_channel(shard_id), pg, make_log_done, ctx, shard_id);
 }
 
-int partition_manager::osd_state_is_not_active(){
+int pg_manager::osd_state_is_not_active(){
     switch (_state) {
     case osd_state::OSD_STARTING:
         SPDK_WARNLOG("%s.\n", err::string_status(err::OSD_STARTING));
@@ -105,11 +189,11 @@ void pm_start_done(void *arg){
     delete pm;
 }
 
-void partition_manager::start(utils::context *complete, std::shared_ptr<monitor_client> mon_client){
+void pg_manager::start(utils::context *complete, std::shared_ptr<monitor::client> mon_client){
     _mon_client = mon_client;
     auto cur_thread = spdk_get_thread();
     SPDK_INFOLOG(osd, "partition manager starting...\n");
-    _pgs.start(
+    _mutable->groups.start(
       [this, complete, cur_thread](void *, int res){
         SPDK_INFOLOG(osd, "partition manager start done, res %d\n", res);
         set_osd_state(osd_state::OSD_ACTIVE);
@@ -125,18 +209,18 @@ void partition_manager::start(utils::context *complete, std::shared_ptr<monitor_
     );
 }
 
-void partition_manager::stop_stm(uint64_t shard_id, utils::complete_fun fun, void *arg) {
-    if(_sm_table[shard_id].size() == 0){
+void pg_manager::stop_stm(uint64_t shard_id, utils::complete_fun fun, void *arg) {
+    if(_mutable->machines[shard_id].size() == 0){
         fun(arg, 0);
         return;
     }
-    utils::multi_complete *complete = new utils::multi_complete(_sm_table[shard_id].size(), 1, fun, arg);
-    for(auto& [_, stm] : _sm_table[shard_id]){
+    utils::multi_complete *complete = new utils::multi_complete(_mutable->machines[shard_id].size(), 1, fun, arg);
+    for(auto& [_, stm] : _mutable->machines[shard_id]){
         stm->stop(utils::complete_done, complete);
     }
 }
 
-void partition_manager::stop(utils::complete_fun fun, void *arg){
+void pg_manager::stop(utils::complete_fun fun, void *arg){
     if (_is_terminated) {
         return;
     }
@@ -145,7 +229,7 @@ void partition_manager::stop(utils::complete_fun fun, void *arg){
     }
     _state = osd_state::OSD_DOWN;
     uint64_t shard_id = 0;
-    auto shard_num = _sm_table.size();
+    auto shard_num = _mutable->machines.size();
     if(shard_num == 0){
         fun(arg, 0);
         return;
@@ -156,7 +240,7 @@ void partition_manager::stop(utils::complete_fun fun, void *arg){
           shard_id,
           [this, shard_id, complete](){
 
-            _pgs.stop(
+            _mutable->groups.stop(
               shard_id,
               [this, shard_id](void *arg, int serrno){
                 SPDK_INFOLOG(osd, "stop pg in shard %lu, serrno %d\n", shard_id, serrno);
@@ -181,7 +265,7 @@ struct partition_op_ctx{
     uint64_t pg_id;
     uint32_t shard_id;
     int64_t revision_id;
-    partition_manager* pm;
+    pg_manager* pm;
     /*
      1 means create PG
      0 means delete PG
@@ -203,7 +287,7 @@ static void partition_op_done(void* arg){
     delete ctx;
 }
 
-int partition_manager::create_partition(
+int pg_manager::create_partition(
         uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<utils::osd_info_t>&& osds,
         int64_t revision_id, pm_complete&& cb_fn, void *arg){
     int state = osd_state_is_not_active();
@@ -239,11 +323,11 @@ int partition_manager::create_partition(
       });
 }
 
-void partition_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
+void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                             object_store::container objects, pm_complete cb_fn, void *arg){
     auto dlog = make_disk_log(global_blobstore(shard_id), global_io_channel(shard_id), blob);
-    // TODO: Why create osd_stm first and then load? Could we construct object_store directly during creation?
-    auto sm = std::make_shared<osd_stm>();
+    // TODO: Why create chunk_state_machine first and then load? Could we construct object_store directly during creation?
+    auto sm = std::make_shared<chunk_state_machine>();
 
     get_pg_group().load_pg(sm, shard_id, pool_id, pg_id, dlog,
       [this, cb_fn = std::move(cb_fn), objects = std::move(objects), sm, pool_id, pg_id, shard_id](void *arg, int lerrno){
@@ -256,14 +340,14 @@ void partition_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg
         SPDK_INFOLOG(osd, "[test] create pg:%s!\n", pg.c_str());
         sm->set_pg(pg);
         sm->load_object(std::move(objects));
-        add_osd_stm(pool_id, pg_id, shard_id, sm);
+        add_state_machine(pool_id, pg_id, shard_id, sm);
         SPDK_INFOLOG(osd, "load pg done\n");
         cb_fn(arg, lerrno);
       },
       arg, _mon_client);
 }
 
-int partition_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
+int pg_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                             object_store::container objects, pm_complete&& cb_fn, void *arg){
     auto cur_thread = spdk_get_thread();
     partition_op_ctx* ctx = new partition_op_ctx{.cb_fn = std::move(cb_fn), .arg = arg, .pool_id = pool_id,
@@ -287,8 +371,8 @@ int partition_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint6
     });
 }
 
-void partition_manager::delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg){
-    _pgs.delete_pg(
+void pg_manager::delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg){
+    _mutable->groups.delete_pg(
       shard_id,
       pool_id,
       pg_id,
@@ -299,7 +383,7 @@ void partition_manager::delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t sha
             return;
         }
 
-        auto stm = get_osd_stm(shard_id, pool_id, pg_id);
+        auto stm = get_state_machine(shard_id, pool_id, pg_id);
         if(!stm){
             cb_fn(arg, 0);
             return;
@@ -307,7 +391,7 @@ void partition_manager::delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t sha
         auto destroy_objects = [this, pool_id, pg_id, shard_id, cb_fn = std::move(cb_fn)](void* arg, int rberrno){
             SPDK_INFOLOG(osd, "delete pg %lu.%lu object done, rberrno %d\n", pool_id, pg_id, rberrno);
             if(rberrno == 0){
-                del_osd_stm(pool_id, pg_id, shard_id);
+                remove_state_machine(pool_id, pg_id, shard_id);
             }
 
             cb_fn(arg, rberrno);
@@ -317,7 +401,7 @@ void partition_manager::delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t sha
       arg);
 }
 
-int partition_manager::delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg){
+int pg_manager::delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg){
     uint32_t shard_id;
     int state = osd_state_is_not_active();
     if(state != 0){
@@ -352,11 +436,11 @@ int partition_manager::delete_partition(uint64_t pool_id, uint64_t pg_id, pm_com
       });
 }
 
-void partition_manager::active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg){
-    cb_fn(arg, _pgs.active_pg(shard_id, pool_id, pg_id));
+void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg){
+    cb_fn(arg, _mutable->groups.active_pg(shard_id, pool_id, pg_id));
 }
 
-int partition_manager::active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg) {
+int pg_manager::active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg) {
     uint32_t shard_id;
     int state = osd_state_is_not_active();
     if(state != 0){
@@ -392,7 +476,7 @@ int partition_manager::active_partition(uint64_t pool_id, uint64_t pg_id, pm_com
       });
 }
 
-int partition_manager::refresh_pg_peer_endpoints(
+int pg_manager::refresh_pg_peer_endpoints(
   uint64_t pool_id,
   uint64_t pg_id,
   uint32_t shard_id,
@@ -408,12 +492,12 @@ int partition_manager::refresh_pg_peer_endpoints(
       shard_id,
       [this, pool_id, pg_id, shard_id, osds = std::move(osds),
        cb_fn = std::move(cb_fn), arg]() mutable {
-          cb_fn(arg, _pgs.refresh_pg_peer_endpoints(shard_id, pool_id, pg_id, osds));
+          cb_fn(arg, _mutable->groups.refresh_pg_peer_endpoints(shard_id, pool_id, pg_id, osds));
       });
 }
 
 
-int partition_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> new_osds, utils::context* complete){
+int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> new_osds, utils::context* complete){
     uint32_t shard_id;
     int state = osd_state_is_not_active();
     if(state != 0){

@@ -12,13 +12,13 @@
 
 #include "monitor_client/client.h"
 
-class partition_manager;
+class pg_manager;
 
 class monitor_client : public monitor::client {
 public:
     monitor_client(
       const std::vector<monitor::client::endpoint>& endpoints,
-      std::shared_ptr<partition_manager> pm,
+      std::shared_ptr<pg_manager> pm,
       int osd_id,
       const size_t max_fail,
       const bool auto_reconnect,
@@ -36,7 +36,7 @@ public:
       const std::string&,
       on_response_callback_type&&);
 
-    void set_partition_manager(std::shared_ptr<partition_manager> pm) {
+    void set_pg_manager(std::shared_ptr<pg_manager> pm) {
         _pm = std::move(pm);
     }
 
@@ -73,5 +73,5 @@ public:
     
     bool in_monitor_list(const msg::PGInfo &info) override;
 private:
-    std::shared_ptr<partition_manager> _pm;
+    std::shared_ptr<pg_manager> _pm;
 };

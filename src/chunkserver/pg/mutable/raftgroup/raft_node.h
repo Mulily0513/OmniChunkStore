@@ -15,8 +15,8 @@
  */
 
 #pragma once
-#include "raftgroup/raft_types.h"
-// #include "raftgroup/configuration_manager.h"
+#include "pg/mutable/raftgroup/raft_types.h"
+// #include "pg/mutable/raftgroup/configuration_manager.h"
 #include "transport/generated/raft_msg.pb.h"
 
 #include <absl/container/node_hash_map.h>

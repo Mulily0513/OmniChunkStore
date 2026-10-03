@@ -16,9 +16,9 @@
 #include <assert.h>
 #include <absl/container/node_hash_map.h>
 
-#include "raftgroup/raft_types.h"
+#include "pg/mutable/raftgroup/raft_types.h"
 #include "transport/generated/raft_msg.pb.h"
-#include "raftgroup/raft_node.h"
+#include "pg/mutable/raftgroup/raft_node.h"
 #include "runtime/utils.h"
 
 class raft_server_t;

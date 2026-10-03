@@ -1,6 +1,9 @@
 find_package(absl REQUIRED)
 find_package(OpenSSL REQUIRED)
 
+add_executable(test_pg_boundary test_pg_boundary.cc pg_boundary_peer.cc)
+target_link_libraries(test_pg_boundary PRIVATE pg)
+
 # Standalone utility tests.  These tests predate the SPDK integration tests and
 # intentionally keep a small executable-per-component shape so they can also
 # be run from the Docker baseline test.

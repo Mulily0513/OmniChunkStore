@@ -1,7 +1,5 @@
 #include "data_statistics.h"
 
-#include "mon_client.h"
-
 std::shared_ptr<data_statistics> g_data_statistics{nullptr};
 
 static int hand_data(void *arg) {
@@ -11,12 +9,12 @@ static int hand_data(void *arg) {
 }
 
 void data_statistics::send_data_to_mon() {
-    if(!_mon_client)
+    if(!_report)
         return;
     if(_ios.size() == 0)
         return;
     auto ios = std::exchange(_ios, {});
-    _mon_client->send_data_statistics_request(ios);
+    _report(ios);
 }
 
 data_statistics::data_statistics()

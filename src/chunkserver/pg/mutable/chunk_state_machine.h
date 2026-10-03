@@ -12,7 +12,7 @@
 #pragma once
 #include <string>
 
-#include "raftgroup/state_machine.h"
+#include "pg/mutable/raftgroup/state_machine.h"
 #include "runtime/time_check.h"
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
@@ -217,9 +217,9 @@ private:
 };
 
 using object_complete = std::function<void (void *arg, int objerrno)>;
-class osd_stm : public state_machine {
+class chunk_state_machine : public state_machine {
 public:
-    osd_stm();
+    chunk_state_machine();
 
     void apply(std::shared_ptr<raft_entry_t> entry, utils::context *complete) override;
 

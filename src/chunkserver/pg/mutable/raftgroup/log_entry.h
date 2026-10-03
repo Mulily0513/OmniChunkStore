@@ -15,7 +15,7 @@
 #include <string>
 #include <limits>
 
-#include "types.h"
+#include "localstore/types.h"
 #include "runtime/varint.h"
 
 struct log_entry_t {

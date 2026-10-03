@@ -30,10 +30,8 @@ void storage_fini(storage_op_complete cb_fn, void* arg);
 void storage_load(storage_op_complete cb_fn, void* arg);
 
 /**
- * storage_manager保存一个核上的所有存储对象：
- * - kvstore        所有pg共用一个
- * - log_manager    每个pg都有一个disk_log
- * - object_manager 每个pg都有一个object_store
+ * storage_manager管理一个核上的共享kvstore。
+ * 对象由PG管理，Raft日志属于pg/mutable/raftgroup。
  */
 class storage_manager {
 public:

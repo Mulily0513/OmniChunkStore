@@ -9,9 +9,9 @@
  * See the Mulan PSL v2 for more details.
  */
 
-#include "raftgroup/configuration_manager.h"
-#include "raftgroup/raft_node.h"
-#include "raftgroup/raft.h"
+#include "pg/mutable/raftgroup/configuration_manager.h"
+#include "pg/mutable/raftgroup/raft_node.h"
+#include "pg/mutable/raftgroup/raft.h"
 #include "localstore/types.h"
 #include "monitor_client/client.h"
 

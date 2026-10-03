@@ -190,9 +190,11 @@ OmniChunkStore/
 ├── src/
 │   ├── monitor/               # Go control-plane service implementation
 │   └── chunkserver/           # C++ data-plane service implementation
-│       ├── osd/               # OSD lifecycle and request handling
-│       ├── raftgroup/         # PG consistency and replication
-│       ├── localstore/        # Local persistence
+│       ├── osd/               # Service startup, RPC dispatch, and Monitor coordination
+│       ├── pg/                # PG lifecycle and CPU shard management
+│       │   └── mutable/       # Existing Mutable operations, state machine, and Raft replication
+│       │       └── raftgroup/ # Raft implementation and its disk log
+│       ├── localstore/        # Shared local object storage, blobs, and I/O
 │       ├── transport/         # RPC, TCP/RDMA transport, and private protocols
 │       ├── runtime/           # SPDK sharding and Reactor runtime
 │       ├── monitor_client/    # ChunkServer-to-Monitor client
@@ -205,6 +207,8 @@ OmniChunkStore/
 ├── observability/            # Metrics, Trace, and Profiling tooling configuration
 └── docs/                     # Staged architecture diagrams and design material
 ```
+
+Mutable requests follow `osd → pg/manager → pg/mutable → localstore`. Raft and its log belong to the Mutable implementation. This reorganization preserves existing protocols, persistence formats, and consistency semantics; Immutable Pool is not implemented yet.
 
 ## License
 

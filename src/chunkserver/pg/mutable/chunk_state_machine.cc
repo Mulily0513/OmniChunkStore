@@ -9,10 +9,10 @@
  * See the Mulan PSL v2 for more details.
  */
 
-#include "osd_stm.h"
+#include "pg/mutable/chunk_state_machine.h"
 #include "observability/tracing.h"
-#include "data_statistics.h"
-#include "raftgroup/raft.h"
+#include "observability/data_statistics.h"
+#include "pg/mutable/raftgroup/raft.h"
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "runtime/utils.h"
@@ -26,14 +26,14 @@
 // Write 8 units at a time, i.e. 4K
 #define BLOCK_UNITS 8
 
-osd_stm::osd_stm()
+chunk_state_machine::chunk_state_machine()
 : state_machine()
 , _object_rw_lock(){
     uint32_t lcore = spdk_env_get_current_core();
     _sockid = spdk_env_get_socket_id(lcore);
 }
 
-void osd_stm::apply(std::shared_ptr<raft_entry_t> entry, utils::context *complete){
+void chunk_state_machine::apply(std::shared_ptr<raft_entry_t> entry, utils::context *complete){
     if(entry->type() == RAFT_LOGTYPE_WRITE){
         osd::write_cmd write;
         write.ParseFromString(entry->meta());
@@ -59,7 +59,7 @@ void osd_stm::apply(std::shared_ptr<raft_entry_t> entry, utils::context *complet
 }
 
 struct write_obj_ctx{
-    osd_stm* stm;
+    chunk_state_machine* stm;
     std::string obj_name;
     uint64_t offset;
     uint64_t length;
@@ -86,7 +86,7 @@ void write_obj_done(void *arg, int obj_errno){
 }
 
 struct delete_obj_ctx{
-    osd_stm* stm;
+    chunk_state_machine* stm;
     std::string obj_name;
     utils::context *complete;
     std::chrono::steady_clock::time_point started_at;
@@ -105,7 +105,7 @@ void delete_obj_done(void *arg, int obj_errno){
     delete ctx;
 }
 
-void osd_stm::write_obj(const std::string& obj_name, uint64_t offset,
+void chunk_state_machine::write_obj(const std::string& obj_name, uint64_t offset,
                         const char* data, uint64_t length,
                         utils::context *complete){
     uint64_t len = utils::align_up<uint64_t>(length, 512 * BLOCK_UNITS);
@@ -130,7 +130,7 @@ void osd_stm::write_obj(const std::string& obj_name, uint64_t offset,
     _store.write(obj_name, offset, buf, length, write_obj_done, ctx);
 }
 
-void osd_stm::delete_obj(const std::string& obj_name, utils::context *complete){
+void chunk_state_machine::delete_obj(const std::string& obj_name, utils::context *complete){
     delete_obj_ctx * ctx = new delete_obj_ctx{
       this, obj_name, complete, std::chrono::steady_clock::now()};
     _store.delete_object(obj_name, delete_obj_done, ctx);
@@ -151,7 +151,7 @@ struct osd_service_complete : public utils::context{
 
     rsp_type* response;
     google::protobuf::Closure* done;
-    osd_stm* stm;
+    chunk_state_machine* stm;
     std::string obj_name;
     uint64_t length;
     std::chrono::steady_clock::time_point started_at;
@@ -159,7 +159,7 @@ struct osd_service_complete : public utils::context{
     bool raft_submitted{false};
     observability::tracing::Span span{};
 
-    osd_service_complete(osd_stm* _stm, std::string _obj_name,
+    osd_service_complete(chunk_state_machine* _stm, std::string _obj_name,
             uint64_t _length, rsp_type* _response, google::protobuf::Closure* _done,
             observability::tracing::Span _span = {})
     : response(_response)
@@ -262,7 +262,7 @@ struct lock_complete : public utils::context{
     }
 };
 
-void osd_stm::write_and_wait(
+void chunk_state_machine::write_and_wait(
             const osd::write_request* request,
             osd::write_reply* response,
             google::protobuf::Closure* done){
@@ -346,7 +346,7 @@ void read_obj_done(void *arg, int obj_errno){
     delete ctx;
 }
 
-void osd_stm::read_and_wait(
+void chunk_state_machine::read_and_wait(
             const osd::read_request* request,
             osd::read_reply* response,
             google::protobuf::Closure* done){
@@ -421,7 +421,7 @@ void osd_stm::read_and_wait(
     _object_rw_lock.lock(request->object_name(), utils::operation_type::READ, complete);
 }
 
-void osd_stm::delete_and_wait(
+void chunk_state_machine::delete_and_wait(
             const osd::delete_request* request,
             osd::delete_reply* response,
             google::protobuf::Closure* done){
@@ -451,6 +451,6 @@ void osd_stm::delete_and_wait(
     _object_rw_lock.lock(request->object_name(), utils::operation_type::DELETE, complete);
 }
 
-void osd_stm::destroy_objects(object_complete cb_fn, void *arg){
+void chunk_state_machine::destroy_objects(object_complete cb_fn, void *arg){
     _store.destroy(std::move(cb_fn), arg);
 }

@@ -9,7 +9,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "mon_client.h"
-#include "partition_manager.h"
+#include "pg/manager.h"
+#include "runtime/err_num.h"
 
 #include <set>
 
@@ -109,7 +110,7 @@ void monitor_client::connect_osd(utils::osd_info_t &osd_info) {
           "Starting connect to osd %s:%d, shard %d, core %d\n",
           osd_info.address.c_str(), core_port.port, shard_id, core_port.core_id);
 
-        _pm->get_pg_group().create_connect(
+        _pm->create_peer_connection(
           osd_info.node_id,
           shard_id,
           osd_info.address,
@@ -128,7 +129,7 @@ void monitor_client::connect_osd(utils::osd_info_t &osd_info) {
 }
 
 void monitor_client::remove_osd_connect(int node_id, utils::complete_fun&& conn_cb) {
-    _pm->get_pg_group().remove_connect(node_id, std::move(conn_cb));
+    _pm->remove_peer_connection(node_id, std::move(conn_cb));
 }
 
 void monitor_client::remove_pg(monitor::client::pg_map::pool_id_type pool_id, 

@@ -14,13 +14,14 @@
 #include <memory>
 #include <map>
 #include <optional>
+#include <functional>
+#include <utility>
 
 #include "runtime/utils.h"
 
-class monitor_client;
-
 class data_statistics{
 public:
+    using report_function = std::function<void(std::map<std::string, utils::cluster_io>&)>;
     data_statistics();
 
     void stop(std::optional<std::function<void()>>&& cb) {
@@ -29,8 +30,8 @@ public:
         (cb.value())();
     }
 
-    void set_mon_client(std::shared_ptr<monitor_client> mon_client){
-        _mon_client = mon_client;
+    void set_reporter(report_function report){
+        _report = std::move(report);
     }
 
     void add_data(utils::operation_type type,  std::string &pg_name, uint64_t bytes);
@@ -57,7 +58,7 @@ public:
     void send_data_to_mon();
 private:
     struct spdk_thread * _thread;
-    std::shared_ptr<monitor_client> _mon_client;
+    report_function _report;
     std::map<std::string, utils::cluster_io> _ios;
     struct spdk_poller * _timer;
 };

@@ -15,16 +15,15 @@
 #include "spdk/string.h"
 #include "spdk/uuid.h"
 
-#include "raftgroup/raft.h"
-#include "osd/partition_manager.h"
-#include "raftgroup/raft_service.h"
+#include "pg/manager.h"
 #include "config/config.h"
 #include "log/config.h"
 #include "osd/osd_service.h"
 #include "transport/rpc/server.h"
+#include "transport/rpc/connect_cache.h"
 #include "localstore/blob_manager.h"
 #include "localstore/storage_manager.h"
-#include "data_statistics.h"
+#include "observability/data_statistics.h"
 #include "runtime/get_core.h"
 #include "mon_client.h"
 #include "transport/tcp/server.h"
@@ -52,7 +51,7 @@
 enum class stop_state {
     data_statistics = 1,
     monitor_client,
-    partition_manager,
+    pg_manager,
     connection_cache,
     rpc_server,
     blobstore
@@ -94,10 +93,10 @@ static std::string g_bdev_type;
 int g_id{-1};
 int g_pid_fd = -1;
 
-static std::unique_ptr<::raft_service<::partition_manager>> global_raft_service{nullptr};
+static std::unique_ptr<google::protobuf::Service> global_replication_service{nullptr};
 static std::unique_ptr<::osd_service> global_osd_service{nullptr};
 static std::shared_ptr<::connect_cache> global_conn_cache{nullptr};
-static std::shared_ptr<::partition_manager> global_pm{nullptr};
+static std::shared_ptr<::pg_manager> global_pm{nullptr};
 static std::shared_ptr<monitor_client> g_monitor_client{nullptr};
 static server_t osd_server{};
 static int osd_exit_code{0};
@@ -292,7 +291,7 @@ static void create_rpc_server(void* arg1, void* arg2) {
             server->tcp_rpc_servers.at(shard_id) = std::make_unique<msg::tcp::server>(opts);
             auto* rpc_srv = server->tcp_rpc_servers.at(shard_id).get();
             rpc_srv->create_listener(opts->port);
-            rpc_srv->add_service(global_raft_service.get());
+            rpc_srv->add_service(global_replication_service.get());
             rpc_srv->add_service(static_cast<osd::rpc_service_osd*>(global_osd_service.get()));
             rpc_srv->add_service(static_cast<osd::internal_rpc_service_osd*>(global_osd_service.get()));
             rpc_srv->start();
@@ -375,7 +374,7 @@ static void create_rpc_server(void* arg1, void* arg2) {
 
     is_ok = true;
     server->osd_addr = opts->bind_address;
-    server->rpc_servers.at(shard_id)->add_service(global_raft_service.get());
+    server->rpc_servers.at(shard_id)->add_service(global_replication_service.get());
     server->rpc_servers.at(shard_id)->add_service(static_cast<osd::rpc_service_osd*>(global_osd_service.get()));
     server->rpc_servers.at(shard_id)->add_service(static_cast<osd::internal_rpc_service_osd*>(global_osd_service.get()));
 
@@ -388,9 +387,9 @@ run_cb:
     ::spdk_event_call(evt);
 }
 
-static void service_init(partition_manager* pm, server_t *server, std::function<void(bool)> cb) {
+static void service_init(pg_manager* pm, server_t *server, std::function<void(bool)> cb) {
     g_data_statistics = std::make_shared<data_statistics>();
-	global_raft_service = std::make_unique<::raft_service<::partition_manager>>(global_pm.get());
+	global_replication_service = global_pm->make_replication_service();
     observability::tracing::initialize();
     if (server->metrics_port != 0) {
         try {
@@ -434,7 +433,10 @@ void start_monitor(server_t* ctx) {
             }
 
             req_ctx->this_client->start_cluster_map_poller();
-            g_data_statistics->set_mon_client(g_monitor_client);
+            g_data_statistics->set_reporter(
+              [client = g_monitor_client](std::map<std::string, utils::cluster_io>& ios) {
+                  client->send_data_statistics_request(ios);
+              });
       };
 
     std::map<uint32_t, utils::core_shard_map> sharded_ports{};
@@ -495,7 +497,7 @@ static void pm_init(void *arg){
         auto opts = msg::rdma::client::make_options(server->pt);
         global_conn_cache = std::make_shared<::connect_cache>(cpumask.get(), opts, sockid);
     }
-    // Do not construct partition_manager until the Monitor has assigned the
+    // Do not construct pg_manager until the Monitor has assigned the
     // logical OSD ID. The local UUID is sufficient for this registration
     // client, while PG/Raft state must always use the assigned ID.
     g_monitor_client = std::make_shared<monitor_client>(
@@ -607,7 +609,7 @@ void disk_init_complete(void *arg, int rberrno) {
 class osd_load;
 struct osd_load_ctx{
     server_t *server;
-    partition_manager* pm;
+    pg_manager* pm;
     sharded<osd_load>  loads;
 };
 
@@ -735,9 +737,9 @@ public:
 
 struct pm_load_context : public utils::context{
     server_t *server;
-    partition_manager* pm;
+    pg_manager* pm;
 
-    pm_load_context(server_t *_server, partition_manager* _pm)
+    pm_load_context(server_t *_server, pg_manager* _pm)
     : server(_server)
     , pm(_pm) {}
 
@@ -745,7 +747,7 @@ struct pm_load_context : public utils::context{
         osd_load_ctx* ctx = (osd_load_ctx* )arg;
         // The monitor client may start polling before UUID registration and
         // before the local PG logs finish loading.  Populate its durable PG
-        // map only after partition_manager::start() has restored every local
+        // map only after pg_manager::start() has restored every local
         // Raft group, so the first cluster-map response can activate them.
         g_monitor_client->load_pgs();
         service_init(ctx->pm, ctx->server, [ctx] (bool is_ok) {
@@ -852,13 +854,13 @@ static void osd_service_load(void *arg){
       g_id = assigned_id;
       g_monitor_client->set_osd_id(assigned_id);
 
-      global_pm = std::make_shared<partition_manager>(
+      global_pm = std::make_shared<pg_manager>(
         server->node_id,
         global_conn_cache,
         server->raft_heartbeat_period_time_msec,
         server->raft_lease_time_msec,
         server->raft_election_timeout_msec);
-      g_monitor_client->set_partition_manager(global_pm);
+      g_monitor_client->set_pg_manager(global_pm);
 
       auto* load_ctx = new pm_load_context{server, global_pm.get()};
       global_pm->start(load_ctx, g_monitor_client);
@@ -1172,7 +1174,7 @@ static void osd_stop(void *arg) noexcept {
         [[fallthrough]];
     }
     case stop_state::monitor_client: {
-        cur_stop_state = stop_state::partition_manager;
+        cur_stop_state = stop_state::pg_manager;
         if (g_monitor_client) {
             SPDK_NOTICELOG("Stopping the monitor client\n");
             g_monitor_client->stop(on_osd_stop);
@@ -1180,7 +1182,7 @@ static void osd_stop(void *arg) noexcept {
         }
         [[fallthrough]];
     }
-    case stop_state::partition_manager: {
+    case stop_state::pg_manager: {
         cur_stop_state = stop_state::connection_cache;
         if (global_pm) {
             SPDK_NOTICELOG("Stopping the partition manager\n");

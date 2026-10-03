@@ -16,9 +16,9 @@
 
 #include <assert.h>
 
-#include "raftgroup/configuration_manager.h"
-#include "raftgroup/raft_node.h"
-#include "raftgroup/pg_group.h"
+#include "pg/mutable/raftgroup/configuration_manager.h"
+#include "pg/mutable/raftgroup/raft_node.h"
+#include "pg/mutable/raftgroup/pg_group.h"
 
 
 void raft_nodes::update_with_node_configuration(node_configuration& cfg, 

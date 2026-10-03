@@ -11,6 +11,8 @@
 
 #include "runtime/core_sharded.h"
 
+std::unique_ptr<core_sharded> g_core_sharded{nullptr};
+
 std::vector<uint32_t> get_shard_cores(){
     std::vector<uint32_t> shard_cores;
     auto lcore = ::spdk_env_get_first_core();

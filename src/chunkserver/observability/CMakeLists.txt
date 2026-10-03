@@ -1,7 +1,9 @@
-add_library(omnistore_chunkserver_observability STATIC metrics.cc tracing.cc)
+add_library(omnistore_chunkserver_observability STATIC metrics.cc tracing.cc data_statistics.cc)
 
 target_link_libraries(omnistore_chunkserver_observability
   PUBLIC
+    runtime
+    spdk::spdk
     prometheus-cpp::pull
     prometheus-cpp::core
     opentelemetry-cpp::api

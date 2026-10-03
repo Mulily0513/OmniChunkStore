@@ -13,7 +13,8 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "runtime/simple_poller.h"
-#include "partition_manager.h"
+#include "runtime/err_num.h"
+#include "pg/manager.h"
 #include "mon_client.h"
 #include "observability/metrics.h"
 
@@ -67,7 +68,7 @@ public:
         std::vector<write_ring_slot> slots{};
     };
 
-    osd_service(partition_manager *pm, std::shared_ptr<monitor_client> mon_cli)
+    osd_service(pg_manager *pm, std::shared_ptr<monitor_client> mon_cli)
         : _pm(pm), _monitor_client{mon_cli}, _write_ring_gc_poller{::spdk_get_thread()} {
         _write_ring_gc_poller.register_poller(
           poll_expired_write_rings, this, 1000ULL * 1000ULL, "osd_write_ring_gc");
@@ -180,40 +181,6 @@ public:
     template <typename request_type, typename reply_type>
     void process(const request_type *request, reply_type *response, google::protobuf::Closure *done);
 
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::write_request *request,
-        osd::write_reply *response,
-        google::protobuf::Closure *done);
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::read_request *request,
-        osd::read_reply *response,
-        google::protobuf::Closure *done);
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::delete_request *request,
-        osd::delete_reply *response,
-        google::protobuf::Closure *done);
-
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::add_node_request* request,
-        osd::add_node_response* response,
-        google::protobuf::Closure* done);
-
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::remove_node_request* request,
-        osd::remove_node_response* response,
-        google::protobuf::Closure* done);
-
-    void process(
-        std::shared_ptr<osd_stm> osd_stm_p,
-        const osd::change_nodes_request* request,
-        osd::change_nodes_response* response,
-        google::protobuf::Closure* done);
-
     void process_ring_write(
         std::unique_ptr<osd::write_request> request,
         osd::write_reply* response,
@@ -240,7 +207,7 @@ private:
     int cleanup_expired_write_rings();
 
 private:
-    partition_manager *_pm;
+    pg_manager *_pm;
     std::shared_ptr<monitor_client> _monitor_client{nullptr};
     utils::simple_poller _write_ring_gc_poller{};
     std::mutex _write_ring_mutex{};
@@ -281,42 +248,32 @@ void osd_service::process(const request_type* request, reply_type* response, goo
     auto dispatch_rc = _pm->get_shard().invoke_on(
       shard_id,
       [this, request, response, done, shard_id, observe_dispatch](){
-        auto raft = _pm->get_pg(shard_id, request->pool_id(), request->pg_id());
-        if(!raft){
+        auto pg = _pm->get_mutable_pg(shard_id, request->pool_id(), request->pg_id());
+        if(!pg){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
             observe_dispatch(err::RAFT_ERR_NOT_FOUND_PG);
             done->Run();
             return;
         }
-        if(!raft->raft_is_leader()){
-            SPDK_WARNLOG("node %d is not the leader of pg %lu.%lu\n",
-                               raft->raft_get_nodeid(), request->pool_id(), request->pg_id());
-            response->set_state(err::RAFT_ERR_NOT_LEADER);
-            observe_dispatch(err::RAFT_ERR_NOT_LEADER);
-            done->Run();
-            return;
-        }
-
-        auto err_num = raft_state_to_errno(raft->raft_get_op_state());
+        auto err_num = pg.request_status();
         if(err_num != err::E_SUCCESS){
             SPDK_WARNLOG("hand osd request for pg %lu.%lu in node %d failed: %s\n",
-                               request->pool_id(), request->pg_id(), raft->raft_get_nodeid(), err::string_status(err_num));
+                               request->pool_id(), request->pg_id(), _pm->get_current_node_id(), err::string_status(err_num));
             response->set_state(err_num);
             observe_dispatch(err_num);
             done->Run();
             return;
         }
 
-        auto osd_stm_p = _pm->get_osd_stm(shard_id, request->pool_id(), request->pg_id());
-        if(!osd_stm_p){
+        if(!pg.has_state_machine()){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
             observe_dispatch(err::RAFT_ERR_NOT_FOUND_PG);
             done->Run();
             return;
         }
-        process(osd_stm_p, request, response, done);
+        pg.process(request, response, done);
         observe_dispatch(0);
       });
     if (dispatch_rc != 0) {

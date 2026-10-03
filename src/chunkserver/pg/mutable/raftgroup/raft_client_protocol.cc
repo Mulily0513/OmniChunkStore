@@ -8,9 +8,9 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include "raftgroup/raft.h"
-#include "raftgroup/raft_client_protocol.h"
-#include "raftgroup/pg_group.h"
+#include "pg/mutable/raftgroup/raft.h"
+#include "pg/mutable/raftgroup/raft_client_protocol.h"
+#include "pg/mutable/raftgroup/pg_group.h"
 #include "transport/generated/internal_osd.pb.h"
 
 namespace {

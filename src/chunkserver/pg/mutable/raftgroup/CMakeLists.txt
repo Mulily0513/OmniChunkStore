@@ -1,6 +1,7 @@
 compile_library(
   NAME raftgroup
   SRCS
+    disk_log.cc
     pg_group.cc
     raft_log.cc
     raft_node.cc

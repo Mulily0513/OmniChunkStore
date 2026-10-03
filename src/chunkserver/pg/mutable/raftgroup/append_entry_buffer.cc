@@ -8,9 +8,9 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-#include "raftgroup/append_entry_buffer.h"
+#include "pg/mutable/raftgroup/append_entry_buffer.h"
 #include "spdk/thread.h"
-#include "raftgroup/raft.h"
+#include "pg/mutable/raftgroup/raft.h"
 #include "runtime/utils.h"
 #include "runtime/err_num.h"
 #include "observability/metrics.h"

@@ -20,7 +20,7 @@
 #include "spdk/string.h"
 #include "localstore/blob_manager.h"
 #include "localstore/storage_manager.h"
-#include "localstore/disk_log.h"
+#include "pg/mutable/raftgroup/disk_log.h"
 #include "runtime/md5.h"
 
 

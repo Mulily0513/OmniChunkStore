@@ -14,7 +14,7 @@
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
 #include "runtime/err_num.h"
-#include "raftgroup/raft.h"
+#include "pg/mutable/raftgroup/raft.h"
 #include "runtime/core_sharded.h"
 
 template<class PartitionManager>

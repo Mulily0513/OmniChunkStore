@@ -30,10 +30,10 @@
 #include "state_machine.h"
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
-#include "raftgroup/raft_client_protocol.h"
-#include "raftgroup/append_entry_buffer.h"
+#include "pg/mutable/raftgroup/raft_client_protocol.h"
+#include "pg/mutable/raftgroup/append_entry_buffer.h"
 #include "localstore/kv_store.h"
-#include "raftgroup/configuration_manager.h"
+#include "pg/mutable/raftgroup/configuration_manager.h"
 #include "localstore/object_recovery.h"
 #include "observability/metrics.h"
 
