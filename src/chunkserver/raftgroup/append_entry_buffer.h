@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <queue>
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
@@ -22,6 +23,7 @@ public:
         const msg_appendentries_t* request;
         msg_appendentries_response_t* response;
         utils::context* complete;
+        std::chrono::steady_clock::time_point enqueued_at;
     };
 
     append_entries_buffer(raft_server_t* raft)

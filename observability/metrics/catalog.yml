@@ -37,7 +37,7 @@ metrics:
   - name: omnistore_sdk_stage_duration_seconds
     type: histogram
     labels: [operation, stage, result]
-    meaning: Go SDK placement and data RPC stage duration.
+    meaning: Go SDK placement and data RPC stage duration, including Monitor gRPC dial/RPC and data transport pool wait, connect, frame write/read, and Protobuf marshal/unmarshal stages.
   - name: omnistore_sdk_bytes_total
     type: counter
     labels: [operation, direction]
@@ -57,7 +57,7 @@ metrics:
   - name: omnistore_chunkserver_stage_duration_seconds
     type: histogram
     labels: [operation, stage, result]
-    meaning: ChunkServer duration for bounded request stages such as dispatch, lock, Raft wait/apply, AppendEntries RPC, localstore, backend I/O, and Raft log append.
+    meaning: ChunkServer duration for bounded request stages such as dispatch, lock, logical-size lookup, Raft wait/apply, AppendEntries RPC, follower queue wait, follower preparation, follower log I/O, rolling-blob submit and completion I/O, localstore, backend submission, and backend I/O.
   - name: omnistore_chunkserver_bytes_total
     type: counter
     labels: [operation]
@@ -90,6 +90,14 @@ metrics:
     type: histogram
     labels: [stage, result]
     meaning: Raft AppendEntries, commit, and apply latency in seconds.
+  - name: omnistore_chunkserver_raft_log_bytes_total
+    type: counter
+    labels: []
+    meaning: Bytes appended to the local durable Raft log.
+  - name: omnistore_chunkserver_raft_log_batch_bytes
+    type: histogram
+    labels: []
+    meaning: Durable Raft log append batch size in bytes; use with log_blob_io to distinguish fixed I/O latency from throughput limits.
   - name: omnistore_chunkserver_raft_groups
     type: gauge
     labels: [state]

@@ -71,6 +71,34 @@ struct Metrics::Impl {
           .Name("omnistore_chunkserver_raft_apply_lag")
           .Help("Maximum commit-index minus applied-index across local Raft groups.")
           .Register(*registry))
+      , raft_pg_queue_depth(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_pg_queue_depth")
+          .Help("Queue depth for each local Raft group.")
+          .Register(*registry))
+      , raft_pg_commit_lag(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_pg_commit_lag")
+          .Help("Current-index minus commit-index for each local Raft group.")
+          .Register(*registry))
+      , raft_pg_apply_lag(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_pg_apply_lag")
+          .Help("Commit-index minus applied-index for each local Raft group.")
+          .Register(*registry))
+      , raft_pg_role(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_raft_pg_role")
+          .Help("Current role of each local Raft group; exactly one state is 1.")
+          .Register(*registry))
+      , raft_batch_size(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_raft_flush_batch_entries")
+          .Help("Number of log entries sent in each leader flush batch.")
+          .Register(*registry))
+      , raft_log_bytes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_raft_log_bytes_total")
+          .Help("Bytes appended to the local durable Raft log.")
+          .Register(*registry))
+      , raft_log_batch_bytes(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_raft_log_batch_bytes")
+          .Help("Size of each local durable Raft log append batch in bytes.")
+          .Register(*registry))
       , raft_leaders(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_raft_groups")
           .Help("Local Raft groups by role.")
@@ -115,6 +143,13 @@ struct Metrics::Impl {
     prometheus::Family<prometheus::Gauge>* raft_queue_depth;
     prometheus::Family<prometheus::Gauge>* raft_commit_lag;
     prometheus::Family<prometheus::Gauge>* raft_apply_lag;
+    prometheus::Family<prometheus::Gauge>* raft_pg_queue_depth;
+    prometheus::Family<prometheus::Gauge>* raft_pg_commit_lag;
+    prometheus::Family<prometheus::Gauge>* raft_pg_apply_lag;
+    prometheus::Family<prometheus::Gauge>* raft_pg_role;
+    prometheus::Family<prometheus::Histogram>* raft_batch_size;
+    prometheus::Family<prometheus::Counter>* raft_log_bytes;
+    prometheus::Family<prometheus::Histogram>* raft_log_batch_bytes;
     prometheus::Family<prometheus::Gauge>* raft_leaders;
     prometheus::Family<prometheus::Counter>* raft_leader_changes;
     prometheus::Family<prometheus::Gauge>* spdk_reactor_busy_ratio;
@@ -160,6 +195,16 @@ Metrics::~Metrics() = default;
 namespace {
 const prometheus::Histogram::BucketBoundaries k_duration_buckets{
   0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0,
+};
+
+const prometheus::Histogram::BucketBoundaries k_batch_buckets{
+  1, 2, 4, 8, 16, 32, 64, 128,
+};
+
+const prometheus::Histogram::BucketBoundaries k_log_bytes_buckets{
+  4 * 1024, 16 * 1024, 64 * 1024, 256 * 1024,
+  1 * 1024 * 1024, 4 * 1024 * 1024, 16 * 1024 * 1024,
+  64 * 1024 * 1024,
 };
 
 const char* transport_name(const char* transport) noexcept {
@@ -297,6 +342,23 @@ void Metrics::observe_raft_snapshot(const uint64_t pool_id,
         _impl->raft_queue_depth->Add({{"queue", "task"}}).Set(static_cast<double>(task));
         _impl->raft_commit_lag->Add({}).Set(static_cast<double>(max_commit));
         _impl->raft_apply_lag->Add({}).Set(static_cast<double>(max_apply));
+        const auto pool = std::to_string(pool_id);
+        const auto pg = std::to_string(pg_id);
+        _impl->raft_pg_queue_depth->Add({{"pool_id", pool}, {"pg_id", pg}, {"queue", "task"}})
+          .Set(static_cast<double>(task_queue_depth));
+        _impl->raft_pg_queue_depth->Add({{"pool_id", pool}, {"pg_id", pg}, {"queue", "append"}})
+          .Set(static_cast<double>(append_queue_depth));
+        _impl->raft_pg_queue_depth->Add({{"pool_id", pool}, {"pg_id", pg}, {"queue", "entry"}})
+          .Set(static_cast<double>(entry_queue_depth));
+        _impl->raft_pg_commit_lag->Add({{"pool_id", pool}, {"pg_id", pg}})
+          .Set(static_cast<double>(commit_lag));
+        _impl->raft_pg_apply_lag->Add({{"pool_id", pool}, {"pg_id", pg}})
+          .Set(static_cast<double>(apply_lag));
+        for (const int role : {0, 1, 2, 3}) {
+            _impl->raft_pg_role->Add(
+              {{"pool_id", pool}, {"pg_id", pg}, {"state", raft_state_name(role)}})
+              .Set(role == state ? 1.0 : 0.0);
+        }
         for (const int role : {0, 1, 2, 3}) {
             _impl->raft_leaders->Add({{"state", raft_state_name(role)}})
               .Set(static_cast<double>(role_counts[role]));
@@ -309,6 +371,29 @@ void Metrics::observe_raft_leader_change(const int state) noexcept {
     if (!_impl) return;
     try {
         _impl->raft_leader_changes->Add({{"state", raft_state_name(state)}}).Increment();
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_raft_batch(const uint64_t pool_id,
+                                 const uint64_t pg_id,
+                                 const uint64_t entries) noexcept {
+    if (!_impl) return;
+    try {
+        _impl->raft_batch_size->Add({{"pool_id", std::to_string(pool_id)},
+                                     {"pg_id", std::to_string(pg_id)}},
+                                    k_batch_buckets)
+          .Observe(static_cast<double>(entries));
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_raft_log_batch(const uint64_t bytes) noexcept {
+    if (!_impl) return;
+    try {
+        _impl->raft_log_bytes->Add({}).Increment(static_cast<double>(bytes));
+        _impl->raft_log_batch_bytes->Add({}, k_log_bytes_buckets)
+          .Observe(static_cast<double>(bytes));
     } catch (...) {
     }
 }
@@ -429,6 +514,18 @@ void observe_raft_snapshot(const uint64_t pool_id,
 void observe_raft_leader_change(const int state) noexcept {
     auto* metrics = global_metrics.load(std::memory_order_acquire);
     if (metrics) metrics->observe_raft_leader_change(state);
+}
+
+void observe_raft_batch(const uint64_t pool_id,
+                        const uint64_t pg_id,
+                        const uint64_t entries) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_batch(pool_id, pg_id, entries);
+}
+
+void observe_raft_log_batch(const uint64_t bytes) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_log_batch(bytes);
 }
 
 void remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id) noexcept {

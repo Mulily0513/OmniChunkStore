@@ -654,7 +654,9 @@ static void close_free_blob_complete(void *arg, int bserrno) {
 
 
 void parse_open_blob_xattr(struct spdk_blob *blob, uint32_t shard_id, bm_complete cb_fn, void* args){
-  //参数blob随后会在外部关闭
+  // Most blob types are handed to an asynchronous parser and are closed by
+  // the caller after parsing. Free blobs are the exception: they remain open
+  // and are transferred to the per-shard pool below.
   const void *type_value = nullptr;
   size_t len;
   int rc;
@@ -692,8 +694,15 @@ void parse_open_blob_xattr(struct spdk_blob *blob, uint32_t shard_id, bm_complet
     delete ctx;
     break;
   case blob_type::free:
-    SPDK_INFOLOG(blob_log, "skip free blob id %lu in shard %u during restart\n", spdk_blob_get_id(blob), shard_id);
-    spdk_blob_close(blob, close_free_blob_complete, ctx);
+    // The iterator hands us an opened blob. Keep it open and restore it to
+    // the per-shard pool; closing it here makes the pool empty after restart
+    // and forces every first object write through create+open again.
+    SPDK_INFOLOG(blob_log, "restore free blob id %lu in shard %u during restart\n",
+      spdk_blob_get_id(blob), shard_id);
+    g_bs_mgr->get_blob_tree(shard_id).pool_blobs.push_back(
+      omnistore_blob{blob, spdk_blob_get_id(blob)});
+    ctx->cb_fn(ctx->args, 0);
+    delete ctx;
     break;
   default:
     SPDK_INFOLOG(blob_log, "blob id: %lu type: %s shard: %u falls into default!\n", spdk_blob_get_id(blob), type_str.c_str(), shard_id);

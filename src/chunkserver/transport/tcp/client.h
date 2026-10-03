@@ -6,6 +6,7 @@
 #include "transport/rpc/rpc_channel.h"
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
+#include "observability/metrics.h"
 
 #include <google/protobuf/message.h>
 
@@ -119,13 +120,21 @@ public:
             }
 
             pending_call call{controller, response, done};
+            call.submitted_at = std::chrono::steady_clock::now();
             const auto request_id = _next_request_id.fetch_add(1, std::memory_order_relaxed);
+            const auto serialize_started_at = std::chrono::steady_clock::now();
             std::string body;
             if (!request->SerializeToString(&body)) {
+                observability::observe_stage("tcp_rpc", "request_serialize", 0, 1);
                 controller->SetFailed("serialize request failed");
                 done->Run();
                 return;
             }
+            observability::observe_stage(
+              "tcp_rpc", "request_serialize",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - serialize_started_at).count(),
+              0);
 
             const auto service_name = method->service()->full_name();
             const auto method_name = method->name();
@@ -179,7 +188,8 @@ public:
                     }
                     return;
                 }
-                _write_queue.emplace_back(std::move(frame));
+                _write_queue.push_back(queued_request{
+                  std::move(frame), std::chrono::steady_clock::now()});
             }
             _write_cv.notify_one();
         }
@@ -189,6 +199,12 @@ public:
             ::google::protobuf::RpcController* controller{nullptr};
             ::google::protobuf::Message* response{nullptr};
             ::google::protobuf::Closure* done{nullptr};
+            std::chrono::steady_clock::time_point submitted_at{};
+        };
+
+        struct queued_request {
+            std::string frame{};
+            std::chrono::steady_clock::time_point queued_at{};
         };
 
         void read_responses() noexcept {
@@ -197,6 +213,7 @@ public:
                 if (!read_full(_fd, &header, sizeof(header))) {
                     break;
                 }
+                const auto response_frame_read_started_at = std::chrono::steady_clock::now();
 
                 uint16_t flags{};
                 uint64_t request_id{};
@@ -233,6 +250,18 @@ public:
                     _pending.erase(it);
                 }
 
+                const auto response_read_result = status == 0 ? 0 : 1;
+                observability::observe_stage(
+                  "tcp_rpc", "response_frame_read",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - response_frame_read_started_at).count(),
+                  response_read_result);
+                observability::observe_stage(
+                  "tcp_rpc", "round_trip",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - call.submitted_at).count(),
+                  response_read_result);
+
                 dispatch_completion(
                   std::move(call),
                   status,
@@ -249,7 +278,7 @@ public:
 
         void write_requests() noexcept {
             while (true) {
-                std::string frame;
+                queued_request request;
                 {
                     std::unique_lock<std::mutex> lk(_write_mutex);
                     _write_cv.wait(lk, [this] {
@@ -259,11 +288,24 @@ public:
                         _write_queue.clear();
                         return;
                     }
-                    frame = std::move(_write_queue.front());
+                    request = std::move(_write_queue.front());
                     _write_queue.pop_front();
                 }
 
-                if (!write_full(_fd, frame.data(), frame.size())) {
+                observability::observe_stage(
+                  "tcp_rpc", "request_queue_wait",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - request.queued_at).count(),
+                  0);
+                const auto write_started_at = std::chrono::steady_clock::now();
+                const bool write_ok = write_full(
+                  _fd, request.frame.data(), request.frame.size());
+                observability::observe_stage(
+                  "tcp_rpc", "request_send",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - write_started_at).count(),
+                  write_ok ? 0 : 1);
+                if (!write_ok) {
                     _running.store(false, std::memory_order_release);
                     _write_cv.notify_all();
                     fail_pending("send rpc request failed");
@@ -288,11 +330,17 @@ public:
             uint32_t status{0};
             std::string body{};
             std::string error{};
+            std::chrono::steady_clock::time_point enqueued_at{};
         };
 
         static void run_completion(void* arg) noexcept {
             auto context = std::unique_ptr<completion_context>{
               static_cast<completion_context*>(arg)};
+            observability::observe_stage(
+              "tcp_rpc", "callback_wait",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - context->enqueued_at).count(),
+              context->status == 0 ? 0 : 1);
             context->owner->complete_call(
               std::move(context->call),
               context->status,
@@ -305,12 +353,20 @@ public:
           const uint32_t status,
           std::string body,
           const char* error) noexcept {
+            const auto parse_started_at = std::chrono::steady_clock::now();
+            int parse_result = status == 0 ? 0 : 1;
             if (status != 0) {
                 call.controller->SetFailed(error);
             } else if (!body.empty() &&
                        !call.response->ParseFromArray(body.data(), static_cast<int>(body.size()))) {
+                parse_result = 1;
                 call.controller->SetFailed(error);
             }
+            observability::observe_stage(
+              "tcp_rpc", "response_parse",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - parse_started_at).count(),
+              parse_result);
             call.done->Run();
         }
 
@@ -330,6 +386,7 @@ public:
             context->status = status;
             context->body = std::move(body);
             context->error = error;
+            context->enqueued_at = std::chrono::steady_clock::now();
             auto* raw_context = context.release();
             if (::spdk_thread_send_msg(
                   _callback_thread,
@@ -373,7 +430,7 @@ public:
         std::atomic<uint64_t> _next_request_id{1};
         std::mutex _write_mutex{};
         std::condition_variable _write_cv{};
-        std::deque<std::string> _write_queue{};
+        std::deque<queued_request> _write_queue{};
         std::mutex _pending_mutex{};
         std::unordered_map<uint64_t, pending_call> _pending{};
         std::thread _writer{};

@@ -2,6 +2,8 @@
 # Copyright (c) 2026 OmniStore contributors.
 # omnistore is licensed under Mulan PSL v2.
 
+metrics_container_ids=()
+
 check_command() {
     command -v "$1" >/dev/null 2>&1 || {
         echo "[test] required command not found: $1" >&2
@@ -111,7 +113,7 @@ cleanup_temporary_project() {
 }
 
 collect_cluster_diagnostics() {
-    local rc=$?
+    local rc="${1:-$?}"
     trap - EXIT
     local log_tail="${OMNISTORE_TEST_LOG_TAIL:-2000}"
 
@@ -120,6 +122,7 @@ collect_cluster_diagnostics() {
     # and retry evidence has been captured.
     set +e
     collect_runtime_metrics
+    summarize_runtime_metrics
     "${compose_with_profile[@]}" logs --no-color --tail="$log_tail" >"$result_dir/compose.log" 2>&1
   grep -E 'slow osd request|slow object_store|object_store stages|slow monitor rpc|Monitor gRPC request failed|tcp-rpc|RPC request failed' \
         "$result_dir/compose.log" >"$result_dir/slow-io.log" 2>/dev/null || true
@@ -140,27 +143,415 @@ collect_cluster_diagnostics() {
 }
 
 collect_runtime_metrics() {
-    local service endpoint output_file
-    local services=(
-        omnistore-monitor-1
-        omnistore-monitor-2
-        omnistore-monitor-3
-        omnistore-osd-1
-        omnistore-osd-2
-        omnistore-osd-3
-    )
+    collect_runtime_metrics_snapshot "$result_dir" final
 
-    for service in "${services[@]}"; do
+    local service
+    while IFS= read -r service; do
+        cp "$result_dir/metrics-series/final/${service}.prom" \
+            "$result_dir/${service}.metrics" 2>/dev/null || true
+        cp "$result_dir/metrics-series/final/${service}.error" \
+            "$result_dir/${service}.metrics.error" 2>/dev/null || true
+    done < <(metrics_services)
+}
+
+summarize_runtime_metrics() {
+    local summary="$result_dir/performance-summary.txt"
+    local series_dir="$result_dir/metrics-series"
+    local service final leaders value metric
+
+    {
+        echo "run=$run_id"
+        echo "suite=$suite"
+        echo
+        echo "[leader-distribution]"
+        local leader_values=""
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            leaders="$(awk '/^omnistore_chunkserver_raft_groups\{state="leader"\}/ {print $NF; exit}' "$final")"
+            leaders="${leaders:-0}"
+            echo "$service leaders=$leaders"
+            leader_values+="$leaders\n"
+        done
+        if [[ -n "$leader_values" ]]; then
+            read -r leader_min leader_max leader_total < <(
+                printf '%b' "$leader_values" | awk '
+                    NF { if (count == 0 || $1 < min) min = $1; if (count == 0 || $1 > max) max = $1; total += $1; count++ }
+                    END { if (count > 0) printf "%d %d %d\n", min, max, total }
+                '
+            )
+            echo "leader_total=${leader_total:-0} leader_min=${leader_min:-0} leader_max=${leader_max:-0} leader_spread=$(( ${leader_max:-0} - ${leader_min:-0} ))"
+            if (( ${leader_max:-0} - ${leader_min:-0} > 1 )); then
+                echo "warning=leader_distribution_skewed; compare throughput only with another run having a similar distribution"
+            fi
+        fi
+
+        echo
+        echo "[stage-average-seconds]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            echo "$service"
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_count/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    count[key] += $NF
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_sum/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    sum[key] += $NF
+                }
+                END {
+                    for (key in count) {
+                        if (count[key] > 0)
+                            printf "%s count=%s sum=%s avg=%s\n", key, count[key], sum[key], sum[key] / count[key]
+                    }
+                }
+            ' "$final" | sort
+        done
+
+        echo
+        echo "[monitor-stage-average-seconds]"
+        for service in omnistore-monitor-1 omnistore-monitor-2 omnistore-monitor-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            echo "$service"
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_monitor_stage_duration_seconds_count/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    count[key] += $NF
+                }
+                $1 ~ /^omnistore_monitor_stage_duration_seconds_sum/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    sum[key] += $NF
+                }
+                END {
+                    for (key in count) {
+                        if (count[key] > 0)
+                            printf "%s count=%s sum=%s avg=%s\n", key, count[key], sum[key], sum[key] / count[key]
+                    }
+                }
+            ' "$final" | sort
+        done
+
+        echo
+        echo "[raft-log-io-breakdown]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_(count|sum)/ {
+                    stage = label($1, "stage")
+                    if (stage == "log_blob_submit" || stage == "log_blob_io") {
+                        if ($1 ~ /_count/) count[stage] += $NF
+                        if ($1 ~ /_sum/) sum[stage] += $NF
+                    }
+                }
+                END {
+                    submit_avg = count["log_blob_submit"] > 0 ? sum["log_blob_submit"] / count["log_blob_submit"] : 0
+                    io_avg = count["log_blob_io"] > 0 ? sum["log_blob_io"] / count["log_blob_io"] : 0
+                    ratio = submit_avg > 0 ? io_avg / submit_avg : 0
+                    printf "log_blob_submit_avg=%g log_blob_io_avg=%g completion_to_submit_ratio=%g\n",
+                        submit_avg, io_avg, ratio
+                }
+            ' "$final" | sed "s/^/$service /"
+        done
+
+        echo
+        echo "[object-io-breakdown]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_(count|sum)/ {
+                    operation = label($1, "operation")
+                    stage = label($1, "stage")
+                    if ((operation == "read" || operation == "write") &&
+                        (stage == "backend_submit" || stage == "backend_io")) {
+                        seen[operation] = 1
+                        if ($1 ~ /_count/) count[operation, stage] += $NF
+                        if ($1 ~ /_sum/) sum[operation, stage] += $NF
+                    }
+                }
+                END {
+                    for (op in seen) {
+                        submit_count = count[op, "backend_submit"]
+                        io_count = count[op, "backend_io"]
+                        submit_avg = submit_count > 0 ? sum[op, "backend_submit"] / submit_count : 0
+                        io_avg = io_count > 0 ? sum[op, "backend_io"] / io_count : 0
+                        ratio = submit_avg > 0 ? io_avg / submit_avg : 0
+                        printf "%s backend_submit_avg=%g backend_io_avg=%g completion_to_submit_ratio=%g\n",
+                            op, submit_avg, io_avg, ratio
+                    }
+                }
+            ' "$final" | sed "s/^/$service /"
+        done
+
+        echo
+        echo "[stage-quantiles-seconds]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            echo "$service"
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_count/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    count[key] += $NF
+                }
+                $1 ~ /^omnistore_chunkserver_stage_duration_seconds_bucket/ {
+                    key = label($1, "operation") ":" label($1, "stage")
+                    le = label($1, "le")
+                    if (le != "+Inf") {
+                        bucket_count[key]++
+                        bucket_bound[key, bucket_count[key]] = le + 0
+                        bucket_value[key, bucket_count[key]] += $NF
+                    }
+                }
+                function quantile(key, fraction,    target, i) {
+                    target = count[key] * fraction
+                    for (i = 1; i <= bucket_count[key]; i++) {
+                        if (bucket_value[key, i] >= target)
+                            return bucket_bound[key, i]
+                    }
+                    return "+Inf"
+                }
+                END {
+                    for (key in count) {
+                        if (count[key] > 0)
+                            printf "%s count=%s p50_le=%s p95_le=%s p99_le=%s\n",
+                              key, count[key], quantile(key, 0.50),
+                              quantile(key, 0.95), quantile(key, 0.99)
+                    }
+                }
+            ' "$final" | sort
+        done
+
+        echo
+        echo "[batch-average-entries]"
+        awk '/^omnistore_chunkserver_raft_flush_batch_entries_count\{/ {count += $NF}
+             /^omnistore_chunkserver_raft_flush_batch_entries_sum\{/ {sum += $NF}
+             END {if (count > 0) printf "count=%d sum=%g avg=%g\n", count, sum, sum / count; else print "count=0 sum=0 avg=0"}' \
+            "$series_dir"/final/omnistore-osd-*.prom 2>/dev/null || true
+
+        echo
+        echo "[raft-log-batch]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            awk '
+                /^omnistore_chunkserver_raft_log_bytes_total / {
+                    bytes = $NF
+                }
+                /^omnistore_chunkserver_raft_log_batch_bytes_count / {
+                    count = $NF
+                }
+                /^omnistore_chunkserver_raft_log_batch_bytes_sum / {
+                    sum = $NF
+                }
+                /^omnistore_chunkserver_raft_log_batch_bytes_bucket\{le="(262144|1048576|4194304)"\}/ {
+                    if ($1 ~ /le="262144"/) le_256k = $NF
+                    if ($1 ~ /le="1048576"/) le_1m = $NF
+                    if ($1 ~ /le="4194304"/) le_4m = $NF
+                }
+                END {
+                    avg = count > 0 ? sum / count : 0
+                    printf "bytes_total=%g batch_count=%g avg_batch_bytes=%g le_256k=%g le_1m=%g le_4m=%g\n",
+                        bytes + 0, count + 0, avg, le_256k + 0, le_1m + 0, le_4m + 0
+                }
+            ' "$final" | sed "s/^/$service /"
+        done
+
+        echo
+        echo "[sample-stats]"
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            echo "$service"
+            for metric in \
+                omnistore_chunkserver_spdk_reactor_busy_ratio \
+                omnistore_chunkserver_spdk_bdev_queue_depth \
+                omnistore_chunkserver_raft_queue_depth \
+                omnistore_chunkserver_raft_pg_queue_depth \
+                omnistore_chunkserver_raft_commit_lag \
+                omnistore_chunkserver_raft_apply_lag; do
+                stats="$(rg "^${metric}( |\\{|$)" "$series_dir"/sample-*/"${service}.prom" 2>/dev/null |
+                    awk '{v=$NF + 0; n++; sum += v; if (n == 1 || v < min) min = v; if (v > max) max = v}
+                         END {if (n == 0) print "count=0 avg=0 min=0 max=0"; else printf "count=%d avg=%g min=%g max=%g", n, sum / n, min, max}')"
+                echo "$metric $stats"
+            done
+        done
+
+        echo
+        echo "[slow-io-events]"
+        if [[ -f "$result_dir/slow-io.log" ]]; then
+            printf "slow_osd_requests=%s\n" "$(rg -c 'slow osd request' "$result_dir/slow-io.log" || true)"
+            printf "slow_object_store=%s\n" "$(rg -c 'slow object_store' "$result_dir/slow-io.log" || true)"
+            printf "slow_monitor_rpc=%s\n" "$(rg -c 'slow monitor rpc' "$result_dir/slow-io.log" || true)"
+        else
+            echo "slow_osd_requests=0"
+            echo "slow_object_store=0"
+            echo "slow_monitor_rpc=0"
+        fi
+    } >"$summary"
+    echo "[test] performance summary: $summary"
+}
+
+metrics_services() {
+    printf '%s\n' \
+        omnistore-monitor-1 \
+        omnistore-monitor-2 \
+        omnistore-monitor-3 \
+        omnistore-osd-1 \
+        omnistore-osd-2 \
+        omnistore-osd-3
+}
+
+resolve_runtime_metrics_containers() {
+    local service container_id index
+    metrics_container_ids=()
+    while IFS= read -r service; do
+        case "$service" in
+            omnistore-monitor-1) index=0 ;;
+            omnistore-monitor-2) index=1 ;;
+            omnistore-monitor-3) index=2 ;;
+            omnistore-osd-1) index=3 ;;
+            omnistore-osd-2) index=4 ;;
+            omnistore-osd-3) index=5 ;;
+            *) continue ;;
+        esac
+        container_id="$("${compose_with_profile[@]}" ps -q "$service" 2>/dev/null | head -n 1)"
+        if [[ -n "$container_id" ]]; then
+            metrics_container_ids[$index]="$container_id"
+        fi
+    done < <(metrics_services)
+}
+
+metrics_container_id_for() {
+    local service="$1"
+    local index
+    case "$service" in
+        omnistore-monitor-1) index=0 ;;
+        omnistore-monitor-2) index=1 ;;
+        omnistore-monitor-3) index=2 ;;
+        omnistore-osd-1) index=3 ;;
+        omnistore-osd-2) index=4 ;;
+        omnistore-osd-3) index=5 ;;
+        *) return 0 ;;
+    esac
+    printf '%s' "${metrics_container_ids[$index]:-}"
+}
+
+collect_runtime_metrics_snapshot() {
+    local output_dir="$1"
+    local sample_name="$2"
+    local service endpoint output_file error_file container_id
+    local sample_dir="$output_dir/metrics-series/$sample_name"
+    local timestamp
+    local -a scrape_pids=()
+
+    timestamp="$(date +%s.%N)"
+    mkdir -p "$sample_dir"
+    printf 'sample=%s\ntimestamp_unix=%s\n' "$sample_name" "$timestamp" \
+        >"$sample_dir/metadata"
+
+    while IFS= read -r service; do
         if [[ "$service" == omnistore-monitor-* ]]; then
             endpoint="http://127.0.0.1:3332/metrics"
         else
             endpoint="http://127.0.0.1:9100/metrics"
         fi
-        output_file="$result_dir/${service}.metrics"
+        output_file="$sample_dir/${service}.prom"
+        error_file="$sample_dir/${service}.error"
         # The build image contains curl. A failed scrape is recorded as a
-        # bounded diagnostic and must never hide the original test result.
-        "${compose_with_profile[@]}" exec -T "$service" \
-            curl --fail --silent --show-error --max-time 5 "$endpoint" \
-            >"$output_file" 2>"$output_file.error" || true
+        # bounded diagnostic and must never hide the benchmark result.
+        container_id="$(metrics_container_id_for "$service")"
+        if [[ -n "$container_id" ]]; then
+            docker exec "$container_id" \
+                curl --fail --silent --show-error --max-time 5 "$endpoint" \
+                < /dev/null >"$output_file" 2>"$error_file" &
+        else
+            "${compose_with_profile[@]}" exec -T "$service" \
+                curl --fail --silent --show-error --max-time 5 "$endpoint" \
+                < /dev/null >"$output_file" 2>"$error_file" &
+        fi
+        scrape_pids+=("$!")
+    done < <(metrics_services)
+
+    # A sequential scrape took several seconds on Docker Desktop and made a
+    # nominal one-second interval misleading. Wait for this batch only after
+    # all targets have been started so a sample represents one time point.
+    local scrape_pid
+    for scrape_pid in "${scrape_pids[@]}"; do
+        wait "$scrape_pid" >/dev/null 2>&1 || true
     done
+}
+
+start_runtime_metrics_sampler() {
+    if [[ "${OMNISTORE_TEST_METRICS_SAMPLING:-0}" != "1" ]]; then
+        return 0
+    fi
+
+    local interval="${OMNISTORE_TEST_METRICS_INTERVAL_SEC:-1}"
+    if [[ ! "$interval" =~ ^(0\.[0-9]+|[1-9][0-9]*(\.[0-9]+)?)$ ]]; then
+        echo "[test] OMNISTORE_TEST_METRICS_INTERVAL_SEC must be positive" >&2
+        return 1
+    fi
+
+    local sampler_dir="$result_dir/metrics-series"
+    mkdir -p "$sampler_dir"
+    resolve_runtime_metrics_containers
+    echo "[test] starting runtime metrics sampler: interval=${interval}s"
+    (
+        local sample=0
+        while :; do
+            collect_runtime_metrics_snapshot "$result_dir" "sample-$(printf '%06d' "$sample")"
+            sample=$((sample + 1))
+            sleep "$interval"
+        done
+    ) >"$sampler_dir/sampler.log" 2>&1 &
+    metrics_sampler_pid=$!
+}
+
+stop_runtime_metrics_sampler() {
+    if [[ -z "${metrics_sampler_pid:-}" ]]; then
+        return 0
+    fi
+
+    kill "$metrics_sampler_pid" >/dev/null 2>&1 || true
+    wait "$metrics_sampler_pid" >/dev/null 2>&1 || true
+    metrics_sampler_pid=""
+    echo "[test] runtime metrics samples: $result_dir/metrics-series"
 }

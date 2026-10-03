@@ -26,37 +26,46 @@ type protoConnPool struct {
 	closed bool
 }
 
+type acquireResult struct {
+	conn net.Conn
+	wait time.Duration
+	dial time.Duration
+}
+
 func newProtoConnPool() *protoConnPool {
 	return &protoConnPool{tokens: make(chan struct{}, protoConnectionPoolSize)}
 }
 
-func (p *protoConnPool) acquire(ctx context.Context, dialer net.Dialer, address string) (net.Conn, error) {
+func (p *protoConnPool) acquire(ctx context.Context, dialer net.Dialer, address string) (acquireResult, error) {
+	waitStarted := time.Now()
 	select {
 	case p.tokens <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return acquireResult{wait: time.Since(waitStarted)}, ctx.Err()
 	}
+	wait := time.Since(waitStarted)
 
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		<-p.tokens
-		return nil, errClientClosed
+		return acquireResult{wait: wait}, errClientClosed
 	}
 	if n := len(p.idle); n > 0 {
 		conn := p.idle[n-1]
 		p.idle = p.idle[:n-1]
 		p.mu.Unlock()
-		return conn, nil
+		return acquireResult{conn: conn, wait: wait}, nil
 	}
 	p.mu.Unlock()
 
+	dialStarted := time.Now()
 	conn, err := dialer.DialContext(ctx, "tcp", address)
 	if err != nil {
 		<-p.tokens
-		return nil, err
+		return acquireResult{wait: wait, dial: time.Since(dialStarted)}, err
 	}
-	return conn, nil
+	return acquireResult{conn: conn, wait: wait, dial: time.Since(dialStarted)}, nil
 }
 
 func (p *protoConnPool) release(conn net.Conn, reusable bool) {
@@ -95,13 +104,33 @@ type Client struct {
 	poolsMu    sync.Mutex
 	protoPools map[string]*protoConnPool
 	closed     bool
+	observe    StageObserver
 }
+
+// StageObserver receives bounded transport-stage timings. The SDK wires this
+// to its optional Prometheus registry; the transport package stays independent
+// of the SDK's metric implementation.
+type StageObserver func(stage string, elapsed time.Duration, err error)
 
 func New(dialTimeout, requestTimeout time.Duration) *Client {
 	return &Client{
 		DialTimeout:    dialTimeout,
 		RequestTimeout: requestTimeout,
 		protoPools:     make(map[string]*protoConnPool),
+	}
+}
+
+// SetStageObserver installs the optional transport-stage observer. It is safe
+// to set it immediately after New, before the client is shared with callers.
+func (c *Client) SetStageObserver(observer StageObserver) {
+	if c != nil {
+		c.observe = observer
+	}
+}
+
+func (c *Client) observeStage(stage string, elapsed time.Duration, err error) {
+	if c != nil && c.observe != nil {
+		c.observe(stage, elapsed, err)
 	}
 }
 

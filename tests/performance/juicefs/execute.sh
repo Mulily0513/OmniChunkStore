@@ -8,6 +8,11 @@ repo_root="$(cd "$script_dir/../../.." && pwd)"
 configured_endpoint="${OMNISTORE_JUICEFS_ENDPOINT:-}"
 metadata_url="${OMNISTORE_PERF_METADATA_URL:-redis://juicefs-meta:6379/3}"
 test_service="${OMNISTORE_PERF_TEST_SERVICE:-juicefs-performance}"
+result_dir="${OMNISTORE_TEST_RESULT_DIR:?OMNISTORE_TEST_RESULT_DIR is required}"
+result_name="${result_dir##*/}"
+success_marker="$result_dir/juicefs-bench.success"
+container_success_marker="/workspace/OmniChunkStore/tests/results/${result_name}/juicefs-bench.success"
+rm -f -- "$success_marker"
 
 compose=(docker compose --profile e2e -p "$OMNISTORE_COMPOSE_PROJECT" -f "$OMNISTORE_COMPOSE_FILE")
 if [[ -n "${OMNISTORE_COMPOSE_EXTRA_FILES:-}" ]]; then
@@ -44,6 +49,7 @@ else
     fi
 fi
 
+set +e
 "${compose[@]}" run --rm -T --no-deps \
     -e "JFS_METADATA_URL=$metadata_url" \
     -e "OMNISTORE_JUICEFS_ENDPOINT=$endpoint" \
@@ -56,6 +62,18 @@ fi
     -e "OMNISTORE_PERF_SMALL_FILE_SIZE=${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K}" \
     -e "OMNISTORE_PERF_SMALL_FILE_COUNT=${OMNISTORE_PERF_SMALL_FILE_COUNT:-100}" \
     -e "OMNISTORE_PERF_BENCH_BLOCK_SIZE=${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}" \
+    -e "OMNISTORE_PERF_CACHE_SIZE=${OMNISTORE_PERF_CACHE_SIZE:-0}" \
+    -e "OMNISTORE_PERF_TIMEOUT_SEC=${OMNISTORE_PERF_TIMEOUT_SEC:-300}" \
+    -e "OMNISTORE_PERF_SUCCESS_MARKER=$container_success_marker" \
     -e "OMNISTORE_PERF_FORMAT_BLOCK_SIZE=${OMNISTORE_PERF_FORMAT_BLOCK_SIZE:-4M}" \
     -e SKIP_DROP_CACHES=true \
     "$test_service" bash -lc "/workspace/OmniChunkStore/tests/performance/juicefs/bench.sh"
+run_rc=$?
+set -e
+if (( run_rc != 0 )); then
+    exit "$run_rc"
+fi
+if [[ ! -f "$success_marker" ]]; then
+    echo "[performance] benchmark exited without a success marker" >&2
+    exit 1
+fi

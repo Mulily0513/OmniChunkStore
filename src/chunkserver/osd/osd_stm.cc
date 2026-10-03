@@ -19,6 +19,7 @@
 #include "runtime/err_num.h"
 #include "observability/metrics.h"
 #include <errno.h>
+#include <algorithm>
 #include <concepts>
 #include <chrono>
 
@@ -108,6 +109,7 @@ void osd_stm::write_obj(const std::string& obj_name, uint64_t offset,
                         const char* data, uint64_t length,
                         utils::context *complete){
     uint64_t len = utils::align_up<uint64_t>(length, 512 * BLOCK_UNITS);
+    const auto buffer_prepare_started_at = std::chrono::steady_clock::now();
     // The buffer is completely overwritten by the request (or by the
     // read-modify-write path in object_store).  Zeroing a 4 MiB DMA buffer
     // before every write only adds CPU work to the hot path.
@@ -115,15 +117,17 @@ void osd_stm::write_obj(const std::string& obj_name, uint64_t offset,
     if (length != 0) {
         memcpy(buf, data, length);
     }
+    observability::observe_stage(
+      "write", "buffer_prepare",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - buffer_prepare_started_at).count(),
+      0);
     write_obj_ctx * ctx = new write_obj_ctx{
       this, obj_name, offset, length, buf, complete, std::chrono::steady_clock::now()};
-    std::map<std::string, xattr_val_type> xattr;
-    xattr["type"] = blob_type::object;
-    xattr["pg"] = get_pg_name();
     SPDK_DEBUGLOG(osd, "write obj %s xattr type: %u pg: %s in core: %u\n",
         obj_name.c_str(), (uint32_t)blob_type::object, get_pg_name().c_str(),
         core_sharded::get_core_sharded().this_shard_id());
-    _store.write(xattr, obj_name, offset, buf, length, write_obj_done, ctx);
+    _store.write(obj_name, offset, buf, length, write_obj_done, ctx);
 }
 
 void osd_stm::delete_obj(const std::string& obj_name, utils::context *complete){
@@ -280,12 +284,18 @@ void osd_stm::write_and_wait(
         observability::tracing::start_server_span("osd.write", request->traceparent()));
 
     auto write_func = [this, request, write_complete](){
+        const auto proposal_started_at = std::chrono::steady_clock::now();
         osd::write_cmd cmd;
         cmd.set_object_name(request->object_name());
         cmd.set_offset(request->offset());
         cmd.set_data_size(request->data().size());
         std::string buf;
         cmd.SerializeToString(&buf);
+        observability::observe_stage(
+          "write", "proposal_metadata_encode",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - proposal_started_at).count(),
+          0);
 
         SPDK_DEBUGLOG(osd, "process write_request , pg %lu.%lu object_name %s offset %lu len %lu\n",
                      request->pool_id(), request->pg_id(), request->object_name().c_str(), request->offset(),
@@ -294,7 +304,18 @@ void osd_stm::write_and_wait(
         auto entry_ptr = std::make_shared<raft_entry_t>();
         entry_ptr->set_type(RAFT_LOGTYPE_WRITE);
         entry_ptr->set_meta(std::move(buf));
+        const auto payload_copy_started_at = std::chrono::steady_clock::now();
         entry_ptr->set_data(std::move(request->data()));
+        observability::observe_stage(
+          "write", "proposal_payload_copy",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - payload_copy_started_at).count(),
+          0);
+        observability::observe_stage(
+          "write", "proposal_encode",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - proposal_started_at).count(),
+          0);
 
         write_complete->mark_raft_submitted();
         get_raft()->raft_write_entry(entry_ptr, write_complete);
@@ -352,23 +373,48 @@ void osd_stm::read_and_wait(
             return;
         }
 
+        const auto size_lookup_started_at = std::chrono::steady_clock::now();
+        uint32_t object_size{};
+        const bool object_exists = stat_obj(request->object_name(), &object_size);
+        observability::observe_stage(
+          "read", "object_size_lookup",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - size_lookup_started_at).count(),
+          object_exists ? 0 : -ENOENT);
+        if (!object_exists) {
+            read_complete->complete(-ENOENT);
+            return;
+        }
+
+        // ReadAt follows normal object-storage EOF semantics.  The local
+        // store owns fixed-size blobs, but the object has a smaller logical
+        // size, especially when an upper layer stores compressed data.  Clip
+        // the request before allocating/reading so the RPC response contains
+        // only the bytes that belong to the object instead of zero-filled
+        // tail data that would corrupt compressed payloads.
+        if (request->offset() >= object_size) {
+            read_complete->length = 0;
+            read_complete->complete(0);
+            return;
+        }
+        const uint64_t length = std::min<uint64_t>(
+          request->length(), static_cast<uint64_t>(object_size) - request->offset());
+        read_complete->length = length;
+
         SPDK_DEBUGLOG(osd, "process read_request , pool %lu pg %lu object_name %s offset %lu len %lu\n",
                      request->pool_id(), request->pg_id(), request->object_name().c_str(), request->offset(),
-                     request->length());
+                     length);
 
-        uint64_t len = utils::align_up<uint64_t>(request->length(), 512 * BLOCK_UNITS);
+        uint64_t len = utils::align_up<uint64_t>(length, 512 * BLOCK_UNITS);
         // Blobstore overwrites the complete aligned read range.  For an
         // unaligned read it fills its own aligned DMA buffer and then copies
         // exactly request->length into this buffer.  Zeroing this response
         // buffer first only adds a full-size memset to every read.
         char* buf = (char*)spdk_malloc(len, 0x1000, NULL, _sockid, SPDK_MALLOC_DMA);
         read_obj_ctx * ctx = new read_obj_ctx{
-          buf, read_complete, response, request->length(), std::chrono::steady_clock::now()};
+          buf, read_complete, response, length, std::chrono::steady_clock::now()};
 
-        std::map<std::string, xattr_val_type> xattr;
-        xattr["type"] = blob_type::object;
-        xattr["pg"] = get_pg_name();
-        _store.read(xattr, request->object_name(), request->offset(), buf, request->length(), read_obj_done, ctx);
+        _store.read(request->object_name(), request->offset(), buf, length, read_obj_done, ctx);
     };
 
     lock_complete *complete = new lock_complete("read", std::move(read_func));

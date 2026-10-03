@@ -69,11 +69,18 @@ func (m *sdkMetrics) observeStage(operation, stage string, started time.Time, er
 	if m == nil {
 		return
 	}
+	m.observeStageDuration(operation, stage, time.Since(started), err)
+}
+
+func (m *sdkMetrics) observeStageDuration(operation, stage string, elapsed time.Duration, err error) {
+	if m == nil {
+		return
+	}
 	result := "ok"
 	if err != nil {
 		result = "error"
 	}
-	m.stageDuration.WithLabelValues(operation, stage, result).Observe(time.Since(started).Seconds())
+	m.stageDuration.WithLabelValues(operation, stage, result).Observe(elapsed.Seconds())
 }
 
 func (m *sdkMetrics) observe(operation string, started time.Time, requestBytes, responseBytes uint64, retries int, err error) {

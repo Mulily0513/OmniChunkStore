@@ -9,7 +9,18 @@ storage="${OMNISTORE_PERF_STORAGE:-omnistore}"
 volume_name="${OMNISTORE_PERF_VOLUME_NAME:-omnistore-performance}"
 mount_dir="${OMNISTORE_PERF_MOUNT_DIR:-/mnt/jfs}"
 cache_dir="${OMNISTORE_PERF_CACHE_DIR:-/var/cache/juicefs}"
+cache_size="${OMNISTORE_PERF_CACHE_SIZE:-0}"
+bench_timeout_sec="${OMNISTORE_PERF_TIMEOUT_SEC:-300}"
+success_marker="${OMNISTORE_PERF_SUCCESS_MARKER:-}"
 juicefs_bin="/tmp/juicefs-performance"
+
+if [[ ! "$bench_timeout_sec" =~ ^[1-9][0-9]*$ ]]; then
+    echo "OMNISTORE_PERF_TIMEOUT_SEC must be a positive integer" >&2
+    exit 1
+fi
+if [[ -n "$success_marker" ]]; then
+    rm -f -- "$success_marker"
+fi
 
 cleanup() {
     set +e
@@ -49,6 +60,7 @@ echo "[performance] mounting $volume_name at $mount_dir"
 "$juicefs_bin" mount \
     --background \
     --no-usage-report \
+    --cache-size "$cache_size" \
     --cache-dir "$cache_dir" \
     "$metadata_url" "$mount_dir"
 
@@ -66,8 +78,8 @@ if [[ "$mounted" != true ]]; then
 fi
 
 echo "[performance] running JuiceFS bench"
-echo "[performance] threads=${OMNISTORE_PERF_THREADS:-4} big=${OMNISTORE_PERF_BIG_FILE_SIZE:-64M} small=${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K} small_count=${OMNISTORE_PERF_SMALL_FILE_COUNT:-100} bench_block=${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}"
-SKIP_DROP_CACHES=true "$juicefs_bin" bench "$mount_dir" \
+echo "[performance] threads=${OMNISTORE_PERF_THREADS:-4} big=${OMNISTORE_PERF_BIG_FILE_SIZE:-64M} small=${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K} small_count=${OMNISTORE_PERF_SMALL_FILE_COUNT:-100} bench_block=${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M} cache_size=${cache_size} timeout=${bench_timeout_sec}s"
+SKIP_DROP_CACHES=true timeout --foreground "${bench_timeout_sec}s" "$juicefs_bin" bench "$mount_dir" \
     --block-size "${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}" \
     --big-file-size "${OMNISTORE_PERF_BIG_FILE_SIZE:-64M}" \
     --small-file-size "${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K}" \
@@ -75,3 +87,6 @@ SKIP_DROP_CACHES=true "$juicefs_bin" bench "$mount_dir" \
     --threads "${OMNISTORE_PERF_THREADS:-4}"
 
 echo "[performance] JuiceFS bench passed"
+if [[ -n "$success_marker" ]]; then
+    : >"$success_marker"
+fi

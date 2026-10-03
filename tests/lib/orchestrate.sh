@@ -30,6 +30,7 @@ results_root="${OMNISTORE_TEST_RESULTS_DIR:-$repo_root/tests/results}"
 run_id="$(date +%Y%m%d-%H%M%S)-$$"
 result_dir="$results_root/$run_id"
 project_name="${project_prefix}-${suite}-${run_id}"
+metrics_sampler_pid=""
 
 # Give each fresh OSD enough logical capacity for the selected test suite. The
 # file remains sparse until SPDK writes to it and is removed with the temporary
@@ -63,7 +64,16 @@ if [[ -n "$build_services" ]]; then
     read -r -a build_services_array <<< "$build_services"
 fi
 
-trap collect_cluster_diagnostics EXIT
+finish_test_run() {
+    # Capture the suite status before cleanup helpers can overwrite `$?`.
+    # Keeping this in a function makes the EXIT trap preserve failures from
+    # image builds, cluster setup, and the test callback.
+    local test_rc=$?
+    stop_runtime_metrics_sampler
+    collect_cluster_diagnostics "$test_rc"
+}
+
+trap finish_test_run EXIT
 
 build_images="${OMNISTORE_TEST_BUILD_IMAGES:-auto}"
 if (( ${#build_services_array[@]} > 0 )); then
@@ -83,7 +93,10 @@ if (( ${#build_services_array[@]} > 0 )); then
             build_command+=("$build_base_service")
         fi
         build_command+=("${build_services_array[@]}")
-        run_logged build-images "${build_command[@]}"
+        if ! run_logged build-images "${build_command[@]}"; then
+            echo "[test] build-images failed" >&2
+            exit 1
+        fi
     fi
 fi
 
@@ -101,8 +114,19 @@ if [[ "$build_omnistore" == "auto" ]]; then
 fi
 
 if [[ "$build_omnistore" == "1" ]]; then
-    run_logged build-omnistore "${compose[@]}" run --rm --no-deps omnistore-build
+    if ! run_logged build-omnistore "${compose[@]}" run --rm --no-deps omnistore-build; then
+        echo "[test] build-omnistore failed" >&2
+        exit 1
+    fi
 fi
 
 "$cluster_setup_function"
+start_runtime_metrics_sampler
+set +e
 run_logged test-suite "$execute_script"
+test_suite_rc=$?
+set -e
+stop_runtime_metrics_sampler
+if (( test_suite_rc != 0 )); then
+    exit "$test_suite_rc"
+fi

@@ -5,6 +5,7 @@
 
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
+#include "observability/metrics.h"
 
 #include <spdk/log.h>
 
@@ -19,6 +20,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <condition_variable>
 #include <deque>
@@ -165,6 +167,11 @@ private:
         explicit connection_state(const int value)
           : fd(value) {}
 
+        struct queued_response {
+            std::string frame{};
+            std::chrono::steady_clock::time_point queued_at{};
+        };
+
         ~connection_state() noexcept {
             stop();
         }
@@ -187,7 +194,8 @@ private:
             if (!running.load(std::memory_order_acquire)) {
                 return false;
             }
-            write_queue.emplace_back(std::move(frame));
+            write_queue.push_back(queued_response{
+              std::move(frame), std::chrono::steady_clock::now()});
             write_cv.notify_one();
             return true;
         }
@@ -204,7 +212,7 @@ private:
 
         void write_responses() noexcept {
             while (true) {
-                std::string frame;
+                queued_response response;
                 {
                     std::unique_lock<std::mutex> lk(write_mutex);
                     write_cv.wait(lk, [this] {
@@ -214,11 +222,24 @@ private:
                         write_queue.clear();
                         return;
                     }
-                    frame = std::move(write_queue.front());
+                    response = std::move(write_queue.front());
                     write_queue.pop_front();
                 }
 
-                if (!write_full(fd, frame.data(), frame.size())) {
+                observability::observe_stage(
+                  "tcp_rpc_server", "response_queue_wait",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - response.queued_at).count(),
+                  0);
+                const auto write_started_at = std::chrono::steady_clock::now();
+                const bool write_ok = write_full(
+                  fd, response.frame.data(), response.frame.size());
+                observability::observe_stage(
+                  "tcp_rpc_server", "response_send",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - write_started_at).count(),
+                  write_ok ? 0 : 1);
+                if (!write_ok) {
                     running.store(false, std::memory_order_release);
                     write_cv.notify_all();
                     close_socket();
@@ -233,7 +254,7 @@ private:
         std::atomic<bool> socket_closed{false};
         std::mutex write_mutex{};
         std::condition_variable write_cv{};
-        std::deque<std::string> write_queue{};
+        std::deque<queued_response> write_queue{};
         std::thread writer{};
     };
 
@@ -342,6 +363,7 @@ private:
             if (!read_full(connection->fd, &header, sizeof(header))) {
                 break;
             }
+            const auto request_frame_read_started_at = std::chrono::steady_clock::now();
 
             uint16_t flags{};
             uint64_t request_id{};
@@ -369,6 +391,11 @@ private:
                 (body_len > 0 && !read_full(connection->fd, body.data(), body_len))) {
                 break;
             }
+            observability::observe_stage(
+              "tcp_rpc_server", "request_frame_read",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - request_frame_read_started_at).count(),
+              0);
 
             auto* service = find_service(service_name);
             const auto* method = service ? service->GetDescriptor()->FindMethodByName(method_name) : nullptr;
@@ -387,7 +414,15 @@ private:
               service->GetRequestPrototype(method).New());
             auto response = std::unique_ptr<::google::protobuf::Message>(
               service->GetResponsePrototype(method).New());
-            if (!request->ParseFromArray(body.data(), static_cast<int>(body.size()))) {
+            const auto parse_started_at = std::chrono::steady_clock::now();
+            const bool parsed = request->ParseFromArray(
+              body.data(), static_cast<int>(body.size()));
+            observability::observe_stage(
+              "tcp_rpc_server", "request_parse",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - parse_started_at).count(),
+              parsed ? 0 : 1);
+            if (!parsed) {
                 send_error(connection, request_id);
                 continue;
             }

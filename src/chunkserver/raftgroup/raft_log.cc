@@ -15,9 +15,11 @@
  */
 #include <assert.h>
 #include <string>
+#include <chrono>
 
 #include "raft.h"
 #include "raft_log.h"
+#include "observability/metrics.h"
 
 std::shared_ptr<raft_log> log_new(disk_log* log)
 {
@@ -100,6 +102,7 @@ int raft_log::entry_queue_flush(){
 }
 
 void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::context* complete){
+    const auto encode_started_at = std::chrono::steady_clock::now();
     std::vector<std::shared_ptr<raft_entry_t>> raft_entries;
     _entries.get_between(start_idx, end_idx, raft_entries);
     if(!_log){
@@ -107,9 +110,15 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
         return;
     }
     std::vector<log_entry_t> log_entries;
+    log_entries.reserve(raft_entries.size());
     for (auto& raft_entry : raft_entries) {
         log_entries.emplace_back(raft_entry_to_log_entry(*raft_entry));
     }
+    observability::observe_stage(
+      "raft", "log_encode",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - encode_started_at).count(),
+      0);
     SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, disk_append [%ld, %ld] size:%lu.\n",
             _raft->raft_get_pool_id(), _raft->raft_get_pg_id(), start_idx, end_idx, log_entries.size());
     _log->append(

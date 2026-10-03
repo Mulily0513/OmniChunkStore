@@ -181,7 +181,7 @@ public:
             ctx->cb_fn = std::move(cb_fn);
             ctx->arg = arg;
 
-            SPDK_INFOLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
+            SPDK_DEBUGLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
             inflight_rw.emplace(start_pos + length, false);
             spdk_blob_io_writev(blob, channel, ctx->iov.data(), ctx->iov.size(),
                                 ctx->lba / unit_size, ctx->len / unit_size, rw_done, ctx);
@@ -212,7 +212,7 @@ public:
         next->lba = pos_to_lba(next->start_pos);
         next->len = second_len;
 
-        SPDK_INFOLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
+        SPDK_DEBUGLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
                        ctx->start_pos, ctx->lba, first_len, next->start_pos, next->lba, second_len);
         inflight_rw.emplace(next->start_pos + second_len, false); // 只等待第二次写的偏移
         spdk_blob_io_writev(blob, channel, ctx->iov.data(), ctx->iov.size(),
@@ -286,7 +286,7 @@ public:
             next->lba = pos_to_lba(next->start_pos);
             next->len = second_len;
 
-            SPDK_INFOLOG(blob_log, "blob read pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
+            SPDK_DEBUGLOG(blob_log, "blob read pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
                     ctx->start_pos, ctx->lba, first_len, next->start_pos, next->lba, second_len);
             spdk_blob_io_readv(blob, channel, ctx->iov.data(), ctx->iov.size(),
                             ctx->lba / unit_size, ctx->len / unit_size, rw_done, ctx);
@@ -302,7 +302,7 @@ public:
         ctx->cb_fn = std::move(cb_fn);
         ctx->arg = arg;
 
-        SPDK_INFOLOG(blob_log, "blob read pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, length);
+        SPDK_DEBUGLOG(blob_log, "blob read pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, length);
         spdk_blob_io_readv(blob, channel, ctx->iov.data(), ctx->iov.size(),
                             ctx->lba / unit_size, ctx->len / unit_size, rw_done, ctx);
         return;
@@ -424,9 +424,9 @@ public:
         struct rblob_rw_ctx* ctx = (struct rblob_rw_ctx*)arg;
 
         if(ctx->is_read)
-            SPDK_INFOLOG(blob_log, "blob read pos done from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
+            SPDK_DEBUGLOG(blob_log, "blob read pos done from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
         else
-            SPDK_INFOLOG(blob_log, "blob append done pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
+            SPDK_DEBUGLOG(blob_log, "blob append done pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
 
         if (rberrno) {
             SPDK_ERRLOG("rolling_blob lba:%lu len:%lu rw failed:%s\n", ctx->lba, ctx->len, spdk_strerror(rberrno));
@@ -494,7 +494,7 @@ public:
         ctx->arg = arg;
 
         serialize_super();
-        SPDK_INFOLOG(blob_log, "sync_md, back pos %lu, front pos %lu\n", back.pos, front.pos);
+        SPDK_DEBUGLOG(blob_log, "sync_md, back pos %lu, front pos %lu\n", back.pos, front.pos);
         spdk_blob_io_write(blob, channel, super.get_buf(),
                             0, super.size() / unit_size, md_done, ctx);
     }

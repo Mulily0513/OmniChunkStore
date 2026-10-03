@@ -71,10 +71,20 @@ func New(cfg Config) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport.SetStageObserver(func(stage string, elapsed time.Duration, err error) {
+		if metrics != nil {
+			metrics.observeStageDuration("data_rpc", "transport_"+stage, elapsed, err)
+		}
+	})
+	routingClient.SetMonitorStageObserver(func(stage string, elapsed time.Duration, err error) {
+		if metrics != nil {
+			metrics.observeStageDuration("placement", "monitor_"+stage, elapsed, err)
+		}
+	})
 	provider := cfg.TracerProvider
 	var sdkTracer trace.Tracer
 	if provider != nil {
-    sdkTracer = provider.Tracer("omnistore/sdk/go")
+		sdkTracer = provider.Tracer("omnistore/sdk/go")
 	} else {
 		sdkTracer = tracer
 	}

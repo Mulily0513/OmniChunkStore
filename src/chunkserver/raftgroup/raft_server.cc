@@ -582,12 +582,16 @@ void raft_server_t::follow_raft_disk_append_finish(raft_index_t start_idx, raft_
 
 struct follow_disk_append_complete : public utils::context{
     follow_disk_append_complete(raft_index_t _start_idx, raft_index_t _end_idx,
-    raft_index_t _commit_idx, raft_server_t* _raft, msg_appendentries_response_t *_rsp)
+    raft_index_t _commit_idx, raft_server_t* _raft, msg_appendentries_response_t *_rsp,
+    std::chrono::steady_clock::time_point _started_at,
+    std::chrono::steady_clock::time_point _log_io_started_at)
     : start_idx(_start_idx)
     , end_idx(_end_idx)
     , commit_idx(_commit_idx)
     , raft(_raft)
-    , rsp(_rsp) {}
+    , rsp(_rsp)
+    , started_at(_started_at)
+    , log_io_started_at(_log_io_started_at) {}
 
     void finish(int r) override {
         SPDK_DEBUGLOG(pg_group, "follow_disk_append_complete finish, in pg %lu.%lu, start_idx: %ld end_idx: %ld commit_idx %ld result: %d.\n",
@@ -596,6 +600,16 @@ struct follow_disk_append_complete : public utils::context{
             SPDK_ERRLOG("follow_disk_append_complete, result: %d\n", r);
             rsp->set_success(r);
         }
+        observability::observe_stage(
+          "raft", "appendentries_follower_append",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started_at).count(),
+          r);
+        observability::observe_stage(
+          "raft", "appendentries_follower_log_io",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - log_io_started_at).count(),
+          r);
         raft->follow_raft_disk_append_finish(start_idx, end_idx, commit_idx, r);
     }
     raft_index_t start_idx;
@@ -603,6 +617,8 @@ struct follow_disk_append_complete : public utils::context{
     raft_index_t commit_idx;
     raft_server_t* raft;
     msg_appendentries_response_t *rsp;
+    std::chrono::steady_clock::time_point started_at;
+    std::chrono::steady_clock::time_point log_io_started_at;
 };
 
 int raft_server_t::raft_recv_appendentries(
@@ -721,6 +737,7 @@ int raft_server_t::raft_recv_appendentries(
     r->set_current_idx(ae->prev_log_idx());
 
     auto append_entry_func = [this, entries_num, ae, complete, r](int i){
+        const auto append_started_at = std::chrono::steady_clock::now();
         /* 4. Append any new entries not already in the log */
         int k = entries_num - i;
         std::vector<std::pair<std::shared_ptr<raft_entry_t>, utils::context*>> entrys;
@@ -769,11 +786,24 @@ int raft_server_t::raft_recv_appendentries(
             }
 
             //空的append entry request
+            observability::observe_stage(
+              "raft", "appendentries_follower_append",
+              std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - append_started_at).count(),
+              0);
             complete->complete(0);
             return;
         }
         _current_idx = end_idx;
-        auto append_complete = new follow_disk_append_complete(start_idx, end_idx, new_commit_idx, this, r);
+        const auto log_io_started_at = std::chrono::steady_clock::now();
+        observability::observe_stage(
+          "raft", "appendentries_follower_prepare",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            log_io_started_at - append_started_at).count(),
+          0);
+        auto append_complete = new follow_disk_append_complete(
+          start_idx, end_idx, new_commit_idx, this, r, append_started_at,
+          log_io_started_at);
         raft_disk_append_entries(start_idx, end_idx, append_complete);
     };
 
@@ -1063,10 +1093,12 @@ void raft_server_t::raft_node_process_commit(int result, raft_index_t index, raf
     SPDK_DEBUGLOG(pg_group, "pg %lu.%lu, node_num %lu, new_node_num %lu, votes %lu, new_votes %lu, leader_match %d\n",
                    raft_get_pool_id(), raft_get_pg_id(), node_num, new_node_num, votes, new_votes, leader_match);
 
+    bool commit_advanced = false;
     if(raft_get_commit_idx() < index){
         if(leader_match && node_num / 2 < votes && (new_node_num == 0 || new_node_num / 2 < new_votes)){
             auto prev_commit = raft_get_commit_idx();
             raft_set_commit_idx(index);
+            commit_advanced = true;
             if (_commit_latency_active) {
                 observability::observe_stage(
                   "raft", "raft_commit",
@@ -1081,6 +1113,17 @@ void raft_server_t::raft_node_process_commit(int result, raft_index_t index, raf
             // raft_flush();
         }
     }
+    if (commit_advanced) {
+        raft_flush_if_ready();
+    }
+}
+
+void raft_server_t::raft_flush_if_ready(){
+    if (!_flush_pending || !raft_is_leader() || raft_get_current_idx() > raft_get_commit_idx()) {
+        return;
+    }
+    raft_observe_flush_gate_wait();
+    raft_flush();
 }
 
 void raft_server_t::raft_disk_append_finish(raft_index_t start_idx, raft_index_t end_idx, int result){
@@ -1147,7 +1190,7 @@ int raft_server_t::raft_write_entry(std::shared_ptr<raft_entry_t> ety,
         return handle_error(e);
     }
 
-    _flush_pending = true;
+    raft_mark_flush_pending();
     SPDK_DEBUGLOG(pg_group, "append entry to queue, _current_idx %ld, _commit_idx %ld\n", _current_idx, _commit_idx);
     // if(_current_idx > _commit_idx){
         // return 0;
@@ -1210,8 +1253,14 @@ static int raft_task_func(void* arg){
     }
     if(raft->raft_get_current_idx() > raft->raft_get_commit_idx()){
         //上一批还没处理完
+        // Keep this as a sampled stage rather than a log line. It tells the
+        // performance harness whether the single-uncommitted-batch gate is
+        // actually limiting throughput without adding unbounded log output.
+        raft->raft_mark_flush_gate_blocked();
+        observability::observe_stage("raft", "flush_gate_blocked", 0, 0);
         return 0;
     }
+    raft->raft_observe_flush_gate_wait();
     raft->raft_flush();
     return 0;
 }
@@ -1219,6 +1268,7 @@ static int raft_task_func(void* arg){
 void raft_server_t::raft_flush(){
     // Clear the gate before inspecting the queue. A proposal that arrives
     // after this point sets it again for the next poller turn.
+    raft_observe_flush_pending_wait();
     _flush_pending = false;
     //上一次的log已经commit了
     auto last_cache_idx = raft_get_last_cache_entry();
@@ -1278,6 +1328,8 @@ void raft_server_t::raft_flush(){
     }
 
     _current_idx = last_cache_idx;
+    observability::observe_raft_batch(
+      _pool_id, _pg_id, _current_idx - _first_idx + 1);
     SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu first_idx: %lu current_idx: %lu _commit_idx: %lu\n",
             raft_get_pool_id(), raft_get_pg_id(), _first_idx, _current_idx, _commit_idx);
 
@@ -1636,7 +1688,13 @@ int raft_server_t::raft_send_appendentries(std::shared_ptr<raft_node> node, raft
     // raft_index_t next_idx = node->raft_node_get_next_idx();
     // _raft_get_entries_from_idx(next_idx, ae);
 
+    const auto encode_started_at = std::chrono::steady_clock::now();
     _raft_get_entries_from_idx(start_index, end_index, ae);
+    observability::observe_stage(
+      "raft", "appendentries_encode",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - encode_started_at).count(),
+      0);
 
     if(_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS){
         node->raft_set_suppress_heartbeats(false);
@@ -1841,10 +1899,7 @@ static void write_snapshot(write_ctx *wc){
         auto &object = wc->_objects[index];
         SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, write object %s size %ld\n",
                 wc->_raft->raft_get_pool_id(), wc->_raft->raft_get_pg_id(), object.object_name.c_str(), object.size);
-        std::map<std::string, xattr_val_type> xattr;
-        xattr["type"] = blob_type::object;
-        xattr["pg"] = wc->_raft->raft_get_pg_name();
-        store->write(xattr, object.object_name, 0, object.buf, object.size, write_done, wc);
+        store->write(object.object_name, 0, object.buf, object.size, write_done, wc);
     }
 }
 
@@ -2038,10 +2093,7 @@ public:
             object->set_exist(false);
             read_continue(ctx, err::E_ENOENT);
         }else{
-            std::map<std::string, xattr_val_type> xattr;
-            xattr["type"] = blob_type::object;
-            xattr["pg"] = _raft->raft_get_pg_name();
-            obs->read(xattr, obj_name, 0, ctx->buf, object_unit_size, read_continue, ctx);
+            obs->read(obj_name, 0, ctx->buf, object_unit_size, read_continue, ctx);
         }
     }
 

@@ -48,6 +48,12 @@ public:
 
     void observe_raft_leader_change(int state) noexcept;
 
+    void observe_raft_batch(uint64_t pool_id,
+                            uint64_t pg_id,
+                            uint64_t entries) noexcept;
+
+    void observe_raft_log_batch(uint64_t bytes) noexcept;
+
     void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
 
     // Samples the current SPDK reactor and, when configured, the bdev queue.
@@ -86,6 +92,10 @@ void observe_raft_snapshot(uint64_t pool_id,
                            uint64_t apply_lag,
                            int state) noexcept;
 void observe_raft_leader_change(int state) noexcept;
+void observe_raft_batch(uint64_t pool_id,
+                        uint64_t pg_id,
+                        uint64_t entries) noexcept;
+void observe_raft_log_batch(uint64_t bytes) noexcept;
 void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
 void observe_spdk() noexcept;
 

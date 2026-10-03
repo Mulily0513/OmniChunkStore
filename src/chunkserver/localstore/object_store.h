@@ -53,11 +53,11 @@ public:
   /**
    * 由于要直接读写blob，这里的buf务必用spdk_malloc申请。len的单位是字节，而不是io unit。
    */
-  void read(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+  void read(std::string object_name,
             uint64_t offset, char* buf, uint64_t len,
             object_rw_complete cb_fn, void* arg);
 
-  void write(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+  void write(std::string object_name,
              uint64_t offset, char* buf, uint64_t len,
              object_rw_complete cb_fn, void* arg);
 
@@ -129,10 +129,10 @@ public:
     return false;
   }
 private:
-  void readwrite(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+  void readwrite(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
                      object_rw_complete cb_fn, void* arg, bool is_read);
-  void create_blob(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+  void create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
                      object_rw_complete cb_fn, void* arg, bool is_read);
 

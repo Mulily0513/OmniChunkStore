@@ -71,6 +71,8 @@ struct blob_create_ctx {
   blob_type type;
   omnistore_blob blob;
   object_xattr xattr;
+  uint64_t create_submit_tick{0};
+  uint64_t create_done_tick{0};
 };
 
 struct blob_stop_ctx {
@@ -149,11 +151,18 @@ static void observe_delete_backend(const object_delete_ctx* ctx, int result) {
   observability::observe_stage("delete", "backend_io", elapsed_us, result);
 }
 
-void object_store::write(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+static uint64_t elapsed_us_since(const uint64_t start_tick) {
+  if (start_tick == 0 || spdk_get_ticks_hz() == 0) {
+    return 0;
+  }
+  return (spdk_get_ticks() - start_tick) * SPDK_SEC_TO_USEC / spdk_get_ticks_hz();
+}
+
+void object_store::write(std::string object_name,
                       uint64_t offset, char* buf, uint64_t len,
                       object_rw_complete cb_fn, void* arg)
 {
-    readwrite(xattr, object_name, offset, buf, len, cb_fn, arg, 0);
+    readwrite(std::move(object_name), offset, buf, len, cb_fn, arg, 0);
 }
 
 bool object_store::stat_size(const std::string& object_name, uint32_t* size) const {
@@ -218,11 +227,11 @@ std::vector<object_store::object_info> object_store::list_objects(
   return objects;
 }
 
-void object_store::read(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+void object_store::read(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
                      object_rw_complete cb_fn, void* arg)
 {
-    readwrite(xattr, object_name, offset, buf, len, cb_fn, arg, 1);
+    readwrite(std::move(object_name), offset, buf, len, cb_fn, arg, 1);
 }
 
 void object_store::delete_object(std::string object_name,
@@ -596,7 +605,7 @@ void object_store::delete_complete(void *arg, int objerrno) {
   delete ctx;
 }
 
-void object_store::readwrite(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+void object_store::readwrite(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
                      object_rw_complete cb_fn, void* arg, bool is_read)
 {
@@ -626,11 +635,11 @@ void object_store::readwrite(std::map<std::string, xattr_val_type>& xattr, std::
       cb_fn(arg, -ENOENT);
     } else {
       SPDK_DEBUGLOG(object_store, "object %s not found\n", object_name.c_str());
-      create_blob(xattr, object_name, offset, buf, len, cb_fn, arg, is_read);
+      create_blob(std::move(object_name), offset, buf, len, cb_fn, arg, is_read);
     }
 }
 
-void object_store::create_blob(std::map<std::string, xattr_val_type>& xattr, std::string object_name,
+void object_store::create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
                      object_rw_complete cb_fn, void* arg, bool is_read)
 {
@@ -651,10 +660,11 @@ void object_store::create_blob(std::map<std::string, xattr_val_type>& xattr, std
       ctx->xattr.logical_size = static_cast<uint32_t>(end_offset);
   }
 
-  // Reusing precreated free blobs currently corrupts blobstore replay across
-  // restart in the prototype path. Create object blobs directly until the
-  // restart path is stabilized.
-  if (false && global_blob_pool(shard_id).has_free_blob()) {
+  // Reuse a precreated 4 MiB blob when one is available. The blob pool is
+  // replay-safe: free blobs are kept open during restart discovery and moved
+  // back into the pool before requests are accepted.
+  if (global_blob_pool(shard_id).has_free_blob()) {
+      observability::observe_stage("write", "blob_pool_hit", 0, 0);
       SPDK_DEBUGLOG(object_store, "[test] object get blob from pool.\n");
       auto blob = global_blob_pool(shard_id).get();
 
@@ -662,6 +672,7 @@ void object_store::create_blob(std::map<std::string, xattr_val_type>& xattr, std
       ctx->blob = blob;
       spdk_blob_sync_md(blob.blob, sync_md_done, ctx);
   } else {
+      observability::observe_stage("write", "blob_pool_miss", 0, 0);
       SPDK_DEBUGLOG(object_store, "[test] object get blob from create. type:%s pg:%s name:%s\n",
           type_string(ctx->xattr.type).c_str(), ctx->xattr.pg.c_str(), ctx->xattr.obj_name.c_str());
       struct spdk_blob_opts opts;
@@ -674,6 +685,7 @@ void object_store::create_blob(std::map<std::string, xattr_val_type>& xattr, std
       opts.xattrs.names = (char**)object_xattr::xattr_names;
       opts.xattrs.ctx = &(ctx->xattr);
       opts.xattrs.get_value = object_xattr::get_xattr_value; // 异步操作，create结束后自动 set xattr
+      ctx->create_submit_tick = spdk_get_ticks();
       spdk_bs_create_blob_ext(bs, &opts, create_done, ctx);
   }
 }
@@ -697,8 +709,12 @@ void object_store::sync_md_done(void *arg, int bserrno) {
     // rw_done for the first write to a newly created object.
     ctx->mgr->table.emplace(ctx->object_name, std::move(obj));
 
+    // The pool path has already persisted the object's xattrs before the data
+    // write starts. Tell rw_done that the logical size is durable so it does
+    // not issue a second metadata sync for every newly allocated object.
     blob_readwrite(ctx->mgr, ctx->blob.blob, ctx->mgr->channel, ctx->object_name, ctx->offset, ctx->buf, ctx->len,
-                  ctx->cb_fn, ctx->arg, ctx->is_read, false, 0, false);
+                  ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read,
+                  ctx->xattr.logical_size, false);
     delete ctx;
 }
 
@@ -750,6 +766,7 @@ void object_store::blob_readwrite(object_store* mgr,
       start_lba,
       num_lba,
       core_sharded::get_core_sharded().this_shard_id());
+    const auto backend_submit_started_at = std::chrono::steady_clock::now();
     if (!is_read)
     {
       spdk_blob_io_write(blob, channel, buf, start_lba, num_lba, rw_done, ctx);
@@ -758,6 +775,11 @@ void object_store::blob_readwrite(object_store* mgr,
     {
       spdk_blob_io_read(blob, channel, buf, start_lba, num_lba, rw_done, ctx);
     }
+    observability::observe_stage(
+      is_read ? "read" : "write", "backend_submit",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - backend_submit_started_at).count(),
+      0);
   } else {
     SPDK_DEBUGLOG(object_store, "not aligned offset:%lu len:%lu\n", offset, len);
     ctx->is_aligned = false;
@@ -781,8 +803,14 @@ void object_store::blob_readwrite(object_store* mgr,
       num_lba,
       core_sharded::get_core_sharded().this_shard_id());
 
+    const auto backend_submit_started_at = std::chrono::steady_clock::now();
     spdk_blob_io_read(blob, channel, ctx->pin_buf, start_lba, num_lba,
                       read_done, ctx);
+    observability::observe_stage(
+      is_read ? "read" : "write", "backend_submit",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - backend_submit_started_at).count(),
+      0);
   }
 }
 
@@ -1004,14 +1032,23 @@ void object_store::read_done(void *arg, int objerrno) {
     rw_done(ctx, 0);
   } else {
     memcpy(pin_buf, ctx->buf, ctx->len);
+    const auto backend_submit_started_at = std::chrono::steady_clock::now();
     spdk_blob_io_write(ctx->blob, ctx->channel,
-				   ctx->pin_buf, ctx->start_lba, ctx->num_lba,
-				   rw_done, ctx);
+                   ctx->pin_buf, ctx->start_lba, ctx->num_lba,
+                   rw_done, ctx);
+    observability::observe_stage(
+      "write", "backend_submit",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - backend_submit_started_at).count(),
+      0);
   }
 }
 
 void object_store::create_done(void *arg, spdk_blob_id blobid, int objerrno) {
   struct blob_create_ctx* ctx = (struct blob_create_ctx*)arg;
+  ctx->create_done_tick = spdk_get_ticks();
+  observability::observe_stage(
+    "write", "blob_create", elapsed_us_since(ctx->create_submit_tick), objerrno);
   if (objerrno) {
     if (ctx->mgr == nullptr || ctx->mgr->should_log_error()) {
       SPDK_ERRLOG("name:%s blobid:%" PRIu64 " create failed errno:%d (%s)\n",
@@ -1029,6 +1066,9 @@ void object_store::create_done(void *arg, spdk_blob_id blobid, int objerrno) {
 
 void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
   struct blob_create_ctx* ctx = (struct blob_create_ctx*)arg;
+
+  observability::observe_stage(
+    "write", "blob_open", elapsed_us_since(ctx->create_done_tick), objerrno);
 
   if (objerrno) {
     SPDK_ERRLOG("name:%s blobid:%" PRIu64 " open failed:%s\n",

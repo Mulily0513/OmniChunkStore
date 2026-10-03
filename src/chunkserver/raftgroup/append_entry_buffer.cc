@@ -13,6 +13,7 @@
 #include "raftgroup/raft.h"
 #include "runtime/utils.h"
 #include "runtime/err_num.h"
+#include "observability/metrics.h"
 
 SPDK_LOG_REGISTER_COMPONENT(entry_buffer)
 
@@ -35,7 +36,7 @@ struct flush_complete : public utils::context{
 void append_entries_buffer::enqueue(const msg_appendentries_t* request,
             msg_appendentries_response_t* response,
             utils::context* complete){
-    item_type item{request, response, complete};
+    item_type item{request, response, complete, std::chrono::steady_clock::now()};
     _request.push(std::move(item));
     SPDK_DEBUGLOG(entry_buffer, "append to buffer, pg %s, prev_log_idx %ld, buffer count %ld\n",
             _raft->raft_get_pg_name().c_str(), request->prev_log_idx(), _request.size());
@@ -72,6 +73,12 @@ void append_entries_buffer::do_flush(){
     auto request = item.request;
     auto response = item.response;
     auto comp = item.complete;
+
+    observability::observe_stage(
+      "raft", "appendentries_follower_queue_wait",
+      std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::steady_clock::now() - item.enqueued_at).count(),
+      0);
 
     flush_complete* complete = new flush_complete(comp, this);
     SPDK_DEBUGLOG(entry_buffer, "handle the append entry, pg %s, prev_log_idx %ld, buffer count %ld\n",

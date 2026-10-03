@@ -18,6 +18,8 @@
 #pragma once
 #include <assert.h>
 #include <chrono>
+#include <deque>
+#include <optional>
 #include <string>
 #include <vector>
 #include <memory>
@@ -37,7 +39,7 @@
 
 constexpr int32_t TIMER_PERIOD_MSEC = 500;    //毫秒
 constexpr int32_t HEARTBEAT_TIMER_INTERVAL_MSEC = 500;   //毫秒
-constexpr int32_t RAFT_TASK_TIMER_USEC = 100;  //微秒
+constexpr int32_t RAFT_TASK_TIMER_USEC = 100;  // microseconds
 
 constexpr int32_t SNAPSHOT_MAX_CHUNK = 1;
 constexpr int32_t SNAPSHOT_MAX_CONCURRENT = 1;
@@ -224,6 +226,36 @@ public:
         assert(_commit_idx <= idx);
         assert(idx <= raft_get_current_idx());
         _commit_idx = idx;
+        if (idx > _last_commit_observed_idx) {
+            _last_commit_observed_idx = idx;
+            _commit_advances.emplace_back(idx, std::chrono::steady_clock::now());
+            // Observability must not be able to retain an unbounded amount of
+            // state when apply is stalled.  Keep enough history to cover a
+            // short backlog while allowing the Raft state machine to remain
+            // the source of truth for correctness.
+            constexpr size_t kMaxCommitAdvanceObservations = 4096;
+            while (_commit_advances.size() > kMaxCommitAdvanceObservations) {
+                _commit_advances.pop_front();
+            }
+        }
+    }
+
+    bool raft_take_commit_wait_us(raft_index_t applied_idx, uint64_t& wait_us) noexcept {
+        while (!_commit_advances.empty() && _commit_advances.front().first < applied_idx) {
+            _commit_advances.pop_front();
+        }
+        // A commit advance can cover a range of log indexes.  Do not charge
+        // the same commit timestamp to every entry in that range; record the
+        // wait exactly once when apply reaches the committed index.
+        if (_commit_advances.empty() || _commit_advances.front().first != applied_idx) {
+            return false;
+        }
+        wait_us = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - _commit_advances.front().second).count());
+        if (_commit_advances.front().first == applied_idx) {
+            _commit_advances.pop_front();
+        }
+        return true;
     }
 
     void raft_set_last_applied_idx(raft_index_t idx)
@@ -474,9 +506,54 @@ public:
         return _flush_pending;
     }
 
+    void raft_mark_flush_pending() noexcept {
+        if (!_flush_pending) {
+            _flush_pending_started_at = std::chrono::steady_clock::now();
+            _flush_pending = true;
+        }
+    }
+
+    void raft_observe_flush_pending_wait() noexcept {
+        if (!_flush_pending_started_at.has_value()) {
+            return;
+        }
+        observability::observe_stage(
+          "raft", "proposal_queue_wait",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - *_flush_pending_started_at).count(),
+          0);
+        _flush_pending_started_at.reset();
+    }
+
+    // Record how long the single-uncommitted-batch gate kept a pending
+    // proposal waiting.  This is observability only; it deliberately does
+    // not alter the Raft scheduling policy.
+    void raft_mark_flush_gate_blocked() noexcept {
+        if (!_flush_gate_active) {
+            _flush_gate_started_at = std::chrono::steady_clock::now();
+            _flush_gate_active = true;
+        }
+    }
+
+    void raft_observe_flush_gate_wait() noexcept {
+        if (!_flush_gate_active) {
+            return;
+        }
+        observability::observe_stage(
+          "raft", "flush_gate_wait",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - _flush_gate_started_at).count(),
+          0);
+        _flush_gate_active = false;
+    }
+
     //停止正在处理的entrys，给客户端发送响应。 stop raft时调用
     void stop_processing_entrys(int state);
     void stop_flush(int state);
+    // Commit callbacks normally wake the next flush immediately.  The
+    // periodic poller remains as a fallback for proposals arriving after the
+    // commit callback has returned.
+    void raft_flush_if_ready();
     void raft_flush();
     void process_conf_change_entry(std::shared_ptr<raft_entry_t> entry);
 
@@ -972,11 +1049,15 @@ private:
     uint64_t  _merger_fifty_num;
     uint64_t  _merger_hundred_num;
 
-    // A leader only has one uncommitted flush batch at a time. Record its
-    // start once and close it when the majority advances commit_idx.
+    // Record the first proposal in the current commit observation window.
     std::chrono::steady_clock::time_point _commit_latency_started_at{};
     bool _commit_latency_active{false};
     bool _flush_pending{false};
+    std::optional<std::chrono::steady_clock::time_point> _flush_pending_started_at;
+    std::chrono::steady_clock::time_point _flush_gate_started_at{};
+    bool _flush_gate_active{false};
+    raft_index_t _last_commit_observed_idx{0};
+    std::deque<std::pair<raft_index_t, std::chrono::steady_clock::time_point>> _commit_advances;
 };
 
 bool raft_votes_is_majority(std::pair<uint64_t, uint64_t> &node_num_pair, std::pair<uint64_t, uint64_t> &nvotes_pair);

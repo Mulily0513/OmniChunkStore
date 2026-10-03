@@ -89,6 +89,11 @@ int state_machine::raft_apply_entry()
 
     raft_index_t log_idx = _last_applied_idx + 1;
 
+    uint64_t commit_wait_us = 0;
+    if (_raft->raft_take_commit_wait_us(log_idx, commit_wait_us)) {
+        observability::observe_stage("raft", "raft_apply_wait", commit_wait_us, 0);
+    }
+
     _raft->raft_get_entry_by_idx(
       log_idx,
       [this, log_idx](std::shared_ptr<raft_entry_t> ety){

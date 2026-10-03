@@ -19,6 +19,8 @@ export OMNISTORE_TEST_DOCKERFILE="$repo_root/tests/infrastructure/performance/do
 export OMNISTORE_TEST_CACHE_VOLUMES="omnistore-test-performance-go-mod-cache omnistore-test-performance-go-build-cache"
 export OMNISTORE_TEST_PG_COUNT="${OMNISTORE_PERF_PG_COUNT:-8}"
 export OMNISTORE_TEST_PG_SIZE="${OMNISTORE_PERF_PG_SIZE:-3}"
+export OMNISTORE_TEST_METRICS_SAMPLING="${OMNISTORE_PERF_METRICS_SAMPLING:-1}"
+export OMNISTORE_TEST_METRICS_INTERVAL_SEC="${OMNISTORE_PERF_METRICS_INTERVAL_SEC:-1}"
 # Keep the default identical to the historical baseline.  Performance runs
 # can opt into multiple SPDK reactors while assigning non-overlapping core
 # ranges to the three OSDs, e.g. OMNISTORE_PERF_OSD_CORE_SIZE=2.

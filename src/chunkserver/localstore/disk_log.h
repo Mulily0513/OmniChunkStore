@@ -19,6 +19,7 @@
 #include "runtime/units.h"
 #include "runtime/varint.h"
 #include "runtime/utils.h"
+#include "observability/metrics.h"
 
 #include <spdk/blob.h>
 #include <spdk/blob_bdev.h>
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <string>
 #include <sstream>
+#include <chrono>
 
 class disk_log;
 
@@ -52,6 +54,7 @@ struct log_append_ctx {
   log_op_complete cb_fn;
   void* arg;
   disk_log* log;
+  std::chrono::steady_clock::time_point blob_io_started_at;
 };
 
 struct log_read_ctx {
@@ -88,6 +91,7 @@ public:
     }
 
     void append(std::vector<log_entry_t>& entries, log_op_complete cb_fn, void* arg) {
+        const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
         uint64_t pos = _rblob->front_pos();
@@ -106,10 +110,25 @@ public:
             pos += (entry.size + 4_KB);
         }
 
+        observability::observe_stage(
+          "raft", "log_prepare",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - prepare_started_at).count(),
+          0);
+        observability::observe_raft_log_batch(ctx->bl.bytes());
+
+        ctx->blob_io_started_at = std::chrono::steady_clock::now();
+        const auto blob_submit_started_at = std::chrono::steady_clock::now();
         _rblob->append(ctx->bl, log_append_done, ctx);
+        observability::observe_stage(
+          "raft", "log_blob_submit",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - blob_submit_started_at).count(),
+          0);
     }
 
     void append(log_entry_t& entry, log_op_complete cb_fn, void* arg) {
+        const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
         uint64_t pos = _rblob->front_pos();
@@ -121,7 +140,21 @@ public:
         ctx->bl.append_buffer(entry.data);
         ctx->idx_pos.emplace_back(entry.index, pos, entry.size + 4_KB, entry.term_id);
 
+        observability::observe_stage(
+          "raft", "log_prepare",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - prepare_started_at).count(),
+          0);
+        observability::observe_raft_log_batch(ctx->bl.bytes());
+
+        ctx->blob_io_started_at = std::chrono::steady_clock::now();
+        const auto blob_submit_started_at = std::chrono::steady_clock::now();
         _rblob->append(ctx->bl, log_append_done, ctx);
+        observability::observe_stage(
+          "raft", "log_blob_submit",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - blob_submit_started_at).count(),
+          0);
     }
 
     // TODO(sunyifang): 改成用reader类来读，因为有些状态是只属于本次读取的。
@@ -204,6 +237,12 @@ private:
     static void log_append_done(void *arg, rblob_rw_result result, int rberrno) {
         struct log_append_ctx* ctx = (struct log_append_ctx*)arg;
 
+        observability::observe_stage(
+          "raft", "log_blob_io",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - ctx->blob_io_started_at).count(),
+          rberrno);
+
         if (rberrno) {
             SPDK_ERRLOG("log append fail. start:%lu len:%lu error:%s\n", result.start_pos, result.len, spdk_strerror(rberrno));
             for (auto header : ctx->headers) {
@@ -221,7 +260,7 @@ private:
 
         // 保存每个index到pos和size的映射
         for (auto [idx, pos, size, term_id] : ctx->idx_pos) {
-            SPDK_INFOLOG(disk_log, "++++ disk log append: index %lu pos %lu term_id %lu size %lu\n", idx, pos, term_id, size);
+            SPDK_DEBUGLOG(disk_log, "++++ disk log append: index %lu pos %lu term_id %lu size %lu\n", idx, pos, term_id, size);
             ctx->log->maybe_index(idx, log_position{pos, size, term_id});
         }
 

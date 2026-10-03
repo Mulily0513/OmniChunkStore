@@ -47,8 +47,14 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 		})
 	}()
 
+	client := New(time.Second, time.Second)
+	defer client.Close()
+	seenStages := make(map[string]bool)
+	client.SetStageObserver(func(stage string, _ time.Duration, _ error) {
+		seenStages[stage] = true
+	})
 	response := &datapb.ReadReply{}
-	err = New(time.Second, time.Second).CallProto(
+	err = client.CallProto(
 		context.Background(), listener.Addr().String(), "osd.rpc_service_osd", "process_read",
 		&datapb.ReadRequest{PoolId: 1, PgId: 2, ObjectName: []byte("chunk-1"), Length: 5}, response)
 	if err != nil {
@@ -59,6 +65,14 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 	}
 	if err := <-serverErr; err != nil {
 		t.Fatal(err)
+	}
+	for _, stage := range []string{
+		"request_marshal", "pool_wait", "connect", "request_write",
+		"response_read", "response_unmarshal",
+	} {
+		if !seenStages[stage] {
+			t.Errorf("transport stage %q was not observed", stage)
+		}
 	}
 }
 

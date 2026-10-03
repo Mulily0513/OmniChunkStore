@@ -53,7 +53,7 @@ struct pool_delete_ctx {
 class blob_pool {
   static constexpr uint32_t cluster_size = 1_MB;
   static constexpr uint32_t blob_size = cluster_size * 4;
-  static constexpr bool enabled = false;
+  static constexpr bool enabled = true;
   // Keep the dev free-blob pool small enough that mkfs/restart validation
   // does not spend minutes provisioning and replaying unused blobs.
   static constexpr uint32_t init_blob_num = 16;

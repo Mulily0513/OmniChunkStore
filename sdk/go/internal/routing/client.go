@@ -39,6 +39,15 @@ type Client struct {
 	transport        *datatcp.Client
 }
 
+// SetMonitorStageObserver forwards bounded gRPC transport timings from the
+// routing client's Monitor transport. The callback is optional and intended
+// for the SDK's existing observability registry.
+func (c *Client) SetMonitorStageObserver(observer func(stage string, elapsed time.Duration, err error)) {
+	if c != nil && c.monitorTransport != nil {
+		c.monitorTransport.SetStageObserver(observer)
+	}
+}
+
 const defaultMonitorRPCPort = "3333"
 
 func New(monitors []string, transport *datatcp.Client) (*Client, error) {

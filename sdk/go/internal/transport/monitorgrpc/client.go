@@ -20,10 +20,27 @@ import (
 type Client struct {
 	DialTimeout    time.Duration
 	RequestTimeout time.Duration
+	observe        StageObserver
 }
+
+// StageObserver receives bounded Monitor transport timings without coupling
+// this package to the SDK's Prometheus implementation.
+type StageObserver func(stage string, elapsed time.Duration, err error)
 
 func New(dialTimeout, requestTimeout time.Duration) *Client {
 	return &Client{DialTimeout: dialTimeout, RequestTimeout: requestTimeout}
+}
+
+func (c *Client) SetStageObserver(observer StageObserver) {
+	if c != nil {
+		c.observe = observer
+	}
+}
+
+func (c *Client) observeStage(stage string, elapsed time.Duration, err error) {
+	if c != nil && c.observe != nil {
+		c.observe(stage, elapsed, err)
+	}
 }
 
 func (c *Client) Call(ctx context.Context, address string, request *monitorpb.Request) (*monitorpb.Response, error) {
@@ -39,7 +56,9 @@ func (c *Client) Call(ctx context.Context, address string, request *monitorpb.Re
 		dialCtx, cancel = context.WithTimeout(ctx, c.DialTimeout)
 		defer cancel()
 	}
+	dialStarted := time.Now()
 	conn, err := grpcgo.DialContext(dialCtx, address, grpcgo.WithInsecure(), grpcgo.WithBlock())
+	c.observeStage("dial", time.Since(dialStarted), err)
 	if err != nil {
 		return nil, err
 	}
@@ -51,7 +70,10 @@ func (c *Client) Call(ctx context.Context, address string, request *monitorpb.Re
 		callCtx, cancel = context.WithTimeout(ctx, c.RequestTimeout)
 		defer cancel()
 	}
-	return monitorpb.NewMonitorServiceClient(conn).Handle(withTraceMetadata(callCtx), request)
+	requestStarted := time.Now()
+	response, err := monitorpb.NewMonitorServiceClient(conn).Handle(withTraceMetadata(callCtx), request)
+	c.observeStage("rpc", time.Since(requestStarted), err)
+	return response, err
 }
 
 type metadataCarrier metadata.MD

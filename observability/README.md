@@ -37,17 +37,31 @@ labels. The current stages are:
 | --- | --- |
 | `rpc_dispatch` | RPC entry through PG lookup, leader/state checks, and shard dispatch |
 | `object_lock` | Waiting for the per-object read/write/delete lock |
+| `object_size_lookup` | Local logical-size lookup used to clip reads to the object's EOF |
 | `raft_commit` | Time from the first log append in a batch until the Raft majority advances `commit_idx`; reads do not use this stage |
 | `raft_wait` | Write/delete submission until the request finishes apply and its completion callback runs, excluding pre-submit lock and request setup |
 | `log_append` (`operation="raft"`) | Local Raft log append completion, including the local durable log write |
 | `appendentries_rpc` (`operation="raft"`) | AppendEntries request/response round trip to a replica, including event-loop dispatch |
+| `appendentries_follower_append` (`operation="raft"`) | Total follower AppendEntries handling time through the local log append completion |
+| `appendentries_follower_queue_wait` (`operation="raft"`) | Time an AppendEntries request waits in the follower's serialized append buffer before processing |
+| `appendentries_follower_prepare` (`operation="raft"`) | Follower protobuf entry conversion, configuration handling, and Raft log-cache preparation before local log I/O |
+| `appendentries_follower_log_io` (`operation="raft"`) | Follower durable Raft log append from local log I/O submission to completion |
+| `log_blob_submit` (`operation="raft"`) | Synchronous time spent submitting a rolling-blob write to SPDK |
+| `log_blob_io` (`operation="raft"`) | SPDK rolling-blob write used by the durable Raft log, excluding protobuf conversion and log-buffer preparation |
 | `raft_apply` | State-machine apply time through localstore completion |
 | `localstore` | The localstore request from submission until its completion callback |
+| `backend_submit` | Synchronous time spent handing an aligned or staged object I/O to SPDK |
 | `backend_io` | SPDK blob data I/O completion |
 | `metadata_sync` | Logical-size metadata synchronization after a write |
 
 These measurements intentionally do not add object IDs or PG IDs as metric
 labels. Use traces or sampled logs for a single object/PG investigation.
+
+The Raft log also exports `omnistore_chunkserver_raft_log_bytes_total` and
+`omnistore_chunkserver_raft_log_batch_bytes`. Compare their rate and batch-size
+distribution with `log_blob_io`: a small batch with a long completion time
+points to fixed device latency, while large batches with proportional latency
+point to throughput or queue-depth pressure.
 
 The C++ data plane uses the official `prometheus-cpp` pull exporter. The
 exporter is optional and starts only when `metrics_port` is non-zero in the OSD
@@ -70,6 +84,14 @@ OpenTelemetry `TracerProvider` through `Config.TracerProvider`. This keeps the
 SDK suitable for JuiceFS, Silo, and other hosts without imposing a monitoring
 deployment on them.
 
+When the SDK metrics are enabled, `omnistore_sdk_stage_duration_seconds` also
+separates the client-side transport path. `operation="placement"` includes
+`monitor_dial` and `monitor_rpc`; `operation="data_rpc"` includes
+`transport_request_marshal`, `transport_pool_wait`, `transport_connect`,
+`transport_request_write`, `transport_response_read`, and
+`transport_response_unmarshal`. These stages are intentionally emitted by the
+SDK's existing Prometheus registerer rather than by a second metrics endpoint.
+
 ## Cardinality rules
 
 Do not use object IDs, chunk IDs, request IDs, or trace IDs as Prometheus
@@ -83,7 +105,8 @@ Use the same request and stage boundaries in every benchmark report:
 1. Start with `omnistore_sdk_request_duration_seconds` and
    `omnistore_sdk_stage_duration_seconds`. A high `placement` stage points to
    Monitor discovery or PG-leader resolution; a high `data_rpc` stage points
-   downstream.
+   downstream. If the SDK registry is enabled, compare its transport child
+   stages before attributing the delay to the OSD.
 2. Compare the matching `omnistore_monitor_request_duration_seconds` and
    `omnistore_monitor_stage_duration_seconds` series. This separates a slow
    Monitor handler from a slow data request.
@@ -92,7 +115,12 @@ Use the same request and stage boundaries in every benchmark report:
    `rpc_dispatch`, `object_lock`, `raft_commit`, `raft_wait`,
    `appendentries_rpc`, `log_append`, `raft_apply`, `localstore`, `backend_io`,
    and `metadata_sync`.
-4. Only after a stage is identified, collect an on-demand pprof or native
+4. For Raft replication specifically, compare
+   `appendentries_follower_queue_wait`, `appendentries_follower_prepare`,
+   `appendentries_follower_log_io`, `log_blob_submit`, and `log_blob_io` to
+   distinguish follower queueing, protocol preparation, SPDK submission, and
+   durable rolling-blob I/O.
+5. Only after a stage is identified, collect an on-demand pprof or native
    profile. Metrics locate the boundary; traces explain one request; profiles
    explain CPU, allocation, blocking, or scheduler cost inside that boundary.
 
