@@ -14,6 +14,7 @@
  * found in the raft/LICENSE file.
  */
 
+#include "pg/types.h"
 #include <string.h>
 #include <assert.h>
 #include <chrono>
@@ -25,12 +26,11 @@
 #include "raft_log.h"
 #include "spdk/log.h"
 #include "spdk/env.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "localstore/kvstore/kv_store.h"
 #include "runtime/md5.h"
 #include "observability/metrics.h"
 
-#include "monitor_client/client.h"
 
 constexpr long recovery_max_entry_num = 100;
 
@@ -51,10 +51,10 @@ int raft_state_to_errno(raft_op_state state){
 
 std::shared_ptr<raft_server_t> raft_new(raft_client_protocol& client,
         disk_log* log, std::shared_ptr<state_machine> sm_ptr, uint64_t pool_id, uint64_t pg_id
-        , kvstore *kv, std::shared_ptr<monitor::client> mon_client)
+        , kvstore *kv, std::shared_ptr<const pg_event_handlers> events)
 {
     auto raft = std::make_shared<raft_server_t>(client, std::move(log), sm_ptr,
-                                               pool_id, pg_id, kv, mon_client);
+                                               pool_id, pg_id, kv, events);
     return raft;
 }
 
@@ -113,32 +113,19 @@ void raft_server_t::raft_become_leader()
 }
 
 void raft_server_t::_send_leader_be_elected_notify(){
-    auto osd_list = _nodes_stat.get_node_ids();
-    auto new_osd_list = _nodes_stat.get_new_node_ids();
-
-    _mon_client->send_leader_be_elected_notify_request(
-      _leader_id,
-      _pool_id,
-      _pg_id,
-      std::move(osd_list),
-      std::move(new_osd_list));
+    if (_events && _events->leader_elected) {
+        _events->leader_elected({_leader_id, _pool_id, _pg_id,
+            _nodes_stat.get_node_ids(), _nodes_stat.get_new_node_ids()});
+    }
 }
 
-void raft_server_t::send_pg_member_change_finished_notify(int result, std::function<void(bool)> cb){
-    auto osd_list = _nodes_stat.get_node_ids();
-
-    SPDK_INFOLOG(pg_group, "in pg %lu.%lu, send PgMemberChangeFinishRequest to mon\n",
-            _pool_id, _pg_id);
-    _mon_client->send_pg_member_change_finished_notify(
-      result,
-      _pool_id,
-      _pg_id,
-      std::move(osd_list),
-      [cb = std::move(cb)](monitor::client::response_status status, monitor::client::request_context*) mutable {
-          if (cb) {
-              cb(status == monitor::client::response_status::ok);
-          }
-      });
+void raft_server_t::send_pg_member_change_finished_notify(int result, std::function<void(bool)> cb) {
+    if (!_events || !_events->membership_changed) {
+        if (cb) cb(false);
+        return;
+    }
+    _events->membership_changed({result, _pool_id, _pg_id, _nodes_stat.get_node_ids()},
+                                std::move(cb));
 }
 
 int raft_server_t::raft_count_votes()
@@ -2714,7 +2701,7 @@ void raft_server_t::dispatch_recovery(std::shared_ptr<raft_node> node){
 
 raft_server_t::raft_server_t(raft_client_protocol& client, disk_log* log,
         std::shared_ptr<state_machine> sm_ptr, uint64_t pool_id, uint64_t pg_id
-       , kvstore *kv, std::shared_ptr<monitor::client> mon_client
+       , kvstore *kv, std::shared_ptr<const pg_event_handlers> events
         )
     : _current_term(0)
     , _voted_for(-1)
@@ -2745,7 +2732,7 @@ raft_server_t::raft_server_t(raft_client_protocol& client, disk_log* log,
     , _configuration_manager(this)
     , _snapshot_index(0)
     , _snapshot_term(0)
-    , _mon_client(mon_client)
+    , _events(events)
     , _disk_io_num(0)
     , _merger_tow_num(0)
     , _merger_five_num(0)
@@ -2784,7 +2771,7 @@ void raft_server_t::refresh_observability() noexcept
 }
 
 void raft_server_t::init(
-  std::vector<utils::osd_info_t>&& node_list,
+  std::vector<pg::osd_info_t>&& node_list,
   raft_node_id_t current_node,
   int raft_heartbeat_period_time_msec,
   int raft_lease_time_msec,
@@ -2994,7 +2981,7 @@ void raft_server_t::raft_step_down(raft_index_t commit_index){
 }
 
 bool raft_server_t::refresh_node_endpoints(
-  const std::vector<utils::osd_info_t>& osds,
+  const std::vector<pg::osd_info_t>& osds,
   uint32_t shard_id) {
     const bool persisted = _configuration_manager.refresh_node_endpoints(osds, shard_id);
     _nodes_stat.update_with_node_configuration(

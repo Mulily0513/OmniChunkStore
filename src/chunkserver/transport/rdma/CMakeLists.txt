@@ -2,7 +2,7 @@ find_package(mlx5 REQUIRED)
 
 compile_library(
   NAME rdma
-  SRCS log_components.cc
+  SRCS log_components.cc write_ring.cc
   DEPS
     runtime
     mlx5

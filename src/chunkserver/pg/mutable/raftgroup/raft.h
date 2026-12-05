@@ -16,6 +16,8 @@
  */
 
 #pragma once
+#include "pg/types.h"
+#include "pg/events.h"
 #include <assert.h>
 #include <chrono>
 #include <deque>
@@ -71,16 +73,13 @@ std::string pg_id_to_name(uint64_t pool_id, uint64_t pg_id);
 
 using raft_complete = std::function<void (void *, int)>;
 
-namespace monitor {
-    class client;
-}
 
 class raft_server_t;
 
 class raft_server_t{
 public:
     raft_server_t(raft_client_protocol& client, disk_log* log, std::shared_ptr<state_machine> sm_ptr,
-                    uint64_t pool_id, uint64_t pg_id, kvstore *, std::shared_ptr<monitor::client>);
+                    uint64_t pool_id, uint64_t pg_id, kvstore *, std::shared_ptr<const pg_event_handlers>);
 
     ~raft_server_t();
 
@@ -745,7 +744,7 @@ public:
         return _op_state;
     }
 
-    void init(std::vector<utils::osd_info_t>&& node_list, raft_node_id_t current_node,
+    void init(std::vector<pg::osd_info_t>&& node_list, raft_node_id_t current_node,
       int raft_heartbeat_period_time_msec, int  raft_lease_time_msec, int  raft_election_timeout_msec, uint32_t shard_id);
 
     //添加单个成员
@@ -913,7 +912,7 @@ public:
         return _configuration_manager;
     }
 
-    bool refresh_node_endpoints(const std::vector<utils::osd_info_t>& osds, uint32_t shard_id);
+    bool refresh_node_endpoints(const std::vector<pg::osd_info_t>& osds, uint32_t shard_id);
 
     void load(raft_node_id_t current_node, raft_complete cb_fn, void *arg,
       int raft_heartbeat_period_time_msec, int  raft_lease_time_msec, int  raft_election_timeout_msec);
@@ -1038,7 +1037,7 @@ private:
     object_recovery *_obr;
     std::queue<task_info> _tasks;
 
-    std::shared_ptr<monitor::client> _mon_client;
+    std::shared_ptr<const pg_event_handlers> _events;
     struct spdk_poller *_task_timer;
 
     uint64_t  _disk_io_num;
@@ -1089,7 +1088,7 @@ typedef enum {
  * @return newly initialised Raft server */
 extern std::shared_ptr<raft_server_t> raft_new(raft_client_protocol& client,
         disk_log* log, std::shared_ptr<state_machine> sm_ptr, uint64_t pool_id,
-        uint64_t pg_id, kvstore*, std::shared_ptr<monitor::client>);
+        uint64_t pg_id, kvstore*, std::shared_ptr<const pg_event_handlers>);
 
 /** Determine if entry is voting configuration change.
  * @param[in] ety The entry to query.

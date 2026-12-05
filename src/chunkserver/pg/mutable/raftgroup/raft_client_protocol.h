@@ -17,7 +17,7 @@
 #include "transport/rpc/connect_cache.h"
 #include "transport/generated/raft_msg.pb.h"
 #include "transport/rpc/rpc_controller.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
@@ -232,10 +232,10 @@ public:
                   node_id, address.c_str(), port, _shard_cores[shard_id]);
 
                 _cache->create_connect(
-                  shard_id, node_id, address, port, complete,
-                  [this, shard_id, node_id] (msg::rpc_connection* conn) {
-                      auto &stub = _stubs[shard_id];
-                      stub[node_id] = std::make_shared<rpc_service_raft_Stub>(conn);
+                  shard_id, node_id, address, port,
+                  [this, shard_id, node_id, complete](bool ok, msg::rpc_connection* conn) {
+                      if (ok) _stubs[shard_id][node_id] = std::make_shared<rpc_service_raft_Stub>(conn);
+                      complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
                   }
                 );
               });
@@ -261,10 +261,10 @@ public:
                 SPDK_INFOLOG(pg_group, "remove connect to node %d\n", node_id);
 
                 _cache->remove_connect(
-                  shard_id, node_id, complete,
-                  [this, shard_id, node_id] () {
-                      auto &stub = _stubs[shard_id];
-                      stub.erase(node_id);
+                  shard_id, node_id,
+                  [this, shard_id, node_id, complete](bool ok) {
+                      if (ok) _stubs[shard_id].erase(node_id);
+                      complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
                   }
                 );
               });
@@ -286,11 +286,11 @@ public:
             SPDK_INFOLOG(pg_group, "remove connect to node %d in shard %u\n", node_id, shard_id);
 
             _cache->remove_connect(
-              shard_id, node_id, complete,
-              [this, shard_id, node_id] () {
-                  auto &stub = _stubs[shard_id];
-                  stub.erase(node_id);
-              }
+              shard_id, node_id,
+              [this, shard_id, node_id, complete](bool ok) {
+                  if (ok) _stubs[shard_id].erase(node_id);
+                  complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
+                  }
             );
           });
     }

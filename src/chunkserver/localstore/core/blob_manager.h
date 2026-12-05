@@ -23,6 +23,12 @@
 #include <functional>
 #include <map>
 
+namespace localstore {
+// Preserve the startup status values observed by callers of LocalStore.
+inline constexpr int blobstore_not_empty = -155;
+inline constexpr int blobstore_not_initialized = -161;
+}
+
 // Handlers run on the shard that owns the scanned blob. A borrowed handle
 // is valid only during the callback. Retained handles are closed at shutdown
 // unless the recovering component takes ownership explicitly.

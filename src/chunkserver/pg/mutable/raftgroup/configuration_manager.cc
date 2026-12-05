@@ -9,11 +9,11 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "pg/types.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
 #include "pg/mutable/raftgroup/raft_node.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/memory/buffer_encoding.h"
-#include "monitor_client/client.h"
 
 node_configuration_manager::node_configuration_manager(raft_server_t* raft)
   : _raft(raft) 
@@ -36,14 +36,6 @@ void node_configuration_manager::add_catch_up_node(const raft_node_info& node_in
 int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_current_idx, std::shared_ptr<raft_node> node){
     auto finish_func = [this](int result){
         auto* cfg_complete = _cfg_complete;
-        auto final_result = result;
-        _raft->send_pg_member_change_finished_notify(
-          result,
-          [cfg_complete, final_result](bool ok) mutable {
-              if (cfg_complete) {
-                  cfg_complete->complete(ok ? final_result : err::RAFT_ERR_NO_CONNECTED);
-              }
-          });
         reset_cfg_entry_complete();
         clear_catch_up_nodes();
         set_state(cfg_state::CFG_NONE);
@@ -52,6 +44,14 @@ int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_
         _old_node_fail_size = 0;
         _new_node_match_size = 0;
         _new_node_fail_size = 0;
+        auto final_result = result;
+        _raft->send_pg_member_change_finished_notify(
+          result,
+          [cfg_complete, final_result](bool ok) mutable {
+              if (cfg_complete) {
+                  cfg_complete->complete(ok ? final_result : err::RAFT_ERR_NO_CONNECTED);
+              }
+          });
     };
 
     auto get_change_num = [this](std::shared_ptr<raft_entry_t> entry){
@@ -311,7 +311,7 @@ bool node_configuration_manager::load_node_configuration(){
 }
 
 bool node_configuration_manager::refresh_node_endpoints(
-  const std::vector<utils::osd_info_t>& osds,
+  const std::vector<pg::osd_info_t>& osds,
   uint32_t shard_id) {
     bool changed = false;
     for (const auto& osd : osds) {

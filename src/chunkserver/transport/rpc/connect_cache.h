@@ -25,7 +25,6 @@
 #include "transport/rdma/client.h"
 #include "transport/tcp/client.h"
 #include "runtime/core_sharded.h"
-#include "runtime/err_num.h"
 #include "observability/metrics.h"
 
 class connect_cache {
@@ -44,7 +43,7 @@ public:
       int node_id,
       std::string addr,
       uint16_t port,
-      Callback&& raft_cb) {
+      Callback&& on_connect) {
         if (shard_id < 0 || static_cast<size_t>(shard_id) >= _shard_count) {
             return;
         }
@@ -53,7 +52,7 @@ public:
             observability::observe_transport_event(transport_name(), "reconnect");
         }
 
-        auto callback = std::forward<Callback>(raft_cb);
+        auto callback = std::forward<Callback>(on_connect);
         auto on_connected = [this,
                              shard_id,
                              node_id,
@@ -66,46 +65,6 @@ public:
                   _cache[shard_id][node_id] = cached;
               }
               invoke_connect_callback(callback, is_ok, cached);
-          };
-
-        emplace_connection(shard_id, std::move(addr), port, std::move(on_connected));
-    }
-
-    template<typename Callback>
-    void create_connect(
-      uint32_t shard_id,
-      int node_id,
-      std::string addr,
-      uint16_t port,
-      utils::context* ctx,
-      Callback&& raft_cb) {
-        if (shard_id >= _shard_count) {
-            ctx->complete(err::RAFT_ERR_UNKNOWN);
-            return;
-        }
-
-        if (contains(shard_id, node_id)) {
-            observability::observe_transport_event(transport_name(), "reconnect");
-        }
-
-        auto callback = std::forward<Callback>(raft_cb);
-        auto on_connected = [this,
-                             shard_id,
-                             node_id,
-                             ctx,
-                             address = addr, port,
-                             callback = std::move(callback)]
-          (bool is_ok, connect_ptr conn, std::shared_ptr<msg::rdma::client::connection> rdma_conn,
-           std::shared_ptr<msg::tcp::client::connection> tcp_conn) mutable {
-              if (!is_ok) {
-                  ctx->complete(err::RAFT_ERR_UNKNOWN);
-                  return;
-              }
-
-              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn), address, port};
-              _cache[shard_id][node_id] = cached;
-              invoke_simple_callback(callback, cached);
-              ctx->complete(err::E_SUCCESS);
           };
 
         emplace_connection(shard_id, std::move(addr), port, std::move(on_connected));
@@ -128,10 +87,8 @@ public:
             observability::observe_transport_pool_lookup(transport_name(), false);
             return nullptr;
         }
-        // A short restart may never cross Monitor's heartbeat-down threshold.
-        // Immutable PGs have no Raft heartbeat to repair their transport, so
-        // the cache itself must reconnect a terminated channel. Endpoint
-        // refreshes remain authoritative; an old reconnect cannot replace one.
+        // Repair a terminated channel even before the caller refreshes its
+        // endpoint. An old reconnect must not overwrite a newer endpoint.
         if (iter->second.channel->is_terminated()) {
             if (!iter->second.reconnecting) {
                 iter->second.reconnecting = true;
@@ -158,31 +115,30 @@ public:
     }
 
     template<typename Callback>
-    void remove_connect(uint32_t shard_id, int node_id, utils::context* ctx, Callback&& raft_cb) {
+    void remove_connect(uint32_t shard_id, int node_id, Callback&& on_removed) {
         if (shard_id >= _shard_count) {
-            ctx->complete(err::RAFT_ERR_UNKNOWN);
+            on_removed(false);
             return;
         }
         auto iter = _cache[shard_id].find(node_id);
         if (iter == _cache[shard_id].end()) {
-            ctx->complete(err::RAFT_ERR_UNKNOWN);
+            on_removed(false);
             return;
         }
 
         auto cached = iter->second;
-        auto callback = std::forward<Callback>(raft_cb);
+        auto callback = std::forward<Callback>(on_removed);
         remove_connection(
           shard_id,
           cached,
-          [this, node_id, shard_id, ctx, callback = std::move(callback)](bool is_ok) mutable {
+          [this, node_id, shard_id, callback = std::move(callback)](bool is_ok) mutable {
               if (!is_ok) {
-                  ctx->complete(err::RAFT_ERR_UNKNOWN);
+                  callback(false);
                   return;
               }
               _cache[shard_id].erase(node_id);
               observability::observe_transport_event(transport_name(), "close");
-              callback();
-              ctx->complete(err::E_SUCCESS);
+              callback(true);
           });
     }
 
@@ -237,18 +193,6 @@ private:
         }
     }
 
-    template<typename Callback>
-    static void invoke_simple_callback(Callback& callback, const cached_connection& cached) {
-        if constexpr (std::is_invocable_v<Callback&, msg::rpc_connection*>) {
-            callback(cached.channel.get());
-        } else if constexpr (std::is_invocable_v<Callback&, connect_ptr>) {
-            callback(cached.channel);
-        } else if constexpr (std::is_invocable_v<Callback&, msg::rdma::client::connection*>) {
-            callback(cached.rdma.get());
-        } else if constexpr (std::is_invocable_v<Callback&, msg::tcp::client::connection*>) {
-            callback(cached.tcp.get());
-        }
-    }
 
     void emplace_connection(
       uint32_t shard_id,

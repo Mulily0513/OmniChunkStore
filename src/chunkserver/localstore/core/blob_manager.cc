@@ -11,7 +11,6 @@
 
 #include "blob_manager.h"
 #include "runtime/units.h"
-#include "runtime/err_num.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
 #include "localstore/core/flush_batcher.h"
@@ -28,6 +27,7 @@ SPDK_LOG_REGISTER_COMPONENT(blob_log)
 
 static std::string default_blobstore_type = "omnistore";
 constexpr uint64_t blob_unit_size = 512;
+constexpr uint32_t blobstore_cluster_size = 1024 * 1024;
 
 struct blobstore_manager {
 	struct spdk_blob_store* blobstore{nullptr};
@@ -71,7 +71,7 @@ public:
     auto &pool = _bs_mgrs[index].pool;
     auto bs = _bs_mgrs[index].blobstore;
     if(!bs){
-      cb_fn(arg, err::OSD_BLOBSTORE_NO_INIT);
+      cb_fn(arg, localstore::blobstore_not_initialized);
       return;
     }
     pool.set_blobstore(bs);
@@ -253,7 +253,7 @@ static void blob_pool_complete(void *cb_arg, int bserrno) {
     return;
   }
 
-  ctx->cb_fn(ctx->args, err::E_SUCCESS);
+  ctx->cb_fn(ctx->args, 0);
   spdk_free(ctx->uuid_buf);
   delete ctx;
 }
@@ -427,7 +427,7 @@ bs_init(void *arg, int bserrno) {
     spdk_bs_opts_init(&opts, sizeof(opts));
     memset(opts.bstype.bstype, 0, sizeof(opts.bstype.bstype));
     default_blobstore_type.copy(opts.bstype.bstype, SPDK_BLOBSTORE_TYPE_LENGTH - 1);
-    opts.cluster_sz = utils::default_blobstore_cluster_size;
+    opts.cluster_sz = blobstore_cluster_size;
     opts.start_offset = ctx->bs_start_offset;
 	  opts.length = ctx->bs_length;
 
@@ -464,7 +464,7 @@ bs_read_complete(void *args, struct spdk_blob_store *bs, int bserrno)
         SPDK_ERRLOG("If you intend to mkfs arbitrarily, please use \'--force\' option.\n");
         g_bs_mgr->set_blobstore(ctx->shard_id, bs);
         g_bs_mgr->create_channel(ctx->shard_id, bs);
-        ctx->cb_fn(ctx->args, err::RAFT_ERR_DISK_NOT_EMPTY);
+        ctx->cb_fn(ctx->args, localstore::blobstore_not_empty);
         spdk_free(ctx->uuid_buf);
         delete ctx;
         return;
@@ -484,12 +484,12 @@ _blobstore_init(bm_complete cb_fn, void* args, std::string &bdev_name, std::stri
     return;
   }
 
-  uint64_t cluster_count = bs_dev->blockcnt / (utils::default_blobstore_cluster_size / bs_dev->blocklen);
+  uint64_t cluster_count = bs_dev->blockcnt / (blobstore_cluster_size / bs_dev->blocklen);
   auto core_count = core_sharded::get_core_sharded().count();
   uint64_t cluster_count_per_core = cluster_count / core_count;
   uint64_t start_cluster = shard_id * cluster_count_per_core;
-  uint64_t bs_start_offset = start_cluster * utils::default_blobstore_cluster_size;
-  uint64_t bs_length = cluster_count_per_core * utils::default_blobstore_cluster_size;
+  uint64_t bs_start_offset = start_cluster * blobstore_cluster_size;
+  uint64_t bs_length = cluster_count_per_core * blobstore_cluster_size;
 
   g_bs_space[shard_id] = std::make_pair(bs_start_offset, bs_length);
   SPDK_INFOLOG(blob_log, "shard_id %u, cluster_count %lu, core_count %u, cluster_count_per_core %lu, start_cluster %lu, bs_start_offset %lu, bs_length %lu\n",
@@ -505,7 +505,7 @@ _blobstore_init(bm_complete cb_fn, void* args, std::string &bdev_name, std::stri
 
   struct spdk_bs_opts opts = {};
   spdk_bs_opts_init(&opts, sizeof(opts));
-  opts.cluster_sz = utils::default_blobstore_cluster_size;
+  opts.cluster_sz = blobstore_cluster_size;
   opts.start_offset = bs_start_offset;
 	opts.length = bs_length;
   g_bs_mgr->set_device(shard_id, bs_dev);
@@ -566,7 +566,7 @@ load_done(void *args, int bserrno) {
   }
 
   SPDK_INFOLOG(blob_log, "blob_manager load_done, in shard %u, call cb_fn(args, 0)\n", ctx->shard_id);
-  ctx->cb_fn(ctx->args, err::E_SUCCESS);
+  ctx->cb_fn(ctx->args, 0);
   delete ctx;
 }
 
@@ -721,7 +721,7 @@ bs_load_complete(void *args, struct spdk_blob_store *bs, int bserrno)
   struct bm_context *ctx = (struct bm_context *)args;
 
   if (bserrno) {
-    SPDK_ERRLOG("blobstore load failed, do you have blobstore on this disk? %s\n", err::string_status(bserrno));
+    SPDK_ERRLOG("blobstore load failed, do you have blobstore on this disk? %s\n", spdk_strerror(bserrno));
     g_bs_mgr->set_device(ctx->shard_id, nullptr);
     ctx->cb_fn(ctx->args, bserrno);
     delete ctx;
@@ -757,7 +757,7 @@ _blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::stri
 
   if(shard_id >= g_bs_space.size()){
     SPDK_ERRLOG("The blobstore space scope has not been configured, in shard %u\n", shard_id);
-    cb_fn(args, err::E_INVAL);
+    cb_fn(args, -EINVAL);
     return;
   }
   uint64_t bs_start_offset = g_bs_space[shard_id].first;
@@ -768,7 +768,7 @@ _blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::stri
 
   struct spdk_bs_opts opts = {};
   spdk_bs_opts_init(&opts, sizeof(opts));
-  opts.cluster_sz = utils::default_blobstore_cluster_size;
+  opts.cluster_sz = blobstore_cluster_size;
   opts.start_offset = bs_start_offset;
 	opts.length = bs_length;
   g_bs_mgr->set_device(shard_id, bs_dev);
@@ -802,7 +802,7 @@ blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::strin
 
   auto shard_num = core_sharded::get_core_sharded().count();
   if(g_bs_space.size() != shard_num){
-    cb_fn(args, err::E_INVAL);
+    cb_fn(args, -EINVAL);
     return;
   }
   g_bs_mgr = std::make_shared<blobstore_managers>(shard_num);

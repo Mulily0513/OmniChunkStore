@@ -9,6 +9,8 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
+#include "pg/types.h"
+#include "pg/events.h"
 #include <map>
 #include <memory>
 
@@ -18,9 +20,6 @@
 #include "runtime/core_sharded.h"
 #include "localstore/kvstore/kv_store.h"
 
-namespace monitor {
-    class client;
-}
 
 class shard_manager
 {
@@ -123,10 +122,10 @@ public:
     }
 
     int create_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,
-                  std::vector<utils::osd_info_t> &&osds, disk_log *log, std::shared_ptr<monitor::client> mon_client);
+                  std::vector<pg::osd_info_t> &&osds, disk_log *log, std::shared_ptr<const pg_event_handlers> events);
 
     void load_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,
-                disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<monitor::client> mon_client);
+                disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<const pg_event_handlers> events);
 
     void delete_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, pg_complete cb_fn, void *arg);
     int active_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
@@ -135,7 +134,7 @@ public:
       uint32_t shard_id,
       uint64_t pool_id,
       uint64_t pg_id,
-      const std::vector<utils::osd_info_t>& osds);
+      const std::vector<pg::osd_info_t>& osds);
 
     std::shared_ptr<raft_server_t> get_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id)
     {
@@ -183,7 +182,7 @@ public:
     }
 
     void change_pg_membership(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, std::vector<raft_node_info>&& new_osds, utils::context* complete);
-    void load_pgs_map(std::map<uint64_t, std::vector<utils::pg_info_type>> &pools);
+    void load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>> &pools);
 
 private:
     int _pg_add(uint32_t shard_id, std::shared_ptr<raft_server_t> raft, uint64_t pool_id, uint64_t pg_id)

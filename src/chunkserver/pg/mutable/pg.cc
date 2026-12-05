@@ -12,7 +12,7 @@
 #include "pg/manager.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
-#include "runtime/err_num.h"
+#include "status.h"
 mutable_pg::mutable_pg(pg_manager* manager, std::shared_ptr<raft_server_t> raft,
                        std::shared_ptr<chunk_state_machine> machine)
   : _manager(manager), _raft(std::move(raft)), _machine(std::move(machine)) {}

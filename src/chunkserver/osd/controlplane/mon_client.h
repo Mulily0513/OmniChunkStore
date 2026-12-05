@@ -10,7 +10,10 @@
  */
 #pragma once
 
-#include "monitor_client/client.h"
+#include "pg/types.h"
+#include "osd/controlplane/client.h"
+#include "pg/events.h"
+#include "observability/data_statistics.h"
 
 class pg_manager;
 
@@ -29,7 +32,7 @@ public:
     void emplace_osd_boot_request(
       const int,
       const std::string&,
-      const std::map<uint32_t, utils::core_shard_map>&,
+      const std::map<uint32_t, pg::core_shard_map>&,
       const std::string&,
       const int64_t,
       const uint32_t,
@@ -41,18 +44,18 @@ public:
     }
 
     void send_data_statistics_request(
-      std::map<std::string, utils::cluster_io> &ios);
+      std::map<std::string, observability::cluster_io> &ios);
 
     void load_pgs() override;
 
     bool is_terminate() noexcept override;
 
-    void connect_osd(utils::osd_info_t &) override;
+    void connect_osd(pg::osd_info_t &) override;
     void remove_osd_connect(int , utils::complete_fun&& ) override;
 
     void delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &, 
             uint64_t,
-            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<utils::pg_info_type>> &) override;
+            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) override;
 
     void create_pg(monitor::client::pg_map::pool_id_type pool_id, 
                   std::string& pool_name,
@@ -75,3 +78,5 @@ public:
 private:
     std::shared_ptr<pg_manager> _pm;
 };
+
+std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::client> client);

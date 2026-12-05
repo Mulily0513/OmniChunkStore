@@ -13,7 +13,7 @@
 #include <pthread.h>
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/core_sharded.h"
 

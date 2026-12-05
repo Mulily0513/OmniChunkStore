@@ -55,8 +55,8 @@ make_kvstore_blob_done(void *arg, struct rolling_blob* rblob, int kverrno) {
   }
 
   ctx->rblob = rblob;
-  xattr.blob_set_xattr(rblob->blob);
-  spdk_blob_sync_md(rblob->blob, make_kvstore_sync_done, ctx);
+  xattr.blob_set_xattr(rblob->handle());
+  spdk_blob_sync_md(rblob->handle(), make_kvstore_sync_done, ctx);
 }
 
 void make_kvstore(struct spdk_blob_store *bs, struct spdk_io_channel *channel,

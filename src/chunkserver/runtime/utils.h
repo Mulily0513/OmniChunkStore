@@ -14,20 +14,13 @@
 #include <random>
 #include <string>
 #include <functional>
-#include <map>
+#include <cstdint>
+#include <pthread.h>
 
 #include "spdk/env.h"
 #include "spdk/uuid.h"
 #include "spdk/thread.h"
 namespace utils {
-
-constexpr int32_t MIN_OSD_PORT = 9000;
-constexpr int32_t MAX_OSD_PORT = 10000;
-
-constexpr int32_t default_monitor_port = 3333;
-
-constexpr uint32_t default_blobstore_core = 0;
-constexpr uint32_t default_blobstore_cluster_size = (1024 * 1024);
 
 class context {
 protected:
@@ -101,29 +94,6 @@ inline void complete_done(void *arg, int serrno) {
     complete->complete(serrno);
 }
 
-struct core_shard_map {
-    uint32_t port;
-    uint32_t core_id;
-    uint32_t shard_id;
-};
-
-struct osd_info_t
-{
-	int node_id;
-	bool isin;
-	bool isup;
-	bool ispendingcreate;
-    std::map<uint32_t, core_shard_map> sharded_ports;
-	std::string address;
-};
-
-struct pg_info_type {
-    uint64_t pg_id{0};
-    int64_t   version{0};
-    bool      active{false};
-    std::vector<int> osds{};
-};
-
 template <typename T>
 inline constexpr
 T align_up(T v, T align) {
@@ -167,32 +137,12 @@ static std::string random_string(const size_t length) {
     return ret;
 }
 
-static int get_random_port(){
-    int port = random_int(MIN_OSD_PORT, MAX_OSD_PORT);
-    return port;
-}
-
 static uint64_t  get_spdk_thread_id(){
     auto thread = spdk_get_thread();
     if(thread)
         return spdk_thread_get_id(thread);
     return 0;
 }
-
-enum class operation_type : uint16_t {
-  NONE = 0,
-  READ,
-  WRITE,
-  DELETE
-};
-
-struct cluster_io{
-    uint64_t read_ios;
-    uint64_t read_bytes;
-    uint64_t write_ios;
-    uint64_t write_bytes;
-    int64_t  objects;
-};
 
 struct switch_core_context{
   utils::complete_fun cb_fn;

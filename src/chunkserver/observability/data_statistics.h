@@ -13,15 +13,28 @@
 #include <spdk/thread.h>
 #include <memory>
 #include <map>
+#include <string>
 #include <optional>
 #include <functional>
 #include <utility>
 
 #include "runtime/utils.h"
 
+namespace observability {
+enum class io_operation { read, write };
+
+struct cluster_io{
+    uint64_t read_ios;
+    uint64_t read_bytes;
+    uint64_t write_ios;
+    uint64_t write_bytes;
+    int64_t  objects;
+};
+}
+
 class data_statistics{
 public:
-    using report_function = std::function<void(std::map<std::string, utils::cluster_io>&)>;
+    using report_function = std::function<void(std::map<std::string, observability::cluster_io>&)>;
     data_statistics();
 
     void stop(std::optional<std::function<void()>>&& cb) {
@@ -34,23 +47,23 @@ public:
         _report = std::move(report);
     }
 
-    void add_data(utils::operation_type type,  std::string &pg_name, uint64_t bytes);
-    void insert_data(utils::operation_type type,  std::string pg_name, uint64_t bytes) {
-        if(type == utils::operation_type::READ){
+    void add_data(observability::io_operation type,  std::string &pg_name, uint64_t bytes);
+    void insert_data(observability::io_operation type,  std::string pg_name, uint64_t bytes) {
+        if(type == observability::io_operation::read){
             auto it = _ios.find(pg_name);
             if(it != _ios.end()){
                 it->second.read_ios++;
                 it->second.read_bytes += bytes;
             }else{
-                _ios[pg_name] = utils::cluster_io{.read_ios = 1, .read_bytes = bytes};
+                _ios[pg_name] = observability::cluster_io{.read_ios = 1, .read_bytes = bytes};
             }
-        }else if(type == utils::operation_type::WRITE){
+        }else if(type == observability::io_operation::write){
             auto it = _ios.find(pg_name);
             if(it != _ios.end()){
                 it->second.write_ios++;
                 it->second.write_bytes += bytes;
             }else{
-                _ios[pg_name] = utils::cluster_io{.write_ios = 1, .write_bytes = bytes};
+                _ios[pg_name] = observability::cluster_io{.write_ios = 1, .write_bytes = bytes};
             }
         }
     }
@@ -59,7 +72,7 @@ public:
 private:
     struct spdk_thread * _thread;
     report_function _report;
-    std::map<std::string, utils::cluster_io> _ios;
+    std::map<std::string, observability::cluster_io> _ios;
     struct spdk_poller * _timer;
 };
 

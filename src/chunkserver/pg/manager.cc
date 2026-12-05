@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "pg/types.h"
 #include "pg/manager.h"
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -18,7 +19,6 @@
 #include "pg/blob_types.h"
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
-#include "monitor_client/client.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft_service.h"
 
@@ -64,12 +64,12 @@ void pg_manager::create_peer_connection(int node_id, uint32_t shard_id,
 void pg_manager::remove_peer_connection(int node_id, utils::complete_fun complete) {
     _mutable->groups.remove_connect(node_id, std::move(complete));
 }
-void pg_manager::load_pgs_map(std::map<uint64_t, std::vector<utils::pg_info_type>>& pools) {
+void pg_manager::load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>>& pools) {
     _mutable->groups.load_pgs_map(pools);
     for (const auto& shard : _immutable) {
         for (const auto& [name, instance] : shard) {
             auto dot = name.find('.');
-            utils::pg_info_type info{};
+            pg::pg_info_type info{};
             info.pg_id = std::stoull(name.substr(dot + 1));
             info.active = false;
             pools[std::stoull(name.substr(0, dot))].push_back(std::move(info));
@@ -135,7 +135,7 @@ bool pg_manager::get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_
 struct make_log_context{
     uint64_t pool_id;
     uint64_t pg_id;
-    std::vector<utils::osd_info_t> osds;
+    std::vector<pg::osd_info_t> osds;
     uint32_t shard_id;
     int64_t revision_id;
     pg_manager* pm;
@@ -161,13 +161,13 @@ void pg_manager::make_log_done(void *arg, struct disk_log* dlog, int rberrno){
     sm->set_pg(pg);
     pm->add_state_machine(mlc->pool_id, mlc->pg_id, mlc->shard_id, sm);
     pm->get_pg_group().create_pg(sm, mlc->shard_id, mlc->pool_id, mlc->pg_id, std::move(mlc->osds),
-            dlog, pm->_mon_client);
+            dlog, pm->_events);
     mlc->cb_fn(mlc->arg, rberrno);
     delete mlc;
 }
 
 void pg_manager::create_pg(
-        uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> osds,
+        uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds,
         uint32_t shard_id, int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable){
     if (immutable) {
         const auto name = pg_id_to_name(pool_id, pg_id);
@@ -227,8 +227,8 @@ void pm_start_done(void *arg){
     delete pm;
 }
 
-void pg_manager::start(utils::context *complete, std::shared_ptr<monitor::client> mon_client){
-    _mon_client = mon_client;
+void pg_manager::start(utils::context *complete, std::shared_ptr<const pg_event_handlers> events){
+    _events = events;
     auto cur_thread = spdk_get_thread();
     SPDK_INFOLOG(osd, "partition manager starting...\n");
     _mutable->groups.start(
@@ -330,7 +330,7 @@ static void partition_op_done(void* arg){
 }
 
 int pg_manager::create_partition(
-        uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<utils::osd_info_t>&& osds,
+        uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<pg::osd_info_t>&& osds,
         int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable){
     int state = osd_state_is_not_active();
     if(state != 0){
@@ -401,7 +401,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         SPDK_INFOLOG(osd, "load pg done\n");
         cb_fn(arg, lerrno);
       },
-      arg, _mon_client);
+      arg, _events);
 }
 
 int pg_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
@@ -543,7 +543,7 @@ int pg_manager::refresh_pg_peer_endpoints(
   uint64_t pool_id,
   uint64_t pg_id,
   uint32_t shard_id,
-  std::vector<utils::osd_info_t> osds,
+  std::vector<pg::osd_info_t> osds,
   pm_complete&& cb_fn,
   void *arg) {
     if (shard_id >= _shard_cores.size()) {
@@ -565,7 +565,7 @@ int pg_manager::refresh_pg_peer_endpoints(
 }
 
 
-int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> new_osds, utils::context* complete){
+int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> new_osds, utils::context* complete){
     uint32_t shard_id;
     int state = osd_state_is_not_active();
     if(state != 0){

@@ -12,7 +12,7 @@
 #include "state_machine.h"
 #include "raft.h"
 #include "spdk/log.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "observability/metrics.h"
 
 #include <chrono>

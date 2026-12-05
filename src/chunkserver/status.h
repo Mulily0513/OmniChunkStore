@@ -10,7 +10,8 @@
  */
 #pragma once
 
-#include <errno.h>
+#include <cerrno>
+#include <cstring>
 namespace err {
 
 /*

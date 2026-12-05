@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
+#include "pg/events.h"
 #include "pg/types.h"
 #include "pg/mutable/pg.h"
 #include "pg/immutable/pg.h"
@@ -22,7 +23,6 @@
 class connect_cache;
 class pg_group_t;
 struct disk_log;
-namespace monitor { class client; }
 template<class> class raft_service;
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager : public std::enable_shared_from_this<pg_manager> {
@@ -30,11 +30,11 @@ public:
     pg_manager(int node_id, std::shared_ptr<connect_cache> connections,
                int heartbeat_msec = 0, int lease_msec = 0, int election_msec = 0);
     ~pg_manager();
-    void start(utils::context *complete, std::shared_ptr<monitor::client> mon_client);
+    void start(utils::context *complete, std::shared_ptr<const pg_event_handlers> events);
 
     void stop(utils::complete_fun fun, void *arg);
 
-    int create_partition(uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<utils::osd_info_t>&& osds,
+    int create_partition(uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<pg::osd_info_t>&& osds,
                         int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable = false);
     int delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
@@ -44,7 +44,7 @@ public:
       uint64_t pool_id,
       uint64_t pg_id,
       uint32_t shard_id,
-      std::vector<utils::osd_info_t> osds,
+      std::vector<pg::osd_info_t> osds,
       pm_complete&& cb_fn,
       void *arg);
 
@@ -56,9 +56,9 @@ public:
     void create_peer_connection(int node_id, uint32_t shard_id,
                                 const std::string& address, int port, utils::complete_fun complete);
     void remove_peer_connection(int node_id, utils::complete_fun complete);
-    void load_pgs_map(std::map<uint64_t, std::vector<utils::pg_info_type>>& pools);
+    void load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>>& pools);
     int change_pg_membership(uint64_t pool_id, uint64_t pg_id,
-                             std::vector<utils::osd_info_t> new_osds, utils::context* complete);
+                             std::vector<pg::osd_info_t> new_osds, utils::context* complete);
     core_sharded& get_shard() { return _shard; }
     int get_current_node_id() { return _node_id; }
     void set_osd_state(osd_state state) { _state = state; }
@@ -71,7 +71,7 @@ private:
     static void make_log_done(void* arg, disk_log* dlog, int result);
     void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         object_store::container objects, pm_complete cb_fn, void *arg);
-    void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> osds, uint32_t shard_id,
+    void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
                         int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
     void active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
@@ -93,6 +93,6 @@ private:
     core_sharded& _shard;
     std::vector<uint32_t> _shard_cores;
     osd_state _state{osd_state::OSD_STARTING};
-    std::shared_ptr<monitor::client> _mon_client;
+    std::shared_ptr<const pg_event_handlers> _events;
     bool _is_terminated{false};
 };

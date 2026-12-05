@@ -17,6 +17,8 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 
+enum class object_operation : uint16_t { NONE, READ, WRITE, DELETE };
+
 
 // Allows READ-READ, or WRITE-WRITE.
 // But exclusive on different op_type, like READ-WRITE or WRITE-READ.
@@ -153,7 +155,7 @@ public:
         SPDK_INFOLOG(osd, "lock_manager initialized to %d\n", _disable_flag);
     }
 
-    void lock(const std::string &key, const utils::operation_type type, utils::context *complete)
+    void lock(const std::string &key, const object_operation type, utils::context *complete)
     {
         if (_disable_flag)
         {
@@ -173,7 +175,7 @@ public:
         lock_ptr->lock(type, complete);
     }
 
-    auto unlock(const std::string& key, const utils::operation_type type) {
+    auto unlock(const std::string& key, const object_operation type) {
         if (_disable_flag) {
             return;
         }
@@ -258,7 +260,7 @@ public:
     void read_and_wait(const osd::read_request* request, osd::read_reply* response, google::protobuf::Closure* done);
     void delete_and_wait(const osd::delete_request* request, osd::delete_reply* response, google::protobuf::Closure* done);
 
-    auto unlock(const std::string& key, const utils::operation_type type){
+    auto unlock(const std::string& key, const object_operation type){
         return _object_rw_lock.unlock(key, type);
     }
 
@@ -269,7 +271,7 @@ public:
 
     void destroy_objects(object_complete cb_fn, void *arg);
 private:
-    lock_manager<op_type_excl_lock<utils::operation_type>>   _object_rw_lock;
+    lock_manager<op_type_excl_lock<object_operation>>   _object_rw_lock;
     uint32_t  _sockid;
     utils::time_check _slow_request_log_time_check{std::chrono::seconds{1}};
     uint64_t _slow_request_log_count{0};

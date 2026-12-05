@@ -10,7 +10,6 @@
  */
 #include "pg/manager.h"
 #include "localstore/storage_manager.h"
-#include "osd/osd_service.h"
 
 #include <type_traits>
 #include <utility>
@@ -22,7 +21,10 @@ struct is_complete : std::false_type {};
 template<class T>
 struct is_complete<T, std::void_t<decltype(sizeof(T))>> : std::true_type {};
 
-// Service-facing headers and the common storage layer must not expose Raft.
+namespace monitor { class client; }
+
+// PG exposes neither its mutable Raft internals nor the control-plane client.
+static_assert(!is_complete<monitor::client>::value);
 static_assert(!is_complete<raft_server_t>::value);
 static_assert(!is_complete<pg_group_t>::value);
 static_assert(!is_complete<chunk_state_machine>::value);

@@ -1,4 +1,4 @@
-add_library(omnistore_chunkserver_observability STATIC metrics.cc tracing.cc data_statistics.cc)
+add_library(omnistore_chunkserver_observability STATIC metrics.cc tracing.cc data_statistics.cc logging_config.cc)
 
 target_link_libraries(omnistore_chunkserver_observability
   PUBLIC

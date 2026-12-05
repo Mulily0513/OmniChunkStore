@@ -1,6 +1,6 @@
 # Cross-component and cluster-facing tests live under the integration suite.
 # Pure unit tests remain next to the implementation in
-# src/chunkserver/unit.
+# src/chunkserver/tests.
 
 set(OSD_INTEGRATION_TEST_INCLUDE_DIRS
   ${COMMON_INCLUDE_DIRS}
@@ -46,3 +46,7 @@ add_executable(blobpool_test
 )
 target_include_directories(blobpool_test PRIVATE ${COMMON_INCLUDE_DIRS})
 target_link_libraries(blobpool_test PRIVATE omnistore_localstore)
+
+add_executable(logstore_test integration/omnistore/localstore/logstore_test.cc)
+target_include_directories(logstore_test PRIVATE ${COMMON_INCLUDE_DIRS})
+target_link_libraries(logstore_test PRIVATE omnistore_localstore)

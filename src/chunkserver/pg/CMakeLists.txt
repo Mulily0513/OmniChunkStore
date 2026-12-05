@@ -8,6 +8,5 @@ compile_library(
   DEPS
     mutable_pg
     immutable_pg
-    monitor_client
     runtime
 )

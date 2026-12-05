@@ -74,7 +74,7 @@ tests/
 └── results/
 ```
 
-纯单元测试继续放在实现代码附近，例如 `src/chunkserver/unit/`、Monitor 的 Go
+纯单元测试继续放在实现代码附近，例如 `src/chunkserver/tests/`、Monitor 的 Go
 包测试和 `sdk/go` 的 Go 测试；`tests/` 主要保存需要跨进程或真实集群的
 测试。
 
@@ -111,6 +111,36 @@ JuiceFS 集成测试统一使用 `Mulily0513/juicefs` 的
 `../juicefs` 不存在会自动克隆；如果目录已经存在，测试只会校验它的
 `origin` 和当前分支，不会自动切换分支、拉取或覆盖本地修改。可以通过
 `JUICEFS_REPOSITORY` 和 `JUICEFS_REF` 覆盖默认值。
+
+## 独立 LogStore 测试
+
+在已安装项目依赖的 SPDK 开发环境中执行。测试只链接 LocalStore 及其依赖，使用独立的文件作为 bdev。
+
+```bash
+cmake --build build --target logstore_test
+scratch=$(mktemp -d)
+truncate -s 256M "$scratch/log.img"
+cat > "$scratch/spdk.json" <<JSON
+{"subsystems":[{"subsystem":"bdev","config":[
+  {"method":"bdev_aio_create","params":{"name":"LogTest","filename":"$scratch/log.img","block_size":512}},
+  {"method":"bdev_error_create","params":{"base_name":"LogTest"}}
+]}]}
+JSON
+run_logstore_test() {
+  build/tests/logstore_test --no-huge -s 2048 -m '[0]' --json "$scratch/spdk.json"
+}
+run_logstore_test
+crash_status=0
+LOGSTORE_TEST_PHASE=crash run_logstore_test || crash_status=$?
+if [ "$crash_status" -eq 42 ]; then
+  LOGSTORE_TEST_PHASE=recover run_logstore_test
+else
+  echo "Unexpected crash fixture status: $crash_status" >&2
+  false
+fi
+```
+
+将 `[0]` 换成当前进程允许运行的一个 CPU。测试会格式化 `EE_LogTest`，请使用专门为测试创建的镜像。
 
 ## 测试基础设施
 

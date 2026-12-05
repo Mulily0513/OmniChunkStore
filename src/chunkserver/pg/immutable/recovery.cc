@@ -1,4 +1,5 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
+#include "pg/types.h"
 #include "pg/blob_types.h"
 #include "pg.h"
 #include "localstore/core/blob_manager.h"
@@ -38,7 +39,7 @@ struct create_context {
 }
 
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
-            const std::vector<utils::osd_info_t>& members,
+            const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections, pg_complete complete) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.

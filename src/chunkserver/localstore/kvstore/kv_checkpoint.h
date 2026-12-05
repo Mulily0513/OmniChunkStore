@@ -14,7 +14,6 @@
 #include "localstore/kvstore/kv_types.h"
 #include "runtime/memory/spdk_buffer.h"
 #include "localstore/core/blob_manager.h"
-#include "runtime/err_num.h"
 
 
 #include <spdk/log.h>
@@ -257,7 +256,7 @@ public:
   void open_checkpoint(checkpoint_op_complete cb_fn, void* arg) {
       if (_ckpt_blob.blobid == 0) {
         SPDK_DEBUGLOG(kvlog, "open_checkpoint, _ckpt_blob.blobid %lu invalid.\n", _ckpt_blob.blobid);
-        cb_fn(arg, err::E_NODEV);
+        cb_fn(arg, -ENODEV);
         return;
       }
 

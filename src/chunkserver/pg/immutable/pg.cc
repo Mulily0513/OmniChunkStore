@@ -1,7 +1,8 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
+#include "pg/types.h"
 #include "pg.h"
 #include "localstore/core/blob_manager.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
 #include "observability/tracing.h"
@@ -55,7 +56,7 @@ int pg::status() const {
     return _node == primary() ? 0 : err::RAFT_ERR_NOT_LEADER;
 }
 
-bool pg::matches(const std::vector<utils::osd_info_t>& members) const {
+bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
     if (members.size() != static_cast<size_t>(_config.members_size())) return false;
     for (size_t i = 0; i < members.size(); ++i)
         if (members[i].node_id != _config.members(i)) return false;

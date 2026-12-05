@@ -1,10 +1,10 @@
+add_subdirectory(controlplane)
 
 # include_directories(${numa_INCLUDE_DIRS})
 
 add_library(omnistore_chunkserver_service STATIC
   osd.cc
   osd_service.cc
-  mon_client.cc
 )
 
 # target_link_libraries(omnistore_chunkserver_service ${numa_LIBRARIES})
@@ -12,8 +12,7 @@ target_link_libraries(omnistore_chunkserver_service
   PUBLIC
     runtime
     chunkserver_config
-    chunkserver_log
-    monitor_client
+    controlplane
     spdk::spdk
     chunkserver_protocol
     internal_osd

@@ -15,7 +15,7 @@
 #include "runtime/memory/buffer_pool.h"
 #include "localstore/kvstore/kv_types.h"
 #include "runtime/memory/buffer_encoding.h"
-#include "localstore/core/rolling_blob.h"
+#include "localstore/logstore/log_store.h"
 #include "kv_checkpoint.h"
 #include "runtime/utils.h"
 
@@ -56,7 +56,7 @@ struct kvstore_read_ctx {
   uint64_t start_pos;
   uint64_t len;
   spdk_buffer read_buf;
-  rolling_blob* rblob;
+  localstore::log_store* rblob;
 };
 
 struct kvstore_ckpt_ctx {
@@ -72,7 +72,7 @@ struct kvstore_ckpt_ctx {
 class kvstore {
 public:
     kvstore(rolling_blob* rblob, uint32_t shard_id)
-      : rblob(rblob)
+      : wal(rblob)
       , checkpoint(shard_id){
         uint32_t lcore = spdk_env_get_current_core();
         uint32_t sockid = spdk_env_get_socket_id(lcore);
@@ -120,11 +120,9 @@ public:
             _worker_poller = nullptr;
         }
 
-        rblob->close(
+        wal.close(
           [cb_fn = std::move(cb_fn), this](void* arg, int rberrno){
             SPDK_NOTICELOG("kvstore stop\n");
-            rblob->stop();
-            delete rblob; // rblob指针由kvstore负责delete
             checkpoint.stop(
               [cb_fn = std::move(cb_fn), this](void* arg, int rberrno){
                   cb_fn(arg, rberrno);
@@ -203,7 +201,7 @@ public:
         SPDK_DEBUGLOG(kvlog, "op size:%lu op_length:%lu op used:%lu commit used:%lu aligned size:%lu\n",
                 ctx->ops.size(), ctx->op_length, write_buf.used()-sizeof(uint64_t)*2, write_buf.used(), buf.size());
         bl.append_buffer(buf);
-        rblob->append(bl, commit_done, ctx);
+        wal.append(bl, commit_done, ctx);
     }
 
     static void commit_done(void *arg, rblob_rw_result result, int rberrno) {
@@ -223,8 +221,8 @@ public:
         }
 
         SPDK_DEBUGLOG(kvlog, "commit result start_pos:%lu len:%lu, used:%lu size:%lu remain:%lu\n",
-                result.start_pos, result.len, ctx->kvs->rblob->used(), ctx->kvs->rblob->size(), ctx->kvs->rblob->remain());
-        SPDK_DEBUGLOG(kvlog, "commit_done, rblob back pos %lu  front pos %lu\n", ctx->kvs->rblob->back_pos(), ctx->kvs->rblob->front_pos());
+                result.start_pos, result.len, ctx->kvs->wal.used(), ctx->kvs->wal.size(), ctx->kvs->wal.remain());
+        SPDK_DEBUGLOG(kvlog, "commit_done, rblob back pos %lu  front pos %lu\n", ctx->kvs->wal.back_pos(), ctx->kvs->wal.front_pos());
         ctx->kvs->working = false;
         ctx->cb_fn(ctx->arg, 0);
         delete ctx;
@@ -295,8 +293,8 @@ public:
         if (working) { return false; }
 
         if (need_checkpoint()) {
-            SPDK_DEBUGLOG(kvlog, "need_checkpoint. op_length:%lu rblob->remain:%lu\n",
-                        op_length, rblob->remain());
+            SPDK_DEBUGLOG(kvlog, "need_checkpoint. op_length:%lu wal.remain:%lu\n",
+                        op_length, wal.remain());
             // save checkpoint之后commit
             save_checkpoint(
               [](void* arg, int ckerrno){
@@ -306,8 +304,8 @@ public:
               this);
             return true;
         } else if (need_commit()) {
-            SPDK_DEBUGLOG(kvlog, "need_commit. op_length:%lu op_size:%lu rblob->remain:%lu\n",
-                        op_length, op_log.size(), rblob->remain());
+            SPDK_DEBUGLOG(kvlog, "need_commit. op_length:%lu op_size:%lu wal.remain:%lu\n",
+                        op_length, op_log.size(), wal.remain());
             // 如果不需要save checkpoint，就判断是否需要commit
             commit([](void *, int){ }, nullptr);
             return true;
@@ -316,7 +314,7 @@ public:
     }
 
     /// TODO: 这里可以改成，判断rblob剩余空间，是否足够op_log下一次写入
-    bool need_checkpoint() { return op_length > rblob->remain(); }
+    bool need_checkpoint() { return op_length > wal.remain(); }
 
 public:
     /**
@@ -385,7 +383,7 @@ public:
         struct kvstore_ckpt_ctx* ctx = (kvstore_ckpt_ctx*)arg;
 
         // SPDK_WARNLOG("checkpoint_finish_complete\n");
-        ctx->kvs->rblob->trim_back(ctx->kvs->rblob->used(), checkpoint_trim_complete, ctx);
+        ctx->kvs->wal.trim_back(ctx->kvs->wal.used(), checkpoint_trim_complete, ctx);
     }
 
     // trim后调用cb_fn
@@ -417,8 +415,8 @@ public:
     static void checkpoint_open_complete(void *arg, int ckerror) {
         struct kvstore_ckpt_ctx* ctx = (kvstore_ckpt_ctx*)arg;
 
-        if(err::E_NODEV == ckerror){
-            SPDK_INFOLOG(kvlog, "checkpoint open failed:%s\n", err::string_status(ckerror));
+        if(-ENODEV == ckerror){
+            SPDK_INFOLOG(kvlog, "checkpoint open failed:%s\n", spdk_strerror(ckerror));
             ctx->cb_fn(ctx->arg, 0);
             delete ctx;
             return;
@@ -487,7 +485,7 @@ public:
 
     spdk_buffer write_buf;
     spdk_buffer read_buf;
-    rolling_blob* rblob;
+    localstore::log_store wal;
     kv_checkpoint checkpoint;
     // checkpoint和commit都由poller触发执行
     struct spdk_poller *_worker_poller;
@@ -500,7 +498,7 @@ class kvstore_loader {
 public:
     kvstore_loader(kvstore* k)
     : kvs(k)
-    , rblob(kvs->rblob)
+    , rblob(&kvs->wal)
     , read_buf(kvs->read_buf)
     , pos(rblob->back_pos())
     , end(rblob->front_pos()) { };
@@ -595,7 +593,7 @@ public:
     }
 
     kvstore* kvs;
-    rolling_blob* rblob;
+    localstore::log_store* rblob;
     spdk_buffer read_buf;
     uint64_t pos;
     uint64_t end;

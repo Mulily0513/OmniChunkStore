@@ -24,7 +24,7 @@ data_statistics::data_statistics()
 
 struct thread_context {
     data_statistics *ds;
-    utils::operation_type type;
+    observability::io_operation type;
     std::string pg_name;
     uint64_t bytes;
 };
@@ -35,7 +35,7 @@ static void thread_done(void *arg){
     delete ctx;
 }
 
-void data_statistics::add_data(utils::operation_type type,  std::string &pg_name, uint64_t bytes){
+void data_statistics::add_data(observability::io_operation type,  std::string &pg_name, uint64_t bytes){
     if(spdk_get_thread() != _thread){
         thread_context *ctx = new thread_context{.ds = this, .type = type, .pg_name = pg_name, .bytes = bytes};
         spdk_thread_send_msg(_thread, thread_done, ctx);

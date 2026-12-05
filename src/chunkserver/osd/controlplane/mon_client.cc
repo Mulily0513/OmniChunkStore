@@ -8,15 +8,16 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "pg/types.h"
 #include "mon_client.h"
 #include "pg/manager.h"
-#include "runtime/err_num.h"
+#include "status.h"
 
 #include <set>
 
 void monitor_client::load_pgs() {
     SPDK_INFOLOG(osd, "load pgs\n");
-    std::map<uint64_t, std::vector<utils::pg_info_type>> pools;
+    std::map<uint64_t, std::vector<pg::pg_info_type>> pools;
     if (_pm) {
         _pm->load_pgs_map(pools);
     }
@@ -25,7 +26,7 @@ void monitor_client::load_pgs() {
         auto [it, _] = _pg_map.pool_pg_map.try_emplace(pool_id);
         auto& pgs = it->second;
         for(auto& info : infos){
-            pgs[info.pg_id] = std::make_unique<utils::pg_info_type>(std::move(info));
+            pgs[info.pg_id] = std::make_unique<pg::pg_info_type>(std::move(info));
         }
     }
 }
@@ -36,7 +37,7 @@ void monitor_client::load_pgs() {
 void monitor_client::emplace_osd_boot_request(
   const int osd_id,
   const std::string& osd_addr,
-  const std::map<uint32_t, utils::core_shard_map>& sharded_ports,
+  const std::map<uint32_t, pg::core_shard_map>& sharded_ports,
   const std::string& osd_uuid,
   const int64_t size,
   const uint32_t core_num,
@@ -67,7 +68,7 @@ void monitor_client::emplace_osd_boot_request(
 }
 
 void monitor_client::send_data_statistics_request(
-  std::map<std::string, utils::cluster_io> &ios) {
+  std::map<std::string, observability::cluster_io> &ios) {
     auto req = std::make_unique<msg::Request>();
     auto data_req = req->mutable_data_statistics_request();
     auto data = data_req->mutable_data();
@@ -101,7 +102,7 @@ bool monitor_client::is_terminate() noexcept {
     return false;
 }
 
-void monitor_client::connect_osd(utils::osd_info_t &osd_info) {
+void monitor_client::connect_osd(pg::osd_info_t &osd_info) {
     for (auto it = osd_info.sharded_ports.begin(); it != osd_info.sharded_ports.end(); ++it) {
         auto shard_id = it->first;
         auto core_port = it->second;
@@ -144,7 +145,7 @@ void monitor_client::remove_pg(monitor::client::pg_map::pool_id_type pool_id,
 
 void monitor_client::delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &pgs, 
             uint64_t pool_id,
-            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<utils::pg_info_type>> &pg_infos) {
+            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &pg_infos) {
     auto info_it = pgs.find(pool_id);
     if (info_it == pgs.end()){
         return;
@@ -218,7 +219,7 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
             return;
         }
 
-        auto pit = std::make_unique<utils::pg_info_type>();
+        auto pit = std::make_unique<pg::pg_info_type>();
         pit->pg_id = pg_id;
         pit->version = pg_version;
         pit->active = true;
@@ -240,7 +241,7 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
         }
     };  
 
-    std::vector<utils::osd_info_t> osds{};
+    std::vector<pg::osd_info_t> osds{};
     for (auto osd_id : info.osdid()) {
         if(_osd_map.data.find(osd_id) == _osd_map.data.end()){
             SPDK_WARNLOG("not find osd %d in osdmap\n", osd_id);
@@ -292,7 +293,7 @@ void monitor_client::change_pg_membership(const msg::PGInfo &info,
                         monitor::client::pg_map::pg_id_type pgid) {
     std::vector<int32_t> new_osds;
     std::string osd_str;
-    std::vector<utils::osd_info_t> new_osd_infos;
+    std::vector<pg::osd_info_t> new_osd_infos;
 
     for (auto osd_id : info.newosdid()){
         new_osds.push_back(osd_id);
@@ -341,7 +342,7 @@ void monitor_client::check_and_active_pg(monitor::client::pg_map::pool_id_type p
         _pg_map.set_pool_update(pool_id, info.pgid(), pool_version, 1);
     }
     
-    std::vector<utils::osd_info_t> osds;
+    std::vector<pg::osd_info_t> osds;
     std::set<int32_t> member_ids;
     for (const auto osd_id : info.osdid()) {
         member_ids.insert(osd_id);
@@ -396,4 +397,28 @@ bool monitor_client::in_monitor_list(const msg::PGInfo &info){
     }
 
     return contain_in_monitor;
+}
+
+std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::client> client) {
+    auto handlers = std::make_shared<pg_event_handlers>();
+    handlers->leader_elected = [client](pg_leader_elected event) {
+        if (auto monitor = client.lock()) {
+            monitor->send_leader_be_elected_notify_request(event.leader_id, event.pool_id,
+                event.pg_id, std::move(event.members), std::move(event.next_members));
+        }
+    };
+    handlers->membership_changed = [client](pg_membership_changed event, pg_event_handlers::acknowledge ack) {
+        auto monitor = client.lock();
+        if (!monitor) {
+            if (ack) ack(false);
+            return;
+        }
+        monitor->send_pg_member_change_finished_notify(event.result, event.pool_id, event.pg_id,
+            std::move(event.members),
+            [ack = std::move(ack)](monitor::client::response_status status,
+                                   monitor::client::request_context*) {
+                if (ack) ack(status == monitor::client::response_status::ok);
+            });
+    };
+    return handlers;
 }

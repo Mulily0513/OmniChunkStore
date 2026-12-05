@@ -12,7 +12,7 @@
 #include "spdk/thread.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/utils.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "observability/metrics.h"
 
 SPDK_LOG_REGISTER_COMPONENT(entry_buffer)

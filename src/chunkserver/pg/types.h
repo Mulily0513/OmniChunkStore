@@ -10,6 +10,9 @@
  */
 #pragma once
 #include <cstdint>
+#include <map>
+#include <string>
+#include <vector>
 
 struct shard_revision {
     uint32_t _shard;
@@ -21,3 +24,28 @@ enum class osd_state {
     OSD_ACTIVE,
     OSD_DOWN
 };
+
+namespace pg {
+struct core_shard_map {
+    uint32_t port;
+    uint32_t core_id;
+    uint32_t shard_id;
+};
+
+struct osd_info_t
+{
+	int node_id;
+	bool isin;
+	bool isup;
+	bool ispendingcreate;
+    std::map<uint32_t, core_shard_map> sharded_ports;
+	std::string address;
+};
+
+struct pg_info_type {
+    uint64_t pg_id{0};
+    int64_t   version{0};
+    bool      active{false};
+    std::vector<int> osds{};
+};
+}

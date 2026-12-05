@@ -16,7 +16,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "runtime/utils.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include "observability/metrics.h"
 #include <errno.h>
 #include <algorithm>
@@ -76,7 +76,7 @@ void write_obj_done(void *arg, int obj_errno){
     SPDK_DEBUGLOG(osd, "write obj %s pg: %s done in core: %u\n",
         ctx->obj_name.c_str(), ctx->stm->get_pg_name().c_str(),
         core_sharded::get_core_sharded().this_shard_id());
-    ctx->stm->unlock(ctx->obj_name, utils::operation_type::WRITE);
+    ctx->stm->unlock(ctx->obj_name, object_operation::WRITE);
     if (obj_errno == 0) {
         ctx->stm->update_object_size(ctx->obj_name, ctx->offset + ctx->length);
     }
@@ -100,7 +100,7 @@ void delete_obj_done(void *arg, int obj_errno){
     SPDK_DEBUGLOG(osd, "delete obj %s pg: %s done in core: %u\n",
         ctx->obj_name.c_str(), ctx->stm->get_pg_name().c_str(),
         core_sharded::get_core_sharded().this_shard_id());
-    ctx->stm->unlock(ctx->obj_name, utils::operation_type::DELETE);
+    ctx->stm->unlock(ctx->obj_name, object_operation::DELETE);
     ctx->complete->complete(obj_errno);
     delete ctx;
 }
@@ -202,9 +202,9 @@ struct osd_service_complete : public utils::context{
         if(r != 0){
             SPDK_ERRLOG("process osd service failed: %d\n", r);
             if(std::is_same_v<type, osd::write_reply>){
-                stm->unlock(obj_name, utils::operation_type::WRITE);
+                stm->unlock(obj_name, object_operation::WRITE);
             }else if(std::is_same_v<type, osd::delete_reply>){
-                stm->unlock(obj_name, utils::operation_type::DELETE);
+                stm->unlock(obj_name, object_operation::DELETE);
             }
         }
         const char* operation = "unknown";
@@ -229,12 +229,12 @@ struct osd_service_complete : public utils::context{
         }
 
         if(std::is_same_v<type, osd::read_reply>){
-            stm->unlock(obj_name, utils::operation_type::READ);
+            stm->unlock(obj_name, object_operation::READ);
             if(r == 0 && stm->raft_is_leader())
-                g_data_statistics->add_data(utils::operation_type::READ, stm->get_pg_name(), length);
+                g_data_statistics->add_data(observability::io_operation::read, stm->get_pg_name(), length);
         } else if(std::is_same_v<type, osd::write_reply>){
             if(r == 0 && stm->raft_is_leader())
-                g_data_statistics->add_data(utils::operation_type::WRITE, stm->get_pg_name(), length);
+                g_data_statistics->add_data(observability::io_operation::write, stm->get_pg_name(), length);
         }
         response->set_state(r);
         span.set_error(r);
@@ -322,7 +322,7 @@ void chunk_state_machine::write_and_wait(
     };
 
     lock_complete *complete = new lock_complete("write", std::move(write_func));
-    _object_rw_lock.lock(request->object_name(), utils::operation_type::WRITE, complete);
+    _object_rw_lock.lock(request->object_name(), object_operation::WRITE, complete);
 }
 
 struct read_obj_ctx{
@@ -418,7 +418,7 @@ void chunk_state_machine::read_and_wait(
     };
 
     lock_complete *complete = new lock_complete("read", std::move(read_func));
-    _object_rw_lock.lock(request->object_name(), utils::operation_type::READ, complete);
+    _object_rw_lock.lock(request->object_name(), object_operation::READ, complete);
 }
 
 void chunk_state_machine::delete_and_wait(
@@ -448,7 +448,7 @@ void chunk_state_machine::delete_and_wait(
     };
 
     lock_complete *complete = new lock_complete("delete", std::move(delete_func));
-    _object_rw_lock.lock(request->object_name(), utils::operation_type::DELETE, complete);
+    _object_rw_lock.lock(request->object_name(), object_operation::DELETE, complete);
 }
 
 void chunk_state_machine::destroy_objects(object_complete cb_fn, void *arg){

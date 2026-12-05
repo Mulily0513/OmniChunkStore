@@ -21,7 +21,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "transport/rpc/rpc_controller.h"
-#include "runtime/err_num.h"
+#include "status.h"
 #include <google/protobuf/stubs/callback.h>
 
 #include <boost/property_tree/ptree.hpp>
@@ -244,12 +244,14 @@ public:
                   node_id, addr.c_str(), port, _shard_cores[shard_id]);
 
                   _cache.create_connect(
-                    shard_id, node_id, addr, port, complete,
-                    [this, shard_id, node_id] (msg::rpc_connection* conn) {
-                        auto &stub = _stubs[shard_id];
-                        stub[node_id] = std::make_shared<osd::rpc_service_osd_Stub>(conn);
-                        auto &internal_stub = _internal_stubs[shard_id];
-                        internal_stub[node_id] = std::make_shared<osd::internal_rpc_service_osd_Stub>(conn);
+                    shard_id, node_id, addr, port,
+                    [this, shard_id, node_id, complete](bool ok, msg::rpc_connection* conn) {
+                        if (ok) {
+                            _stubs[shard_id][node_id] = std::make_shared<osd::rpc_service_osd_Stub>(conn);
+                            _internal_stubs[shard_id][node_id] =
+                                std::make_shared<osd::internal_rpc_service_osd_Stub>(conn);
+                        }
+                        complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
                     }
                   );
               });

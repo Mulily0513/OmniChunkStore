@@ -59,8 +59,8 @@ make_disklog_blob_done(void *arg, struct rolling_blob* rblob, int logerrno) {
   // Keep this sync for compatibility with already-created blobs.  New blobs
   // also carry the same xattrs in spdk_bs_create_blob_ext above, so a crash
   // cannot leave an unidentifiable PG log behind.
-  ctx->xattr.blob_set_xattr(rblob->blob);
-  spdk_blob_sync_md(rblob->blob, make_disklog_sync_done, ctx);
+  ctx->xattr.blob_set_xattr(rblob->handle());
+  spdk_blob_sync_md(rblob->handle(), make_disklog_sync_done, ctx);
 }
 
 void make_disk_log(struct spdk_blob_store *bs, struct spdk_io_channel *channel,

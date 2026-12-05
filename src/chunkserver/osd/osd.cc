@@ -8,6 +8,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "pg/types.h"
 #include "spdk/stdinc.h"
 #include "spdk/env.h"
 #include "spdk/event.h"
@@ -18,7 +19,7 @@
 #include "pg/manager.h"
 #include "pg/blob_recovery.h"
 #include "config/config.h"
-#include "log/config.h"
+#include "observability/logging_config.h"
 #include "osd/osd_service.h"
 #include "transport/rdma/server.h"
 #include "transport/rpc/connect_cache.h"
@@ -29,7 +30,7 @@
 #include "observability/data_statistics.h"
 #include "runtime/get_core.h"
 #include "runtime/spdk_executor.h"
-#include "mon_client.h"
+#include "osd/controlplane/mon_client.h"
 #include "transport/tcp/server.h"
 #include "observability/metrics.h"
 #include "observability/tracing.h"
@@ -325,7 +326,7 @@ static void create_rpc_server(server_t* server, uint32_t shard_id) {
 
     auto opts = msg::rdma::server::make_options(server->pt);
     auto saved_port = get_rpc_port(shard_id);
-    opts->port = saved_port.value_or(utils::get_random_port());
+    opts->port = saved_port.value_or(utils::random_int(9000, 10000));
     SPDK_NOTICELOG(
       "Starting rpc server on core %d, shard id %d, listen port is %d\n",
       ::spdk_env_get_current_core(), shard_id, opts->port);
@@ -362,7 +363,7 @@ static void create_rpc_server(server_t* server, uint32_t shard_id) {
                   opts->port, shard_id);
                 saved_port.reset();
             }
-            opts->port = utils::get_random_port();
+            opts->port = utils::random_int(9000, 10000);
             continue;
         } catch (const std::exception& e) {
             SPDK_ERRLOG("ERROR: Create rpc server failed, %s\n", e.what());
@@ -442,12 +443,12 @@ void start_monitor(server_t* ctx) {
 
             req_ctx->this_client->start_cluster_map_poller();
             g_data_statistics->set_reporter(
-              [client = g_monitor_client](std::map<std::string, utils::cluster_io>& ios) {
+              [client = g_monitor_client](std::map<std::string, observability::cluster_io>& ios) {
                   client->send_data_statistics_request(ios);
               });
       };
 
-    std::map<uint32_t, utils::core_shard_map> sharded_ports{};
+    std::map<uint32_t, pg::core_shard_map> sharded_ports{};
     uint32_t index = 0;
     uint32_t core_id = 0;
     uint32_t port = 0;
@@ -460,7 +461,7 @@ void start_monitor(server_t* ctx) {
           index,
           ctx->transport_mode.c_str(),
           port);
-        sharded_ports[index] = utils::core_shard_map{
+        sharded_ports[index] = pg::core_shard_map{
           port,
           core_id,
           index};
@@ -876,7 +877,7 @@ static void osd_service_load(void *arg){
       g_monitor_client->set_pg_manager(global_pm);
 
       auto* load_ctx = new pm_load_context{server, global_pm.get()};
-      global_pm->start(load_ctx, g_monitor_client);
+      global_pm->start(load_ctx, make_pg_event_handlers(g_monitor_client));
   });
 }
 
@@ -1125,7 +1126,7 @@ static int from_configuration(server_t* server) {
     auto pos = monitors.begin();
     for(; pos != monitors.end(); pos++){
         auto mon_addr = pos->second.get_value<std::string>();
-        server->monitors.emplace_back(std::move(mon_addr), utils::default_monitor_port);
+        server->monitors.emplace_back(std::move(mon_addr), monitor::default_port);
     }
 
     if (server->monitors.empty()) {

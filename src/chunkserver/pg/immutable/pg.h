@@ -1,5 +1,6 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #pragma once
+#include "pg/types.h"
 #include "localstore/objectstore/object_store.h"
 #include "transport/generated/internal_osd.pb.h"
 #include <memory>
@@ -26,7 +27,7 @@ public:
     int primary() const { return _config.members(0); }
     int status() const;
     void freeze() { _frozen = true; }
-    bool matches(const std::vector<utils::osd_info_t>& members) const;
+    bool matches(const std::vector<::pg::osd_info_t>& members) const;
     void put(const osd::put_request*, osd::write_reply*, google::protobuf::Closure*);
     void read(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,
               google::protobuf::RpcController* = nullptr);
@@ -59,7 +60,7 @@ private:
 
 using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
-            const std::vector<utils::osd_info_t>& members,
+            const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections, pg_complete complete);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<connect_cache> connections,

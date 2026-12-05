@@ -4,14 +4,21 @@
 compile_library(
   NAME monitor_client
   SRCS
-    ../transport/generated/monitor.pb.cc
-    ../transport/generated/monitor.grpc.pb.cc
+    ../../transport/generated/monitor.pb.cc
+    ../../transport/generated/monitor.grpc.pb.cc
     log_components.cc
     client.cc
   DEPS
+    runtime
     spdk::spdk
     protobuf
     grpcpp
 )
 
 add_dependencies(omnistore_monitor_client omnistore_protocol_cpp)
+
+compile_library(
+  NAME controlplane
+  SRCS mon_client.cc
+  DEPS monitor_client pg
+)

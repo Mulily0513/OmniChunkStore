@@ -4,6 +4,7 @@ compile_library(
     objectstore/object_store.cc
     objectstore/blob_recovery.cc
     core/rolling_blob.cc
+    logstore/log_store.cc
     storage_manager.cc
     core/blob_manager.cc
     kvstore/kv_store.cc

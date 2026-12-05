@@ -12,7 +12,9 @@
 
 #include <spdk/log.h>
 #include <spdk/thread.h>
+#include <functional>
 #include <optional>
+#include <string>
 
 #include <utility>
 

@@ -1,0 +1,28 @@
+// Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <vector>
+
+struct pg_leader_elected {
+    int32_t leader_id;
+    uint64_t pool_id;
+    uint64_t pg_id;
+    std::vector<int32_t> members;
+    std::vector<int32_t> next_members;
+};
+
+struct pg_membership_changed {
+    int result;
+    uint64_t pool_id;
+    uint64_t pg_id;
+    std::vector<int32_t> members;
+};
+
+struct pg_event_handlers {
+    using acknowledge = std::function<void(bool)>;
+    std::function<void(pg_leader_elected)> leader_elected;
+    // A successful acknowledgement means the control plane accepted the result.
+    std::function<void(pg_membership_changed, acknowledge)> membership_changed;
+};

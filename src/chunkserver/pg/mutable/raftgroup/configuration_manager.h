@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "pg/types.h"
 #include <deque>
 #include <vector>
 #include<memory>
@@ -258,7 +259,7 @@ public:
     // Refresh endpoint metadata learned from the current Monitor map. This
     // repairs configurations written by older versions that persisted peer
     // ports as zero and makes the repair durable for the next restart.
-    bool refresh_node_endpoints(const std::vector<utils::osd_info_t>& osds, uint32_t shard_id);
+    bool refresh_node_endpoints(const std::vector<pg::osd_info_t>& osds, uint32_t shard_id);
 
 private:
     std::pair<bool, std::string> serialize();

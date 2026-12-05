@@ -51,6 +51,7 @@ struct rblob_rw_ctx {
   uint64_t start_pos;
   uint64_t lba;
   uint64_t len;
+  uint64_t prefix = 0;
 
   rblob_rw_complete cb_fn;
   void* arg;
@@ -137,6 +138,8 @@ public:
             blob_id = spdk_blob_get_id(blob);
     }
 
+    spdk_blob* handle() const noexcept { return blob; }
+
     void stop() {
       SPDK_NOTICELOG("put rblob super buffer\n");
       buffer_pool_put(super);
@@ -171,7 +174,7 @@ public:
         ctx->rb = this;
 
         // 如果右侧空间足够，就直接写，不需要分割
-        if (is_rolled() || length < front_to_end()) {
+        if (is_rolled() || length <= front_to_end()) {
             uint64_t start_pos = front.pos;
 
             ctx->iov = std::move(bl.to_iovec());
@@ -211,6 +214,7 @@ public:
         next->start_pos = front.pos + first_len;    // 从第一次写结束位置开始写
         next->lba = pos_to_lba(next->start_pos);
         next->len = second_len;
+        next->prefix = first_len;
 
         SPDK_DEBUGLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
                        ctx->start_pos, ctx->lba, first_len, next->start_pos, next->lba, second_len);
@@ -285,6 +289,7 @@ public:
             next->start_pos = start + first_len;    // 从第一次写结束位置开始写
             next->lba = pos_to_lba(next->start_pos);
             next->len = second_len;
+            next->prefix = first_len;
 
             SPDK_DEBUGLOG(blob_log, "blob read pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
                     ctx->start_pos, ctx->lba, first_len, next->start_pos, next->lba, second_len);
@@ -295,7 +300,7 @@ public:
 
         // 除了需要分两次读写的情况，到这里就是可以一次性读取
         //虽然iovec数组本身在ctx结束后就析构了，但是外部传进来的bl，其每片地址指向的内存是一直存在的
-        ctx->iov = std::move(bl.to_iovec());
+        ctx->iov = bl.to_iovec(0, length);
         ctx->start_pos = start;
         ctx->lba = pos_to_lba(start);
         ctx->len = length;
@@ -320,7 +325,7 @@ public:
         ctx->rblob = this;
 
         // 如果前方有足够的空间，直接trim
-        if (!is_rolled() || length < back_to_end()) {
+        if (!is_rolled() || length <= back_to_end()) {
             // SPDK_NOTICELOG("trim back case 1. pos from  %lu to %lu, lba from  %lu to %lu\n",
             //     back.pos, back.pos + length,
             //     pos_to_lba(back.pos), pos_to_lba(back.pos + length));
@@ -376,7 +381,7 @@ public:
         ctx->rblob = this;
 
         // 如果front后方有足够的空间，直接trim
-        if (!is_rolled() || length < begin_to_front()) {
+        if (!is_rolled() || begin_to_front() == 0 || length <= begin_to_front()) {
             auto pos = front.pos - length;
             ctx->lba = pos_to_lba(pos);
             ctx->len = length;
@@ -430,7 +435,12 @@ public:
 
         if (rberrno) {
             SPDK_ERRLOG("rolling_blob lba:%lu len:%lu rw failed:%s\n", ctx->lba, ctx->len, spdk_strerror(rberrno));
-            ctx->cb_fn(ctx->arg, {ctx->start_pos, ctx->len}, rberrno);
+            auto* completion = ctx->next ? ctx->next : ctx;
+            if (!ctx->is_read) ctx->rb->inflight_rw.erase(completion->start_pos + completion->len);
+            const auto result = rblob_rw_result{completion->start_pos - completion->prefix,
+                                                completion->len + completion->prefix};
+            completion->cb_fn(completion->arg, result, rberrno);
+            delete ctx->next;
             delete ctx;
             return;
         }
@@ -456,7 +466,7 @@ public:
             ctx->rb->maybe_advance_front(ctx->start_pos + ctx->len);
         }
 
-        ctx->cb_fn(ctx->arg, {ctx->start_pos, ctx->len}, rberrno);
+        ctx->cb_fn(ctx->arg, {ctx->start_pos - ctx->prefix, ctx->len + ctx->prefix}, rberrno);
         delete(ctx);
     }
 
@@ -465,9 +475,9 @@ public:
 
         if (rberrno) {
             SPDK_ERRLOG("rolling_blob lba:%lu len:%lu trim back failed:%s\n", ctx->lba, ctx->len, spdk_strerror(rberrno));
-            ctx->cb_fn(ctx->arg, rberrno);
-            /// TODO(sunyifang): 这里还有些问题，如果有next，也并不会delete next。
-            ///       上面rw也存在这个问题，下次统一fix。
+            auto* completion = ctx->next ? ctx->next : ctx;
+            completion->cb_fn(completion->arg, rberrno);
+            delete ctx->next;
             delete ctx;
             return;
         }
@@ -563,30 +573,26 @@ public:
             return;
         }
 
-        auto result = ctx->check(ctx->bl, ctx->pos);
-        auto all_valid = std::get<0>(result);
-        auto valid_size = std::get<1>(result);
-        auto next_unit = std::get<2>(result);
-        if(next_unit > ctx->length)
-            ctx->length *= 2;
-        SPDK_INFOLOG(blob_log, "load rblob: check res [%d, %lu, %lu]\n", all_valid, valid_size, next_unit);
-        if(all_valid && valid_size > 0){
-            ctx->pos += valid_size;
-            free_buffer_list(ctx->bl);
-            SPDK_INFOLOG(blob_log, "load rblob: read pos %lu length %lu\n", ctx->pos, ctx->length);
-            ctx->bl = std::move(make_buffer_list(ctx->length / 4096));
-            ctx->rblob->read(ctx->pos, ctx->length, ctx->bl, &rolling_blob::load_read_done, ctx, true);
-            return;
-        }else{
-            ctx->pos += valid_size;
-            SPDK_INFOLOG(blob_log, "load rblob: read pos %lu length %lu\n", ctx->pos, ctx->length);
-            free_buffer_list(ctx->bl);
-            //读到了空的或无效的blob data,设置front
-            ctx->rblob->set_front(ctx->pos);
-            ctx->cb_fn(ctx->arg, 0);
-            delete ctx;
+        while (ctx->bl.bytes() > res.len) {
+            auto buffer = ctx->bl.pop_back_buffer();
+            buffer_pool_put(buffer);
+        }
+        auto [more, consumed, request] = res.len ? ctx->check(ctx->bl, ctx->pos)
+            : std::tuple<bool, uint64_t, uint64_t>{false, 0, 0};
+        ctx->pos += consumed;
+        free_buffer_list(ctx->bl);
+
+        auto* blob = ctx->rblob;
+        const auto remaining = blob->size() - (ctx->pos - blob->back_pos());
+        if (more && remaining && (consumed || (request > res.len && request <= remaining))) {
+            ctx->length = std::min(remaining, std::max(ctx->length, request));
+            ctx->bl = make_buffer_list(ctx->length / 4096);
+            blob->read(ctx->pos, ctx->length, ctx->bl, load_read_done, ctx, true);
             return;
         }
+        blob->set_front(ctx->pos);
+        ctx->cb_fn(ctx->arg, 0);
+        delete ctx;
     }
 
     /*
@@ -703,6 +709,8 @@ public:
      *  只有在load时才会调用
      *
      */
+    void set_back(uint64_t pos) { back = {pos, pos_to_lba(pos)}; }
+
     void set_front(uint64_t pos){
         front.pos = pos;
         front.lba = pos_to_lba(front.pos);
@@ -713,7 +721,7 @@ private:
     }
 
     bool need_roll(uint64_t start, uint64_t length) {
-        return start / size()  != (start + length) / size();
+        return length > pos_to_end(start);
     }
 
     uint64_t available() {
@@ -785,8 +793,6 @@ private:
     std::map<uint64_t, bool> inflight_rw;
 
     // 创建完，需要向blob中写入xattr，所以需要访问blob
-    friend void make_disklog_blob_done(void *, struct rolling_blob*, int);
-    friend void make_kvstore_blob_done(void *, struct rolling_blob*, int);
 };
 
 

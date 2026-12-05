@@ -1,7 +1,7 @@
 // Copyright (c) 2026 OmniStore contributors.
 // OmniStore is licensed under Mulan PSL v2.
 
-#include "monitor_client/client.h"
+#include "osd/controlplane/client.h"
 
 #include <grpcpp/server_builder.h>
 

@@ -101,6 +101,13 @@ public:
     total -= len;
   }
 
+  spdk_buffer pop_back_buffer() noexcept {
+    auto buffer = back();
+    total -= buffer.size();
+    pop_back();
+    return buffer;
+  }
+
   spdk_buffer pop_front() noexcept {
     spdk_buffer ret = front();
     size_t len = ret.size();
@@ -130,7 +137,7 @@ public:
     auto it = begin();
     size_t discard = 0, chosen = 0;
 
-    while (discard + it->size() <= pos && it != end()) {
+    while (it != end() && discard + it->size() <= pos) {
       discard += it->size();
       // std::cout << "discard:" << discard << std::endl;
       it++;

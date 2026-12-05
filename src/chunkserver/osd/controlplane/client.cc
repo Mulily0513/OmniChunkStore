@@ -9,18 +9,19 @@
  * See the Mulan PSL v2 for more details.
  */
 
-#include "monitor_client/client.h"
+#include "pg/types.h"
+#include "osd/controlplane/client.h"
 #include "transport/generated/monitor.pb.h"
-#include "runtime/err_num.h"
+#include "status.h"
 
 namespace {
 static void make_sharded_ports(
     const google::protobuf::Map<google::protobuf::uint32, msg::ShardCore>& proto_shard_ports,
-    std::map<uint32_t, utils::core_shard_map>& osd_sharded_ports) {
+    std::map<uint32_t, pg::core_shard_map>& osd_sharded_ports) {
     for (auto it = proto_shard_ports.begin(); it != proto_shard_ports.end(); ++it) {
         osd_sharded_ports.emplace(
           it->first,
-          utils::core_shard_map{
+          pg::core_shard_map{
             it->second.port(),
             it->second.coreid(),
             it->first});
@@ -220,7 +221,7 @@ bool client::core_poller_handler() {
 }
 
 void client::create_pg(pg_map::pool_id_type pool_id, std::string& pool_name, pg_map::version_type pool_version, const msg::PGInfo &info){
-    auto pit = std::make_unique<utils::pg_info_type>();
+    auto pit = std::make_unique<pg::pg_info_type>();
     pit->pg_id = info.pgid();
     pit->version = info.version();
     pit->active = true;
@@ -456,7 +457,7 @@ void client::process_pg_map(const msg::GetPgMapResponse& pg_map_response) {
     }
 }
 
-void client::connect_osd(utils::osd_info_t &) {
+void client::connect_osd(pg::osd_info_t &) {
 }
 
 void client::process_osd_map(std::shared_ptr<msg::Response> response) {
@@ -553,12 +554,12 @@ void client::process_osd_map(std::shared_ptr<msg::Response> response) {
               osds[i].isup(),
               should_create_connect);
 
-            auto osd_info = std::make_unique<utils::osd_info_t>(
+            auto osd_info = std::make_unique<pg::osd_info_t>(
               osds[i].osdid(),
               osds[i].isin(),
               osds[i].isup(),
               osds[i].ispendingcreate(),
-              std::map<uint32_t, utils::core_shard_map>{},
+              std::map<uint32_t, pg::core_shard_map>{},
               osds[i].address());
             auto& proto_shard_ports = osds[i].sharded_ports();
             make_sharded_ports(proto_shard_ports, osd_info->sharded_ports);
@@ -929,11 +930,11 @@ bool client::consume_request() {
     return ret;
 }
 
-utils::osd_info_t* client::get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id) {
+pg::osd_info_t* client::get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id) {
     return get_pg_available_osd_info(pool_id, pg_id, -1);
 }
 
-utils::osd_info_t* client::get_pg_available_osd_info(
+pg::osd_info_t* client::get_pg_available_osd_info(
   int32_t pool_id,
   int32_t pg_id,
   int32_t excluded_osd_id) {
@@ -978,7 +979,7 @@ int client::get_pg_num(int32_t pool_id) {
     return it->second.size();
 }
 
-utils::osd_info_t* client::get_osd_info(const int32_t node_id) {
+pg::osd_info_t* client::get_osd_info(const int32_t node_id) {
     auto it = _osd_map.data.find(node_id);
     if (it == _osd_map.data.end()) {
         return nullptr;

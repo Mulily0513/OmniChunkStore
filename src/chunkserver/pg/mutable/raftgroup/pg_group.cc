@@ -8,6 +8,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
+#include "pg/types.h"
 #include "pg_group.h"
 #include "spdk/log.h"
 #include "spdk/thread.h"
@@ -28,11 +29,11 @@ std::string pg_id_to_name(uint64_t pool_id, uint64_t pg_id){
 }
 
 int pg_group_t::create_pg(std::shared_ptr<state_machine> sm_ptr,  uint32_t shard_id, uint64_t pool_id,
-            uint64_t pg_id, std::vector<utils::osd_info_t>&& osds, disk_log* log,
-            std::shared_ptr<monitor::client> mon_client){
+            uint64_t pg_id, std::vector<pg::osd_info_t>&& osds, disk_log* log,
+            std::shared_ptr<const pg_event_handlers> events){
     SPDK_INFOLOG(pg_group, "create pg %lu.%lu\n", pool_id, pg_id);
     int ret = 0;
-    auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), mon_client);
+    auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), events);
 
     raft->raft_set_timer();
     _pg_add(shard_id, raft, pool_id, pg_id);
@@ -43,8 +44,8 @@ int pg_group_t::create_pg(std::shared_ptr<state_machine> sm_ptr,  uint32_t shard
 }
 
 void pg_group_t::load_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,
-                disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<monitor::client> mon_client){
-    auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), mon_client);
+                disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<const pg_event_handlers> events){
+    auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), events);
 
     raft->raft_set_timer();
     _pg_add(shard_id, raft, pool_id, pg_id);
@@ -72,7 +73,7 @@ int pg_group_t::refresh_pg_peer_endpoints(
   uint32_t shard_id,
   uint64_t pool_id,
   uint64_t pg_id,
-  const std::vector<utils::osd_info_t>& osds) {
+  const std::vector<pg::osd_info_t>& osds) {
     auto raft = get_pg(shard_id, pool_id, pg_id);
     if (!raft) {
         return err::RAFT_ERR_NOT_FOUND_PG;
@@ -256,13 +257,13 @@ void shard_manager::dispatch_heartbeats(){
 }
 
 
-void pg_group_t::load_pgs_map(std::map<uint64_t, std::vector<utils::pg_info_type>> &pools){
+void pg_group_t::load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>> &pools){
     for(auto &sm : _shard_mg){
         for(auto &[_, pg] : sm._pgs){
             auto pool_id = pg->raft_get_pool_id();
             auto pg_id = pg->raft_get_pg_id();
             auto node_ids = pg->get_nodes_stat().get_node_ids();
-            utils::pg_info_type info{
+            pg::pg_info_type info{
               .pg_id = pg_id,
               .version = 0,
               .active = false,

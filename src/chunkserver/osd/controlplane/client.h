@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "pg/types.h"
 #include "transport/generated/monitor.grpc.pb.h"
 #include "transport/generated/monitor.pb.h"
 #include "runtime/utils.h"
@@ -38,6 +39,8 @@
 #include <list>
 
 namespace monitor {
+
+inline constexpr uint16_t default_port = 3333;
 
 
 class client {
@@ -119,7 +122,7 @@ public:
         using osd_id_type = int32_t;
         using version_type = int64_t;
 
-        std::unordered_map<osd_id_type, std::unique_ptr<utils::osd_info_t>> data{};
+        std::unordered_map<osd_id_type, std::unique_ptr<pg::osd_info_t>> data{};
         version_type version{-1};
     };
 
@@ -206,7 +209,7 @@ public:
             return pools.contains(pool_id);
         }
 
-        std::unordered_map<pool_id_type, std::unordered_map<pg_id_type, std::unique_ptr<utils::pg_info_type>>> pool_pg_map{};
+        std::unordered_map<pool_id_type, std::unordered_map<pg_id_type, std::unique_ptr<pg::pg_info_type>>> pool_pg_map{};
         std::unordered_map<pool_id_type, version_type> pool_version{};
         std::unordered_map<pool_id_type, pool_update_info> pool_update{};
         std::unordered_map<pool_id_type, std::string> pools;
@@ -579,13 +582,13 @@ public:
     void handle_emplace_request(request_context*);
     void send_cluster_map_request();
     bool core_poller_handler();
-    utils::osd_info_t* get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id);
-    utils::osd_info_t* get_pg_available_osd_info(
+    pg::osd_info_t* get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id);
+    pg::osd_info_t* get_pg_available_osd_info(
       int32_t pool_id,
       int32_t pg_id,
       int32_t excluded_osd_id);
     int get_pg_num(int32_t pool_id);
-    utils::osd_info_t* get_osd_info(const int32_t node_id);
+    pg::osd_info_t* get_osd_info(const int32_t node_id);
     pg_map& get_pg_map(){
         return _pg_map;
     }
@@ -594,13 +597,13 @@ public:
     // Peer connections are data-plane state.  They are established and
     // retried independently of the control-plane map.  A failed connection
     // must not prevent the current PG map from being applied.
-    virtual void connect_osd(utils::osd_info_t &);
+    virtual void connect_osd(pg::osd_info_t &);
     virtual void remove_osd_connect(int , utils::complete_fun&& conn_cb) {
         conn_cb(nullptr, 0);
     };
 
     virtual void delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &, uint64_t,
-                std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<utils::pg_info_type>> &) {};
+                std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) {};
 
     virtual void change_pg_membership(const msg::PGInfo &,
                         pg_map::pool_id_type,

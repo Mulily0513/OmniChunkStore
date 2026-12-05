@@ -2,7 +2,7 @@
  * omnistore is licensed under Mulan PSL v2.
  */
 
-#include "log/config.h"
+#include "observability/logging_config.h"
 
 #include <spdk/log.h>
 

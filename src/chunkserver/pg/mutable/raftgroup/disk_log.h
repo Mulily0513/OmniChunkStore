@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "localstore/core/rolling_blob.h"
+#include "localstore/logstore/log_store.h"
 #include "localstore/core/blob_types.h"
 #include "runtime/memory/buffer_pool.h"
 #include "log_entry.h"
@@ -83,7 +83,6 @@ public:
       if (_trim_poller) {
           spdk_poller_unregister(&_trim_poller);
       }
-      delete _rblob;
     }
 
     void start(){
@@ -94,7 +93,7 @@ public:
         const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
-        uint64_t pos = _rblob->front_pos();
+        uint64_t pos = _rblob.front_pos();
         for (auto& entry : entries) {
             auto sbuf = buffer_pool_get();
             EncodeLogHeader(sbuf, entry);
@@ -119,7 +118,7 @@ public:
 
         ctx->blob_io_started_at = std::chrono::steady_clock::now();
         const auto blob_submit_started_at = std::chrono::steady_clock::now();
-        _rblob->append(ctx->bl, log_append_done, ctx);
+        _rblob.append(ctx->bl, log_append_done, ctx);
         observability::observe_stage(
           "raft", "log_blob_submit",
           std::chrono::duration_cast<std::chrono::microseconds>(
@@ -131,7 +130,7 @@ public:
         const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
-        uint64_t pos = _rblob->front_pos();
+        uint64_t pos = _rblob.front_pos();
         auto sbuf = buffer_pool_get();
         EncodeLogHeader(sbuf, entry);
 
@@ -149,7 +148,7 @@ public:
 
         ctx->blob_io_started_at = std::chrono::steady_clock::now();
         const auto blob_submit_started_at = std::chrono::steady_clock::now();
-        _rblob->append(ctx->bl, log_append_done, ctx);
+        _rblob.append(ctx->bl, log_append_done, ctx);
         observability::observe_stage(
           "raft", "log_blob_submit",
           std::chrono::duration_cast<std::chrono::microseconds>(
@@ -199,7 +198,7 @@ public:
         ctx->bl = std::move(make_buffer_list(size / 4096));
         // 注意:read的时候，buffer_list整体都是在这里申请的。
         //     其中header部分在decode后马上就free了，而data部分会放在log_entry.data中返回给调用者
-        _rblob->read(pos, size, ctx->bl, log_read_done, ctx);
+        _rblob.read(pos, size, ctx->bl, log_read_done, ctx);
     }
 
     // TODO(sunyifang): 不应该这样free。
@@ -210,10 +209,9 @@ public:
         }
         // 始终记住cb_fn是上面一层传入的函数，我们传入的lambda会在close之后调用
         // 调用时，里面会把arg传进lambda的第一个参数
-        _rblob->close(
+        _rblob.close(
           [cb_fn, this](void* arg, int rberrno){
             SPDK_NOTICELOG("disklog stop\n");
-            _rblob->stop();
             cb_fn(arg, rberrno);
           },
           arg);
@@ -222,7 +220,7 @@ public:
 
     //删除blob
     void remove_blob(struct spdk_blob_store *bs, log_op_complete cb_fn, void* arg) {
-        _rblob->remove_blob(bs, std::move(cb_fn), arg);
+        _rblob.remove_blob(bs, std::move(cb_fn), arg);
     }
 
     uint64_t get_term_id(uint64_t index) {
@@ -320,8 +318,8 @@ public:
           trim_back(_lowest_index, _trim_index - 1000, [](void *, int){}, nullptr);
           _trims_count++;
           return true;
-      } else if(_rblob->should_trim(TRIM_TRIGGER_PERCENTAGE)) {
-          auto trim_pos = _rblob->get_trim_pos(TRIM_PERCENTAGE);
+      } else if(_rblob.should_trim(TRIM_TRIGGER_PERCENTAGE)) {
+          auto trim_pos = _rblob.get_trim_pos(TRIM_PERCENTAGE);
           auto index = get_near_up_index(trim_pos);
           if(index > _trim_index)
               index = _trim_index;
@@ -360,7 +358,7 @@ public:
         _index_map.erase(start_it, end_it);
         _lowest_index = end_index + 1;
 
-        _rblob->trim_back(trim_length, cb_fn, arg);
+        _rblob.trim_back(trim_length, cb_fn, arg);
     }
 
     /* 截断start_index（包括start_index）之后的log */
@@ -383,7 +381,7 @@ public:
         _index_map.erase(start_it, end_it);
         _highest_index = start_index - 1;
 
-        _rblob->trim_front(trim_length, cb_fn, arg);
+        _rblob.trim_front(trim_length, cb_fn, arg);
     }
 
     void advance_trim_index(uint64_t index) {
@@ -401,7 +399,7 @@ public:
               << " index_map rbegin:" << _index_map.rbegin()->first
               << " _polls_count:" << _polls_count
               << " _trims_count:" << _trims_count
-              << "\nrblob state:" << _rblob->dump_state()
+              << "\nrblob state:" << _rblob.dump_state()
               << std::endl;
       return sstream.str();
     }
@@ -489,10 +487,10 @@ public:
         };
 
         SPDK_INFOLOG(disk_log, "in disk log load, _lowest_index %lu _highest_index %lu\n", _lowest_index, _highest_index);
-        _rblob->load(std::move(load_done), arg, std::move(check_data));
+        _rblob.recover_legacy(std::move(check_data), std::move(load_done), arg);
     }
 private:
-    rolling_blob* _rblob;
+    localstore::log_store _rblob;
     struct spdk_poller *_trim_poller{nullptr};
     uint64_t _polls_count = 0;
     uint64_t _trims_count = 0;

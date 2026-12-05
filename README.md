@@ -188,17 +188,23 @@ OmniChunkStore/
 ├── src/
 │   ├── monitor/               # Go 控制面服务实现
 │   └── chunkserver/           # C++ 数据面服务实现
-│       ├── osd/               # 服务启动、RPC 分发和 Monitor 协作
-│       ├── pg/                # PG 生命周期和 CPU 分片管理
-│       │   └── mutable/       # 现有 Mutable 读写、状态机及 Raft 复制
-│       │       └── raftgroup/ # Raft 实现和专属磁盘日志
-│       ├── localstore/        # 通用本地对象存储、Blob 和 I/O
-│       ├── transport/         # RPC、TCP/RDMA 传输和私有协议
-│       ├── runtime/           # SPDK 分片和 Reactor 运行时
-│       ├── monitor_client/    # ChunkServer 到 Monitor 的客户端
-│       ├── config/            # 配置解析与校验
-│       ├── log/               # 日志配置
-│       └── observability/     # C++ Metrics 和 Trace
+│       ├── config/
+│       ├── localstore/
+│       │   ├── core/
+│       │   ├── objectstore/
+│       │   └── kvstore/
+│       ├── observability/
+│       ├── osd/
+│       │   └── controlplane/
+│       ├── pg/
+│       │   ├── mutable/raftgroup/
+│       │   └── immutable/
+│       ├── runtime/memory/
+│       ├── transport/
+│       │   ├── rpc/
+│       │   ├── tcp/
+│       │   └── rdma/
+│       └── tests/
 ├── sdk/go/                    # Go Chunk SDK
 ├── deploy/                   # 部署清单、配置和镜像
 ├── tests/                    # 单元、集成、故障恢复和性能测试
@@ -206,7 +212,7 @@ OmniChunkStore/
 └── docs/                     # 暂存的架构图和设计材料
 ```
 
-Mutable 请求路径为 `osd → pg/manager → pg/mutable → localstore`；Raft 及其日志仅属于 Mutable 实现。此目录拆分不改变现有协议、持久化格式或一致性语义，Immutable Pool 尚未实现。
+OSD 组装 ControlPlane、PG、Transport 和 LocalStore。PG 通过事件回调上报 Leader 选举及成员变更结果，ControlPlane 负责 Monitor 请求、重试和 ACK。Mutable PG 拥有 Raft 和专属磁盘日志。Transport 与 LocalStore 共同使用 Runtime，各自独立构建。Logging、Metrics、Tracing 和运行统计由 Observability 管理。
 
 ## 许可证
 
