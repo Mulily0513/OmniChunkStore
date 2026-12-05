@@ -3,6 +3,8 @@ compile_library(
   SRCS
     core_sharded.cc
     get_core.cc
+    memory/buffer_pool.cc
+    memory/spdk_buffer.cc
   DEPS
     spdk::spdk
     numa

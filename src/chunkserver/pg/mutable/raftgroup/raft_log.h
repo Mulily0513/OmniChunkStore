@@ -20,7 +20,7 @@
 #include "raft_cache.h"
 
 #include "pg/mutable/raftgroup/disk_log.h"
-#include "localstore/spdk_buffer.h"
+#include "runtime/memory/spdk_buffer.h"
 
 class raft_server_t;
 

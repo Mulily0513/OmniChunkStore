@@ -5,6 +5,7 @@
 
 #include "transport/rdma/client.h"
 #include "transport/tcp/client.h"
+#include "runtime/spdk_executor.h"
 
 #include <boost/property_tree/ptree.hpp>
 
@@ -35,10 +36,10 @@ public:
       const int sock_id = SPDK_ENV_SOCKET_ID_ANY)
       : _mode(parse_transport_mode(conf)) {
         if (_mode == transport_mode::tcp) {
-            _tcp = std::make_shared<msg::tcp::client>(
-              std::move(name),
-              thread,
-              msg::tcp::client::make_options(conf));
+            tcp::execution executor{.prepare_worker = runtime::prepare_blocking_worker};
+            if (thread) executor.post_completion = runtime::spdk_executor{thread};
+            _tcp = std::make_shared<tcp::client>(
+              std::move(name), tcp::client::make_options(conf), std::move(executor));
         } else {
             _rdma = std::make_shared<msg::rdma::client>(
               std::move(name),

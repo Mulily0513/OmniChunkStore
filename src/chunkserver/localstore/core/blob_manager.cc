@@ -10,7 +10,6 @@
  */
 
 #include "blob_manager.h"
-#include "localstore/objectstore/object_store.h"
 #include "runtime/units.h"
 #include "runtime/err_num.h"
 #include "runtime/utils.h"
@@ -23,6 +22,7 @@
 #include <string>
 #include <assert.h>
 #include <chrono>
+#include <unordered_set>
 
 SPDK_LOG_REGISTER_COMPONENT(blob_log)
 
@@ -35,7 +35,7 @@ struct blobstore_manager {
   struct spdk_io_channel* channel{nullptr};
   blob_pool               pool;
 
-  blob_tree blobs; // 初始化时，读取磁盘blob的xattr，找到blob的映射关系
+  std::unordered_set<spdk_blob*> recovered;
   std::unique_ptr<localstore::flush_batcher> durability;
 };
 
@@ -75,10 +75,6 @@ public:
       return;
     }
     pool.set_blobstore(bs);
-    for (auto &blob : _bs_mgrs[index].blobs.pool_blobs) {
-      pool.load_existing(std::move(blob));
-    }
-    _bs_mgrs[index].blobs.pool_blobs.clear();
     pool.start(cb_fn, arg);
   }
 
@@ -106,8 +102,8 @@ public:
     return _bs_mgrs[index].pool;
   }
 
-  blob_tree& get_blob_tree(uint32_t index){
-    return _bs_mgrs[index].blobs;
+  auto& recovered_blobs(uint32_t index) {
+    return _bs_mgrs[index].recovered;
   }
 
 private:
@@ -206,9 +202,8 @@ struct spdk_io_channel* global_io_channel(uint32_t shard_id) {
     return g_bs_mgr->get_channel(shard_id);
 }
 
-blob_tree& global_blob_tree(uint32_t shard_id){
-    assert(shard_id < g_bs_mgr->size());
-    return g_bs_mgr->get_blob_tree(shard_id);
+void take_recovered_blob(uint32_t shard_id, spdk_blob* blob) {
+    g_bs_mgr->recovered_blobs(shard_id).erase(blob);
 }
 
 blob_pool& global_blob_pool(uint32_t shard_id) {
@@ -236,6 +231,7 @@ struct bm_context {
   uint64_t bs_start_offset;
   uint64_t bs_length;
   uint32_t shard_id;
+  std::shared_ptr<const blob_scan_handlers> handlers;
 };
 
 struct create_blob_ctx {
@@ -574,288 +570,82 @@ load_done(void *args, int bserrno) {
   delete ctx;
 }
 
-void parse_kv_xattr(struct spdk_blob *blob) {
-  auto xattr = kv_xattr::parse_xattr(blob);
+static void blob_iter_complete(void* arg, spdk_blob* blob, int rc);
 
-  SPDK_INFOLOG(blob_log, "kv xattr, blob id: %lu shard_id: %u\n", spdk_blob_get_id(blob), xattr.shard_id);
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("kv xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
-  }
-
-  g_bs_mgr->get_blob_tree(xattr.shard_id).kv_blob = spdk_blob_get_id(blob);
+static void scan_failed(bm_context* ctx, int rc) {
+  SPDK_ERRLOG("blob scan failed in shard %u: %s\n", ctx->shard_id, spdk_strerror(rc));
+  auto done = std::move(ctx->cb_fn);
+  auto* arg = ctx->args;
+  delete ctx;
+  done(arg, rc);
 }
 
-void parse_kv_checkpoint_xattr(struct spdk_blob *blob) {
-  auto xattr = kv_checkpoint_xattr::parse_xattr(blob);
-
-  SPDK_INFOLOG(blob_log, "kv checkpoint xattr, blob id: %lu shard_id: %u\n", spdk_blob_get_id(blob), xattr.shard_id);
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("kv checkpoint xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
+static void advance_scan(bm_context* ctx, spdk_blob* iter_blob, int rc) {
+  if (rc) {
+    struct failure {
+      bm_context* ctx;
+      int rc;
+    };
+    spdk_blob_close(iter_blob, [](void* arg, int) {
+      std::unique_ptr<failure> failed(static_cast<failure*>(arg));
+      scan_failed(failed->ctx, failed->rc);
+    }, new failure{ctx, rc});
+    return;
   }
-
-  auto &blobs = g_bs_mgr->get_blob_tree(xattr.shard_id);
-  blobs.kv_checkpoint_blob = spdk_blob_get_id(blob);
+  spdk_bs_iter_next(g_bs_mgr->get_blobstore(ctx->shard_id), iter_blob, blob_iter_complete, ctx);
 }
 
-void parse_kv_new_checkpoint_xattr(struct spdk_blob *blob) {
-  auto xattr = kv_checkpoint_new_xattr::parse_xattr(blob);
-
-  SPDK_INFOLOG(blob_log, "kv checkpoint new xattr, blob id: %lu shard_id: %u\n", spdk_blob_get_id(blob), xattr.shard_id);
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("kv checkpoint new xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
+static void blob_iter_complete(void* arg, spdk_blob* blob, int rc) {
+  auto* ctx = static_cast<bm_context*>(arg);
+  if (rc == -ENOENT) {
+    g_bs_mgr->start_blob_pool(ctx->shard_id, load_done, ctx);
+    return;
+  }
+  if (rc) {
+    scan_failed(ctx, rc);
+    return;
   }
 
-  auto &blobs = g_bs_mgr->get_blob_tree(xattr.shard_id);
-  blobs.kv_checkpoint_blob = spdk_blob_get_id(blob);
-}
-
-bool parse_log_xattr(struct spdk_blob *blob) {
-  auto xattr = log_xattr::parse_xattr(blob);
-  if (!xattr.has_value()) {
-      SPDK_ERRLOG("log blob %lu has invalid or incomplete metadata\n", spdk_blob_get_id(blob));
-      return false;
-  }
-
-  if (xattr->shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("log xattr, shard_id: %u bigger than shard num: %u", xattr->shard_id, g_bs_mgr->size());
-      return false;
-  }
-
-  SPDK_INFOLOG(blob_log, "log xattr, blob id: %lu shard_id: %u pg: %s blob size:%lu\n",
-      spdk_blob_get_id(blob), xattr->shard_id, xattr->pg.c_str(),
-      spdk_blob_get_num_clusters(blob) * spdk_bs_get_cluster_size(g_bs_mgr->get_blobstore(xattr->shard_id)));
-
-  g_bs_mgr->get_blob_tree(xattr->shard_id).log_blobs[xattr->pg] = blob;
-  return true;
-}
-
-void parse_object_xattr(struct spdk_blob *blob) {
-  auto xattr = object_xattr::parse_xattr(blob);
-
-  SPDK_INFOLOG(blob_log, "object xattr, blob id: %lu shard_id: %u pg: %s obj_name: %s\n",
-      spdk_blob_get_id(blob), xattr.shard_id, xattr.pg.c_str(), xattr.obj_name.c_str());
-
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("object xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
-  }
-
-  auto &blobs = g_bs_mgr->get_blob_tree(xattr.shard_id);
-  auto [pg_it, _] = blobs.object_blobs.try_emplace(xattr.pg);
-  auto [it, __] = pg_it->second.try_emplace(xattr.obj_name);
-  auto& object = it->second;
-
-  object.origin.blob = blob;
-  object.origin.blobid = spdk_blob_get_id(blob);
-  object.logical_size = xattr.logical_size;
-}
-
-void parse_object_snap_xattr(struct spdk_blob *blob) {
-  auto xattr = object_snap_xattr::parse_xattr(blob);
-
-  SPDK_INFOLOG(blob_log, "object snap xattr, blob id: %lu shard_id: %u pg: %s obj_name: %s snap_name: %s\n",
-      spdk_blob_get_id(blob), xattr.shard_id, xattr.pg.c_str(), xattr.obj_name.c_str(), xattr.snap_name.c_str());
-
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("object snap xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
-  }
-
-  auto &blobs = g_bs_mgr->get_blob_tree(xattr.shard_id);
-  auto [pg_it, _] = blobs.object_blobs.try_emplace(xattr.pg);
-  auto [it, __] = pg_it->second.try_emplace(xattr.obj_name);
-  auto& object = it->second;
-
-  object_store::snap snapshot;
-  snapshot.snap_blob.blobid = spdk_blob_get_id(blob);
-  snapshot.snap_blob.blob = blob;
-  snapshot.snap_name = xattr.snap_name;
-  object.snap_list.emplace_back(std::move(snapshot));
-}
-
-void parse_object_recover_xattr(struct spdk_blob *blob) {
-  auto xattr = object_recover_xattr::parse_xattr(blob);
-
-  SPDK_INFOLOG(blob_log, "object recover xattr, blob id: %lu shard_id: %u pg: %s obj_name: %s\n",
-      spdk_blob_get_id(blob), xattr.shard_id, xattr.pg.c_str(), xattr.obj_name.c_str());
-
-  if (xattr.shard_id >= g_bs_mgr->size()) {
-      SPDK_ERRLOG("object recover xattr, shard_id: %u bigger than shard num: %u", xattr.shard_id, g_bs_mgr->size());
-      return;
-  }
-
-  auto &blobs = g_bs_mgr->get_blob_tree(xattr.shard_id);
-  auto [pg_it, _] = blobs.object_blobs.try_emplace(xattr.pg);
-  auto [it, __] = pg_it->second.try_emplace(xattr.obj_name);
-  auto& object = it->second;
-
-  object.recover.blob = blob;
-  object.recover.blobid = spdk_blob_get_id(blob);
-}
-
-struct parse_blob_ctx{
-  bm_complete cb_fn;
-  void* args;
+  const void* value = nullptr;
+  size_t size = 0;
   blob_type type;
-};
+  if (spdk_blob_get_xattr_value(blob, "type", &value, &size) != 0 ||
+      !value || size != sizeof(type)) {
+    advance_scan(ctx, blob, -EINVAL);
+    return;
+  }
+  std::memcpy(&type, value, sizeof(type));
 
-static void parse_blob_xattr(void *arg, struct spdk_blob *blob, int rberrno){
-  parse_blob_ctx* ctx = (parse_blob_ctx*)arg;
-  if(rberrno){
-    SPDK_ERRLOG("open blob failed: %s\n", spdk_strerror(rberrno));
-    ctx->cb_fn(ctx->args, rberrno);
-    delete ctx;
+  const auto handler = ctx->handlers->find(type);
+  if (type != blob_type::free && handler == ctx->handlers->end()) {
+    advance_scan(ctx, blob, 0);
+    return;
+  }
+  if (type != blob_type::free && !handler->second.retain) {
+    advance_scan(ctx, blob, handler->second.recover(ctx->shard_id, blob));
     return;
   }
 
-  auto type_str = type_string(ctx->type);
-  int parse_errno = 0;
-  // SPDK_INFOLOG(blob_log, "blob id %lu type: %s\n", spdk_blob_get_id(blob), type_str.c_str());
-  switch (ctx->type) {
-    case blob_type::kv:
-      parse_kv_xattr(blob);
-      break;
-    case blob_type::log:
-    case blob_type::immutable_pg:
-      if (!parse_log_xattr(blob)) {
-        parse_errno = -EINVAL;
-      }
-      break;
-    case blob_type::object:
-      parse_object_xattr(blob);
-      break;
-    case blob_type::object_snap:
-      parse_object_snap_xattr(blob);
-      break;
-    case blob_type::object_recover:
-      parse_object_recover_xattr(blob);
-      break;
-    case blob_type::kv_checkpoint:
-      parse_kv_checkpoint_xattr(blob);
-      break;
-    case blob_type::kv_checkpoint_new:
-      parse_kv_new_checkpoint_xattr(blob);
-      break;
-    default:
-      break;
-  }
-  ctx->cb_fn(ctx->args, parse_errno);
-  delete ctx;
-}
-
-static void close_free_blob_complete(void *arg, int bserrno) {
-  parse_blob_ctx *ctx = (parse_blob_ctx *)arg;
-  if (bserrno) {
-    SPDK_ERRLOG("close free blob failed: %s\n", spdk_strerror(bserrno));
-  }
-  ctx->cb_fn(ctx->args, bserrno);
-  delete ctx;
-}
-
-
-void parse_open_blob_xattr(struct spdk_blob *blob, uint32_t shard_id, bm_complete cb_fn, void* args){
-  // Most blob types are handed to an asynchronous parser and are closed by
-  // the caller after parsing. Free blobs are the exception: they remain open
-  // and are transferred to the per-shard pool below.
-  const void *type_value = nullptr;
-  size_t len;
-  int rc;
-
-  rc = spdk_blob_get_xattr_value(blob, "type", &type_value, &len);
-  if (rc != 0 || type_value == nullptr || len != sizeof(blob_type)){
-    SPDK_ERRLOG("blob id %lu has no valid type metadata\n", spdk_blob_get_id(blob));
-    cb_fn(args, -EINVAL);
-    return;
-  }
-
-  blob_type type{};
-  std::memcpy(&type, type_value, sizeof(type));
-
-  auto bs = g_bs_mgr->get_blobstore(shard_id);
-  auto type_str = type_string(type);
-  SPDK_INFOLOG(blob_log, "blob id: %lu type: %s, shard: %u\n", spdk_blob_get_id(blob), type_str.c_str(), shard_id);
-  parse_blob_ctx *ctx = new parse_blob_ctx{.cb_fn = std::move(cb_fn), .args = args, .type = type};
-  switch (type){
-  case blob_type::log:
-  case blob_type::immutable_pg:
-  case blob_type::object:
-  case blob_type::object_snap:
-  case blob_type::object_recover:
-    spdk_bs_open_blob(bs, spdk_blob_get_id(blob),
-		       parse_blob_xattr, ctx);
-    break;
-  case blob_type::kv:
-  case blob_type::kv_checkpoint:
-  case blob_type::kv_checkpoint_new:
-    parse_blob_xattr(ctx, blob, 0);
-    break;
-  case blob_type::super_blob:
-    SPDK_INFOLOG(blob_log, "blob id: %lu type: %s shard: %u falls into default!\n", spdk_blob_get_id(blob), type_str.c_str(), shard_id);
-    ctx->cb_fn(ctx->args, 0);
-    delete ctx;
-    break;
-  case blob_type::free:
-    // The iterator hands us an opened blob. Keep it open and restore it to
-    // the per-shard pool; closing it here makes the pool empty after restart
-    // and forces every first object write through create+open again.
-    SPDK_INFOLOG(blob_log, "restore free blob id %lu in shard %u during restart\n",
-      spdk_blob_get_id(blob), shard_id);
-    g_bs_mgr->get_blob_tree(shard_id).pool_blobs.push_back(
-      omnistore_blob{blob, spdk_blob_get_id(blob)});
-    ctx->cb_fn(ctx->args, 0);
-    delete ctx;
-    break;
-  default:
-    SPDK_INFOLOG(blob_log, "blob id: %lu type: %s shard: %u falls into default!\n", spdk_blob_get_id(blob), type_str.c_str(), shard_id);
-    ctx->cb_fn(ctx->args, 0);
-    delete ctx;
-    break;
-  }
-}
-
-static void
-blob_iter_complete(void *args, struct spdk_blob *blob, int bserrno)
-{
-  struct bm_context *ctx = (struct bm_context *)args;
-  auto err_hand = [](void *arg, int berrno){
-    if (berrno) {
-      struct bm_context *ctx = (struct bm_context *)arg;
-      if (berrno == -ENOENT) {
-        // ENOENT 表示迭代顺利完成.
-        auto bs = g_bs_mgr->get_blobstore(ctx->shard_id);
-        SPDK_INFOLOG(blob_log, "blob iteration complete in shard %u\n", ctx->shard_id);
-        g_bs_mgr->start_blob_pool(ctx->shard_id, load_done, ctx);
-        return;
-      }
-      SPDK_ERRLOG("blob iteration in shard %u failed: %s\n", ctx->shard_id, spdk_strerror(berrno));
-      ctx->cb_fn(ctx->args, berrno);
-      delete ctx;
-      return;
-    }
+  // Advancing the iterator closes its reference. Acquire a separate one for
+  // the pool or for the recovery consumer before advancing.
+  struct open_context {
+    bm_context* scan;
+    spdk_blob* iter_blob;
+    const blob_scan_handler* handler;
   };
-
-  if (bserrno) {
-    return err_hand(args, bserrno);
-  }
-
-  parse_open_blob_xattr(
-      blob,
-      ctx->shard_id,
-      [blob, err_hand = std::move(err_hand)](void *args, int berrno)
-      {
-        struct bm_context *ctx = (struct bm_context *)args;
-        SPDK_INFOLOG(blob_log, "in shard %u, parse_open_blob_xattr, berrno %d\n", ctx->shard_id, berrno);
-        if (berrno)
-        {
-          return err_hand(args, berrno);
-        }
-        auto bs = g_bs_mgr->get_blobstore(ctx->shard_id);
-        spdk_bs_iter_next(bs, blob, blob_iter_complete, args);
-      },
-      args);
+  auto* open = new open_context{ctx, blob, type == blob_type::free ? nullptr : &handler->second};
+  spdk_bs_open_blob(g_bs_mgr->get_blobstore(ctx->shard_id), spdk_blob_get_id(blob),
+    [](void* arg, spdk_blob* opened, int rc) {
+      std::unique_ptr<open_context> open(static_cast<open_context*>(arg));
+      auto* ctx = open->scan;
+      if (!rc && open->handler) {
+        g_bs_mgr->recovered_blobs(ctx->shard_id).insert(opened);
+        rc = open->handler->recover(ctx->shard_id, opened);
+      } else if (!rc) {
+        g_bs_mgr->get_blob_pool(ctx->shard_id).load_existing({opened, spdk_blob_get_id(opened)});
+      }
+      advance_scan(ctx, open->iter_blob, rc);
+    }, open);
 }
 
 static void close_super_complete(void *cb_arg, int bserrno){
@@ -954,7 +744,8 @@ bs_load_complete(void *args, struct spdk_blob_store *bs, int bserrno)
 }
 
 static void
-_blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::string *osd_uuid, uint32_t shard_id) {
+_blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::string *osd_uuid, uint32_t shard_id,
+                std::shared_ptr<const blob_scan_handlers> handlers) {
   struct spdk_bs_dev *bs_dev = NULL;
 
   int rc = spdk_bdev_create_bs_dev_ext(bdev_name.c_str(), omnistore_event_cb, NULL, &bs_dev);
@@ -972,7 +763,8 @@ _blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::stri
   uint64_t bs_start_offset = g_bs_space[shard_id].first;
   uint64_t bs_length = g_bs_space[shard_id].second;
 
-  auto ctx = new bm_context{.cb_fn = cb_fn, .args = args, .osd_uuid = osd_uuid, .shard_id = shard_id};
+  auto ctx = new bm_context{.cb_fn = cb_fn, .args = args, .osd_uuid = osd_uuid, .shard_id = shard_id,
+                            .handlers = std::move(handlers)};
 
   struct spdk_bs_opts opts = {};
   spdk_bs_opts_init(&opts, sizeof(opts));
@@ -984,7 +776,8 @@ _blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::stri
 }
 
 static void
-_blobstore_load(std::string bdev_name, std::string *osd_uuid, utils::context *ctx, uint32_t shard_id){
+_blobstore_load(std::string bdev_name, std::string *osd_uuid, utils::context *ctx, uint32_t shard_id,
+                std::shared_ptr<const blob_scan_handlers> handlers){
   SPDK_INFOLOG(blob_log, "blobstore load, thread id %lu, shard %u\n", utils::get_spdk_thread_id(),
       core_sharded::get_core_sharded().this_shard_id());
 
@@ -997,12 +790,14 @@ _blobstore_load(std::string bdev_name, std::string *osd_uuid, utils::context *ct
     },
     ctx,
     osd_uuid,
-    shard_id
+    shard_id,
+    std::move(handlers)
   );
 }
 
 void
-blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::string *osd_uuid){
+blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::string *osd_uuid,
+               blob_scan_handlers handlers){
   auto &shard = core_sharded::get_core_sharded();
 
   auto shard_num = core_sharded::get_core_sharded().count();
@@ -1016,17 +811,11 @@ blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::strin
   auto ctx = new utils::switch_core_context{.cb_fn = std::move(cb_fn), .arg = args, .thread = cur_thread, .serror = 0};
   utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
 
+  auto scan_handlers = std::make_shared<const blob_scan_handlers>(std::move(handlers));
   for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(
-      shard_id,
-      [bdev_name = bdev_name, osd_uuid, complete, shard_id](){
-        //只需要第一个核获取uuid
-        if(shard_id == 0)
-          _blobstore_load(bdev_name, osd_uuid, complete, shard_id);
-        else
-          _blobstore_load(bdev_name, nullptr, complete, shard_id);
-      }
-    );
+    shard.invoke_on(shard_id, [bdev_name, osd_uuid, complete, shard_id, scan_handlers](){
+      _blobstore_load(bdev_name, shard_id == 0 ? osd_uuid : nullptr, complete, shard_id, scan_handlers);
+    });
   }
 }
 /*************** End of blobstore_load ****************/
@@ -1069,6 +858,22 @@ static void pool_stop_complete(void *args, int bserrno) {
   spdk_bs_unload(bs, bs_fini_complete, ctx);
 }
 
+static void close_unclaimed_blobs(void* arg, int rc) {
+  auto* ctx = static_cast<bm_context*>(arg);
+  if (rc) {
+    SPDK_ERRLOG("close unclaimed blob in shard %u failed: %s\n", ctx->shard_id, spdk_strerror(rc));
+  }
+  auto& recovered = g_bs_mgr->recovered_blobs(ctx->shard_id);
+  if (!recovered.empty()) {
+    auto entry = recovered.begin();
+    auto* blob = *entry;
+    recovered.erase(entry);
+    spdk_blob_close(blob, close_unclaimed_blobs, ctx);
+    return;
+  }
+  g_bs_mgr->stop_blob_pool(ctx->shard_id, pool_stop_complete, ctx);
+}
+
 static void
 _blobstore_fini(bm_complete cb_fn, void* args, uint32_t shard_id)
 {
@@ -1080,7 +885,7 @@ _blobstore_fini(bm_complete cb_fn, void* args, uint32_t shard_id)
     g_bs_mgr->free_channel(shard_id);
     SPDK_INFOLOG(blob_log, "blobpool stop in thread %lu, shard %u\n",
         utils::get_spdk_thread_id(), shard_id);
-    g_bs_mgr->stop_blob_pool(shard_id, pool_stop_complete, ctx);
+    close_unclaimed_blobs(ctx, 0);
 	}else{
     cb_fn(args, 0);
   }

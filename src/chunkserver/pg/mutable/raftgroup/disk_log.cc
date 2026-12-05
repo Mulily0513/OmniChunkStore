@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "pg/blob_types.h"
 #include "disk_log.h"
 
 

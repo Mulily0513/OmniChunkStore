@@ -155,16 +155,6 @@ static void test_disk_log_complete(void *arg, int rberrno){
 	make_disk_log(global_blobstore(shard_id), global_io_channel(core_sharded::get_core_sharded().this_shard_id()), "test", make_log_done, nullptr, shard_id);    
 }
 
-static void disk_init_complete(void *arg, int rberrno){
-    if(rberrno != 0){
-		SPDK_NOTICELOG("Failed to initialize the disk. %s\n", spdk_strerror(rberrno));
-		spdk_app_stop(rberrno);
-		return;
-	}
-
-	storage_init(storage_init_complete, arg);
-}
-
 static void storage_load_complete(void *arg, int rberrno){
     if(rberrno != 0){
 		SPDK_NOTICELOG("Failed to storage_load. %s\n", spdk_strerror(rberrno));
@@ -188,16 +178,6 @@ static void storage_load_complete(void *arg, int rberrno){
 	}
 }
 
-static void disk_load_complete(void *arg, int rberrno){
-    if(rberrno != 0){
-		SPDK_NOTICELOG("Failed to initialize the disk. %s\n", spdk_strerror(rberrno));
-		spdk_app_stop(rberrno);
-		return;
-	}
-
-    storage_load(storage_load_complete, arg);
-}
-
 static void
 hello_start(void *arg)
 {
@@ -208,9 +188,9 @@ hello_start(void *arg)
       //初始化log磁盘
     if(g_mkfs){
         //初始化log磁盘
-        blobstore_init(server->bdev_disk, server->osd_uuid, true, disk_init_complete, arg);
+        storage_init(server->bdev_disk, server->osd_uuid, true, storage_init_complete, arg);
     }else{
-        blobstore_load(server->bdev_disk, disk_load_complete, arg);
+        storage_load(server->bdev_disk, storage_load_complete, arg);
     }
 }
 

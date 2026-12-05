@@ -13,6 +13,9 @@
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include "localstore/core/blob_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
+#include "pg/blob_recovery.h"
+#include "pg/blob_types.h"
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
 #include "monitor_client/client.h"
@@ -377,6 +380,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         cb_fn(arg, rc);
         return;
     }
+    take_recovered_blob(shard_id, blob);
     auto dlog = make_disk_log(global_blobstore(shard_id), global_io_channel(shard_id), blob);
     // TODO: Why create chunk_state_machine first and then load? Could we construct object_store directly during creation?
     auto sm = std::make_shared<chunk_state_machine>();
@@ -391,6 +395,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         std::string pg = pg_id_to_name(pool_id, pg_id);
         SPDK_INFOLOG(osd, "[test] create pg:%s!\n", pg.c_str());
         sm->set_pg(pg);
+        localstore::take_recovered_objects(shard_id, objects);
         sm->load_object(std::move(objects));
         add_state_machine(pool_id, pg_id, shard_id, sm);
         SPDK_INFOLOG(osd, "load pg done\n");
@@ -597,4 +602,18 @@ int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vect
         get_pg_group().change_pg_membership(shard_id, pool_id, pg_id, std::move(osd_infos), complete);
       });
 
+}
+
+void register_pg_blob_recovery(blob_scan_handlers& handlers, std::vector<pg_blob_index>& indexes) {
+    blob_scan_handler partition_handler{true, [&indexes](uint32_t shard, spdk_blob* blob) {
+        auto attrs = log_xattr::parse_xattr(blob);
+        if (!attrs || attrs->shard_id != shard) {
+            SPDK_ERRLOG("invalid PG metadata for blob %lu in shard %u\n", spdk_blob_get_id(blob), shard);
+            return -EINVAL;
+        }
+        indexes[shard].insert_or_assign(std::move(attrs->pg), blob);
+        return 0;
+    }};
+    handlers.emplace(blob_type::log, partition_handler);
+    handlers.emplace(blob_type::immutable_pg, std::move(partition_handler));
 }

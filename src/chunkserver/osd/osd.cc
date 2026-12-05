@@ -16,15 +16,19 @@
 #include "spdk/uuid.h"
 
 #include "pg/manager.h"
+#include "pg/blob_recovery.h"
 #include "config/config.h"
 #include "log/config.h"
 #include "osd/osd_service.h"
-#include "transport/rpc/server.h"
+#include "transport/rdma/server.h"
 #include "transport/rpc/connect_cache.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/storage_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
+#include "runtime/memory/buffer_pool.h"
 #include "observability/data_statistics.h"
 #include "runtime/get_core.h"
+#include "runtime/spdk_executor.h"
 #include "mon_client.h"
 #include "transport/tcp/server.h"
 #include "observability/metrics.h"
@@ -262,25 +266,20 @@ osd_parse_arg(int ch, char *arg)
 static void on_rpc_server_started(void* arg1, void* arg2) {
     bool is_ok = !!arg1;
     auto* server = reinterpret_cast<server_t*>(arg2);
-    if (server->is_server_error) {
-        return;
-    }
-
-    if (not is_ok) {
-        server->is_server_error = true;
-        server->rpc_servers_started_cb(false);
-        return;
-    }
-
-    ++(server->server_control_counter);
-    if (server->server_control_counter == core_sharded::system::capacity()) {
-        server->rpc_servers_started_cb(true);
+    server->is_server_error |= !is_ok;
+    if (++server->server_control_counter == core_sharded::get_core_sharded().count()) {
+        auto complete = std::move(server->rpc_servers_started_cb);
+        complete(!server->is_server_error);
     }
 }
 
-static void create_rpc_server(void* arg1, void* arg2) {
-    auto* server = reinterpret_cast<server_t*>(arg1);
-    auto shard_id = core_sharded::get_core_sharded().this_shard_id();
+static void notify_rpc_start(server_t* server, bool is_ok) {
+    auto* event = spdk_event_allocate(core_sharded::system::first_core(),
+        on_rpc_server_started, is_ok ? reinterpret_cast<void*>(1) : nullptr, server);
+    spdk_event_call(event);
+}
+
+static void create_rpc_server(server_t* server, uint32_t shard_id) {
 
     if (server->transport_mode == "tcp") {
         auto opts = msg::tcp::server::options::make_options(server->pt);
@@ -293,7 +292,7 @@ static void create_rpc_server(void* arg1, void* arg2) {
         opts->port = saved_port.value_or(0);
         bool is_ok = false;
         try {
-            server->tcp_rpc_servers.at(shard_id) = std::make_unique<msg::tcp::server>(opts);
+            server->tcp_rpc_servers.at(shard_id) = std::make_unique<msg::tcp::server>(opts, runtime::prepare_blocking_worker);
             auto* rpc_srv = server->tcp_rpc_servers.at(shard_id).get();
             rpc_srv->create_listener(opts->port);
             rpc_srv->add_service(global_replication_service.get());
@@ -306,11 +305,6 @@ static void create_rpc_server(void* arg1, void* arg2) {
                   "Save TCP rpc port %u for shard %u failed\n",
                   rpc_srv->listen_port(),
                   shard_id);
-            }
-            if (server->osd_addr.empty()) {
-                server->osd_addr = server->pt.get<std::string>(
-                  "osd_address",
-                  server->pt.get<std::string>("tcp_advertise_address", opts->bind_address));
             }
             is_ok = true;
             SPDK_NOTICELOG(
@@ -325,12 +319,7 @@ static void create_rpc_server(void* arg1, void* arg2) {
               e.what());
         }
 
-        auto* evt = ::spdk_event_allocate(
-          core_sharded::system::first_core(),
-          on_rpc_server_started,
-          is_ok ? reinterpret_cast<void*>(1) : nullptr,
-          server);
-        ::spdk_event_call(evt);
+        notify_rpc_start(server, is_ok);
         return;
     }
 
@@ -344,9 +333,13 @@ static void create_rpc_server(void* arg1, void* arg2) {
     msg::rdma::server* rpc_srv{nullptr};
     bool is_ok = false;
     try {
-        server->rpc_servers.at(shard_id) = std::make_unique<msg::rdma::server>(core_sharded::get_thread(shard_id), opts);
+        server->rpc_servers.at(shard_id) = std::make_unique<msg::rdma::server>(
+          spdk_get_thread(), opts, spdk_env_get_socket_id(spdk_env_get_current_core()));
         rpc_srv = server->rpc_servers.at(shard_id).get();
-        SPDK_NOTICELOG("Created rpc server on core %d\n", shard_id);
+        rpc_srv->add_service(global_replication_service.get());
+        rpc_srv->add_service(static_cast<osd::rpc_service_osd*>(global_osd_service.get()));
+        rpc_srv->add_service(static_cast<osd::internal_rpc_service_osd*>(global_osd_service.get()));
+        SPDK_NOTICELOG("Created rpc server on shard %u\n", shard_id);
     } catch (const std::exception& e) {
         SPDK_ERRLOG("ERROR: Create rpc server on core %d failed, %s\n", ::spdk_env_get_current_core(), e.what());
         goto run_cb;
@@ -378,18 +371,10 @@ static void create_rpc_server(void* arg1, void* arg2) {
     }
 
     is_ok = true;
-    server->osd_addr = opts->bind_address;
-    server->rpc_servers.at(shard_id)->add_service(global_replication_service.get());
-    server->rpc_servers.at(shard_id)->add_service(static_cast<osd::rpc_service_osd*>(global_osd_service.get()));
-    server->rpc_servers.at(shard_id)->add_service(static_cast<osd::internal_rpc_service_osd*>(global_osd_service.get()));
+    if (shard_id == 0) server->osd_addr = opts->bind_address;
 
 run_cb:
-    auto* evt = ::spdk_event_allocate(
-      core_sharded::system::first_core(),
-      on_rpc_server_started,
-      is_ok ? reinterpret_cast<void*>(1) : nullptr,
-      server);
-    ::spdk_event_call(evt);
+    notify_rpc_start(server, is_ok);
 }
 
 static void service_init(pg_manager* pm, server_t *server, std::function<void(bool)> cb) {
@@ -434,10 +419,13 @@ static void service_init(pg_manager* pm, server_t *server, std::function<void(bo
         server->rpc_servers.resize(shard_count);
     }
     server->server_control_counter = 0;
-    server->rpc_servers_started_cb = cb;
-    for (auto it = core_sharded::system::begin(); it != core_sharded::system::end(); ++it) {
-        auto* evt = ::spdk_event_allocate(*it, create_rpc_server, server, nullptr);
-        ::spdk_event_call(evt);
+    server->is_server_error = false;
+    server->rpc_servers_started_cb = std::move(cb);
+    auto& shards = core_sharded::get_core_sharded();
+    for (uint32_t shard = 0; shard < shard_count; ++shard) {
+        if (shards.invoke_on(shard, [server, shard] { create_rpc_server(server, shard); }) != 0) {
+            notify_rpc_start(server, false);
+        }
     }
 }
 
@@ -507,16 +495,8 @@ static void pm_init(void *arg){
                        spdk_env_get_core_count(),
                        server->bdev_disk.c_str());
 
-    auto core_no = core_sharded::system::last_core();
-    auto cpumask = core_sharded::make_cpumake(core_no);
-    auto sockid = ::spdk_env_get_socket_id(core_no);
-    SPDK_NOTICELOG("Start rpc client on core %d\n", core_no);
-    if (server->transport_mode == "tcp") {
-        global_conn_cache = std::make_shared<::connect_cache>(cpumask.get(), server->pt, sockid);
-    } else {
-        auto opts = msg::rdma::client::make_options(server->pt);
-        global_conn_cache = std::make_shared<::connect_cache>(cpumask.get(), opts, sockid);
-    }
+    global_conn_cache = std::make_shared<::connect_cache>(
+      core_sharded::get_core_sharded(), server->pt);
     // Do not construct pg_manager until the Monitor has assigned the
     // logical OSD ID. The local UUID is sufficient for this registration
     // client, while PG/Raft state must always use the assigned ID.
@@ -623,7 +603,21 @@ void disk_init_complete(void *arg, int rberrno) {
 
     SPDK_INFOLOG(osd, "Initialize the disk completed, thread id %lu\n",
                        utils::get_spdk_thread_id());
-    storage_init(storage_init_complete, arg);
+    storage_init_complete(arg, 0);
+}
+
+static std::vector<pg_blob_index> recovered_partitions;
+static std::vector<localstore::object_blob_index> recovered_objects;
+
+static blob_scan_handlers osd_recovery_handlers() {
+    auto count = core_sharded::get_core_sharded().count();
+    recovered_partitions = std::vector<pg_blob_index>(count);
+    recovered_objects = std::vector<localstore::object_blob_index>(count);
+
+    blob_scan_handlers handlers;
+    localstore::register_object_blob_recovery(handlers, recovered_objects);
+    register_pg_blob_recovery(handlers, recovered_partitions);
+    return handlers;
 }
 
 class osd_load;
@@ -776,6 +770,7 @@ struct pm_load_context : public utils::context{
                 osd_exit_code = err::E_INVAL;
                 delete ctx;
                 std::raise(SIGINT);
+                return;
             }
 
             start_monitor(ctx->server);
@@ -822,10 +817,8 @@ struct pm_load_context : public utils::context{
             shard.invoke_on(
               shard_id,
               [this, shard_id, ctx, complete](){
-                auto &blobs = global_blob_tree(shard_id);
-                std::map<std::string, struct spdk_blob*> log_blobs = std::exchange(blobs.log_blobs, {});
-                std::map<std::string, object_store::container> object_blobs = std::exchange(blobs.object_blobs, {});
-                ctx->loads.on_shard(shard_id).set_blobs(std::move(log_blobs), std::move(object_blobs));
+                ctx->loads.on_shard(shard_id).set_blobs(
+                    std::move(recovered_partitions[shard_id]), std::move(recovered_objects[shard_id]));
 
                 ctx->loads.on_shard(shard_id).start_load(shard_id, complete, ctx);
               });
@@ -897,22 +890,6 @@ void storage_load_complete(void *arg, int rberrno){
 	}
 
     osd_service_load(arg);
-}
-
-void disk_load_complete(void *arg, int rberrno){
-    if(rberrno != 0){
-		SPDK_NOTICELOG("Failed to initialize the disk: %s. thread id %lu\n",
-            err::string_status(rberrno), utils::get_spdk_thread_id());
-        osd_exit_code = rberrno;
-        std::raise(SIGINT);
-		return;
-	}
-
-    server_t *server = (server_t *)arg;
-    SPDK_INFOLOG(osd, "load blobstore done, uuid %s, thread id %lu\n",
-                       server->osd_uuid.c_str(), utils::get_spdk_thread_id());
-
-    storage_load(storage_load_complete, arg);
 }
 
 static inline std::string get_bdev_json_file_name(){
@@ -990,14 +967,15 @@ static void storage_started(server_t *server) {
     SPDK_INFOLOG(osd, "buffer_pool_init done, current g_mkfs is %d\n", g_mkfs);
     if (g_mkfs) {
         // Initialize log disk
-        SPDK_INFOLOG(osd, "start calling blobstore_init\n");
-        blobstore_init(server->bdev_disk, server->osd_uuid, g_force,
-                disk_init_complete, server);
+        SPDK_INFOLOG(osd, "start calling storage_init\n");
+        storage_init(server->bdev_disk, server->osd_uuid, g_force,
+                     disk_init_complete, server);
         return;
     }
 
-    SPDK_INFOLOG(osd, "start calling blobstore_load\n");
-    blobstore_load(server->bdev_disk, disk_load_complete, server, &(server->osd_uuid));
+    SPDK_INFOLOG(osd, "start calling storage_load\n");
+    storage_load(server->bdev_disk, storage_load_complete, server, &server->osd_uuid,
+                 osd_recovery_handlers());
 }
 
 static void on_app_started(void* arg) {
@@ -1190,14 +1168,6 @@ static void on_blob_unloaded([[maybe_unused]] void *cb_arg, int bserrno) {
     ::spdk_app_stop(osd_exit_code);
 }
 
-static void on_blob_closed([[maybe_unused]] void *cb_arg, int bserrno) {
-    SPDK_NOTICELOG(
-      "The bdev has been closed, return code is %d, thread id %lu\n",
-      bserrno, utils::get_spdk_thread_id());
-    SPDK_NOTICELOG("Start unloading bdev\n");
-    ::blobstore_fini(on_blob_unloaded, nullptr);
-}
-
 static void on_osd_stop() noexcept;
 
 static void on_pm_closed([[maybe_unused]] void *cb_arg, int bserrno) {
@@ -1207,7 +1177,6 @@ static void on_pm_closed([[maybe_unused]] void *cb_arg, int bserrno) {
 
 static void rpc_server_stoped([[maybe_unused]] void *cb_arg, int bserrno) {
     SPDK_NOTICELOG("The rpc servers have been stop, return code is %d\n", bserrno);
-    cur_stop_state = stop_state::blobstore;
     on_osd_stop();
 }
 
@@ -1251,31 +1220,27 @@ static void osd_stop(void *arg) noexcept {
         [[fallthrough]];
     }
     case stop_state::rpc_server: {
-        if (osd_server.rpc_servers.empty() && osd_server.tcp_rpc_servers.empty()) {
-            cur_stop_state = stop_state::blobstore;
-        } else {
+        cur_stop_state = stop_state::blobstore;
+        if (!osd_server.rpc_servers.empty() || !osd_server.tcp_rpc_servers.empty()) {
             auto shard_num = core_sharded::system::capacity();
             if(shard_num > 0){
                 utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, rpc_server_stoped, nullptr);
                 for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++) {
-                    core_sharded::get_core_sharded().invoke_on(
-                      shard_id,
-                      [shard_id, complete](){
-                        SPDK_NOTICELOG("Stopping rpc server, shard id %u\n", shard_id);
+                    auto rc = core_sharded::get_core_sharded().invoke_on(
+                      shard_id, [shard_id, complete]() {
                         spdk_poller_unregister(&osd_server.metrics_pollers.at(shard_id));
+                        auto stopped = [complete]() { complete->complete(0); };
                         if (osd_server.transport_mode == "tcp") {
-                            auto& rpc_srv = osd_server.tcp_rpc_servers.at(shard_id);
-                            rpc_srv->stop([complete](){
-                                complete->complete(err::E_SUCCESS);
-                            });
+                            auto& server = osd_server.tcp_rpc_servers.at(shard_id);
+                            if (server) server->stop(stopped);
+                            else stopped();
                         } else {
-                            auto& rpc_srv = osd_server.rpc_servers.at(shard_id);
-                            rpc_srv->stop([complete](){
-                                complete->complete(err::E_SUCCESS);
-                            });
+                            auto& server = osd_server.rpc_servers.at(shard_id);
+                            if (server) server->stop(stopped);
+                            else stopped();
                         }
-                      }
-                    );
+                      });
+                    if (rc) complete->complete(rc);
                 }
                 return;
             }
@@ -1292,7 +1257,7 @@ static void osd_stop(void *arg) noexcept {
         observability::set_spdk_bdev_name(nullptr);
         observability::tracing::shutdown();
         osd_server.metrics.reset();
-        ::storage_fini(on_blob_closed, nullptr);
+        ::storage_fini(on_blob_unloaded, nullptr);
         return;
     }
     default:
@@ -1303,7 +1268,6 @@ static void osd_stop(void *arg) noexcept {
 static void on_osd_stop() noexcept {
     auto app_thread = spdk_thread_get_app_thread();
     auto cur_thread = spdk_get_thread();
-    osd_server.server_control_counter = 0;
     if(cur_thread == app_thread){
         osd_stop(nullptr);
     } else {

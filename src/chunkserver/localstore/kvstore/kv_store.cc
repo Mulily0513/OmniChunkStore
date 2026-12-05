@@ -10,6 +10,7 @@
  */
 
 #include "kv_store.h"
+#include "kv_recovery.h"
 #include "runtime/utils.h"
 
 struct make_kvs_ctx {
@@ -143,4 +144,24 @@ void load_kvstore(spdk_blob_id blob_id, spdk_blob_id checkpoint_blob_id,
                                   .new_checkpoint_blob_id = new_checkpoint_blob_id,
                                   .shard_id = shard_id};
   open_rolling_blob(blob_id, bs, channel, open_rolling_blob_done, ctx);
+}
+
+void register_kv_blob_recovery(blob_scan_handlers& handlers,
+    const std::shared_ptr<std::vector<kv_recovery>>& recovered) {
+    auto register_kv_blob = [&handlers, &recovered](blob_type type, spdk_blob_id kv_recovery::*member) {
+        handlers.insert_or_assign(type, blob_scan_handler{false,
+            [recovered, member](uint32_t shard, spdk_blob* blob) {
+                if (read_blob_shard(blob) != shard) {
+                    SPDK_ERRLOG("invalid KV metadata for blob %lu in shard %u\n",
+                                spdk_blob_get_id(blob), shard);
+                    return -EINVAL;
+                }
+                (*recovered)[shard].*member = spdk_blob_get_id(blob);
+                return 0;
+            }});
+    };
+    register_kv_blob(blob_type::kv, &kv_recovery::wal);
+    register_kv_blob(blob_type::kv_checkpoint, &kv_recovery::checkpoint);
+    register_kv_blob(blob_type::kv_checkpoint_new, &kv_recovery::new_checkpoint);
+
 }

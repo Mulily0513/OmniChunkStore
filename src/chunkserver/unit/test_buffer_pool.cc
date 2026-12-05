@@ -1,6 +1,6 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
-#include "localstore/spdk_buffer.h"
-#include "localstore/buffer_pool.h"
+#include "runtime/memory/spdk_buffer.h"
+#include "runtime/memory/buffer_pool.h"
 #include <cstdio>
 
 namespace {

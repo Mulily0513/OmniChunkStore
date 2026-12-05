@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "localstore/core/blob_manager.h"
 #include "localstore/kvstore/kv_store.h"
 
 #include <spdk/string.h>
@@ -23,11 +24,13 @@ storage_manager& global_storage(uint32_t shard_id);
 
 using storage_op_complete = std::function<void (void *, int)>;
 
-void storage_init(storage_op_complete cb_fn, void* arg);
+void storage_init(std::string& bdev_name, const std::string& uuid, bool force,
+                  storage_op_complete cb_fn, void* arg);
 
 void storage_fini(storage_op_complete cb_fn, void* arg);
 
-void storage_load(storage_op_complete cb_fn, void* arg);
+void storage_load(std::string& bdev_name, storage_op_complete cb_fn, void* arg,
+                  std::string* osd_uuid = nullptr, blob_scan_handlers handlers = {});
 
 /**
  * storage_manager管理一个核上的共享kvstore。
@@ -70,7 +73,8 @@ public:
             /* 注意：kvstore的析构函数里会注销poller,需要在这个kv所属的core里注销
              *（注册、注销poller要在一个thread里，一个cpu core有一个thread，因此注册、注销poller要在一个cpu core里）、
              */
-            delete _kvstore;
+            delete std::exchange(_kvstore, nullptr);
+            _started = false;
             cb_fn(arg, error);
             return;
         }, arg
@@ -106,6 +110,6 @@ public:
   }
 
 private:
-  kvstore* _kvstore;
+  kvstore* _kvstore = nullptr;
   bool _started = false;
 };

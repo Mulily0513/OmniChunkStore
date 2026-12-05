@@ -216,6 +216,7 @@ public:
 
     server() = delete;
 
+    // The caller owns the SPDK thread and keeps it alive through stop().
     server(::spdk_thread* thread, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
       : _thread{thread}
       , _ib_cm_event_poller{_thread}
@@ -254,9 +255,6 @@ public:
             SPDK_INFOLOG(msg, "Use configured ipv4 %s for listening\n", _opts->bind_address.c_str());
         }
     }
-
-    server(std::string thread_name, ::spdk_cpuset* cpumask, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
-      : server{::spdk_thread_create(thread_name.c_str(), cpumask), opts, sock_id} {}
 
     server(const server&) = delete;
 
@@ -918,8 +916,6 @@ private:
             }
         }
 
-        ::spdk_thread_exit(_thread);
-
         return SPDK_POLLER_IDLE;
     }
 
@@ -1164,6 +1160,10 @@ public:
             throw std::runtime_error{"server listen error"};
         }
         SPDK_INFOLOG(msg, "Start listening...\n");
+        if (::spdk_get_thread() == _thread) {
+            handle_start();
+            return;
+        }
         auto rc = ::spdk_thread_send_msg(_thread, on_start, this);
         if (rc != 0) {
             SPDK_ERRLOG("ERROR: Send msg to thread error, %s\n", ::spdk_strerror(rc));
@@ -1185,8 +1185,13 @@ public:
     }
 
     void add_service(service::pointer p) {
-        auto* ctx = new add_service_ctx{p, this};
-        auto rc = ::spdk_thread_send_msg(_thread, on_add_service, ctx);
+        auto ctx = std::make_unique<add_service_ctx>(add_service_ctx{p, this});
+        if (::spdk_get_thread() == _thread) {
+            handle_add_service(std::move(ctx));
+            return;
+        }
+        auto rc = ::spdk_thread_send_msg(_thread, on_add_service, ctx.get());
+        if (rc == 0) ctx.release();
         if (rc != 0) {
             SPDK_ERRLOG("ERROR: Send msg to thread error, %s\n", ::spdk_strerror(rc));
             throw std::runtime_error{"add service failed"};
@@ -1267,7 +1272,6 @@ public:
 
 private:
 
-    ::spdk_cpuset _cpumask{};
     ::spdk_thread* _thread{nullptr};
     bool _is_terminated{false};
     std::shared_ptr<options> _opts{nullptr};

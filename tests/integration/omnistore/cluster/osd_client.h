@@ -212,8 +212,8 @@ private:
 
 class osd_client {
 public:
-    osd_client(server_t *s, ::spdk_cpuset* cpumask)
-        : _cache(cpumask, s->pt)
+    explicit osd_client(server_t *s)
+        : _cache(core_sharded::get_core_sharded(), s->pt)
         , _shard_cores(core_sharded::get_shard_cores())
         , _s(s)
         , _shard(core_sharded::get_core_sharded())

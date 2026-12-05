@@ -33,61 +33,7 @@ public:
     using connect_ptr = std::shared_ptr<msg::rpc_connection>;
     using transport_client_ptr = std::shared_ptr<msg::rdma::client>;
 
-    connect_cache(
-      ::spdk_cpuset* cpumask,
-      std::shared_ptr<msg::rdma::client::options> opts,
-      int sock_id = SPDK_ENV_SOCKET_ID_ANY)
-      : _mutex(PTHREAD_MUTEX_INITIALIZER)
-      , _shard_cores(core_sharded::get_shard_cores())
-      , _transport_mode(transport_mode::rdma) {
-        (void)cpumask;
-        for (uint32_t i = 0; i < _shard_cores.size(); i++) {
-            std::string cli_name = "connect_cache" + std::to_string(i);
-            auto transport = std::make_shared<msg::rdma::client>(
-              cli_name, core_sharded::get_thread(i), opts, sock_id);
-            _rdma_transports.push_back(transport);
-            _tcp_transports.push_back(nullptr);
-            transport->start();
-            _cache.emplace_back();
-        }
-    }
-
-    // OSD uses this constructor so that the transport can be selected from
-    // the same JSON configuration used for the rest of OmniStore. TCP is a
-    // functional learning path for Docker Desktop; the existing RDMA path
-    // remains the default and is unchanged.
-    connect_cache(
-      ::spdk_cpuset* cpumask,
-      boost::property_tree::ptree& conf,
-      int sock_id = SPDK_ENV_SOCKET_ID_ANY)
-      : _mutex(PTHREAD_MUTEX_INITIALIZER)
-      , _shard_cores(core_sharded::get_shard_cores())
-      , _transport_mode(parse_transport_mode(conf)) {
-        (void)cpumask;
-        if (_transport_mode == transport_mode::rdma) {
-            auto opts = msg::rdma::client::make_options(conf);
-            for (uint32_t i = 0; i < _shard_cores.size(); i++) {
-                std::string cli_name = "connect_cache" + std::to_string(i);
-                auto transport = std::make_shared<msg::rdma::client>(
-                  cli_name, core_sharded::get_thread(i), opts, sock_id);
-                _rdma_transports.push_back(transport);
-                _tcp_transports.push_back(nullptr);
-                transport->start();
-                _cache.emplace_back();
-            }
-        } else {
-            auto opts = msg::tcp::client::make_options(conf);
-            for (uint32_t i = 0; i < _shard_cores.size(); i++) {
-                std::string cli_name = "connect_cache" + std::to_string(i);
-                auto transport = std::make_shared<msg::tcp::client>(
-                  cli_name, core_sharded::get_thread(i), opts);
-                _rdma_transports.push_back(nullptr);
-                _tcp_transports.push_back(transport);
-                transport->start();
-                _cache.emplace_back();
-            }
-        }
-    }
+    connect_cache(core_sharded& runtime, boost::property_tree::ptree& conf);
 
     connect_cache(const connect_cache&) = delete;
     connect_cache& operator=(const connect_cache&) = delete;
@@ -99,7 +45,7 @@ public:
       std::string addr,
       uint16_t port,
       Callback&& raft_cb) {
-        if (shard_id < 0 || static_cast<size_t>(shard_id) >= _shard_cores.size()) {
+        if (shard_id < 0 || static_cast<size_t>(shard_id) >= _shard_count) {
             return;
         }
 
@@ -133,7 +79,7 @@ public:
       uint16_t port,
       utils::context* ctx,
       Callback&& raft_cb) {
-        if (shard_id >= _shard_cores.size()) {
+        if (shard_id >= _shard_count) {
             ctx->complete(err::RAFT_ERR_UNKNOWN);
             return;
         }
@@ -166,14 +112,14 @@ public:
     }
 
     bool contains(uint32_t shard_id, int node_id) {
-        if (shard_id >= _shard_cores.size()) {
+        if (shard_id >= _shard_count) {
             return false;
         }
         return _cache[shard_id].find(node_id) != _cache[shard_id].end();
     }
 
     connect_ptr get_connect(uint32_t shard_id, int node_id) {
-        if (shard_id >= _shard_cores.size()) {
+        if (shard_id >= _shard_count) {
             observability::observe_transport_pool_lookup(transport_name(), false);
             return nullptr;
         }
@@ -213,7 +159,7 @@ public:
 
     template<typename Callback>
     void remove_connect(uint32_t shard_id, int node_id, utils::context* ctx, Callback&& raft_cb) {
-        if (shard_id >= _shard_cores.size()) {
+        if (shard_id >= _shard_count) {
             ctx->complete(err::RAFT_ERR_UNKNOWN);
             return;
         }
@@ -375,10 +321,10 @@ public:
                 _stop_done(ctx);
             }
         };
-        auto shard_num = _shard_cores.size();
+        auto shard_num = _shard_count;
         utils::multi_complete* complete = new utils::multi_complete(shard_num, shard_num, func, nullptr);
         for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++) {
-            core_sharded::get_core_sharded().invoke_on(
+            auto rc = _runtime.invoke_on(
               shard_id,
               [this, shard_id, complete]() {
                   auto cached_conn_num = _cache[shard_id].size();
@@ -397,6 +343,7 @@ public:
                       });
                   }
               });
+            if (rc) complete->complete(rc);
         }
     }
 
@@ -413,6 +360,7 @@ private:
     transport_mode _transport_mode;
     std::vector<std::shared_ptr<msg::rdma::client>> _rdma_transports;
     std::vector<std::shared_ptr<msg::tcp::client>> _tcp_transports;
-    std::vector<uint32_t> _shard_cores;
+    core_sharded& _runtime;
+    uint32_t _shard_count;
     std::vector<std::map<int, cached_connection>> _cache;
 };

@@ -12,7 +12,7 @@
 #include "pg/mutable/raftgroup/configuration_manager.h"
 #include "pg/mutable/raftgroup/raft_node.h"
 #include "pg/mutable/raftgroup/raft.h"
-#include "localstore/types.h"
+#include "runtime/memory/buffer_encoding.h"
 #include "monitor_client/client.h"
 
 node_configuration_manager::node_configuration_manager(raft_server_t* raft)

@@ -6,10 +6,8 @@
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
 #include "transport/tcp/protobuf_frame.h"
+#include "transport/tcp/execution.h"
 #include "observability/metrics.h"
-
-#include <spdk/log.h>
-#include <spdk/env.h>
 
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>
@@ -59,8 +57,8 @@ public:
         }
     };
 
-    explicit server(std::shared_ptr<options> opts)
-      : _opts(std::move(opts)) {}
+    explicit server(std::shared_ptr<options> opts, worker_setup prepare_worker = nullptr)
+      : _opts(std::move(opts)), _prepare_worker(prepare_worker) {}
 
     server(const server&) = delete;
     server& operator=(const server&) = delete;
@@ -124,9 +122,8 @@ public:
             return;
         }
         _accept_thread = std::thread([this] {
-            // This blocking worker must not inherit the caller's SPDK
-            // single-reactor affinity. Connection workers inherit this mask.
-            ::spdk_unaffinitize_thread();
+            // Connection workers inherit the accept worker's affinity.
+            if (_prepare_worker) _prepare_worker();
             ::pthread_setname_np(::pthread_self(), "omni_tcp_accept");
             accept_connections();
         });
@@ -327,9 +324,6 @@ private:
             // Encoded message bytes, not application payload length.
             observability::observe_object_stage(
               "tcp_rpc_server", "response_serialize", body_size, serialize_us, successful ? 0 : 1);
-            SPDK_DEBUGLOG(osd,
-              "tcp-rpc response request_id=%lu success=%d body=%zu\n",
-              static_cast<unsigned long>(_request_id), successful ? 1 : 0, body_size);
             if (!_connection->enqueue_response(std::move(response))) {
                 _connection->running.store(false, std::memory_order_release);
             }
@@ -436,12 +430,6 @@ private:
 
             auto* service = find_service(service_name);
             const auto* method = service ? service->GetDescriptor()->FindMethodByName(method_name) : nullptr;
-            SPDK_DEBUGLOG(osd,
-              "tcp-rpc request request_id=%lu service=%s method=%s body=%u\n",
-              static_cast<unsigned long>(request_id),
-              service_name.c_str(),
-              method_name.c_str(),
-              body_len);
             if (!method) {
                 send_error(connection, request_id);
                 continue;
@@ -503,6 +491,7 @@ private:
     }
 
     std::shared_ptr<options> _opts{};
+    worker_setup _prepare_worker;
     int _listen_fd{-1};
     uint16_t _port{0};
     std::atomic<bool> _running{false};

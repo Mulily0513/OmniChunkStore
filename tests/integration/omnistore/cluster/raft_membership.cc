@@ -140,11 +140,7 @@ raft_membership(void *arg1)
       core_sharded::system::begin(),
       spdk_env_get_core_count(),
       "raft_membership");
-    auto core_no = ::spdk_env_get_current_core();
-    ::spdk_cpuset cpumask{};
-    ::spdk_cpuset_zero(&cpumask);
-    ::spdk_cpuset_set_cpu(&cpumask, core_no, true);
-    osd_client *cli = new osd_client(server, &cpumask);
+    auto* cli = new osd_client(server);
     auto connect_done = [cli, server](void *, int res){
         if (res != err::E_SUCCESS) {
             SPDK_ERRLOG("ERROR: Connect failed\n");

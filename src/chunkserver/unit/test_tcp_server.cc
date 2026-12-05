@@ -134,9 +134,8 @@ void receive_frame(int fd, uint64_t id, const osd::read_reply* expected) {
 }
 } // namespace
 
-// Only the environment/metrics hooks are stubbed: the server, sockets, wire
+// Only the metrics hooks are stubbed: the server, sockets, wire
 // header and generated Protobuf service/messages below are production code.
-extern "C" void spdk_unaffinitize_thread(void) {}
 namespace observability {
 void observe_stage(const char*, const char*, uint64_t, int) noexcept {}
 void observe_object_stage(const char* operation, const char* stage, uint64_t, uint64_t, int) noexcept {

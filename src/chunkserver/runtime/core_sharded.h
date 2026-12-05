@@ -198,6 +198,17 @@ public:
         return g_core_sharded->_threads.at(core);
     }
 
+    ::spdk_thread* thread_for_shard(uint32_t shard) const noexcept {
+        return shard < _threads.size() ? _threads[shard] : nullptr;
+    }
+
+    ::spdk_thread* thread_for_core(core_id_type core) const noexcept {
+        for (uint32_t shard = 0; shard < _shard_cores.size(); ++shard) {
+            if (_shard_cores[shard] == core) return thread_for_shard(shard);
+        }
+        return nullptr;
+    }
+
     static core_container_type &get_shard_cores() {
         return g_core_sharded->shard_cores();
     }

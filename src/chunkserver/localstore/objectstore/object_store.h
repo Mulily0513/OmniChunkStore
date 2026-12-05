@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "localstore/types.h"
+#include "localstore/objectstore/object_types.h"
 #include "runtime/time_check.h"
 
 #include <absl/container/flat_hash_map.h>

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
+#include "pg/blob_types.h"
 #include "pg.h"
 #include "localstore/core/blob_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
 #include "runtime/utils.h"
 #include <algorithm>
 
@@ -80,7 +82,9 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     if (spdk_blob_get_xattr_value(config_blob, "immutable_config", &value, &length) ||
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;
-    // SPDK restores the per-object index. No replay of an ordered PG data log.
+    take_recovered_blob(shard, config_blob);
+    localstore::take_recovered_objects(shard, objects);
+    // Restore the object index directly from the object blobs.
     *result = std::make_shared<pg>(node, shard, pool, id, config_blob,
                                   std::move(config), std::move(objects), std::move(connections));
     return 0;

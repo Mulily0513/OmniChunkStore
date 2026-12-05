@@ -6,13 +6,12 @@
 #include "transport/rpc/rpc_channel.h"
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
+#include "transport/tcp/execution.h"
 #include "observability/metrics.h"
 
 #include <google/protobuf/message.h>
 
-#include <spdk/thread.h>
-#include <spdk/env.h>
-#include <spdk/log.h>
+#include <cstdio>
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -62,10 +61,10 @@ public:
       : public std::enable_shared_from_this<connection>
       , public msg::rpc_connection {
     public:
-        connection(const int fd, std::string peer_address, ::spdk_thread* callback_thread)
+        connection(const int fd, std::string peer_address, execution executor = {})
           : _fd(fd)
           , _peer_address(std::move(peer_address))
-          , _callback_thread(callback_thread) {}
+          , _execution(std::move(executor)) {}
 
         connection(const connection&) = delete;
         connection& operator=(const connection&) = delete;
@@ -76,11 +75,11 @@ public:
 
         void start() {
             _writer = std::thread([this] {
-                ::spdk_unaffinitize_thread();
+                if (_execution.prepare_worker) _execution.prepare_worker();
                 write_requests();
             });
             _reader = std::thread([this] {
-                ::spdk_unaffinitize_thread();
+                if (_execution.prepare_worker) _execution.prepare_worker();
                 read_responses();
             });
         }
@@ -391,7 +390,7 @@ public:
           const uint32_t status,
           std::string body,
           const char* error) noexcept {
-            if (!_callback_thread) {
+            if (!_execution.post_completion) {
                 complete_call(std::move(call), status, std::move(body), error);
                 return;
             }
@@ -404,23 +403,12 @@ public:
             context->error = error;
             context->enqueued_at = std::chrono::steady_clock::now();
             auto* raw_context = context.release();
-            if (::spdk_thread_send_msg(
-                  _callback_thread,
-                  run_completion,
-                  raw_context) != 0) {
-                // The target SPDK thread is shutting down.  There is no safe
-                // callback thread left.  The controller, response, and
-                // closure are non-owning pointers into the caller's request
-                // stack, so invoking them from this reader thread can race
-                // with request teardown and crash the process.  The owning
-                // client is already shutting down; discard the context and
-                // let the shutdown path finish without a user callback.
-                auto abandoned = std::unique_ptr<completion_context>{raw_context};
-                if (abandoned) {
-                    SPDK_WARNLOG(
-                      "drop RPC completion for %s: callback thread unavailable\n",
-                      _peer_address.c_str());
-                }
+            if (_execution.post_completion(run_completion, raw_context) != 0) {
+                // A rejected dispatch cannot safely fall back to the reader
+                // thread: the callback's request state belongs to the executor.
+                std::unique_ptr<completion_context> abandoned{raw_context};
+                std::fprintf(stderr, "drop RPC completion for %s: executor unavailable\n",
+                             _peer_address.c_str());
             }
         }
 
@@ -440,7 +428,7 @@ public:
 
         int _fd{-1};
         std::string _peer_address{};
-        ::spdk_thread* _callback_thread{nullptr};
+        execution _execution;
         std::atomic<bool> _running{true};
         std::atomic<bool> _socket_closed{false};
         std::atomic<uint64_t> _next_request_id{1};
@@ -455,10 +443,10 @@ public:
 
     using connection_callback = std::function<void(bool, std::shared_ptr<connection>)>;
 
-    client(std::string name, ::spdk_thread* thread, std::shared_ptr<options> opts)
+    client(std::string name, std::shared_ptr<options> opts, execution executor = {})
       : _name(std::move(name))
-      , _thread(thread)
-      , _opts(std::move(opts)) {}
+      , _opts(std::move(opts))
+      , _execution(std::move(executor)) {}
 
     client(const client&) = delete;
     client& operator=(const client&) = delete;
@@ -506,7 +494,7 @@ public:
             return;
         }
 
-        auto connection_ptr = std::make_shared<connection>(fd, address, _thread);
+        auto connection_ptr = std::make_shared<connection>(fd, address, _execution);
         connection_ptr->start();
         {
             std::lock_guard<std::mutex> lk(_connections_mutex);
@@ -593,8 +581,8 @@ private:
     }
 
     std::string _name{};
-    ::spdk_thread* _thread{nullptr};
     std::shared_ptr<options> _opts{};
+    execution _execution;
     std::atomic<bool> _started{false};
     std::mutex _connections_mutex{};
     std::vector<std::shared_ptr<connection>> _connections{};

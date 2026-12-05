@@ -11,9 +11,9 @@
 
 #pragma once
 
-#include "localstore/logstore/rolling_blob.h"
-#include "localstore/types.h"
-#include "localstore/buffer_pool.h"
+#include "localstore/core/rolling_blob.h"
+#include "localstore/core/blob_types.h"
+#include "runtime/memory/buffer_pool.h"
 #include "log_entry.h"
 #include "runtime/core_sharded.h"
 #include "runtime/units.h"
@@ -434,9 +434,6 @@ public:
         }
     }
 
-    void set_blob_xattr(std::map<std::string, xattr_val_type>& xattr, log_op_complete&& cb_fn, void* arg){
-        _rblob->set_blob_xattr(xattr, std::move(cb_fn), arg);
-    }
 
     void load(log_op_complete cb_fn, void* arg){
         auto check_data = [this](buffer_list &bl, uint64_t pos) -> std::tuple<bool, uint64_t, uint64_t> {

@@ -3,6 +3,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 
 namespace {
 void require(bool value, const char* message) {
@@ -26,10 +27,21 @@ struct stop_on_failure final : google::protobuf::Closure {
     }
 };
 
-void test_failure_reentry(bool pending) {
+void test_failure_reentry(bool pending, bool use_executor = false) {
     int sockets[2];
     require(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
-    auto connection = std::make_shared<msg::tcp::client::connection>(sockets[0], "test", nullptr);
+    using queued_task = std::pair<msg::tcp::execution::task, void*>;
+    std::promise<queued_task> completion;
+    auto queued = completion.get_future();
+    msg::tcp::execution executor;
+    if (use_executor) {
+        executor.post_completion = [&completion](auto fn, void* arg) {
+            completion.set_value({fn, arg});
+            return 0;
+        };
+    }
+    auto connection = std::make_shared<msg::tcp::client::connection>(
+        sockets[0], "test", std::move(executor));
     if (pending) connection->start();
     else connection->stop();
     msg::rpc_controller controller;
@@ -44,6 +56,14 @@ void test_failure_reentry(bool pending) {
         ::shutdown(sockets[1], SHUT_RDWR);
         ::close(sockets[1]);
     }
+    if (use_executor) {
+        require(queued.wait_for(std::chrono::seconds(3)) == std::future_status::ready,
+                "completion did not reach the executor");
+        require(count.load(std::memory_order_acquire) == 0,
+                "completion ran before the executor dispatched it");
+        auto [run, arg] = queued.get();
+        run(arg);
+    }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     while (count.load(std::memory_order_acquire) == 0 && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
@@ -53,11 +73,8 @@ void test_failure_reentry(bool pending) {
 }
 } // namespace
 
-// Only environment/metrics hooks are stubbed; connection, locks, generated
+// Only the metrics hooks are stubbed; connection, locks, generated
 // Protobuf service and Unix stream sockets are the production implementation.
-extern "C" void spdk_unaffinitize_thread(void) {}
-extern "C" int spdk_thread_send_msg(const spdk_thread*, spdk_msg_fn, void*) { std::abort(); }
-extern "C" void spdk_log(spdk_log_level, const char*, int, const char*, const char*, ...) {}
 namespace observability {
 void observe_stage(const char*, const char*, uint64_t, int) noexcept {}
 }
@@ -66,6 +83,7 @@ int main() {
     // Bound a regression to a failure rather than hanging the whole unit suite.
     ::alarm(15);
     test_failure_reentry(false);
+    test_failure_reentry(true, true);
     for (unsigned i = 0; i < 100; ++i) test_failure_reentry(true);
     ::alarm(0);
     std::puts("TCP client stopped/pending failure callback reentry regression passed");

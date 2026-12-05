@@ -1,5 +1,3 @@
-find_package(mlx5 REQUIRED)
-
 compile_library(
   NAME node_msg
   SRCS
@@ -8,19 +6,6 @@ compile_library(
     protobuf
 )
 add_dependencies(omnistore_node_msg omnistore_protocol_cpp)
-
-compile_library(
-  NAME transport
-  SRCS
-    rdma/log_components.cc
-  DEPS
-    mlx5
-    spdk::spdk
-    protobuf
-    ibverbs
-    rdmacm
-)
-add_dependencies(omnistore_transport omnistore_protocol_cpp)
 
 compile_library(
   NAME raft_msg
@@ -51,3 +36,7 @@ compile_library(
     chunkserver_protocol
 )
 add_dependencies(omnistore_internal_osd omnistore_protocol_cpp)
+
+add_subdirectory(tcp)
+add_subdirectory(rdma)
+add_subdirectory(rpc)

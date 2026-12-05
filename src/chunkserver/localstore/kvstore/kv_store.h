@@ -11,10 +11,11 @@
 
 #pragma once
 
-#include "localstore/spdk_buffer.h"
-#include "localstore/buffer_pool.h"
-#include "localstore/types.h"
-#include "localstore/logstore/rolling_blob.h"
+#include "runtime/memory/spdk_buffer.h"
+#include "runtime/memory/buffer_pool.h"
+#include "localstore/kvstore/kv_types.h"
+#include "runtime/memory/buffer_encoding.h"
+#include "localstore/core/rolling_blob.h"
 #include "kv_checkpoint.h"
 #include "runtime/utils.h"
 

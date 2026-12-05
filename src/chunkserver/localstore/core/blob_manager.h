@@ -13,7 +13,7 @@
 
 #include "runtime/core_sharded.h"
 #include "runtime/shard_service.h"
-#include "localstore/objectstore/object_store.h"
+#include "blob_types.h"
 #include "blob_pool.h"
 
 #include <spdk/blob_bdev.h>
@@ -23,23 +23,17 @@
 #include <functional>
 #include <map>
 
-/**
- * 每个shard都有一份 blob_tree，只保存这个核上的blob。
- *
- * kv: 每个核上只有一个blob
- * log: 每个pg一个blob，根据 pg 查找到这个blob
- * object: 每个pg一个map，保存了这个pg里面的对象
- */
-
-struct blob_tree
-{
-        spdk_blob_id kv_blob;
-        spdk_blob_id kv_checkpoint_blob;
-        spdk_blob_id kv_new_checkpoint_blob;
-        std::map<std::string, struct spdk_blob *> log_blobs;
-        std::map<std::string, object_store::container> object_blobs;
-        std::vector<omnistore_blob> pool_blobs;
+// Handlers run on the shard that owns the scanned blob. A borrowed handle
+// is valid only during the callback. Retained handles are closed at shutdown
+// unless the recovering component takes ownership explicitly.
+struct blob_scan_handler {
+    bool retain;
+    std::function<int(uint32_t shard_id, spdk_blob*)> recover;
 };
+
+using blob_scan_handlers = std::map<blob_type, blob_scan_handler>;
+
+void take_recovered_blob(uint32_t shard_id, spdk_blob* blob);
 
 struct spdk_blob_store* global_blobstore(uint32_t shard_id);
 
@@ -47,8 +41,6 @@ struct spdk_io_channel* global_io_channel(uint32_t shard_id);
 
 // Explicit durability barrier using the existing SPDK device flush.
 void storage_flush(uint32_t shard_id, std::function<void(int)> complete);
-
-blob_tree& global_blob_tree(uint32_t shard_id);
 
 blob_pool& global_blob_pool(uint32_t shard_id);
 
@@ -65,4 +57,4 @@ blobstore_fini(bm_complete cb_fn, void* args);
 
 void
 blobstore_load(std::string &bdev_name, bm_complete cb_fn,
-        void* args, std::string *osd_uuid = nullptr);
+        void* args, std::string *osd_uuid, blob_scan_handlers handlers);

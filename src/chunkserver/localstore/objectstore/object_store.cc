@@ -10,7 +10,7 @@
  */
 
 #include "localstore/core/blob_manager.h"
-#include "localstore/types.h"
+#include "localstore/objectstore/object_types.h"
 #include "object_store.h"
 #include "localstore/core/blob_read.h"
 #include "runtime/core_sharded.h"

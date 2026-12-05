@@ -21,12 +21,10 @@ public:
     rpc_server(const rpc_server&) = delete;
 
     rpc_server(const core_sharded::core_id_type core_no, std::shared_ptr<msg::rdma::server::options> srv_opts) {
-        auto mask = core_sharded::make_cpumake(core_no);
-        auto sockid = ::spdk_env_get_socket_id(core_no);
+        auto* thread = core_sharded::get_core_sharded().thread_for_core(core_no);
+        if (!thread) throw std::invalid_argument{"RPC server core has no runtime shard"};
         _transport = std::make_shared<msg::rdma::server>(
-          OMNISTORE_FMT_1("rpc_srv_%1%",
-          utils::random_string(3)),
-          mask.get(), srv_opts, sockid);
+          thread, std::move(srv_opts), ::spdk_env_get_socket_id(core_no));
     }
 
     rpc_server& operator=(const rpc_server&) = delete;

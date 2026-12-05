@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "localstore/types.h"
+#include "localstore/core/blob_types.h"
 #include "runtime/units.h"
 
 #include <spdk/blob.h>

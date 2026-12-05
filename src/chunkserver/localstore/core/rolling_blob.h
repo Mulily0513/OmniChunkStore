@@ -11,11 +11,11 @@
 
 #pragma once
 
-#include "localstore/buffer_pool.h"
-#include "localstore/spdk_buffer.h"
-#include "localstore/types.h"
+#include "runtime/memory/buffer_pool.h"
+#include "runtime/memory/spdk_buffer.h"
+#include "localstore/core/blob_types.h"
 #include "runtime/units.h"
-#include "runtime/varint.h"
+#include "runtime/memory/buffer_encoding.h"
 
 #include "runtime/core_sharded.h"
 
@@ -550,9 +550,6 @@ public:
         GetFixed64(super, front.pos);
     }
 
-    void set_blob_xattr(std::map<std::string, xattr_val_type>& xattr, rblob_op_complete&& cb_fn, void* arg){
-        ::set_blob_xattr(blob, xattr, std::move(cb_fn), arg);
-    }
 
     static void load_read_done(void *arg, rblob_rw_result res, int rberrno){
         load_rblob_ctx* ctx = (load_rblob_ctx* )arg;

@@ -144,11 +144,7 @@ static void snapshot_pg_stress(void* arg1)
 
     SPDK_NOTICELOG("snapshot_pg_stress start, cpu count : %u\n", spdk_env_get_core_count());
     core_sharded::construct(core_sharded::system::begin(), spdk_env_get_core_count(), "snapshot_pg_stress");
-    auto core_no = spdk_env_get_current_core();
-    spdk_cpuset cpumask{};
-    spdk_cpuset_zero(&cpumask);
-    spdk_cpuset_set_cpu(&cpumask, core_no, true);
-    auto* cli = new osd_client(server, &cpumask);
+    auto* cli = new osd_client(server);
     auto connect_done = [cli, server](void*, int res) {
         if (res != err::E_SUCCESS) {
             SPDK_ERRLOG("connect failed: %s(%d)\n", err::string_status(res), res);

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
-#include "localstore/types.h"
+#include "localstore/objectstore/object_types.h"
 #include <cstdio>
+#include <vector>
 
 // Exercise only the xattr binding contract, without starting a device or
 // replacing the real SPDK implementation in any production/test executable.
@@ -16,6 +17,15 @@ extern "C" int spdk_blob_set_xattr(spdk_blob* blob, const char* name,
     order.emplace_back(name);
     if (calls++ == fail_call) return -ENOMEM;
     blob->attrs[name] = std::string(static_cast<const char*>(value), length);
+    return 0;
+}
+
+extern "C" int spdk_blob_get_xattr_value(spdk_blob* blob, const char* name,
+                                        const void** value, size_t* length) {
+    const auto attr = blob->attrs.find(name);
+    if (attr == blob->attrs.end()) return -ENOENT;
+    *value = attr->second.data();
+    *length = attr->second.size();
     return 0;
 }
 
@@ -50,6 +60,19 @@ int main() {
             std::fputs("complete xattr binding/retry contract failed\n", stderr);
             return 1;
         }
+    }
+    spdk_blob old_blob;
+    attrs.blob_set_xattr(&old_blob);
+    old_blob.attrs.erase("size");
+    auto recovered = object_xattr::parse_xattr(&old_blob);
+    if (!recovered || recovered->logical_size != 0 || recovered->obj_name != attrs.obj_name) {
+        std::fputs("legacy object metadata without size failed to load\n", stderr);
+        return 1;
+    }
+    old_blob.attrs["shard"] = "x";
+    if (object_xattr::parse_xattr(&old_blob)) {
+        std::fputs("malformed shard metadata was accepted\n", stderr);
+        return 1;
     }
     std::puts("object xattr binding/error propagation passed");
     return 0;

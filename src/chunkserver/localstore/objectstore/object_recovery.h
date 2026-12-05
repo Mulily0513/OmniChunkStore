@@ -12,7 +12,7 @@
 #pragma once
 
 #include "object_store.h"
-#include "localstore/spdk_buffer.h"
+#include "runtime/memory/spdk_buffer.h"
 
 #include <spdk/log.h>
 #include <vector>

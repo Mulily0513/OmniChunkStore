@@ -11,8 +11,8 @@
 
 #pragma once
 
-#include "localstore/types.h"
-#include "localstore/spdk_buffer.h"
+#include "localstore/kvstore/kv_types.h"
+#include "runtime/memory/spdk_buffer.h"
 #include "localstore/core/blob_manager.h"
 #include "runtime/err_num.h"
 
@@ -392,18 +392,15 @@ public:
       spdk_bs_delete_blob(ctx->bs, ctx->blob.blobid, blob_delete_complete, ctx);
   }
 
-  static void delete_new_blob_complete(void *arg, int rberrno) {
-      struct checkpoint_ctx *ctx = (struct checkpoint_ctx *)arg;
-
-      if (rberrno) {
-          SPDK_ERRLOG("checkpoint old blob_id:0x%lx delete failed:%s\n", ctx->blob.blobid, spdk_strerror(rberrno));
-      }else{
-          kv_checkpoint* kv_ckpt = ctx->kv_ckpt;
-
+  static void delete_new_blob_complete(void *arg, int rc) {
+      std::unique_ptr<checkpoint_ctx> ctx(static_cast<checkpoint_ctx*>(arg));
+      if (rc) {
+          SPDK_ERRLOG("delete incomplete checkpoint blob 0x%lx failed: %s\n",
+                      ctx->kv_ckpt->_new_blob.blobid, spdk_strerror(rc));
+      } else {
+          ctx->kv_ckpt->reset_new_blob();
       }
-
-      ctx->cb_fn(ctx->arg, rberrno);
-      delete ctx;
+      ctx->cb_fn(ctx->arg, rc);
   }
 
   void reset_new_blob(){
