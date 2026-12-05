@@ -103,7 +103,10 @@ void client::handle_start() {
 
     SPDK_INFOLOG(mon, "Starting monitor client...\n");
 
-    _core_poller.register_poller(monitor::core_poller_handler, this, 0, "mon_core");
+    // Control-plane admission/completions do not need a busy poll on every
+    // data-plane iteration. Use SPDK's timer; the 3s map poll and 9s stale
+    // connection threshold are unchanged, with at most 1ms scheduling delay.
+    _core_poller.register_poller(monitor::core_poller_handler, this, 1000, "mon_core");
 
     _is_running = true;
 }
@@ -201,11 +204,15 @@ bool client::core_poller_handler() {
         // Reconnect on the RPC worker. Reconnecting synchronously here would
         // block the SPDK reactor and stop all PG/Raft work on this core. The
         // worker coalesces duplicate requests while one is already pending.
-        if (_cluster->request_reconnect() && _cluster_map_log_time_check.check_and_update()) {
-            SPDK_WARNLOG(
-              "monitor client of osd %d has not received cluster map responses for %ld us, reconnecting\n",
-              _self_osd_id,
-              std::chrono::duration_cast<std::chrono::microseconds>(now - last_cluster_progress).count());
+        if (now - _last_reconnect_requested_at >= std::chrono::microseconds(_poll_period_us)
+            && _cluster->request_reconnect()) {
+            _last_reconnect_requested_at = now;
+            if (_cluster_map_log_time_check.check_and_update()) {
+                SPDK_WARNLOG(
+                  "monitor client of osd %d has not received cluster map responses for %ld us, reconnecting\n",
+                  _self_osd_id,
+                  std::chrono::duration_cast<std::chrono::microseconds>(now - last_cluster_progress).count());
+            }
         }
     }
     is_busy |= consume_request();
@@ -333,11 +340,18 @@ void client::process_pg_map(const msg::GetPgMapResponse& pg_map_response) {
                 continue;
             }
 
-            _pg_map.pool_version.emplace(pool_key, pv.at(pool_key));
+            // OSD PG creation is asynchronous. Do not acknowledge this map
+            // version before every local PG has been durably created: a
+            // failed create must receive the full map again on the next poll.
+            _pg_map.pool_version.try_emplace(pool_key, 0);
             SPDK_DEBUGLOG(mon, "pgs size is %ld\n", pgs.size());
 
             for (auto& info : info_it->second.pi()) {
                 create_pg(pool_key, pool_name, pv.at(pool_key), info);
+            }
+
+            if (!_pg_map.pool_update.contains(pool_key)) {
+                _pg_map.pool_version[pool_key] = pv.at(pool_key);
             }
 
             continue;

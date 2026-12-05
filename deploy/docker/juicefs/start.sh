@@ -9,10 +9,8 @@ project_name="${OMNISTORE_JUICEFS_PROJECT:-omnichunkstore-juicefs-demo}"
 runtime_compose="$repo_root/deploy/docker/compose/runtime.yml"
 juicefs_compose="$repo_root/deploy/docker/compose/juicefs.yml"
 
-# The demo defaults to the documented 8-PG, three-replica layout. Each PG
-# owns a rolling log, so 16 GiB leaves room for SPDK metadata and all replicas
-# to become active; callers can still override this value.
-export OMNISTORE_OSD_DISK_SIZE="${OMNISTORE_JUICEFS_OSD_DISK_SIZE:-16G}"
+# Immutable PGs need no Raft logs. Existing disks are never resized here.
+export OMNISTORE_OSD_DISK_SIZE="${OMNISTORE_JUICEFS_OSD_DISK_SIZE:-4G}"
 
 source "$script_dir/prepare.sh"
 prepare_juicefs_checkout

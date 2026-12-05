@@ -3,9 +3,12 @@ package routing
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -64,7 +67,7 @@ func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
 		close(monitorDone)
 	}()
 
-	client, err := New([]string{monitorListener.Addr().String()}, datatcp.New(time.Second, time.Second))
+	client, err := New([]string{monitorListener.Addr().String()}, datatcp.New(time.Second, time.Second, 0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -74,6 +77,12 @@ func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
 	}
 	if target.PGID != 0 || target.OSDID != 1 || target.Host != "127.0.0.1" || target.Port != 14000 {
 		t.Fatalf("target = %+v", target)
+	}
+	// The leader RPC connection has already closed. A second resolution must
+	// reuse the discovered hint instead of requiring another network round trip.
+	second, err := client.Resolve(context.Background(), 1, "chunk-2")
+	if err != nil || second != target {
+		t.Fatalf("cached target = %+v, %v", second, err)
 	}
 	monitorServer.Stop()
 	<-monitorDone
@@ -94,9 +103,11 @@ func TestContainsReplica(t *testing.T) {
 type placementMonitorServer struct {
 	monitorpb.UnimplementedMonitorServiceServer
 	osdPort uint32
+	calls   int32
 }
 
 func (s *placementMonitorServer) Handle(_ context.Context, request *monitorpb.Request) (*monitorpb.Response, error) {
+	atomic.AddInt32(&s.calls, 1)
 	clusterRequest := request.GetGetClusterMapRequest()
 	if clusterRequest == nil || clusterRequest.GetGpmRequest().GetPoolVersions()[1] != -1 {
 		return nil, fmt.Errorf("unexpected cluster map request")
@@ -116,6 +127,98 @@ func (s *placementMonitorServer) Handle(_ context.Context, request *monitorpb.Re
 			},
 		},
 	}}, nil
+}
+
+func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	fixture := &placementMonitorServer{osdPort: 14000}
+	monitorpb.RegisterMonitorServiceServer(server, fixture)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	transport := datatcp.New(time.Second, time.Second, 0)
+	t.Cleanup(func() { transport.Close() })
+	c, err := New([]string{listener.Addr().String()}, transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.clusterMap(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.clusterMap(context.Background(), 1); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := atomic.LoadInt32(&fixture.calls); got != 1 {
+		t.Fatalf("warm cache fetched %d times", got)
+	}
+	c.mu.Lock()
+	c.maps[1] = cachedMap{c.maps[1].cluster, time.Now().Add(-time.Second)}
+	c.mu.Unlock()
+	if _, err := c.clusterMap(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fixture.calls); got != 2 {
+		t.Fatalf("expired map did not refresh: %d", got)
+	}
+	c.Invalidate(1)
+	if _, err := c.clusterMap(context.Background(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := atomic.LoadInt32(&fixture.calls); got != 3 {
+		t.Fatalf("invalidated map did not refresh: %d", got)
+	}
+}
+
+func TestLeaderHintRespectsExclusionAndPoolInvalidation(t *testing.T) {
+	c := &Client{monitors: []string{"unused"}, maps: make(map[uint64]cachedMap), leaders: make(map[pgKey]cachedTarget)}
+	target := Target{PoolID: 1, PGID: 0, OSDID: 1, Host: "127.0.0.1", Port: 14000}
+	c.leaders[pgKey{1, 0}] = cachedTarget{target, time.Now().Add(time.Second)}
+	c.leaders[pgKey{2, 0}] = cachedTarget{Target{PoolID: 2}, time.Now().Add(time.Second)}
+	pg := PG{PoolID: 1, ID: 0, Replicas: []int32{1}}
+	if got, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, nil); err != nil || got != target {
+		t.Fatalf("cached target = %+v, %v", got, err)
+	}
+	if _, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, map[int32]struct{}{1: {}}); err == nil {
+		t.Fatal("excluded leader hint was reused")
+	}
+	c.Invalidate(1)
+	if _, ok := c.leaders[pgKey{1, 0}]; ok {
+		t.Fatal("failed pool leader retained")
+	}
+	if _, ok := c.leaders[pgKey{2, 0}]; !ok {
+		t.Fatal("unrelated pool hint removed")
+	}
+	if c.generation != 1 {
+		t.Fatal("in-flight discovery was not fenced")
+	}
+}
+
+func TestCancelledContextDoesNotUseCachedPlacement(t *testing.T) {
+	c := &Client{monitors: []string{"unused"}, maps: map[uint64]cachedMap{
+		1: {ClusterMap{}, time.Now().Add(time.Second)},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := c.clusterMap(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cached map: %v", err)
+	}
+	if _, err := c.Resolve(ctx, 1, "chunk"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("resolve: %v", err)
+	}
+	if _, err := c.ListPGs(ctx, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("list: %v", err)
+	}
 }
 
 func readProtoRequest(conn net.Conn) (uint64, string, string, []byte, error) {

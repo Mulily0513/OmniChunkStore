@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "kv_store.h"
+#include "localstore/kvstore/kv_store.h"
 
 #include <spdk/string.h>
 #include <assert.h>

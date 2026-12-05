@@ -36,12 +36,16 @@ set(spdk_FIND_COMPONENTS
   )
 
 set(spdk_FIND_SYSLIBS_COMPONENT syslibs)
+if(OMNISTORE_ENABLE_OCF)
+  list(APPEND spdk_FIND_COMPONENTS bdev_ocf)
+endif()
 
 set (spdk_INCLUDE_DIR)
 set (spdk_STATIC_LINK_DIRECTORIES)
 set (tmp_spdk_static_link_opts)
 set (spdk_static_link_opts)
 set (spdk_lib_vars)
+set (spdk_archive_dependencies)
 
 function(find_spdk_component component)
   pkg_check_modules (spdk_${component} spdk_${component}) # QUIET
@@ -77,6 +81,22 @@ function(find_spdk_component component)
       INTERFACE_LINK_OPTIONS "-Wl,--whole-archive;${${prefix}_LDFLAGS};-Wl,--no-whole-archive"
       INTERFACE_LINK_LIBRARIES "${${prefix}_LIBRARIES}"
       INTERFACE_LINK_DIRECTORIES "${${prefix}_LIBRARY_DIRS}")
+
+  # -l flags inside LINK_OPTIONS do not give CMake file dependencies. Track
+  # resolved archives so installing a patched SPDK triggers a real relink.
+  foreach(spdk_lib ${${prefix}_LIBRARIES})
+    if(IS_ABSOLUTE "${spdk_lib}" AND EXISTS "${spdk_lib}")
+      list(APPEND spdk_archive_dependencies "${spdk_lib}")
+    else()
+      foreach(spdk_lib_dir ${${prefix}_LIBRARY_DIRS})
+        if(EXISTS "${spdk_lib_dir}/lib${spdk_lib}.a")
+          list(APPEND spdk_archive_dependencies "${spdk_lib_dir}/lib${spdk_lib}.a")
+          break()
+        endif()
+      endforeach()
+    endif()
+  endforeach()
+  set(spdk_archive_dependencies "${spdk_archive_dependencies}" PARENT_SCOPE)
 
   message(STATUS ${prefix} "_CFLAGS: " ${${prefix}_CFLAGS})
   message(STATUS ${prefix} "_INCLUDE_DIRS: " ${${prefix}_INCLUDE_DIRS})
@@ -136,13 +156,26 @@ find_package_handle_standard_args (spdk
     spdk_VERSION_STRING)
 
 if (spdk_FOUND AND NOT (TARGET spdk::spdk))
+  if(OMNISTORE_ENABLE_OCF)
+    find_library(SPDK_OCFENV_LIBRARY NAMES spdk_ocfenv
+      HINTS "${OMNISTORE_DEPS_INSTALL_DIR}/lib" "${OMNISTORE_SPDK_BUILD_DIR}/lib"
+      NO_DEFAULT_PATH)
+    if(NOT SPDK_OCFENV_LIBRARY OR NOT spdk_bdev_ocf_FOUND)
+      message(FATAL_ERROR "OMNISTORE_ENABLE_OCF requires SPDK built with --with-ocf")
+    endif()
+    list(APPEND spdk_static_link_opts ${SPDK_OCFENV_LIBRARY})
+    list(APPEND spdk_archive_dependencies ${SPDK_OCFENV_LIBRARY})
+  endif()
   set (whole_archive_link_opts
     -Wl,--whole-archive -Wl,-Bstatic ${spdk_static_link_opts} -Wl,--no-whole-archive -Wl,-Bdynamic ${spdk_syslibs_link_opts})
   add_library (spdk::spdk INTERFACE IMPORTED)
+  list(APPEND spdk_archive_dependencies ${SPDK_URING_LIBRARY})
+  list(REMOVE_DUPLICATES spdk_archive_dependencies)
   set_target_properties (spdk::spdk
     PROPERTIES
       INTERFACE_COMPILE_OPTIONS "${spdk_PC_STATIC_bdev_CFLAGS}"
       INTERFACE_INCLUDE_DIRECTORIES "${spdk_INCLUDE_DIR}"
       INTERFACE_LINK_OPTIONS "${whole_archive_link_opts}"
+      INTERFACE_LINK_DEPENDS "${spdk_archive_dependencies}"
       INTERFACE_LINK_DIRECTORIES "${spdk_STATIC_LINK_DIRECTORIES}")
 endif ()

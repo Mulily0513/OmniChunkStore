@@ -9,6 +9,15 @@
 
 namespace observability {
 
+// Bounded diagnostic labels, not Chunk IDs or exact payload lengths.
+constexpr const char* object_size_class(uint64_t bytes) noexcept {
+    if (bytes == 0) return "empty";
+    if (bytes <= 256 * 1024) return "le_256k";
+    if (bytes <= 1024 * 1024) return "le_1m";
+    if (bytes <= 4 * 1024 * 1024) return "le_4m";
+    return "gt_4m";
+}
+
 class Metrics {
 public:
     explicit Metrics(const std::string& bind_address);
@@ -30,6 +39,10 @@ public:
     void observe_transport_connect(const char* transport,
                                    uint64_t elapsed_us,
                                    bool success) noexcept;
+
+    void observe_object_stage(const char* operation, const char* stage,
+                              uint64_t bytes, uint64_t elapsed_us, int result) noexcept;
+
 
     void observe_transport_event(const char* transport,
                                  const char* event) noexcept;
@@ -56,9 +69,9 @@ public:
 
     void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
 
-    // Samples the current SPDK reactor and, when configured, the bdev queue.
+    // Samples the current SPDK data thread. Only one thread samples the bdev.
     // SPDK owns the counters; this method only exports the latest deltas.
-    void observe_spdk() noexcept;
+    void observe_spdk(bool sample_bdev = true) noexcept;
 
 private:
     struct Impl;
@@ -77,6 +90,8 @@ void observe_stage(const char* operation,
                    const char* stage,
                    uint64_t elapsed_us,
                    int result) noexcept;
+void observe_object_stage(const char* operation, const char* stage,
+                          uint64_t bytes, uint64_t elapsed_us, int result) noexcept;
 
 void observe_transport_connect(const char* transport,
                                uint64_t elapsed_us,
@@ -97,7 +112,7 @@ void observe_raft_batch(uint64_t pool_id,
                         uint64_t entries) noexcept;
 void observe_raft_log_batch(uint64_t bytes) noexcept;
 void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
-void observe_spdk() noexcept;
+void observe_spdk(bool sample_bdev = true) noexcept;
 
 // Set once during OSD startup. The name is intentionally not a Prometheus
 // label: bdev names are deployment data and must not create unbounded series.

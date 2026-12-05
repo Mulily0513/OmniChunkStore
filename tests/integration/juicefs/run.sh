@@ -10,6 +10,8 @@ source "$repo_root/deploy/docker/juicefs/prepare.sh"
 prepare_juicefs_checkout
 
 export OMNISTORE_TEST_SUITE=juicefs
+# JuiceFS integration has one backend target: no Mutable fallback.
+export OMNISTORE_TEST_POOL_MODE=immutable
 export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/execute.sh"
 export OMNISTORE_TEST_COMPOSE_OVERLAYS="$repo_root/tests/infrastructure/common/compose/juicefs-runtime.yml:$repo_root/tests/infrastructure/integration/compose/juicefs-integration-services.yml"
 export OMNISTORE_TEST_COMPOSE_PROFILE=e2e

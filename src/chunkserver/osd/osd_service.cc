@@ -20,6 +20,23 @@
 
 #include <errno.h>
 
+void osd_service::process_immutable_replica(google::protobuf::RpcController*,
+    const osd::immutable_replica_request* request, osd::write_reply* response,
+    google::protobuf::Closure* done) {
+    uint32_t shard = 0;
+    if (!_pm->get_pg_shard(request->pool_id(), request->pg_id(), shard)) {
+        response->set_state(-EAGAIN); done->Run(); return;
+    }
+    int rc = _pm->get_shard().invoke_on(shard, [this, request, response, done, shard]() {
+        auto instance = _pm->get_immutable_pg(shard, request->pool_id(), request->pg_id());
+        if (!instance) { response->set_state(-ENOTSUP); done->Run(); return; }
+        instance->replica(request, [instance, response, done](int rc) {
+            response->set_state(rc); done->Run();
+        });
+    });
+    if (rc) { response->set_state(rc); done->Run(); }
+}
+
 osd_service::write_ring_slot::write_ring_slot(write_ring_slot&& other) noexcept
   : data(other.data)
   , mr(other.mr)
@@ -228,6 +245,16 @@ osd_service::leader_endpoint osd_service::resolve_pg_leader(
         return endpoint;
     }
 
+    if (auto immutable = _pm->get_immutable_pg(shard_id, pool_id, pg_id)) {
+        endpoint.state = immutable->status();
+        endpoint.leader_id = immutable->primary();
+        auto address = _monitor_client->get_osd_addr(endpoint.leader_id, shard_id);
+        endpoint.leader_addr = address.first;
+        endpoint.leader_port = address.second;
+        if (endpoint.state == err::RAFT_ERR_NOT_LEADER) endpoint.state = 0;
+        if (address.first.empty() || !address.second) endpoint.state = -EAGAIN;
+        return endpoint;
+    }
     auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
     if(!pg){
         SPDK_WARNLOG("not find pg %lu.%lu\n", pool_id, pg_id);
@@ -300,6 +327,12 @@ void osd_service::process_stat(const uint64_t pool_id,
       shard_id,
       [this, pool_id, pg_id, object_name, done_holder, shard_id]() mutable {
         auto& done = *done_holder;
+        if (auto immutable = _pm->get_immutable_pg(shard_id, pool_id, pg_id)) {
+            uint32_t size = 0;
+            int rc = immutable->stat(object_name, &size);
+            done(rc, size);
+            return;
+        }
         auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
         if (!pg) {
             done(err::RAFT_ERR_NOT_FOUND_PG, 0);
@@ -388,6 +421,13 @@ void osd_service::process_list(const uint64_t pool_id,
        done_holder, shard_id]() mutable {
         auto& done = *done_holder;
         SPDK_DEBUGLOG(osd, "process_list dispatched pool=%lu pg=%lu shard=%u\n", pool_id, pg_id, shard_id);
+        if (auto immutable = _pm->get_immutable_pg(shard_id, pool_id, pg_id)) {
+            bool more = false;
+            std::vector<list_entry> entries;
+            int rc = immutable->list(prefix, marker, limit, &entries, &more);
+            done(rc, std::move(entries), more);
+            return;
+        }
         auto pg = _pm->get_mutable_pg(shard_id, pool_id, pg_id);
         if (!pg) {
             done(err::RAFT_ERR_NOT_FOUND_PG, {}, false);

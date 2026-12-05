@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "localstore/rolling_blob.h"
+#include "localstore/logstore/rolling_blob.h"
 #include "localstore/types.h"
 #include "localstore/buffer_pool.h"
 #include "log_entry.h"

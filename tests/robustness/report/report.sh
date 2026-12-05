@@ -4,6 +4,8 @@ set -Eeuo pipefail
 write_robustness_summary() {
     local history="$1"
     local output="$2"
+    local pool_mode="${3:-mutable}"
+    local exit_code="${4:-0}"
     local writes_success=0
     local writes_error=0
     local reads_success=0
@@ -16,9 +18,20 @@ write_robustness_summary() {
         reads_error="$(grep -c '"type":"read".*"status":"error"' "$history" || true)"
     fi
     {
+        echo "pool_mode=$pool_mode"
+        echo "exit_code=$exit_code"
         echo "writes_success=${writes_success}"
         echo "writes_error=${writes_error}"
         echo "reads_success=${reads_success}"
         echo "reads_error=${reads_error}"
+        if [[ "$pool_mode" == immutable ]]; then
+            local kind status count
+            for kind in put read delete put-conflict put-deleted stat-deleted; do
+                for status in success unknown conflict deleted not-found mismatch; do
+                    count="$(grep -c "\"type\":\"$kind\".*\"status\":\"$status\"" "$history" || true)"
+                    echo "${kind}_${status}=$count"
+                done
+            done
+        fi
     } >"$output"
 }

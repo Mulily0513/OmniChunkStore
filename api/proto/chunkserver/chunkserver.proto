@@ -14,6 +14,15 @@ option cc_generic_services = true;
 // Stable data-plane contract used by the OmniStore SDK and other storage clients.
 package osd;
 
+// Complete, create-only write. Never routed through the Mutable Raft path.
+message put_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    bytes data = 4;
+    string traceparent = 5;
+}
+
 message write_request {
     uint64 pool_id = 1;
     uint64 pg_id = 2;
@@ -101,6 +110,7 @@ message get_leader_reply {
 }
 
 service rpc_service_osd {
+    rpc process_put(put_request) returns (write_reply);
     rpc process_write(write_request) returns (write_reply);
     rpc process_read(read_request) returns (read_reply);
     rpc process_delete(delete_request) returns (delete_reply);

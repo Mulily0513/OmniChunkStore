@@ -22,6 +22,7 @@ import (
 	"monitor/log"
 	etcdapi "monitor/metadata"
 	"monitor/observability"
+	msg "monitor/transport/protocol/generated"
 	"sort"
 	"strconv"
 	"time"
@@ -726,6 +727,10 @@ func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 			continue
 		}
 
+		if pool.Mode == msg.PoolMode_IMMUTABLE {
+			pool.RwMutex.Unlock()
+			continue // v1 retains its original replica set and Primary.
+		}
 		isRemap := reblancePool(ctx, osdTreeMap, osdNodeMap, pool)
 		if isRemap {
 			pc_buf, err := json.Marshal(pool)
@@ -782,6 +787,46 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 		}
 
 		log.Info(ctx, "check pool", poolID, ":", pool.Name)
+		if pool.Mode == msg.PoolMode_IMMUTABLE {
+			// Report health without invoking Mutable membership changes.
+			changed := false
+			AllOSDInfo.RwMutex.RLock()
+			for id, pg := range pool.PoolPgMap.PgMap {
+				healthy := len(pg.OsdList) == pool.PGSize
+				for _, node := range pg.OsdList {
+					osd := AllOSDInfo.Osdinfo[OSDID(node)]
+					if osd == nil {
+						healthy = false
+						continue
+					}
+					osd.RwMutex.RLock()
+					healthy = healthy && osd.IsUp && osd.IsIn
+					osd.RwMutex.RUnlock()
+				}
+				state := PGSTATE(PgDown)
+				if healthy {
+					state = PGSTATE(PgActive)
+				}
+				if pg.PgState != state {
+					pg.PgState = state
+					pg.Version++
+					pool.PoolPgMap.PgMap[id] = pg
+					changed = true
+				}
+			}
+			AllOSDInfo.RwMutex.RUnlock()
+			if changed {
+				pool.PoolPgMap.Version++
+			}
+			data, marshalErr := json.Marshal(pool)
+			pool.RwMutex.Unlock()
+			if changed && marshalErr == nil {
+				if err := client.Put(ctx, fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID), string(data)); err != nil {
+					log.Error(ctx, err)
+				}
+			}
+			continue
+		}
 
 		pgSize := pool.PGSize
 		oldPGs := pool.PoolPgMap.PgMap

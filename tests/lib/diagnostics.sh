@@ -131,6 +131,19 @@ collect_cluster_diagnostics() {
     if [[ "$rc" -ne 0 ]]; then
         echo "[test] failed; collecting diagnostics before cleanup"
         "${compose_with_profile[@]}" ps >"$result_dir/compose-ps.txt" 2>&1
+        # Capture native thread wait sites before destroying a hung OSD. This
+        # requires no debugger, profiler installation, core dump or extra volume.
+        local osd
+        for osd in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            "${compose_with_profile[@]}" exec -T "$osd" sh -c '
+                for task in /proc/[0-9]*/task/[0-9]*; do
+                    [ -r "$task/comm" ] || continue
+                    printf "%s " "$task"
+                    cat "$task/comm" "$task/wchan" 2>/dev/null
+                    printf "\n"
+                done
+            ' >"$result_dir/$osd.threads.txt" 2>&1 || true
+        done
         echo "[test] diagnostics: $result_dir"
     else
         echo "[test] all suites passed"
@@ -152,6 +165,58 @@ collect_runtime_metrics() {
         cp "$result_dir/metrics-series/final/${service}.error" \
             "$result_dir/${service}.metrics.error" 2>/dev/null || true
     done < <(metrics_services)
+}
+
+# Optional performance diagnostics. Use SPDK's own read-only management RPC,
+# not another collector in the data path. Snapshot before/after client execution;
+# deltas also include formatting, mount probes and cleanup, not just bench ops.
+collect_spdk_iostat_snapshot() {
+    local destination="$1"
+    local service container_id index
+    local rpc=/workspace/OmniChunkStore/build/deps_build/spdk-prefix/src/spdk/scripts/rpc.py
+    mkdir -p "$destination"
+    for index in 1 2 3; do
+        service="omnistore-osd-$index"
+        container_id="$("${compose[@]}" ps -q "$service")"
+        if [[ -z "$container_id" ]]; then
+            echo "[performance] SPDK snapshot missing service: $service" >&2
+            return 1
+        fi
+        if ! docker exec "$container_id" python3 "$rpc" \
+            -s "/var/lib/omnistore/osd-$index/osd.sock" -t 10 bdev_get_iostat \
+            >"$destination/$service.json" 2>"$destination/$service.error"; then
+            echo "[performance] SPDK native iostat failed: $destination/$service.error" >&2
+            return 1
+        fi
+        # Capture actual native limits as well; source defaults may differ from
+        # the options in the linked SPDK runtime. Do not infer split size from
+        # aggregate byte/operation counters, which include metadata traffic.
+        local method
+        for method in bdev_get_bdevs framework_get_config; do
+            local method_args=("$method")
+            if [[ "$method" == framework_get_config ]]; then method_args+=(iobuf); fi
+            if ! docker exec "$container_id" python3 "$rpc" \
+                -s "/var/lib/omnistore/osd-$index/osd.sock" -t 10 "${method_args[@]}" \
+                >"$destination/$service.$method.json" 2>"$destination/$service.$method.error"; then
+                echo "[performance] SPDK $method failed: $destination/$service.$method.error" >&2
+                return 1
+            fi
+        done
+        # Cache experiments must report actual OCF hit/miss/error counters,
+        # not infer a hit from throughput. The RPC is native SPDK and read-only.
+        local cache_name
+        while IFS= read -r cache_name; do
+            [[ -n "$cache_name" ]] || continue
+            if ! docker exec "$container_id" python3 "$rpc" \
+                -s "/var/lib/omnistore/osd-$index/osd.sock" -t 10 \
+                bdev_ocf_get_stats "$cache_name" \
+                >"$destination/$service.ocf.json" 2>"$destination/$service.ocf.error"; then
+                echo "[performance] SPDK OCF stats failed: $destination/$service.ocf.error" >&2
+                return 1
+            fi
+        done < <(jq -r '.[] | select(.driver_specific.mode == "wt") | .name' \
+            "$destination/$service.bdev_get_bdevs.json")
+    done
 }
 
 summarize_runtime_metrics() {
@@ -207,6 +272,36 @@ summarize_runtime_metrics() {
                 $1 ~ /^omnistore_chunkserver_stage_duration_seconds_sum/ {
                     key = label($1, "operation") ":" label($1, "stage")
                     sum[key] += $NF
+                }
+                END {
+                    for (key in count) {
+                        if (count[key] > 0)
+                            printf "%s count=%s sum=%s avg=%s\n", key, count[key], sum[key], sum[key] / count[key]
+                    }
+                }
+            ' "$final" | sort
+        done
+
+        echo
+        echo "[object-stage-average-seconds]"
+        echo "# Size/result-separated completion waits; overlap with stage metrics, do not sum."
+        for service in omnistore-osd-1 omnistore-osd-2 omnistore-osd-3; do
+            final="$series_dir/final/${service}.prom"
+            [[ -f "$final" ]] || continue
+            echo "$service"
+            awk '
+                function label(s, name, p, rest, q) {
+                    p = index(s, name "=\"")
+                    if (!p) return ""
+                    rest = substr(s, p + length(name) + 2)
+                    q = index(rest, "\"")
+                    return substr(rest, 1, q - 1)
+                }
+                $1 ~ /^omnistore_chunkserver_object_stage_duration_seconds_(count|sum)/ {
+                    key = label($1, "operation") ":" label($1, "stage") ":" \
+                          label($1, "size_class") ":" label($1, "result")
+                    if ($1 ~ /_count/) count[key] += $NF
+                    if ($1 ~ /_sum/) sum[key] += $NF
                 }
                 END {
                     for (key in count) {

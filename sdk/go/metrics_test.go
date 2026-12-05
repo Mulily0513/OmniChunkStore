@@ -24,6 +24,7 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 	metrics.observe("read", time.Now().Add(-time.Millisecond), 4096, 2048, 1, nil)
 	metrics.observe("write", time.Now().Add(-time.Millisecond), 2048, 0, 0, errors.New("write failed"))
 	metrics.observeStage("read", "placement", time.Now().Add(-time.Millisecond), nil)
+	metrics.observeStageDuration("read", "transport_pool_wait", 10*time.Microsecond, nil)
 
 	families, err := registry.Gather()
 	if err != nil {
@@ -40,10 +41,84 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 		if _, ok := want[family.GetName()]; ok {
 			want[family.GetName()] = true
 		}
+		if family.GetName() == "omnistore_sdk_stage_duration_seconds" {
+			found := false
+			for _, metric := range family.Metric {
+				for _, label := range metric.Label {
+					if label.GetName() == "stage" && label.GetValue() == "transport_pool_wait" {
+						for _, bucket := range metric.GetHistogram().Bucket {
+							if bucket.GetUpperBound() == 0.00005 && bucket.GetCumulativeCount() == 1 {
+								found = true
+							}
+						}
+					}
+				}
+			}
+			if !found {
+				t.Error("sub-millisecond transport sample was not represented in buckets")
+			}
+		}
 	}
 	for name, found := range want {
 		if !found {
 			t.Errorf("metric family %q was not collected", name)
+		}
+	}
+}
+
+func TestSDKObjectStageMetricsSeparateSizes(t *testing.T) {
+	var disabled *sdkMetrics
+	disabled.observeObjectStageDuration("read", "transport_pool_wait", 4096, time.Millisecond, nil)
+	registry := prometheus.NewRegistry()
+	m, err := newSDKMetrics(registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.observeObjectStageDuration("read", "transport_response_body_read", 128*1024, time.Millisecond, nil)
+	m.observeObjectStageDuration("read", "transport_response_body_read", 4*1024*1024, 8*time.Millisecond, nil)
+	m.observeObjectStageDuration("read", "transport_response_body_read", 4*1024*1024, time.Millisecond, errors.New("truncated"))
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]bool{}
+	for _, family := range families {
+		if family.GetName() != "omnistore_sdk_object_stage_duration_seconds" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			labels := map[string]string{}
+			for _, label := range metric.Label {
+				labels[label.GetName()] = label.GetValue()
+			}
+			if len(labels) != 4 || labels["operation"] != "read" || labels["stage"] != "transport_response_body_read" {
+				t.Fatalf("unexpected labels: %v", labels)
+			}
+			if metric.GetHistogram().GetSampleCount() != 1 {
+				t.Fatalf("sizes/results merged: %v", metric)
+			}
+			seen[labels["size_class"]+"/"+labels["result"]] = true
+		}
+	}
+	for _, key := range []string{"le_256k/ok", "le_4m/ok", "le_4m/error"} {
+		if !seen[key] {
+			t.Errorf("missing size/result %s", key)
+		}
+	}
+}
+
+func TestSDKObjectSizeClassBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		size uint64
+		want string
+	}{
+		{0, "empty"}, {1, "le_256k"}, {256 * 1024, "le_256k"},
+		{256*1024 + 1, "le_1m"}, {1024 * 1024, "le_1m"},
+		{1024*1024 + 1, "le_4m"}, {4 * 1024 * 1024, "le_4m"},
+		{4*1024*1024 + 1, "gt_4m"}, {^uint64(0), "gt_4m"},
+	} {
+		if got := objectSizeClass(tc.size); got != tc.want {
+			t.Errorf("size=%d: got %s, want %s", tc.size, got, tc.want)
 		}
 	}
 }

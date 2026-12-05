@@ -24,3 +24,18 @@ func TestWireErrorMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestImmutableDataErrors(t *testing.T) {
+	for _, tc := range []struct {
+		code int32
+		want error
+	}{
+		{-17, ErrConflict}, {-116, ErrDeleted}, {-95, ErrUnsupported},
+		{-84, ErrCorrupt}, {-22, ErrInvalidArgument}, {-2, ErrNotFound},
+		{-11, ErrUnavailable}, {-16, ErrUnavailable},
+	} {
+		if got := mapWireError(dataStateError("put", tc.code)); !errors.Is(got, tc.want) {
+			t.Fatalf("code %d: %v, want %v", tc.code, got, tc.want)
+		}
+	}
+}

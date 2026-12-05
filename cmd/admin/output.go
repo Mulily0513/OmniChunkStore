@@ -66,9 +66,9 @@ func printCLIPools(pools []*msg.Poolinfo) {
 		return
 	}
 	sort.Slice(pools, func(i, j int) bool { return pools[i].GetPoolid() < pools[j].GetPoolid() })
-	fmt.Printf("%s\n", cliHeaderStyle.Render(fmt.Sprintf("%-6s %-24s %-8s %-9s %-16s %s", "ID", "NAME", "PGs", "REPLICAS", "DOMAIN", "ROOT")))
+	fmt.Printf("%s\n", cliHeaderStyle.Render(fmt.Sprintf("%-6s %-24s %-10s %-8s %-9s %-16s %s", "ID", "NAME", "MODE", "PGs", "REPLICAS", "DOMAIN", "ROOT")))
 	for _, pool := range pools {
-		fmt.Printf("%-6d %-24s %-8d %-9d %-16s %s\n", pool.GetPoolid(), pool.GetName(), pool.GetPgcount(), pool.GetPgsize(), pool.GetFailuredomain(), pool.GetRoot())
+		fmt.Printf("%-6d %-24s %-10s %-8d %-9d %-16s %s\n", pool.GetPoolid(), pool.GetName(), pool.GetMode().String(), pool.GetPgcount(), pool.GetPgsize(), pool.GetFailuredomain(), pool.GetRoot())
 	}
 }
 

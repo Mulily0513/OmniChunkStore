@@ -22,15 +22,30 @@ type ChunkEntry struct {
 	Size    uint32
 }
 
-// ChunkStore is the language-neutral storage contract exposed by OmniStore.
-// Object and file semantics are implemented by callers such as JuiceFS or
-// Silo.
-type ChunkStore interface {
+// ChunkAccess exposes operations shared by Mutable and Immutable pools.
+type ChunkAccess interface {
+	// ReadChunk returns up to length bytes. The caller owns the returned data;
+	// EOF is a short/empty result, not an error. No maximum-sized read buffer
+	// is allocated when the stored payload is smaller than the requested range.
+	ReadChunk(ctx context.Context, ref ChunkRef, off, length uint32) ([]byte, error)
 	ReadAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error)
-	WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error)
 	Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error)
 	Delete(ctx context.Context, ref ChunkRef) error
 	ListChunks(ctx context.Context, poolID uint64, prefix, marker string, limit uint32) ([]ChunkEntry, bool, string, error)
+}
+
+// ChunkStore is the Mutable pool contract. Callers own object/file semantics.
+type ChunkStore interface {
+	ChunkAccess
+	WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error)
+}
+
+// ImmutableChunkStore creates new identities, never modifies existing data.
+// Repeating the same ID and content is idempotent; different content conflicts.
+// Deleted IDs cannot be reused. This interface deliberately excludes WriteAt.
+type ImmutableChunkStore interface {
+	ChunkAccess
+	PutChunk(ctx context.Context, ref ChunkRef, data []byte) error
 }
 
 func validateRef(ref ChunkRef) error {

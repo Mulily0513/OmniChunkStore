@@ -28,6 +28,128 @@ func TestMaxChunkSize(t *testing.T) {
 	}
 }
 
+func TestReadReplyIntoNativeCodec(t *testing.T) {
+	for _, size := range []int{0, 1, 127, 128, 4096, 128 << 10, 4 << 20} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			guard := bytes.Repeat([]byte{0xcc}, size+32)
+			destination := guard[:size:size]
+			response := &readReplyInto{destination: destination}
+			payload := bytes.Repeat([]byte{0x53}, size)
+			wire, err := gogoproto.Marshal(&datapb.ReadReply{Data: payload})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Unknown field 99 must survive native decoding/encoding too.
+			wire = append(wire, 0x98, 0x06, 0x01)
+			if err := gogoproto.Unmarshal(wire, response); err != nil {
+				t.Fatal(err)
+			}
+			if response.GetState() != 0 || !bytes.Equal(response.Data, payload) {
+				t.Fatalf("decoded response differs: state=%d length=%d", response.GetState(), len(response.Data))
+			}
+			if size > 0 && &response.Data[0] != &destination[0] {
+				t.Fatal("native decoder did not reuse the caller-owned destination")
+			}
+			encoded, err := gogoproto.Marshal(&response.ReadReply)
+			if err != nil || !bytes.Equal(encoded, wire) {
+				t.Fatalf("native wire/unknown-field round trip: %v", err)
+			}
+			for i := range wire {
+				wire[i] = 0
+			}
+			if !bytes.Equal(response.Data, payload) {
+				t.Fatal("response aliases pooled wire bytes")
+			}
+			if !bytes.Equal(guard[size:], bytes.Repeat([]byte{0xcc}, 32)) {
+				t.Fatal("decoder overwrote destination guard")
+			}
+			// An error or a short next reply cannot retain a prior state's data.
+			failed, _ := gogoproto.Marshal(&datapb.ReadReply{State: -84})
+			if err := gogoproto.Unmarshal(failed, response); err != nil || response.State != -84 || len(response.Data) != 0 {
+				t.Fatalf("error response retained previous data: %v", err)
+			}
+			if err := gogoproto.Unmarshal([]byte{0x12, 0x02, 0x01}, response); err == nil {
+				t.Fatal("truncated bytes accepted")
+			}
+			if err := gogoproto.Unmarshal(nil, response); err != nil || response.State != 0 || len(response.Data) != 0 {
+				t.Fatalf("retry did not reset response: %v", err)
+			}
+		})
+	}
+}
+
+func BenchmarkReadReplyDecode(b *testing.B) {
+	payload := bytes.Repeat([]byte{0x53}, 4<<20)
+	wire, _ := gogoproto.Marshal(&datapb.ReadReply{Data: payload})
+	for _, into := range []bool{false, true} {
+		b.Run(fmt.Sprintf("caller-buffer=%t", into), func(b *testing.B) {
+			var response gogoproto.Message = &datapb.ReadReply{}
+			if into {
+				response = &readReplyInto{destination: make([]byte, len(payload))}
+			}
+			b.SetBytes(int64(len(payload)))
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if err := gogoproto.Unmarshal(wire, response); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+func TestReadReplyIntoCanGrowWithoutTruncating(t *testing.T) {
+	buffer := make([]byte, 128, 128)
+	response := &readReplyInto{destination: buffer}
+	payload := bytes.Repeat([]byte{0xa7}, 4096)
+	wire, err := gogoproto.Marshal(&datapb.ReadReply{Data: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gogoproto.Unmarshal(wire, response); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(response.Data, payload) {
+		t.Fatal("response larger than the size hint was truncated")
+	}
+	if &response.Data[0] == &buffer[0] {
+		t.Fatal("oversized response must allocate independently")
+	}
+	for i := range wire {
+		wire[i] = 0
+	}
+	if !bytes.Equal(response.Data, payload) {
+		t.Fatal("grown response borrowed wire memory")
+	}
+}
+
+func TestConnectionLimitValidation(t *testing.T) {
+	for _, limit := range []int{-1, 65, 1000} {
+		client, err := New(Config{Monitors: []string{"127.0.0.1:3333"}, ConnectionsPerOSD: limit})
+		if !errors.Is(err, ErrInvalidArgument) || client != nil {
+			t.Fatalf("invalid connection limit %d accepted: %v %v", limit, client, err)
+		}
+	}
+}
+
+func TestBusyDoesNotExcludePrimary(t *testing.T) {
+	for _, state := range []int32{-16, -11} {
+		err := dataStateError("put", state)
+		if !transportretry.ShouldRetry(err) || shouldExcludeOSD(err) {
+			t.Fatalf("busy state %d must retry without excluding Primary: %v", state, err)
+		}
+	}
+	if !shouldExcludeOSD(dataStateError("read", -135)) {
+		t.Fatal("stale leader must still be excluded")
+	}
+	for _, err := range []error{nil, ErrConflict, context.Canceled, context.DeadlineExceeded} {
+		if shouldExcludeOSD(err) {
+			t.Fatalf("non-routing failure must not exclude Primary: %v", err)
+		}
+	}
+}
+
 func TestDataStateErrorPreservesRetryableLeaderStatus(t *testing.T) {
 	err := dataStateError("stat", -135)
 	if !transportretry.ShouldRetry(err) {
@@ -83,12 +205,35 @@ func TestClientWriteReadDeleteThroughMonitorAndOSD(t *testing.T) {
 	if err != nil || n != len(written) || !bytes.Equal(readBuffer, written) {
 		t.Fatalf("ReadAt = %d, %v, data=%q", n, err, readBuffer)
 	}
+	owned, err := client.ReadChunk(context.Background(), ref, 4, uint32(len(written)))
+	if err != nil || !bytes.Equal(owned, written) {
+		t.Fatalf("ReadChunk = %q, %v", owned, err)
+	}
+	for _, hint := range []int{1, len(written)} {
+		buffer := make([]byte, 0, hint)
+		data, err := client.ReadChunkInto(context.Background(), ref, 4, uint32(len(written)), buffer)
+		if err != nil || !bytes.Equal(data, written) {
+			t.Fatalf("ReadChunkInto(hint=%d) = %q, %v", hint, data, err)
+		}
+		if hint == len(written) && &data[0] != &buffer[:cap(buffer)][0] {
+			t.Fatal("ReadChunkInto did not reuse sufficient caller capacity")
+		}
+	}
+	if _, err := client.ReadChunk(context.Background(), ref, MaxChunkSize, 1); !errors.Is(err, ErrOutOfRange) {
+		t.Fatalf("ReadChunk range error = %v", err)
+	}
+	if empty, err := client.ReadChunk(context.Background(), ref, 0, 0); err != nil || len(empty) != 0 {
+		t.Fatalf("empty ReadChunk = %q, %v", empty, err)
+	}
 	info, err := client.Stat(context.Background(), ref)
 	if err != nil || info.Size != uint32(4+len(written)) {
 		t.Fatalf("Stat = %+v, %v", info, err)
 	}
 	if err := client.Delete(context.Background(), ref); err != nil {
 		t.Fatal(err)
+	}
+	if !bytes.Equal(owned, written) {
+		t.Fatal("returned ReadChunk data was overwritten by a later RPC")
 	}
 	if _, err := client.Stat(context.Background(), ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Stat after Delete error = %v, want ErrNotFound", err)

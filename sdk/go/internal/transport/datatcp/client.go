@@ -7,6 +7,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	gogoproto "github.com/gogo/protobuf/proto"
 )
 
 const protoConnectionPoolSize = 4
@@ -32,8 +34,8 @@ type acquireResult struct {
 	dial time.Duration
 }
 
-func newProtoConnPool() *protoConnPool {
-	return &protoConnPool{tokens: make(chan struct{}, protoConnectionPoolSize)}
+func newProtoConnPool(size int) *protoConnPool {
+	return &protoConnPool{tokens: make(chan struct{}, size)}
 }
 
 func (p *protoConnPool) acquire(ctx context.Context, dialer net.Dialer, address string) (acquireResult, error) {
@@ -101,22 +103,29 @@ type Client struct {
 	RequestTimeout time.Duration
 	sequence       uint64
 
-	poolsMu    sync.Mutex
-	protoPools map[string]*protoConnPool
-	closed     bool
-	observe    StageObserver
+	poolsMu     sync.Mutex
+	protoPools  map[string]*protoConnPool
+	closed      bool
+	poolSize    int
+	observe     StageObserver
+	wireBuffers chan *gogoproto.Buffer
 }
 
 // StageObserver receives bounded transport-stage timings. The SDK wires this
 // to its optional Prometheus registry; the transport package stays independent
 // of the SDK's metric implementation.
-type StageObserver func(stage string, elapsed time.Duration, err error)
+type StageObserver func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error)
 
-func New(dialTimeout, requestTimeout time.Duration) *Client {
+func New(dialTimeout, requestTimeout time.Duration, poolSize int) *Client {
+	if poolSize <= 0 {
+		poolSize = protoConnectionPoolSize
+	}
 	return &Client{
 		DialTimeout:    dialTimeout,
 		RequestTimeout: requestTimeout,
 		protoPools:     make(map[string]*protoConnPool),
+		poolSize:       poolSize,
+		wireBuffers:    make(chan *gogoproto.Buffer, poolSize),
 	}
 }
 
@@ -128,9 +137,9 @@ func (c *Client) SetStageObserver(observer StageObserver) {
 	}
 }
 
-func (c *Client) observeStage(stage string, elapsed time.Duration, err error) {
+func (c *Client) observeStage(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {
 	if c != nil && c.observe != nil {
-		c.observe(stage, elapsed, err)
+		c.observe(operation, stage, objectBytes, elapsed, err)
 	}
 }
 
@@ -145,7 +154,7 @@ func (c *Client) protoPool(address string) (*protoConnPool, error) {
 	}
 	pool := c.protoPools[address]
 	if pool == nil {
-		pool = newProtoConnPool()
+		pool = newProtoConnPool(c.poolSize)
 		c.protoPools[address] = pool
 	}
 	return pool, nil

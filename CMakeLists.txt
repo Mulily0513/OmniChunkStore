@@ -26,6 +26,11 @@ set(CMAKE_UNITY_BUILD_BATCH_SIZE 10)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+option(OMNISTORE_ENABLE_OCF "Build SPDK's optional write-through block cache" OFF)
+if(OMNISTORE_ENABLE_OCF)
+  add_compile_definitions(OMNISTORE_ENABLE_OCF)
+endif()
+
 if (DEPS_INSTALL_DIR)
   set(OMNISTORE_DEPS_INSTALL_DIR ${DEPS_INSTALL_DIR} CACHE STRING "Managed dependencies install directory")
 else ()

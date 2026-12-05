@@ -24,7 +24,7 @@ struct spdk_mempool* buffer_pool() {
     return tls_buffer_pool;
 }
 
-void buffer_pool_init() {
+bool buffer_pool_init() {
     uint32_t lcore = spdk_env_get_current_core();
     uint32_t sockid = spdk_env_get_socket_id(lcore);
     std::string name = "buffer_mempool_" + itos(lcore);
@@ -38,8 +38,9 @@ void buffer_pool_init() {
     if (!tls_buffer_pool) {
 		SPDK_ERRLOG("create buffer pool name:%s lcore:%u sockid:%u failed!\n",
                     name.c_str(), lcore, sockid);
-		return;
+		return false;
 	}
+    return true;
 }
 
 void buffer_pool_fini() {

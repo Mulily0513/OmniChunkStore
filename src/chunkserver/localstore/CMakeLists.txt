@@ -1,15 +1,15 @@
 compile_library(
   NAME localstore
   SRCS
-    object_store.cc
-    rolling_blob.cc
+    objectstore/object_store.cc
+    logstore/rolling_blob.cc
     buffer_pool.cc
     spdk_buffer.cc
     storage_manager.cc
-    blob_manager.cc
-    kv_store.cc
-    kv_checkpoint.cc
-    blob_pool.cc
+    core/blob_manager.cc
+    kvstore/kv_store.cc
+    kvstore/kv_checkpoint.cc
+    core/blob_pool.cc
 
   DEPS
   spdk::spdk

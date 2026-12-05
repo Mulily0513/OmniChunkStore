@@ -49,6 +49,15 @@ else
     fi
 fi
 
+native_iostat=false
+if [[ "${OMNISTORE_PERF_STORAGE:-omnistore}" == omnistore &&
+      "${OMNISTORE_PERF_SPDK_IOSTAT:-0}" == 1 ]]; then
+    native_iostat=true
+    source "$repo_root/tests/lib/diagnostics.sh"
+    echo "[performance] native SPDK diagnostics; interval includes format/mount/cleanup"
+    collect_spdk_iostat_snapshot "$result_dir/spdk-iostat/before"
+fi
+
 set +e
 "${compose[@]}" run --rm -T --no-deps \
     -e "JFS_METADATA_URL=$metadata_url" \
@@ -65,11 +74,24 @@ set +e
     -e "OMNISTORE_PERF_CACHE_SIZE=${OMNISTORE_PERF_CACHE_SIZE:-0}" \
     -e "OMNISTORE_PERF_TIMEOUT_SEC=${OMNISTORE_PERF_TIMEOUT_SEC:-300}" \
     -e "OMNISTORE_PERF_SUCCESS_MARKER=$container_success_marker" \
+    -e "OMNISTORE_PERF_PROFILE=${OMNISTORE_PERF_PROFILE:-0}" \
+    -e "OMNISTORE_PERF_PROFILE_SECONDS=${OMNISTORE_PERF_PROFILE_SECONDS:-30}" \
+    -e "OMNISTORE_PERF_JUICEFS_BINARY=${OMNISTORE_PERF_JUICEFS_BINARY:-}" \
+    -e "OMNISTORE_PERF_SDK_METRICS=${OMNISTORE_PERF_SDK_METRICS:-0}" \
+    -e "OMNISTORE_SDK_CONNECTIONS_PER_OSD=${OMNISTORE_SDK_CONNECTIONS_PER_OSD:-}" \
+    -e "OMNISTORE_PERF_PROFILE_DIR=/workspace/OmniChunkStore/tests/results/${result_name}/profiles" \
     -e "OMNISTORE_PERF_FORMAT_BLOCK_SIZE=${OMNISTORE_PERF_FORMAT_BLOCK_SIZE:-4M}" \
     -e SKIP_DROP_CACHES=true \
     "$test_service" bash -lc "/workspace/OmniChunkStore/tests/performance/juicefs/bench.sh"
 run_rc=$?
 set -e
+if [[ "$native_iostat" == true ]]; then
+    # Preserve the benchmark failure even if final diagnostics also fail.
+    if ! collect_spdk_iostat_snapshot "$result_dir/spdk-iostat/after"; then
+        (( run_rc != 0 )) && exit "$run_rc"
+        exit 1
+    fi
+fi
 if (( run_rc != 0 )); then
     exit "$run_rc"
 fi

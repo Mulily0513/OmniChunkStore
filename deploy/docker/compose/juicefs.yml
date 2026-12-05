@@ -57,12 +57,13 @@ services:
       - |
         set -euo pipefail
         client=/workspace/OmniChunkStore/build/bin/admin
+        monitors=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333
         source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
         config=/tmp/omnistore-client.json
         sed 's#"mon_rpc_address": "[^"]*"#"mon_rpc_address": "omnistore-monitor-1"#' "$${source_config}" >"$${config}"
         for attempt in $$(seq 1 "$${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"); do
-          output="$$("$${client}" -conf="$${config}" -op=createpool -poolname=juicefs -pgcount="$${OMNISTORE_JUICEFS_PG_COUNT}" -pgsize="$${OMNISTORE_JUICEFS_PG_SIZE}" -failure_domain=osd 2>&1 || true)"
-          if grep -Eiq 'pool .* created|pool already exists' <<<"$${output}"; then
+          output="$$("$${client}" --monitor="$${monitors}" pool create --name=juicefs --mode=immutable --pg-count="$${OMNISTORE_JUICEFS_PG_COUNT}" --pg-size="$${OMNISTORE_JUICEFS_PG_SIZE}" --failure-domain=osd 2>&1 || true)"
+          if grep -Eiq 'pool .* created|poolNameExists' <<<"$${output}"; then
             echo "$${output}"
             break
           fi
@@ -71,8 +72,16 @@ services:
           fi
           sleep 1
         done
-        if ! grep -Eiq 'pool .* created|pool already exists' <<<"$${output}"; then
+        if ! grep -Eiq 'pool .* created|poolNameExists' <<<"$${output}"; then
           echo "$${output}" >&2
+          exit 1
+        fi
+
+        pools="$$("$${client}" --monitor="$${monitors}" pool list)"
+        if ! awk -v count="$${OMNISTORE_JUICEFS_PG_COUNT}" -v size="$${OMNISTORE_JUICEFS_PG_SIZE}" \
+            '$$1 == 1 && $$2 == "juicefs" && $$3 == "IMMUTABLE" && $$4 == count && $$5 == size { ok=1 } END { exit !ok }' <<<"$${pools}"; then
+          echo "[juicefs] pool 1 must be juicefs, Immutable, with the requested PG layout. Existing Mutable data is not migrated or deleted; use a fresh demo project or explicitly migrate your data." >&2
+          echo "$${pools}" >&2
           exit 1
         fi
 

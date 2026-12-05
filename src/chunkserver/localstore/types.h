@@ -40,6 +40,7 @@ enum class blob_type : uint32_t {
   kv_checkpoint_new = 6,
   super_blob = 7,
   free = 8,
+  immutable_pg = 9,
 };
 
 inline std::string type_string(const blob_type& type) {
@@ -62,6 +63,8 @@ inline std::string type_string(const blob_type& type) {
       return "blob_type::super_blob";
     case blob_type::free:
       return "blob_type::free";
+    case blob_type::immutable_pg:
+      return "blob_type::immutable_pg";
     default:
       return "blob_type::unknown";
   }
@@ -188,12 +191,17 @@ struct object_xattr {
         *value_len = 0;
     }
 
-    void blob_set_xattr(struct spdk_blob *blob) {
-        spdk_blob_set_xattr(blob, "type", &(object_xattr::type), sizeof(object_xattr::type));
-        spdk_blob_set_xattr(blob, "shard", &shard_id, sizeof(shard_id));
-        spdk_blob_set_xattr(blob, "pg", pg.c_str(), pg.size());
-        spdk_blob_set_xattr(blob, "name", obj_name.c_str(), obj_name.size());
-        spdk_blob_set_xattr(blob, "size", &logical_size, sizeof(logical_size));
+    int blob_set_xattr(struct spdk_blob *blob) {
+        // Change a pooled blob's type last. On allocation failure it remains
+        // a free blob, never an object with missing name/placement metadata.
+        for (size_t i = 1; i < xattr_count; ++i) {
+            const void* value = nullptr;
+            size_t length = 0;
+            get_xattr_value(this, xattr_names[i], &value, &length);
+            int rc = spdk_blob_set_xattr(blob, xattr_names[i], value, length);
+            if (rc) return rc;
+        }
+        return spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
     }
 };
 

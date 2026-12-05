@@ -16,7 +16,7 @@
 #include "spdk/env.h"
 #include "runtime/utils.h"
 #include "runtime/core_sharded.h"
-#include "localstore/kv_store.h"
+#include "localstore/kvstore/kv_store.h"
 
 namespace monitor {
     class client;

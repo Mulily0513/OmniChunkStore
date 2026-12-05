@@ -5,10 +5,14 @@
 
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
+#include "transport/tcp/protobuf_frame.h"
 #include "observability/metrics.h"
 
 #include <spdk/log.h>
+#include <spdk/env.h>
 
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/message.h>
 #include <google/protobuf/service.h>
 
 #include <boost/property_tree/ptree.hpp>
@@ -16,6 +20,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -118,7 +123,13 @@ public:
         if (!_running.compare_exchange_strong(expected, true)) {
             return;
         }
-        _accept_thread = std::thread([this] { accept_connections(); });
+        _accept_thread = std::thread([this] {
+            // This blocking worker must not inherit the caller's SPDK
+            // single-reactor affinity. Connection workers inherit this mask.
+            ::spdk_unaffinitize_thread();
+            ::pthread_setname_np(::pthread_self(), "omni_tcp_accept");
+            accept_connections();
+        });
     }
 
     void stop(std::function<void()> callback = {}) noexcept {
@@ -169,6 +180,7 @@ private:
 
         struct queued_response {
             std::string frame{};
+            std::unique_ptr<protobuf_frame> segmented{};
             std::chrono::steady_clock::time_point queued_at{};
         };
 
@@ -177,25 +189,37 @@ private:
         }
 
         void start() {
-            writer = std::thread([this] { write_responses(); });
+            writer = std::thread([this] {
+                ::pthread_setname_np(::pthread_self(), "omni_tcp_tx");
+                write_responses();
+            });
         }
 
         void stop() noexcept {
+            // Server shutdown and the socket reader may stop this connection
+            // together. std::thread::join is not safe for concurrent callers.
+            std::lock_guard<std::mutex> stop_lock(stop_mutex);
             running.store(false, std::memory_order_release);
             write_cv.notify_all();
             close_socket();
             if (writer.joinable() && std::this_thread::get_id() != writer.get_id()) {
                 writer.join();
             }
+            std::lock_guard<std::mutex> write_lock(write_mutex);
+            write_queue.clear();
         }
 
         bool enqueue_response(std::string frame) noexcept {
+            return enqueue_response(queued_response{std::move(frame)});
+        }
+
+        bool enqueue_response(queued_response response) noexcept {
             std::lock_guard<std::mutex> lk(write_mutex);
             if (!running.load(std::memory_order_acquire)) {
                 return false;
             }
-            write_queue.push_back(queued_response{
-              std::move(frame), std::chrono::steady_clock::now()});
+            response.queued_at = std::chrono::steady_clock::now();
+            write_queue.push_back(std::move(response));
             write_cv.notify_one();
             return true;
         }
@@ -231,9 +255,10 @@ private:
                   std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - response.queued_at).count(),
                   0);
+
                 const auto write_started_at = std::chrono::steady_clock::now();
-                const bool write_ok = write_full(
-                  fd, response.frame.data(), response.frame.size());
+                const bool write_ok = response.segmented ? response.segmented->write(fd) :
+                    write_full(fd, response.frame.data(), response.frame.size());
                 observability::observe_stage(
                   "tcp_rpc_server", "response_send",
                   std::chrono::duration_cast<std::chrono::microseconds>(
@@ -252,6 +277,7 @@ private:
         int fd{-1};
         std::atomic<bool> running{true};
         std::atomic<bool> socket_closed{false};
+        std::mutex stop_mutex{};
         std::mutex write_mutex{};
         std::condition_variable write_cv{};
         std::deque<queued_response> write_queue{};
@@ -273,28 +299,38 @@ private:
           , _controller(std::move(controller)) {}
 
         void Run() override {
-            std::string body;
-            const bool successful = !_controller->Failed() &&
-                                    _response->SerializeToString(&body) &&
-                                    body.size() <= rpc_max_body_len;
+            const auto serialize_started_at = std::chrono::steady_clock::now();
+            auto bytes = _controller->take_response_bytes();
+            const auto body_size = _response->ByteSizeLong() + (bytes ? bytes->encoded_size() : 0);
+            bool successful = !_controller->Failed() && body_size <= rpc_max_body_len;
+            const auto header = make_header(
+              rpc_flag_response, _request_id, 0, 0,
+              successful ? static_cast<uint32_t>(body_size) : 0, successful ? 0 : 1);
+            connection_state::queued_response response;
+            if (successful && (bytes || body_size >= 256 * 1024)) {
+                response.segmented = std::make_unique<protobuf_frame>(header, std::move(_response), std::move(bytes));
+                successful = response.segmented->serialize(body_size);
+            } else {
+                response.frame.reserve(sizeof(header) + (successful ? body_size : 0));
+                response.frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
+                if (successful) successful = _response->AppendToString(&response.frame);
+            }
+            if (!successful) {
+                response.segmented.reset();
+                const auto error_header = make_header(rpc_flag_response, _request_id, 0, 0, 0, 1);
+                response.frame.assign(reinterpret_cast<const char*>(&error_header), sizeof(error_header));
+            }
+            const auto serialize_us = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - serialize_started_at).count();
+            observability::observe_stage(
+              "tcp_rpc_server", "response_serialize", serialize_us, successful ? 0 : 1);
+            // Encoded message bytes, not application payload length.
+            observability::observe_object_stage(
+              "tcp_rpc_server", "response_serialize", body_size, serialize_us, successful ? 0 : 1);
             SPDK_DEBUGLOG(osd,
               "tcp-rpc response request_id=%lu success=%d body=%zu\n",
-              static_cast<unsigned long>(_request_id),
-              successful ? 1 : 0,
-              body.size());
-            const auto header = make_header(
-              rpc_flag_response,
-              _request_id,
-              0,
-              0,
-              successful ? static_cast<uint32_t>(body.size()) : 0,
-              successful ? 0 : 1);
-
-            std::string frame;
-            frame.reserve(sizeof(header) + body.size());
-            frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
-            frame.append(body);
-            if (!_connection->enqueue_response(std::move(frame))) {
+              static_cast<unsigned long>(_request_id), successful ? 1 : 0, body_size);
+            if (!_connection->enqueue_response(std::move(response))) {
                 _connection->running.store(false, std::memory_order_release);
             }
             delete this;
@@ -339,6 +375,7 @@ private:
                 std::lock_guard<std::mutex> lk(_connections_mutex);
                 _connections.push_back(connection);
                 _connection_threads.emplace_back([this, connection] {
+                    ::pthread_setname_np(::pthread_self(), "omni_tcp_rx");
                     serve_connection(connection);
                 });
             }

@@ -244,10 +244,11 @@ func (c *adminClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error) 
 	return nil, unexpectedResponse(response, "PG map")
 }
 
-func (c *adminClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string) (*msg.CreatePoolResponse, error) {
+func (c *adminClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_CreatePoolRequest{
 			CreatePoolRequest: &msg.CreatePoolRequest{
+				Mode:          mode,
 				Name:          name,
 				Pgcount:       pgCount,
 				Pgsize:        pgSize,

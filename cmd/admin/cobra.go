@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	msg "monitor/transport/protocol/generated"
 )
 
 type cliOptions struct {
@@ -18,7 +19,7 @@ type cliOptions struct {
 func newRootCommand() *cobra.Command {
 	opts := &cliOptions{}
 	root := &cobra.Command{
-        Use:           "admin",
+		Use:           "admin",
 		Short:         "Manage an OmniStore cluster",
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -101,13 +102,16 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 		},
 	})
 
-	var name, failureDomain string
+	var name, failureDomain, mode string
 	var pgCount, pgSize int32
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Create a pool",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if mode != "mutable" && mode != "immutable" {
+				return fmt.Errorf("--mode must be mutable or immutable")
+			}
 			if strings.TrimSpace(name) == "" {
 				return fmt.Errorf("--name is required")
 			}
@@ -118,7 +122,11 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			response, err := client.createPool(cmd.Context(), name, pgCount, pgSize, failureDomain)
+			poolMode := msg.PoolMode_MUTABLE
+			if mode == "immutable" {
+				poolMode = msg.PoolMode_IMMUTABLE
+			}
+			response, err := client.createPool(cmd.Context(), name, pgCount, pgSize, failureDomain, poolMode)
 			if err != nil {
 				return err
 			}
@@ -130,6 +138,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 		},
 	}
 	create.Flags().StringVar(&name, "name", "", "pool name")
+	create.Flags().StringVar(&mode, "mode", "mutable", "pool semantics: mutable or immutable")
 	create.Flags().Int32Var(&pgCount, "pg-count", 0, "number of placement groups")
 	create.Flags().Int32Var(&pgSize, "pg-size", 3, "replica count per placement group")
 	create.Flags().StringVar(&failureDomain, "failure-domain", "osd", "failure domain")

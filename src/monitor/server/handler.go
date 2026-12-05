@@ -35,7 +35,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 		cperr := msg.CreatePoolErrorCode_createPoolOk
 
-		pid, err := placement.ProcessCreatePoolMessage(ctx, client, pn, int(ps), int(pc), fd, root)
+		pid, err := placement.ProcessCreatePoolMessage(ctx, client, pn, int(ps), int(pc), fd, root, payload.CreatePoolRequest.GetMode())
 		if err != nil {
 			if err == placement.EPoolAlreadyExists {
 				cperr = msg.CreatePoolErrorCode_poolNameExists
@@ -242,7 +242,9 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 	case *msg.Request_GetClusterMapRequest:
 		pv := payload.GetClusterMapRequest.GpmRequest.GetPoolVersions()
 
-		gpmr, _ := placement.ProcessGetPgMapMessage(ctx, pv)
+		// OSD version vectors describe known pools, not a pool filter. They
+		// must also discover pools created after their initial boot.
+		gpmr, _ := placement.ProcessGetPgMapMessage(ctx, pv, payload.GetClusterMapRequest.GomRequest.GetOsdid() > 0)
 
 		cv := payload.GetClusterMapRequest.GomRequest.GetCurrentversion()
 		osdId := payload.GetClusterMapRequest.GomRequest.GetOsdid()
@@ -269,7 +271,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		log.Info(ctx, "Received GetPgMapRequest:")
 		pv := payload.GetPgmapRequest.GetPoolVersions()
 
-		gpmr, _ := placement.ProcessGetPgMapMessage(ctx, pv)
+		gpmr, _ := placement.ProcessGetPgMapMessage(ctx, pv, false)
 
 		// Create a GetPgMapResponse
 		response := &msg.Response{

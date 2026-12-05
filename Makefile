@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 TESTS_DIR := $(CURDIR)/tests
 
-.PHONY: build juicefs unit integration integration-omnistore integration-juicefs performance performance-rados
+.PHONY: build juicefs unit integration integration-omnistore integration-juicefs robustness robustness-mutable robustness-immutable performance performance-rados
 
 build:
 	@$(MAKE) -C $(TESTS_DIR) build
@@ -21,6 +21,15 @@ integration-omnistore:
 
 integration-juicefs:
 	@$(MAKE) -C $(TESTS_DIR) integration-juicefs
+
+robustness:
+	@$(MAKE) -C $(TESTS_DIR) robustness
+
+robustness-mutable:
+	@$(MAKE) -C $(TESTS_DIR) robustness-mutable
+
+robustness-immutable:
+	@$(MAKE) -C $(TESTS_DIR) robustness-immutable
 
 performance:
 	@$(MAKE) -C $(TESTS_DIR) performance

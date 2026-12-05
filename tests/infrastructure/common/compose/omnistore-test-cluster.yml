@@ -44,13 +44,18 @@ services:
         osd=/workspace/OmniChunkStore/build/bin/chunkserver
         conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-1.json
         data=/var/lib/omnistore/osd-1
+        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
+          0) spdk_args=() ;;
+          1) spdk_args=(--interrupt-mode) ;;
+          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
+        esac
         mkdir -p "$${data}"
         if [ ! -f "$${data}/core_size" ]; then
           printf '/var/lib/omnistore/osd-1/file\n' > "$${data}/disk"
           truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
         fi
-        exec "$${osd}" -C "$${conf}" -N 0
+        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.21
@@ -67,13 +72,18 @@ services:
         osd=/workspace/OmniChunkStore/build/bin/chunkserver
         conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-2.json
         data=/var/lib/omnistore/osd-2
+        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
+          0) spdk_args=() ;;
+          1) spdk_args=(--interrupt-mode) ;;
+          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
+        esac
         mkdir -p "$${data}"
         if [ ! -f "$${data}/core_size" ]; then
           printf '/var/lib/omnistore/osd-2/file\n' > "$${data}/disk"
           truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
         fi
-        exec "$${osd}" -C "$${conf}" -N 0
+        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.22
@@ -90,13 +100,18 @@ services:
         osd=/workspace/OmniChunkStore/build/bin/chunkserver
         conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-3.json
         data=/var/lib/omnistore/osd-3
+        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
+          0) spdk_args=() ;;
+          1) spdk_args=(--interrupt-mode) ;;
+          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
+        esac
         mkdir -p "$${data}"
         if [ ! -f "$${data}/core_size" ]; then
           printf '/var/lib/omnistore/osd-3/file\n' > "$${data}/disk"
           truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
+          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
         fi
-        exec "$${osd}" -C "$${conf}" -N 0
+        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.23

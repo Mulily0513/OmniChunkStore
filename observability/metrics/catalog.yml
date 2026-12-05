@@ -37,7 +37,20 @@ metrics:
   - name: omnistore_sdk_stage_duration_seconds
     type: histogram
     labels: [operation, stage, result]
-    meaning: Go SDK placement and data RPC stage duration, including Monitor gRPC dial/RPC and data transport pool wait, connect, frame write/read, and Protobuf marshal/unmarshal stages.
+    meaning: Go SDK placement and data RPC stage duration, including Monitor gRPC dial/RPC and data transport pool wait, connect, frame write/read, and Protobuf marshal/unmarshal stages. Transport stages use bounded read/write/put/stat/list/delete/other operations rather than combining all methods under data_rpc; sub-millisecond buckets expose pool/marshal overhead.
+  - name: omnistore_sdk_object_stage_duration_seconds
+    type: histogram
+    labels: [operation, stage, size_class, result]
+    meaning: >-
+      SDK transport completion waits split by requested read range or write/put
+      payload size: empty, le_256k, le_1m, le_4m, gt_4m (same exclusive lower
+      boundaries as ChunkServer). Controls use empty. Size comes from the
+      request, including failed reads, not from response protobuf frame bytes.
+      response_header_read includes server/queue wait until the header arrives;
+      response_body_read measures the remaining socket read, which can still
+      overlap server transmission. These overlap aggregate response_read;
+      do not sum parent and child metrics or infer pure network RTT.
+      Disabled unless the caller supplies a Prometheus Registerer.
   - name: omnistore_sdk_bytes_total
     type: counter
     labels: [operation, direction]
@@ -57,7 +70,50 @@ metrics:
   - name: omnistore_chunkserver_stage_duration_seconds
     type: histogram
     labels: [operation, stage, result]
-    meaning: ChunkServer duration for bounded request stages such as dispatch, lock, logical-size lookup, Raft wait/apply, AppendEntries RPC, follower queue wait, follower preparation, follower log I/O, rolling-blob submit and completion I/O, localstore, backend submission, and backend I/O.
+    meaning: >-
+      ChunkServer duration for bounded stages such as dispatch, lock, logical-size lookup,
+      Raft wait/apply, AppendEntries RPC, follower queue/preparation/log I/O, rolling-blob
+      submission/completion, localstore and backend I/O. Immutable replication has
+      prepare/publish/remove stages; immutable_prepare exposes checksum, buffer_copy,
+      data_write, data_flush, record_sync and record_flush on each replica.
+      Write initial_metadata_sync measures binding a pooled blob's name/size in the
+      ordinary write path; metadata_staged measures only the in-memory binding in
+      Immutable prepare, whose xattrs become durable with PREPARED record_sync/flush.
+      Blob_create/blob_open cover pool misses, and metadata_sync covers later size updates.
+      Immutable_publish/immutable_remove expose record_sync; reads expose buffer_allocate,
+      checksum and response_copy, or response_handoff when an immutable buffer's ownership
+      moves to the native Protobuf TCP frame without copying into a string.
+      TCP response_serialize measures ByteSizeLong, frame
+      allocation/header construction and native Protobuf serialization at service completion.
+      response_queue_wait is serialized frame enqueue to writer dequeue, after serialization;
+      response_send starts on the writer after dequeue. These intervals do not
+      include the business operation's durability wait, and are not device latency.
+      PG lookup covers OSD admission through the PG-to-shard lookup; rpc_queue_wait
+      runs from invoke_on submission to handler entry on the owning SPDK thread,
+      before any PG handler work. The older rpc_dispatch includes synchronous
+      handler submission work and must not be interpreted as queue time alone.
+      Storage durable_flush measures each logical barrier
+      including queue wait, while device_flush measures each submitted physical SPDK flush.
+      Nested and overlapping stages must not be summed as an end-to-end duration;
+      compare flush counts to observe batching.
+  - name: omnistore_chunkserver_object_stage_duration_seconds
+    type: histogram
+    labels: [operation, stage, size_class, result]
+    meaning: >-
+      Object stages separated by payload length: empty, le_256k (1..256 KiB),
+      le_1m (256 KiB..1 MiB exclusive lower bound), le_4m (1..4 MiB exclusive
+      lower bound), gt_4m. Read/write backend_io and Immutable data_write,
+      data_flush, record_sync and record_flush include completion/queue wait;
+      these are not just device-service time. No Chunk ID or exact length label.
+      Immutable read buffer_allocate/checksum use whole stored object size;
+      response_copy/response_handoff use returned range bytes. Generic tcp_rpc_server response_serialize
+      uses encoded Protobuf body size (not application payload); a complete 4 MiB read
+      therefore belongs to gt_4m because of Protobuf field overhead. Do not compare this
+      size class directly to SDK requested-range classes.
+      Read pg_lookup and rpc_queue_wait use requested range length, not stored
+      object size; compare whole-object reads when aligning with backend_io.
+      The existing aggregate stage metric is retained and must not be summed
+      with these overlapping observations. Handles are bound once per label set.
   - name: omnistore_chunkserver_bytes_total
     type: counter
     labels: [operation]
@@ -109,7 +165,7 @@ metrics:
   - name: omnistore_chunkserver_spdk_reactor_busy_ratio
     type: gauge
     labels: []
-    meaning: Latest sampled SPDK reactor busy ratio.
+    meaning: Busy ratio from latest per-thread deltas across managed SPDK data threads, sampled independently of pool type; not host CPU utilization.
   - name: omnistore_chunkserver_spdk_reactor_busy_tsc
     type: gauge
     labels: []

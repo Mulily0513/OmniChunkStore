@@ -9,7 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
-#include "localstore/object_store.h"
+#include "localstore/objectstore/object_store.h"
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include <memory>

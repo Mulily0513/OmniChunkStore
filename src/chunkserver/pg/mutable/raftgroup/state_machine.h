@@ -13,8 +13,8 @@
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
 #include "spdk/thread.h"
-#include "localstore/object_store.h"
-#include "localstore/blob_manager.h"
+#include "localstore/objectstore/object_store.h"
+#include "localstore/core/blob_manager.h"
 
 class raft_server_t;
 

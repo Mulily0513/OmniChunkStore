@@ -11,6 +11,7 @@
 #pragma once
 #include "pg/types.h"
 #include "pg/mutable/pg.h"
+#include "pg/immutable/pg.h"
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
 #include <functional>
@@ -34,7 +35,7 @@ public:
     void stop(utils::complete_fun fun, void *arg);
 
     int create_partition(uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<utils::osd_info_t>&& osds,
-                        int64_t revision_id, pm_complete&& cb_fn, void *arg);
+                        int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable = false);
     int delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         object_store::container objects, pm_complete&& func, void *arg);
@@ -50,6 +51,7 @@ public:
     bool get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_id);
 
     mutable_pg get_mutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
+    std::shared_ptr<immutable::pg> get_immutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
     std::unique_ptr<google::protobuf::Service> make_replication_service();
     void create_peer_connection(int node_id, uint32_t shard_id,
                                 const std::string& address, int port, utils::complete_fun complete);
@@ -70,7 +72,7 @@ private:
     void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         object_store::container objects, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<utils::osd_info_t> osds, uint32_t shard_id,
-                        int64_t revision_id, pm_complete cb_fn, void *arg);
+                        int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
     void active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
 
@@ -83,6 +85,9 @@ private:
                      std::shared_ptr<chunk_state_machine> machine);
     void remove_state_machine(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id);
     std::unique_ptr<mutable_state> _mutable;
+    std::shared_ptr<connect_cache> _connections;
+    std::vector<std::map<std::string, std::shared_ptr<immutable::pg>>> _immutable;
+    std::vector<std::set<std::string>> _immutable_creating;
     int _node_id;
     std::map<std::string, shard_revision> _shard_table;
     core_sharded& _shard;

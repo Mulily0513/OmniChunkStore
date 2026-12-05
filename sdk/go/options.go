@@ -16,6 +16,9 @@ type Config struct {
 	// MaxRetries is the number of retries after the first attempt. A value of
 	// zero still performs one request.
 	MaxRetries int
+	// ConnectionsPerOSD bounds concurrent data-plane RPCs to each endpoint.
+	// Zero uses the default (4); valid explicit limits are 1 through 64.
+	ConnectionsPerOSD int
 	// MetricsRegisterer enables SDK metrics when supplied. The SDK never
 	// creates an HTTP endpoint or registers against the process-global
 	// registry by itself.

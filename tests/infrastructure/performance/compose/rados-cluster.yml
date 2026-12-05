@@ -10,12 +10,21 @@ x-rados-logging: &rados-logging
     max-file: "3"
 
 x-ceph-image: &ceph-image
-  image: ${OMNISTORE_RADOS_IMAGE:-quay.io/ceph/demo@sha256:659d544229628da837210a566b09455d749f94b74198fd6b37a963770b5b9828}
-  platform: ${OMNISTORE_RADOS_PLATFORM:-linux/amd64}
+  # Ceph Tentacle 20.2.4, pinned ARM64 manifest (not the legacy demo image).
+  image: ${OMNISTORE_RADOS_IMAGE:-quay.io/ceph/ceph@sha256:6e6bc7b28fa1b334108a3646af5533dfb50db508efdf5b358eb7dd0dd37a48aa}
+  platform: linux/arm64
   privileged: true
   shm_size: 1gb
   logging: *rados-logging
   entrypoint: ["/bin/bash", "/workspace/OmniChunkStore/tests/infrastructure/performance/scripts/ceph-node.sh"]
+
+x-ceph-settings: &ceph-settings
+  CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
+  CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+  CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+  CEPH_OSD_DISK_SIZE: ${OMNISTORE_RADOS_OSD_DISK_SIZE:-${OMNISTORE_PERF_OSD_DISK_SIZE:-4G}}
+  CEPH_OSD_MEMORY_TARGET_MB: ${OMNISTORE_RADOS_OSD_MEMORY_TARGET_MB:-2048}
+  CEPH_BLUESTORE_CACHE_MB: ${OMNISTORE_RADOS_CACHE_MB:-512}
 
 services:
   ceph-cluster-bootstrap:
@@ -23,9 +32,7 @@ services:
     command: ["bootstrap"]
     restart: "no"
     environment:
-      CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
-      CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
-      CEPH_CLUSTER_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
+      <<: *ceph-settings
     volumes:
       - ../../../..:/workspace:ro
       - ceph-rados-config:/etc/ceph
@@ -34,9 +41,12 @@ services:
 
   ceph-mon-1: &ceph-mon
     <<: *ceph-image
+    cpus: ${OMNISTORE_PERF_MON_CPUS:-1}
+    mem_limit: ${OMNISTORE_PERF_MON_MEMORY_LIMIT:-1g}
     hostname: ceph-mon-1
     command: ["monitor"]
     environment:
+      <<: *ceph-settings
       CEPH_NODE_NAME: ceph-mon-1
       CEPH_MON_IP: ${OMNISTORE_RADOS_MON_1_IP:-172.33.0.21}
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
@@ -62,6 +72,7 @@ services:
     <<: *ceph-mon
     hostname: ceph-mon-2
     environment:
+      <<: *ceph-settings
       CEPH_NODE_NAME: ceph-mon-2
       CEPH_MON_IP: ${OMNISTORE_RADOS_MON_2_IP:-172.33.0.22}
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
@@ -87,6 +98,7 @@ services:
     <<: *ceph-mon
     hostname: ceph-mon-3
     environment:
+      <<: *ceph-settings
       CEPH_NODE_NAME: ceph-mon-3
       CEPH_MON_IP: ${OMNISTORE_RADOS_MON_3_IP:-172.33.0.23}
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
@@ -110,9 +122,12 @@ services:
 
   ceph-osd-1: &ceph-osd
     <<: *ceph-image
+    cpus: ${OMNISTORE_PERF_OSD_CPUS:-2}
+    mem_limit: ${OMNISTORE_PERF_OSD_MEMORY_LIMIT:-3g}
     hostname: ceph-osd-1
     command: ["osd"]
     environment:
+      <<: *ceph-settings
       CEPH_OSD_ID: "0"
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
       CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
@@ -141,6 +156,7 @@ services:
     <<: *ceph-osd
     hostname: ceph-osd-2
     environment:
+      <<: *ceph-settings
       CEPH_OSD_ID: "1"
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
       CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
@@ -169,6 +185,7 @@ services:
     <<: *ceph-osd
     hostname: ceph-osd-3
     environment:
+      <<: *ceph-settings
       CEPH_OSD_ID: "2"
       CEPH_MON_HOSTS: ${OMNISTORE_RADOS_MON_HOSTS:-172.33.0.21:3300,172.33.0.22:3300,172.33.0.23:3300}
       CEPH_PUBLIC_NETWORK: ${OMNISTORE_RADOS_NETWORK:-172.33.0.0/16}
@@ -196,6 +213,8 @@ services:
   juicefs-meta:
     image: redis:7-alpine
     hostname: juicefs-meta
+    cpus: ${OMNISTORE_PERF_REDIS_CPUS:-1}
+    mem_limit: ${OMNISTORE_PERF_REDIS_MEMORY_LIMIT:-512m}
     command: ["redis-server", "--appendonly", "yes"]
     logging: *rados-logging
     volumes:

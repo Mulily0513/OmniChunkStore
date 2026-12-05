@@ -1,6 +1,7 @@
 package datatcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
@@ -12,6 +13,109 @@ import (
 	gogoproto "github.com/gogo/protobuf/proto"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 )
+
+func TestConfiguredPoolIsBoundedAndCancelable(t *testing.T) {
+	for _, size := range []int{0, 1, 4, 16, 64} {
+		client := New(time.Second, time.Second, size)
+		pool, err := client.protoPool("127.0.0.1:1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := size
+		if want == 0 {
+			want = protoConnectionPoolSize
+		}
+		if cap(pool.tokens) != want {
+			t.Fatalf("size=%d capacity=%d want=%d", size, cap(pool.tokens), want)
+		}
+		for i := 0; i < want; i++ {
+			pool.tokens <- struct{}{}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		got, err := pool.acquire(ctx, net.Dialer{}, "127.0.0.1:1")
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || got.conn != nil || len(pool.tokens) != want {
+			t.Fatalf("bounded wait: size=%d err=%v tokens=%d conn=%v", size, err, len(pool.tokens), got.conn)
+		}
+		client.Close()
+	}
+}
+
+func TestCallProtoWaitersDoNotMarshal(t *testing.T) {
+	client := New(time.Second, time.Second, 1)
+	defer client.Close()
+	address := "127.0.0.1:1"
+	pool, err := client.protoPool(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool.tokens <- struct{}{}
+	defer func() { <-pool.tokens }()
+	marshaled := false
+	client.SetStageObserver(func(_, stage string, _ uint64, _ time.Duration, _ error) {
+		if stage == "request_marshal" {
+			marshaled = true
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	err = client.CallProto(ctx, address, "osd.rpc_service_osd", "process_put",
+		&datapb.PutRequest{Data: make([]byte, 4<<20)}, &datapb.WriteReply{})
+	if !errors.Is(err, context.DeadlineExceeded) || marshaled || len(client.wireBuffers) != 0 {
+		t.Fatalf("waiter marshaled before admission: err=%v marshaled=%v idle=%d", err, marshaled, len(client.wireBuffers))
+	}
+}
+
+func TestCallProtoScratchDoesNotAliasResponse(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer conn.Close()
+		for i := 0; i < 3; i++ {
+			seq, _, _, _, err := readProtoFrameForTest(conn)
+			if err != nil {
+				serverErr <- err
+				return
+			}
+			if err = writeProtoFrameForTest(conn, seq, &datapb.ReadReply{Data: bytes.Repeat([]byte{byte(i + 1)}, 1<<20)}); err != nil {
+				serverErr <- err
+				return
+			}
+		}
+		serverErr <- nil
+	}()
+	client := New(time.Second, time.Second, 0)
+	defer client.Close()
+	var retained [][]byte
+	for i := 0; i < 3; i++ {
+		response := &datapb.ReadReply{}
+		if err := client.CallProto(context.Background(), listener.Addr().String(), "osd.rpc_service_osd", "process_read",
+			&datapb.ReadRequest{PoolId: 1, ObjectName: []byte("chunk"), Length: 1 << 20}, response); err != nil {
+			t.Fatal(err)
+		}
+		retained = append(retained, response.Data)
+	}
+	for i, data := range retained {
+		if !bytes.Equal(data, bytes.Repeat([]byte{byte(i + 1)}, 1<<20)) {
+			t.Fatalf("response %d changed after scratch reuse", i)
+		}
+	}
+	if len(client.wireBuffers) != 1 || cap(client.wireBuffers) != protoConnectionPoolSize {
+		t.Fatalf("scratch retention is not bounded: len=%d cap=%d", len(client.wireBuffers), cap(client.wireBuffers))
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -47,11 +151,17 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 		})
 	}()
 
-	client := New(time.Second, time.Second)
+	client := New(time.Second, time.Second, 0)
 	defer client.Close()
 	seenStages := make(map[string]bool)
-	client.SetStageObserver(func(stage string, _ time.Duration, _ error) {
+	client.SetStageObserver(func(operation, stage string, size uint64, _ time.Duration, _ error) {
+		if operation != "read" {
+			t.Errorf("observed operation %q, want read", operation)
+		}
 		seenStages[stage] = true
+		if size != 5 {
+			t.Errorf("observed size %d, want 5", size)
+		}
 	})
 	response := &datapb.ReadReply{}
 	err = client.CallProto(
@@ -68,10 +178,41 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 	}
 	for _, stage := range []string{
 		"request_marshal", "pool_wait", "connect", "request_write",
-		"response_read", "response_unmarshal",
+		"response_read", "response_header_read", "response_body_read", "response_unmarshal",
 	} {
 		if !seenStages[stage] {
 			t.Errorf("transport stage %q was not observed", stage)
+		}
+	}
+}
+
+func TestRPCMetricOperationIsBounded(t *testing.T) {
+	for method, want := range map[string]string{
+		"process_read": "read", "process_write": "write", "process_put": "put",
+		"process_stat": "stat", "process_list": "list", "process_delete": "delete",
+		"client-specific-chunk-100": "other", "client-specific-chunk-200": "other", "": "other",
+	} {
+		if got := rpcOperation(method); got != want {
+			t.Errorf("rpcOperation(%q) = %q, want %q", method, got, want)
+		}
+	}
+}
+
+func TestRPCObjectBytesUsePayloadNotWireSize(t *testing.T) {
+	for _, tc := range []struct {
+		method  string
+		request gogoproto.Message
+		want    uint64
+	}{
+		{"process_read", &datapb.ReadRequest{ObjectName: []byte("long-name"), Length: 4 * 1024 * 1024}, 4 * 1024 * 1024},
+		{"process_put", &datapb.PutRequest{Data: make([]byte, 128*1024)}, 128 * 1024},
+		{"process_write", &datapb.WriteRequest{Data: []byte("value")}, 5},
+		{"process_read", &datapb.PutRequest{Data: []byte("wrong-type")}, 0},
+		{"unbounded-client-method", &datapb.ReadRequest{Length: 123}, 0},
+		{"process_read", &datapb.ReadRequest{}, 0},
+	} {
+		if got := rpcObjectBytes(tc.method, tc.request); got != tc.want {
+			t.Errorf("%s: bytes=%d, want %d", tc.method, got, tc.want)
 		}
 	}
 }
@@ -111,7 +252,7 @@ func TestCallProtoReusesConnection(t *testing.T) {
 		serverErr <- nil
 	}()
 
-	client := New(time.Second, time.Second)
+	client := New(time.Second, time.Second, 0)
 	defer client.Close()
 	for i := 0; i < 2; i++ {
 		response := &datapb.ReadReply{}
@@ -161,7 +302,7 @@ func TestCallProtoHonorsRequestTimeoutBeforeOuterDeadline(t *testing.T) {
 	outerCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	started := time.Now()
-	err = New(time.Second, 20*time.Millisecond).CallProto(
+	err = New(time.Second, 20*time.Millisecond, 0).CallProto(
 		outerCtx, listener.Addr().String(), "osd.rpc_service_osd", "process_read",
 		&datapb.ReadRequest{PoolId: 1, PgId: 2, ObjectName: []byte("chunk-1"), Length: 4},
 		&datapb.ReadReply{})

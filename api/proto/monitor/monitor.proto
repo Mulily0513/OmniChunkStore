@@ -14,12 +14,18 @@ syntax = "proto3";
 
 package msg;
 
+enum PoolMode {
+    MUTABLE = 0;
+    IMMUTABLE = 1;
+}
+
 message CreatePoolRequest{
     string name = 1;
     int32 pgsize = 2;
     int32 pgcount = 3;
     string failuredomain = 4;
     string root = 5;
+    PoolMode mode = 6;
 }
 
 
@@ -48,6 +54,7 @@ message poolinfo{
     int32 pgcount = 4;
     string failuredomain = 5;
     string root = 6;
+    PoolMode mode = 7;
 }
 
 message ListPoolsResponse{
@@ -107,6 +114,7 @@ message PGInfo {
     repeated int32 osdid = 5;
     uint32 newcoreindex = 6;
     repeated int32 newosdid = 7;
+    PoolMode mode = 8;
 }
 
 message PGInfos {

@@ -2,6 +2,7 @@
  * omnistore is licensed under Mulan PSL v2.
  */
 #include "metrics.h"
+#include "metric_handles.h"
 
 #include <atomic>
 #include <algorithm>
@@ -11,6 +12,8 @@
 #include <unordered_map>
 #include <string>
 #include <cstring>
+#include <string_view>
+#include <tuple>
 
 #include "prometheus/counter.h"
 #include "prometheus/exposer.h"
@@ -38,6 +41,10 @@ struct Metrics::Impl {
       , stage_duration(&prometheus::BuildHistogram()
           .Name("omnistore_chunkserver_stage_duration_seconds")
           .Help("ChunkServer request stage duration in seconds.")
+          .Register(*registry))
+      , object_stage_duration(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_object_stage_duration_seconds")
+          .Help("Object stages by bounded payload-size class; includes queue and completion wait.")
           .Register(*registry))
       , raft_latency(&prometheus::BuildHistogram()
           .Name("omnistore_chunkserver_raft_latency_seconds")
@@ -109,7 +116,7 @@ struct Metrics::Impl {
           .Register(*registry))
       , spdk_reactor_busy_ratio(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_spdk_reactor_busy_ratio")
-          .Help("Aggregate SPDK reactor busy ratio sampled from SPDK thread stats.")
+          .Help("Busy ratio across managed SPDK data threads, using their latest sample deltas; not host CPU utilization.")
           .Register(*registry))
       , spdk_reactor_busy_tsc(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_spdk_reactor_busy_tsc")
@@ -135,6 +142,7 @@ struct Metrics::Impl {
     prometheus::Family<prometheus::Counter>* requests;
     prometheus::Family<prometheus::Histogram>* duration;
     prometheus::Family<prometheus::Histogram>* stage_duration;
+    prometheus::Family<prometheus::Histogram>* object_stage_duration;
     prometheus::Family<prometheus::Histogram>* raft_latency;
     prometheus::Family<prometheus::Counter>* bytes;
     prometheus::Family<prometheus::Counter>* transport_connections;
@@ -158,6 +166,16 @@ struct Metrics::Impl {
     prometheus::Family<prometheus::Gauge>* spdk_bdev_queue_depth;
     prometheus::Family<prometheus::Gauge>* spdk_bdev_io_time_us;
 
+    using operation_key = std::tuple<std::string, bool>;
+    using stage_key = std::tuple<std::string, std::string, bool>;
+    using object_stage_key = std::tuple<std::string, std::string, std::string, bool>;
+    metric_handles<operation_key, prometheus::Counter> request_handles;
+    metric_handles<std::string, prometheus::Histogram> duration_handles;
+    metric_handles<std::string, prometheus::Counter> byte_handles;
+    metric_handles<stage_key, prometheus::Histogram> stage_handles;
+    metric_handles<operation_key, prometheus::Histogram> raft_latency_handles;
+    metric_handles<object_stage_key, prometheus::Histogram> object_stage_handles;
+
     struct raft_snapshot {
         uint64_t entry_queue_depth{0};
         uint64_t append_queue_depth{0};
@@ -172,6 +190,8 @@ struct Metrics::Impl {
     struct reactor_sample {
         uint64_t busy_tsc{0};
         uint64_t idle_tsc{0};
+        uint64_t busy_delta{0};
+        uint64_t idle_delta{0};
     };
     std::mutex spdk_mutex;
     std::unordered_map<uint64_t, reactor_sample> reactor_samples;
@@ -229,15 +249,17 @@ void Metrics::observe_request(const char* operation,
         return;
     }
     try {
-        const std::string operation_name(operation);
-        _impl->requests->Add({{"operation", operation_name}, {"result", result_name(result)}}).Increment();
-        _impl->duration->Add(
-          {{"operation", operation_name}},
-          k_duration_buckets)
-          .Observe(
-          static_cast<double>(elapsed_us) / 1'000'000.0);
+        const std::string_view operation_name(operation);
+        _impl->request_handles.get(std::tuple{operation_name, result != 0}, [&]() -> auto& {
+            return _impl->requests->Add({{"operation", operation}, {"result", result_name(result)}});
+        }).Increment();
+        _impl->duration_handles.get(operation_name, [&]() -> auto& {
+            return _impl->duration->Add({{"operation", operation}}, k_duration_buckets);
+        }).Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
         if (bytes > 0) {
-            _impl->bytes->Add({{"operation", operation_name}}).Increment(static_cast<double>(bytes));
+            _impl->byte_handles.get(operation_name, [&]() -> auto& {
+                return _impl->bytes->Add({{"operation", operation}});
+            }).Increment(static_cast<double>(bytes));
         }
     } catch (...) {
         // Metrics must never change the success or failure of a storage RPC.
@@ -252,10 +274,12 @@ void Metrics::observe_stage(const char* operation,
         return;
     }
     try {
-        _impl->stage_duration->Add(
-          {{"operation", operation}, {"stage", stage}, {"result", result_name(result)}},
-          k_duration_buckets)
-          .Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+        _impl->stage_handles.get(std::tuple{std::string_view(operation), std::string_view(stage), result != 0},
+          [&]() -> auto& {
+            return _impl->stage_duration->Add(
+              {{"operation", operation}, {"stage", stage}, {"result", result_name(result)}},
+              k_duration_buckets);
+          }).Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
 
         // Keep the generic stage metric for request-level debugging and also
         // expose the three Raft latency dimensions as a stable, low-cardinality
@@ -269,13 +293,30 @@ void Metrics::observe_stage(const char* operation,
             raft_stage = "apply";
         }
         if (raft_stage) {
-            _impl->raft_latency->Add(
-              {{"stage", raft_stage}, {"result", result_name(result)}},
-              k_duration_buckets)
-              .Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+            _impl->raft_latency_handles.get(std::tuple{std::string_view(raft_stage), result != 0},
+              [&]() -> auto& {
+                return _impl->raft_latency->Add(
+                  {{"stage", raft_stage}, {"result", result_name(result)}}, k_duration_buckets);
+              }).Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
         }
     } catch (...) {
         // Metrics must never change the success or failure of a storage RPC.
+    }
+}
+
+void Metrics::observe_object_stage(const char* operation, const char* stage,
+                                  uint64_t bytes, uint64_t elapsed_us, int result) noexcept {
+    if (!_impl || !operation || !stage) return;
+    const auto size = object_size_class(bytes);
+    try {
+        _impl->object_stage_handles.get(std::tuple{std::string_view(operation), std::string_view(stage),
+            std::string_view(size), result != 0}, [&]() -> auto& {
+            return _impl->object_stage_duration->Add(
+              {{"operation", operation}, {"stage", stage}, {"size_class", size},
+               {"result", result_name(result)}}, k_duration_buckets);
+        }).Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+    } catch (...) {
+        // Observability must never alter storage success/failure.
     }
 }
 
@@ -407,7 +448,7 @@ void Metrics::remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id)
     }
 }
 
-void Metrics::observe_spdk() noexcept {
+void Metrics::observe_spdk(const bool sample_bdev) noexcept {
     if (!_impl) return;
     try {
         spdk_thread_stats stats{};
@@ -418,25 +459,32 @@ void Metrics::observe_spdk() noexcept {
         std::lock_guard lock(_impl->spdk_mutex);
         auto& previous = _impl->reactor_samples[thread_id];
         if (stats.busy_tsc >= previous.busy_tsc && stats.idle_tsc >= previous.idle_tsc) {
-            uint64_t busy_delta = stats.busy_tsc - previous.busy_tsc;
-            uint64_t idle_delta = stats.idle_tsc - previous.idle_tsc;
-            const uint64_t total_delta = busy_delta + idle_delta;
-            if (total_delta != 0) {
-                _impl->spdk_reactor_busy_ratio->Add({}).Set(
-                  static_cast<double>(busy_delta) / static_cast<double>(total_delta));
-            }
+            previous.busy_delta = stats.busy_tsc - previous.busy_tsc;
+            previous.idle_delta = stats.idle_tsc - previous.idle_tsc;
+        } else {
+            previous.busy_delta = previous.idle_delta = 0;
         }
-        previous = {stats.busy_tsc, stats.idle_tsc};
+        previous.busy_tsc = stats.busy_tsc;
+        previous.idle_tsc = stats.idle_tsc;
 
         uint64_t total_busy = 0;
         uint64_t total_idle = 0;
+        uint64_t busy_delta = 0;
+        uint64_t idle_delta = 0;
         for (const auto& [_, sample] : _impl->reactor_samples) {
             total_busy += sample.busy_tsc;
             total_idle += sample.idle_tsc;
+            busy_delta += sample.busy_delta;
+            idle_delta += sample.idle_delta;
+        }
+        if (busy_delta + idle_delta != 0) {
+            _impl->spdk_reactor_busy_ratio->Add({}).Set(
+                static_cast<double>(busy_delta) / static_cast<double>(busy_delta + idle_delta));
         }
         _impl->spdk_reactor_busy_tsc->Add({}).Set(static_cast<double>(total_busy));
         _impl->spdk_reactor_idle_tsc->Add({}).Set(static_cast<double>(total_idle));
 
+        if (!sample_bdev) return;
         std::string bdev_name_copy;
         {
             std::lock_guard bdev_lock(bdev_name_mutex);
@@ -481,6 +529,12 @@ void observe_stage(const char* operation,
     if (metrics) {
         metrics->observe_stage(operation, stage, elapsed_us, result);
     }
+}
+
+void observe_object_stage(const char* operation, const char* stage,
+                          uint64_t bytes, uint64_t elapsed_us, int result) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_object_stage(operation, stage, bytes, elapsed_us, result);
 }
 
 void observe_transport_connect(const char* transport, const uint64_t elapsed_us, const bool success) noexcept {
@@ -533,9 +587,9 @@ void remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id) noexcept
     if (metrics) metrics->remove_raft_snapshot(pool_id, pg_id);
 }
 
-void observe_spdk() noexcept {
+void observe_spdk(const bool sample_bdev) noexcept {
     auto* metrics = global_metrics.load(std::memory_order_acquire);
-    if (metrics) metrics->observe_spdk();
+    if (metrics) metrics->observe_spdk(sample_bdev);
 }
 
 void set_spdk_bdev_name(const char* bdev_name) noexcept {

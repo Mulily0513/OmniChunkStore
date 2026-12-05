@@ -11,7 +11,9 @@
 #pragma once
 
 #include <string>
+#include <climits>
 #include <utility>
+#include "transport/rpc/response_bytes.h"
 
 #include <google/protobuf/service.h>
 
@@ -51,6 +53,10 @@ public:
     const std::string& peer_address() const noexcept {
         return _peer_address;
     }
+
+    // Unsupported transports keep using the generated message's owned string.
+    virtual bool attach_response_bytes(const google::protobuf::Message&, int,
+        std::shared_ptr<const char>, size_t) { return false; }
 
 private:
     bool _failed{false};
@@ -104,6 +110,29 @@ namespace tcp {
 class rpc_controller : public msg::rpc_controller {
 public:
     rpc_controller() = default;
+
+    void Reset() override {
+        msg::rpc_controller::Reset();
+        _response_bytes.reset();
+    }
+
+    bool attach_response_bytes(const google::protobuf::Message& message, int number,
+        std::shared_ptr<const char> data, size_t size) override {
+        const auto* field = message.GetDescriptor()->FindFieldByNumber(number);
+        if (_response_bytes || !data || size == 0 || size > INT_MAX || !field ||
+            field->type() != google::protobuf::FieldDescriptor::TYPE_BYTES ||
+            field->is_repeated() || field->containing_oneof() || field->is_extension() ||
+            message.GetReflection()->HasField(message, field)) return false;
+        _response_bytes = std::make_unique<response_bytes>(response_bytes{number, std::move(data), size});
+        return true;
+    }
+
+    std::unique_ptr<response_bytes> take_response_bytes() {
+        return std::move(_response_bytes);
+    }
+
+private:
+    std::unique_ptr<response_bytes> _response_bytes;
 };
 
 } // namespace tcp

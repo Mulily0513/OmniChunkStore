@@ -86,11 +86,24 @@ deployment on them.
 
 When the SDK metrics are enabled, `omnistore_sdk_stage_duration_seconds` also
 separates the client-side transport path. `operation="placement"` includes
-`monitor_dial` and `monitor_rpc`; `operation="data_rpc"` includes
+`monitor_dial` and `monitor_rpc`; the bounded operations `read`, `write`,
+`put`, `stat`, `list`, `delete` (or `other` for unsupported RPC methods) include
 `transport_request_marshal`, `transport_pool_wait`, `transport_connect`,
 `transport_request_write`, `transport_response_read`, and
 `transport_response_unmarshal`. These stages are intentionally emitted by the
 SDK's existing Prometheus registerer rather than by a second metrics endpoint.
+
+The JuiceFS OmniStore adapter can optionally own a dedicated SDK registry and
+HTTP endpoint with `OMNISTORE_SDK_METRICS_ADDR=127.0.0.1:9598`; it is disabled
+by default and closed with the adapter. `OMNISTORE_PERF_SDK_METRICS=1 make
+performance` collects before/after SDK scrapes from the real mount worker.
+This diagnostic run is excluded from throughput comparison baselines.
+
+The Go SDK bounds concurrent RPCs per OSD with `Config.ConnectionsPerOSD`
+(zero selects the default of 4; explicit limits are 1–64). The JuiceFS adapter
+and test runners accept `OMNISTORE_SDK_CONNECTIONS_PER_OSD=16` for controlled
+experiments. Raising this limit does not change replication or durable ACKs;
+measure both pool wait and downstream response time before adopting a value.
 
 ## Cardinality rules
 

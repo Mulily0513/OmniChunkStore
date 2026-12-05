@@ -5,7 +5,7 @@ COMPOSE_FILE ?= $(CURDIR)/../deploy/docker/compose/runtime.yml
 COMPOSE := docker compose -p $(PROJECT_NAME) -f $(COMPOSE_FILE)
 BUILD_IMAGE ?= omnistorage-build:local
 
-.PHONY: build unit integration integration-omnistore integration-juicefs robustness performance performance-rados
+.PHONY: build unit integration integration-omnistore integration-juicefs robustness robustness-mutable robustness-immutable performance performance-rados
 
 build:
 	@if docker image inspect "$(BUILD_IMAGE)" >/dev/null 2>&1; then \
@@ -20,13 +20,15 @@ unit:
 	@$(COMPOSE) run --rm --no-deps build bash -lc '\
 		set -euo pipefail; \
 		test_dir=/workspace/OmniChunkStore/build/src/chunkserver/unit; \
-		for test_binary in test_itos test_md5 test_overload test_units test_varint test_pg_boundary; do \
+		for test_binary in test_itos test_md5 test_overload test_units test_varint test_pg_boundary test_immutable test_monitor_reconnect test_flush_batcher test_object_xattr test_metric_handles test_blob_read test_buffer_pool test_tcp_server test_tcp_client test_protobuf_frame; do \
 			echo "[unit] $${test_binary}"; \
 			"$${test_dir}/$${test_binary}"; \
 		done; \
 		cd /workspace/OmniChunkStore/src/monitor; \
 		go test -vet=off ./config ./log ./observability ./osdmanager ./placement ./coordination ./server; \
 		cd /workspace/OmniChunkStore/sdk/go; \
+		go test ./...; \
+		cd /workspace/OmniChunkStore/tests/robustness; \
 		go test ./...'
 	@echo "[unit] passed"
 
@@ -42,6 +44,12 @@ integration-juicefs:
 
 robustness:
 	@./robustness/run.sh
+
+robustness-mutable:
+	@./robustness/run.sh mutable
+
+robustness-immutable:
+	@./robustness/run.sh immutable
 
 performance:
 	@./performance/juicefs/run.sh

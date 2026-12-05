@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	gogoproto "github.com/gogo/protobuf/proto"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
@@ -26,9 +27,15 @@ var tracer = otel.Tracer("omnistore/sdk/go")
 // Client is the public entry point for the OmniStore SDK.
 //
 // The concrete implementation owns monitor discovery, PG selection, leader
-// refresh, and retry handling. Callers only depend on ChunkStore.
+// refresh, and retry handling. Callers use chunk operations, not transport details.
 type Client interface {
 	ChunkStore
+	ImmutableChunkStore
+	// ReadChunkInto has ReadChunk's range/EOF semantics, but reuses buffer's
+	// capacity when possible. The caller owns the returned bytes, which may
+	// alias buffer or use a new allocation when the response is larger.
+	// On error the buffer's content is unspecified. No wire memory is borrowed.
+	ReadChunkInto(ctx context.Context, ref ChunkRef, off, length uint32, buffer []byte) ([]byte, error)
 	Close() error
 }
 
@@ -62,7 +69,10 @@ func New(cfg Config) (Client, error) {
 	if cfg.MaxRetries < 0 {
 		return nil, ErrInvalidArgument
 	}
-	transport := datatcp.New(cfg.DialTimeout, cfg.RequestTimeout)
+	if cfg.ConnectionsPerOSD < 0 || cfg.ConnectionsPerOSD > 64 {
+		return nil, ErrInvalidArgument
+	}
+	transport := datatcp.New(cfg.DialTimeout, cfg.RequestTimeout, cfg.ConnectionsPerOSD)
 	routingClient, err := routing.New(cfg.Monitors, transport)
 	if err != nil {
 		return nil, fmt.Errorf("create routing client: %w", err)
@@ -71,9 +81,10 @@ func New(cfg Config) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	transport.SetStageObserver(func(stage string, elapsed time.Duration, err error) {
+	transport.SetStageObserver(func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {
 		if metrics != nil {
-			metrics.observeStageDuration("data_rpc", "transport_"+stage, elapsed, err)
+			metrics.observeStageDuration(operation, "transport_"+stage, elapsed, err)
+			metrics.observeObjectStageDuration(operation, "transport_"+stage, objectBytes, elapsed, err)
 		}
 	})
 	routingClient.SetMonitorStageObserver(func(stage string, elapsed time.Duration, err error) {
@@ -158,8 +169,10 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operationName string
 		response, err = operation(dataCtx, target)
 		c.metrics.observeStage(operationName, "data_rpc", dataStarted, err)
 		endSpan(dataSpan, &err)()
-		if err != nil && target.OSDID > 0 && transportretry.ShouldRetry(err) &&
-			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		if transportretry.ShouldRetry(err) {
+			c.routing.Invalidate(ref.PoolID)
+		}
+		if target.OSDID > 0 && shouldExcludeOSD(err) {
 			excludedOSDs[target.OSDID] = struct{}{}
 		}
 		return err
@@ -175,24 +188,76 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operationName string
 	return response, nil
 }
 
+// A transient object/PG busy response does not invalidate its Primary.
+// Exclude only stale routing or retryable transport failures, not every
+// retryable application status (which can otherwise blacklist a fixed Primary).
+func shouldExcludeOSD(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var wireError *status.StatusError
+	if errors.As(err, &wireError) {
+		return wireError.Status == status.StatusNotLeader || wireError.Status == status.StatusOSDDown
+	}
+	return transportretry.ShouldRetry(err)
+}
+
 func (c *client) ReadAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {
 	if err := validateRange(ref, off, len(p)); err != nil {
 		return 0, err
 	}
-	if len(p) == 0 {
-		return 0, nil
+	data, err := c.readChunk(ctx, ref, off, uint32(len(p)), p[:len(p):len(p)])
+	if err != nil {
+		return 0, err
 	}
-	body, err := c.execute(ctx, ref, "read", uint64(len(p)), func(ctx context.Context, target routing.Target) ([]byte, error) {
+	return copy(p, data), nil
+}
+
+func (c *client) ReadChunk(ctx context.Context, ref ChunkRef, off, length uint32) ([]byte, error) {
+	return c.readChunk(ctx, ref, off, length, nil)
+}
+
+func (c *client) ReadChunkInto(ctx context.Context, ref ChunkRef, off, length uint32, buffer []byte) ([]byte, error) {
+	return c.readChunk(ctx, ref, off, length, buffer)
+}
+
+// Reset is called by proto.Unmarshal before the generated decoder. Preserve
+// only the caller-owned destination, never state/unknown fields from a retry.
+// The generated codec copies bytes; it does not borrow pooled wire memory.
+type readReplyInto struct {
+	datapb.ReadReply
+	destination []byte
+}
+
+func (r *readReplyInto) Reset() {
+	r.ReadReply.Reset()
+	r.Data = r.destination[:0]
+}
+
+func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32, destination []byte) ([]byte, error) {
+	if err := validateRange(ref, off, int(length)); err != nil {
+		return nil, err
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	body, err := c.execute(ctx, ref, "read", uint64(length), func(ctx context.Context, target routing.Target) ([]byte, error) {
 		request := &datapb.ReadRequest{
 			PoolId:      ref.PoolID,
 			PgId:        target.PGID,
 			ObjectName:  []byte(ref.ChunkID),
 			Offset:      uint64(off),
-			Length:      uint64(len(p)),
+			Length:      uint64(length),
 			Traceparent: traceparent(ctx),
 		}
 		response := &datapb.ReadReply{}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_read", request, response); err != nil {
+		var message gogoproto.Message = response
+		if destination != nil {
+			into := &readReplyInto{destination: destination[:0]}
+			response = &into.ReadReply
+			message = into
+		}
+		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_read", request, message); err != nil {
 			return nil, err
 		}
 		if err := dataStateError("read", response.GetState()); err != nil {
@@ -201,14 +266,12 @@ func (c *client) ReadAt(ctx context.Context, ref ChunkRef, off uint32, p []byte)
 		return response.GetData(), nil
 	})
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	data := body
-	if len(data) > len(p) {
-		return 0, fmt.Errorf("%w: read response is larger than requested range", ErrUnavailable)
+	if uint64(len(body)) > uint64(length) {
+		return nil, fmt.Errorf("%w: read response is larger than requested range", ErrUnavailable)
 	}
-	copy(p, data)
-	return len(data), nil
+	return body, nil
 }
 
 func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {
@@ -237,6 +300,22 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 		return 0, err
 	}
 	return len(p), nil
+}
+
+func (c *client) PutChunk(ctx context.Context, ref ChunkRef, data []byte) error {
+	if err := validateRange(ref, 0, len(data)); err != nil {
+		return err
+	}
+	_, err := c.execute(ctx, ref, "put", uint64(len(data)), func(ctx context.Context, target routing.Target) ([]byte, error) {
+		request := &datapb.PutRequest{PoolId: ref.PoolID, PgId: target.PGID,
+			ObjectName: []byte(ref.ChunkID), Data: data, Traceparent: traceparent(ctx)}
+		response := &datapb.WriteReply{}
+		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_put", request, response); err != nil {
+			return nil, err
+		}
+		return nil, dataStateError("put", response.GetState())
+	})
+	return err
 }
 
 func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
@@ -316,11 +395,15 @@ func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker s
 			}
 			response := &datapb.ListReply{}
 			if callErr := c.transport.CallProto(dataCtx, target.Address(), dataRPCService, "process_list", request, response); callErr != nil {
+				c.routing.Invalidate(poolID)
 				c.metrics.observeStage("list", "data_rpc", dataStarted, callErr)
 				endSpan(dataSpan, &callErr)()
 				return callErr
 			}
 			if stateErr := dataStateError("list", response.GetState()); stateErr != nil {
+				if transportretry.ShouldRetry(stateErr) {
+					c.routing.Invalidate(poolID)
+				}
 				c.metrics.observeStage("list", "data_rpc", dataStarted, stateErr)
 				endSpan(dataSpan, &stateErr)()
 				return stateErr
@@ -435,6 +518,18 @@ func dataStateError(operation string, state int32) error {
 	}
 	statusCode := status.StatusInternalError
 	switch state {
+	case -17:
+		return ErrConflict
+	case -116:
+		return ErrDeleted
+	case -95:
+		return ErrUnsupported
+	case -34:
+		return ErrOutOfRange
+	case -84:
+		return ErrCorrupt
+	case -11, -16:
+		statusCode = status.StatusRetryLater
 	case -2, -144, -162:
 		statusCode = status.StatusNotFound
 	case -22:

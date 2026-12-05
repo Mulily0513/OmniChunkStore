@@ -16,6 +16,33 @@ package osd;
 import "node_msg.proto";
 import "chunkserver.proto";
 
+// Persisted fixed-membership configuration for the first Immutable version.
+message immutable_config {
+    repeated int32 members = 1;
+    uint64 epoch = 2;
+}
+
+message immutable_record {
+    enum State { PREPARED = 0; PUBLISHED = 1; DELETED = 2; }
+    State state = 1;
+    bytes sha256 = 2;
+    uint32 size = 3;
+    uint64 epoch = 4;
+}
+
+message immutable_replica_request {
+    enum Phase { PREPARE = 0; PUBLISH = 1; REMOVE = 2; }
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    bytes data = 4;
+    Phase phase = 5;
+    uint64 epoch = 6;
+    int32 primary = 7;
+    bytes sha256 = 8;
+    string traceparent = 9;
+}
+
 message write_cmd {
     bytes object_name = 1;
     uint64 offset = 2;
@@ -124,6 +151,7 @@ message commit_ring_write_request {
 }
 
 service internal_rpc_service_osd {
+    rpc process_immutable_replica(immutable_replica_request) returns (write_reply);
     rpc process_rpc_bench(bench_request) returns (bench_response);
     rpc process_get_leader(pg_leader_request) returns (pg_leader_response);
     rpc process_create_pg(create_pg_request) returns (create_pg_response);

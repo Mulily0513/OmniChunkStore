@@ -14,6 +14,9 @@ var (
 	ErrOutOfRange      = errors.New("omnistore: chunk range out of bounds")
 	ErrInvalidArgument = errors.New("omnistore: invalid argument")
 	ErrUnsupported     = errors.New("omnistore: operation is not supported")
+	ErrConflict        = errors.New("omnistore: chunk ID already belongs to different content")
+	ErrDeleted         = errors.New("omnistore: chunk ID has been permanently deleted")
+	ErrCorrupt         = errors.New("omnistore: chunk checksum or metadata is corrupt")
 )
 
 func mapWireError(err error) error {
@@ -23,7 +26,8 @@ func mapWireError(err error) error {
 	// Data-plane Protobuf replies are decoded into public SDK errors before
 	// reaching this helper. Preserve them instead of wrapping them as a
 	// transport failure.
-	for _, known := range []error{ErrNotFound, ErrNotLeader, ErrUnavailable, ErrInvalidArgument} {
+	for _, known := range []error{ErrNotFound, ErrNotLeader, ErrUnavailable, ErrInvalidArgument,
+		ErrConflict, ErrDeleted, ErrCorrupt, ErrUnsupported, ErrOutOfRange} {
 		if errors.Is(err, known) {
 			return err
 		}

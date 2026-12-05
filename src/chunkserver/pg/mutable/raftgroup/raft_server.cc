@@ -26,7 +26,7 @@
 #include "spdk/log.h"
 #include "spdk/env.h"
 #include "runtime/err_num.h"
-#include "localstore/kv_store.h"
+#include "localstore/kvstore/kv_store.h"
 #include "runtime/md5.h"
 #include "observability/metrics.h"
 
@@ -2781,7 +2781,6 @@ void raft_server_t::refresh_observability() noexcept
       current >= commit ? current - commit : 0,
       commit >= applied ? commit - applied : 0,
       static_cast<int>(raft_get_identity()));
-    observability::observe_spdk();
 }
 
 void raft_server_t::init(

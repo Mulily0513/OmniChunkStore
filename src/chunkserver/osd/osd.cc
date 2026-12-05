@@ -21,7 +21,7 @@
 #include "osd/osd_service.h"
 #include "transport/rpc/server.h"
 #include "transport/rpc/connect_cache.h"
-#include "localstore/blob_manager.h"
+#include "localstore/core/blob_manager.h"
 #include "localstore/storage_manager.h"
 #include "observability/data_statistics.h"
 #include "runtime/get_core.h"
@@ -70,6 +70,8 @@ typedef struct
     std::vector<std::unique_ptr<msg::rdma::server>> rpc_servers{};
     std::vector<std::unique_ptr<msg::tcp::server>> tcp_rpc_servers{};
     std::vector<uint16_t> rpc_ports{};
+    // Owned by each data shard, independent of whether any Raft PG exists.
+    std::vector<spdk_poller*> metrics_pollers{};
     std::function<void(bool)> rpc_servers_started_cb{};
     bool is_server_error{false};
     size_t server_control_counter{0};
@@ -77,6 +79,7 @@ typedef struct
     spdk_thread *cur_thread;
     std::string bdev_addr;
     std::string bdev_type;
+    uint32_t bdev_cache_mb{0};
     int raft_heartbeat_period_time_msec;
     int raft_lease_time_msec;
     int raft_election_timeout_msec;
@@ -285,7 +288,9 @@ static void create_rpc_server(void* arg1, void* arg2) {
           "tcp_bind_address",
           server->pt.get<std::string>("msg_tcp_bind_address", "0.0.0.0"));
         auto saved_port = get_rpc_port(shard_id);
-        opts->port = saved_port.value_or(utils::get_random_port());
+        // Let the kernel allocate a free port on first boot. Picking randomly
+        // from 9000..10000 could collide with the metrics listener on 9100.
+        opts->port = saved_port.value_or(0);
         bool is_ok = false;
         try {
             server->tcp_rpc_servers.at(shard_id) = std::make_unique<msg::tcp::server>(opts);
@@ -405,6 +410,21 @@ static void service_init(pg_manager* pm, server_t *server, std::function<void(bo
     global_osd_service = std::make_unique<::osd_service>(global_pm.get(), g_monitor_client);
 
     const auto shard_count = core_sharded::system::capacity();
+    server->metrics_pollers.assign(shard_count, nullptr);
+    if (server->metrics) {
+        for (uint32_t shard_id = 0; shard_id < shard_count; ++shard_id) {
+            core_sharded::get_core_sharded().invoke_on(shard_id, [server, shard_id]() {
+                server->metrics_pollers[shard_id] = SPDK_POLLER_REGISTER(
+                    [](void* arg) -> int {
+                        observability::observe_spdk(arg != nullptr);
+                        return SPDK_POLLER_IDLE;
+                    },
+                    // Only shard 0 samples the shared bdev; the pointer is a tag.
+                    shard_id == 0 ? server : nullptr,
+                    500'000);
+            });
+        }
+    }
     server->rpc_servers.clear();
     server->tcp_rpc_servers.clear();
     server->rpc_ports.assign(shard_count, 0);
@@ -958,8 +978,15 @@ static void storage_started(server_t *server) {
     remove_bdev_json_file();
     if(server->bdev_type == "nvme")
         server->bdev_disk = server->bdev_disk + "n1";
+    if (server->bdev_cache_mb) server->bdev_disk += "-cached";
 
-    buffer_pool_init();
+    if (!buffer_pool_init()) {
+        // Do not enter mkfs/load with a null mempool. In particular, an
+        // optional cache must not turn a bounded-memory failure into SIGSEGV.
+        core_sharded::get_core_sharded().stop();
+        spdk_app_stop(-ENOMEM);
+        return;
+    }
     SPDK_INFOLOG(osd, "buffer_pool_init done, current g_mkfs is %d\n", g_mkfs);
     if (g_mkfs) {
         // Initialize log disk
@@ -1027,6 +1054,18 @@ static void save_bdev_json(std::string& bdev_json_file, server_t& server){
         ofs << "\"\n";
         ofs << "               }\n";
         ofs << "             }\n";
+        if (server.bdev_cache_mb) {
+            // Native OCF owns cache coherence/eviction. Never use write-back:
+            // the existing Immutable/Raft flush barriers must reach the core.
+            const auto core = server.bdev_disk + (server.bdev_type == "nvme" ? "n1" : "");
+            ofs << ",{\"method\":\"bdev_malloc_create\",\"params\":{"
+                << "\"name\":\"" << core << "-cache-memory\",\"block_size\":512,"
+                << "\"num_blocks\":" << uint64_t(server.bdev_cache_mb) * 2048 << "}},\n"
+                << "{\"method\":\"bdev_ocf_create\",\"params\":{"
+                << "\"name\":\"" << core << "-cached\",\"mode\":\"wt\","
+                << "\"cache_line_size\":64,\"cache_bdev_name\":\"" << core
+                << "-cache-memory\",\"core_bdev_name\":\"" << core << "\"}}\n";
+        }
         ofs << "         ]\n";
         ofs << "       }\n";
         ofs << "    ]\n";
@@ -1087,6 +1126,17 @@ static int from_configuration(server_t* server) {
     auto bdev_suffix = g_id >= 0 ? std::to_string(g_id) : std::string{"0"};
     server->bdev_disk = g_bdev_type + bdev_suffix;
     server->bdev_type = g_bdev_type;
+    server->bdev_cache_mb = pt.get<uint32_t>("bdev_cache_mb", 0);
+    if (server->bdev_cache_mb && (server->bdev_cache_mb < 64 || server->bdev_cache_mb > 4096)) {
+        std::cerr << "bdev_cache_mb must be 0 (disabled) or 64..4096 MiB" << std::endl;
+        return -1;
+    }
+#ifndef OMNISTORE_ENABLE_OCF
+    if (server->bdev_cache_mb) {
+        std::cerr << "bdev_cache_mb requires a build with OMNISTORE_ENABLE_OCF=ON" << std::endl;
+        return -1;
+    }
+#endif
 
     if (pt.count("mon_host") == 0) {
         std::cerr << "No monitor cluster is specified" << std::endl;
@@ -1212,6 +1262,7 @@ static void osd_stop(void *arg) noexcept {
                       shard_id,
                       [shard_id, complete](){
                         SPDK_NOTICELOG("Stopping rpc server, shard id %u\n", shard_id);
+                        spdk_poller_unregister(&osd_server.metrics_pollers.at(shard_id));
                         if (osd_server.transport_mode == "tcp") {
                             auto& rpc_srv = osd_server.tcp_rpc_servers.at(shard_id);
                             rpc_srv->stop([complete](){
@@ -1461,8 +1512,11 @@ run_chunkserver(int argc, char *argv[])
         spdk_iobuf_get_opts(&iobuf_opts, sizeof(iobuf_opts));
         iobuf_opts.opts_size = sizeof(iobuf_opts);
         if (opts.no_huge) {
-            iobuf_opts.small_pool_count = 1024;
-            iobuf_opts.large_pool_count = 64;
+            // Cover the Docker profile's one/two-reactor channel caches.
+            // Larger deployments must size these using SPDK iobuf statistics;
+            // explicit settings below remain authoritative.
+            iobuf_opts.small_pool_count = 2048;
+            iobuf_opts.large_pool_count = 256;
         }
         if (osd_server.pt.count(k_osd_iobuf_small_pool_count_key) > 0) {
             iobuf_opts.small_pool_count = osd_server.pt.get<uint64_t>(k_osd_iobuf_small_pool_count_key);

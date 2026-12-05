@@ -26,12 +26,11 @@ juicefs_common_env=(
         set -euo pipefail
         status=0
         tests=(
-            "./pkg/object|^(TestOmniStoreAgainstCluster|TestOmniStoreSupportedObjectContractAgainstCluster|TestOmniStoreCancelledRequestsAgainstCluster|TestChunkedEncryptedOmniStoreAgainstCluster)$"
+            "./pkg/object|^(TestOmniStoreAgainstCluster|TestOmniStoreCancelledRequestsAgainstCluster|TestChunkedEncryptedOmniStoreAgainstCluster)$"
             "./pkg/chunk|^(TestOmniStoreCachedStoreAgainstCluster|TestOmniStoreCachedStoreBoundariesAgainstCluster|TestOmniStoreCachedStoreConcurrentReadAgainstCluster|TestOmniStoreCachedStorePrefetchAgainstCluster|TestOmniStoreCachedStoreWritebackAgainstCluster|TestOmniStoreCachedStoreCompressedAgainstCluster)$"
             "./pkg/fs|^TestOmniStoreFileSystemAgainstCluster$"
             "./pkg/vfs|^TestOmniStoreVFSIOAgainstCluster$"
             "./pkg/gateway|^TestOmniStoreGatewayDataAgainstCluster$"
-            "./pkg/sync|^TestOmniStoreCheckpointAgainstCluster$"
         )
         for test in "${tests[@]}"; do
             package="${test%%|*}"

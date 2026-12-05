@@ -222,6 +222,7 @@ public:
         struct count_endpoint {
             endpoint ep{};
             size_t fail_count{0};
+            std::shared_ptr<::grpc::Channel> channel;
         };
 
     public:
@@ -282,7 +283,15 @@ public:
                 }
 
                 auto target = ep.ep.host + ":" + std::to_string(ep.ep.port);
-                _channel = ::grpc::CreateChannel(target, ::grpc::InsecureChannelCredentials());
+                // Keep the resolver/subchannel alive across failed probes.
+                // Recreating a lazy channel every 250ms can cancel DNS and
+                // backoff progress forever after a network interruption.
+                if (!ep.channel) {
+                    ep.channel = ::grpc::CreateChannel(target, ::grpc::InsecureChannelCredentials());
+                } else {
+                    ::grpc::experimental::ChannelResetConnectionBackoff(ep.channel.get());
+                }
+                _channel = ep.channel;
                 // CreateChannel is lazy and does not prove that this endpoint
                 // is reachable.  Monitors that are not the elected leader do
                 // not expose the service in the current deployment, so mark
@@ -379,9 +388,12 @@ public:
                       "Current connection to monitor(%s:%u) has exceed max fail count(%lu)\n",
                       _current_ep->ep.host.c_str(), _current_ep->ep.port, _max_fail);
                 }
-                std::lock_guard<std::mutex> lock{_state_mutex};
-                _is_connected = false;
-
+                {
+                    std::lock_guard<std::mutex> lock{_state_mutex};
+                    _is_connected = false;
+                }
+                // connect() publishes its state under the same mutex. Never
+                // hold it across reconnect or the RPC worker deadlocks.
                 if (_auto_reconnect) {
                     connect();
                 }
@@ -685,6 +697,7 @@ private:
     utils::time_check _log_time_check;
 
     std::chrono::system_clock::time_point _last_cluster_map_at{};
+    std::chrono::system_clock::time_point _last_reconnect_requested_at{};
     // The SPDK poller runs continuously. Keep reconnect diagnostics bounded
     // when a Monitor RPC is stuck, otherwise the warning itself can dominate
     // the OSD log and consume a noticeable amount of CPU.

@@ -86,12 +86,19 @@ public:
         process<osd::write_request, osd::write_reply>(request, response, done);
     }
 
+    void process_put(google::protobuf::RpcController*, const osd::put_request* request,
+                     osd::write_reply* response, google::protobuf::Closure* done) override {
+        process(request, response, done);
+    }
+    void process_immutable_replica(google::protobuf::RpcController*,
+        const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*) override;
+
     void process_read(google::protobuf::RpcController *controller,
                       const osd::read_request *request,
                       osd::read_reply *response,
                       google::protobuf::Closure *done) override
     {
-        process<osd::read_request, osd::read_reply>(request, response, done);
+        process<osd::read_request, osd::read_reply>(request, response, done, controller);
     }
 
     void process_delete(google::protobuf::RpcController *controller,
@@ -179,7 +186,8 @@ public:
                          google::protobuf::Closure* done) override;
 
     template <typename request_type, typename reply_type>
-    void process(const request_type *request, reply_type *response, google::protobuf::Closure *done);
+    void process(const request_type *request, reply_type *response, google::protobuf::Closure *done,
+                 google::protobuf::RpcController* controller = nullptr);
 
     void process_ring_write(
         std::unique_ptr<osd::write_request> request,
@@ -217,7 +225,8 @@ private:
 };
 
 template<typename request_type, typename reply_type>
-void osd_service::process(const request_type* request, reply_type* response, google::protobuf::Closure* done){
+void osd_service::process(const request_type* request, reply_type* response, google::protobuf::Closure* done,
+                         google::protobuf::RpcController* controller){
     const char* operation = "control";
     if constexpr (std::is_same_v<request_type, osd::write_request>) {
         operation = "write";
@@ -232,12 +241,25 @@ void osd_service::process(const request_type* request, reply_type* response, goo
           std::chrono::steady_clock::now() - dispatch_started).count();
         observability::observe_stage(operation, "rpc_dispatch", elapsed_us, result);
     };
+    // Admission/queue intervals end BEFORE the handler runs. rpc_dispatch
+    // also includes synchronous work in the handler, so it is not queue time.
+    const auto observe_admission = [operation, request](const char* stage,
+        std::chrono::steady_clock::time_point started, int result) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        observability::observe_stage(operation, stage, us, result);
+        if constexpr (std::is_same_v<request_type, osd::read_request>) {
+            observability::observe_object_stage(operation, stage, request->length(), us, result);
+        }
+    };
 
     auto pool_id = request->pool_id();
     auto pg_id = request->pg_id();
     uint32_t shard_id;
 
-    if(!_pm->get_pg_shard(pool_id, pg_id, shard_id)){
+    const bool found = _pm->get_pg_shard(pool_id, pg_id, shard_id);
+    observe_admission("pg_lookup", dispatch_started, found ? 0 : err::RAFT_ERR_NOT_FOUND_PG);
+    if(!found){
         SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
         response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
         observe_dispatch(err::RAFT_ERR_NOT_FOUND_PG);
@@ -245,10 +267,25 @@ void osd_service::process(const request_type* request, reply_type* response, goo
         return;
     }
 
+    const auto queued_at = std::chrono::steady_clock::now();
     auto dispatch_rc = _pm->get_shard().invoke_on(
       shard_id,
-      [this, request, response, done, shard_id, observe_dispatch](){
+      [this, request, response, done, shard_id, observe_dispatch, observe_admission, queued_at, controller](){
+        observe_admission("rpc_queue_wait", queued_at, 0);
         auto pg = _pm->get_mutable_pg(shard_id, request->pool_id(), request->pg_id());
+        if (auto immutable = _pm->get_immutable_pg(shard_id, request->pool_id(), request->pg_id())) {
+            if constexpr (std::is_same_v<request_type, osd::put_request>) {
+                immutable->put(request, response, done);
+            } else if constexpr (std::is_same_v<request_type, osd::read_request>) {
+                immutable->read(request, response, done, controller);
+            } else if constexpr (std::is_same_v<request_type, osd::delete_request>) {
+                immutable->remove(request, response, done);
+            } else {
+                response->set_state(-ENOTSUP); done->Run();
+            }
+            observe_dispatch(0);
+            return;
+        }
         if(!pg){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
@@ -273,7 +310,11 @@ void osd_service::process(const request_type* request, reply_type* response, goo
             done->Run();
             return;
         }
-        pg.process(request, response, done);
+        if constexpr (std::is_same_v<request_type, osd::put_request>) {
+            response->set_state(-ENOTSUP); done->Run();
+        } else {
+            pg.process(request, response, done);
+        }
         observe_dispatch(0);
       });
     if (dispatch_rc != 0) {

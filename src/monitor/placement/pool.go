@@ -85,6 +85,7 @@ func (domain FailureDomain) IsValid() bool {
 // PoolConfig for each pool in /config/pools.
 // use string for id too
 type PoolConfig struct {
+	Mode          msg.PoolMode `json:"mode,omitempty"`
 	RwMutex       sync.RWMutex
 	Poolid        int           `json:"poolid,omitempty"`
 	Name          string        `json:"name,omitempty"`
@@ -364,7 +365,10 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 	// printAllPool(ctx)
 }
 
-func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string) (int32, error) {
+func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string, mode msg.PoolMode) (int32, error) {
+	if mode != msg.PoolMode_MUTABLE && mode != msg.PoolMode_IMMUTABLE {
+		return -1, EInternalError
+	}
 	AllPools.RwMutex.Lock()
 	for _, pc := range AllPools.pools {
 		if name == pc.Name {
@@ -378,6 +382,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	//pgs of the pool is created by RecheckPgs
 	ppgc := PoolPGsConfig{Version: 1, PgMap: make(map[string]PGConfig)}
 	poolConf := &PoolConfig{
+		Mode:          mode,
 		Poolid:        int(pid),
 		Name:          name,
 		PGSize:        size,
@@ -674,6 +679,7 @@ func ProcessListPoolsMessage(ctx context.Context) ([]*msg.Poolinfo, error) {
 		pi.Root = pool.Root
 		pi.Pgsize = int32(pool.PGSize)
 		pi.Poolid = int32(pool.Poolid)
+		pi.Mode = pool.Mode
 		pis = append(pis, pi)
 		pool.RwMutex.RUnlock()
 	}
@@ -681,7 +687,7 @@ func ProcessListPoolsMessage(ctx context.Context) ([]*msg.Poolinfo, error) {
 	return pis, nil
 }
 
-func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64) (*msg.GetPgMapResponse, error) {
+func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNewPools bool) (*msg.GetPgMapResponse, error) {
 	finish := observability.TrackContextStage(ctx, "pg_query")
 	defer finish(nil)
 	log.Info(ctx, "ProcessGetPgMapMessage", pvs)
@@ -723,7 +729,8 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64) (*msg.GetP
 		AllPools.RwMutex.RUnlock()
 
 		log.Info(ctx, pid, *ppc)
-		if addAll {
+		_, known := pvs[int32(pid)]
+		if addAll || (discoverNewPools && !known) {
 			log.Info(ctx, "add all")
 			pginfos := &msg.PGInfos{
 				Pi: make([]*msg.PGInfo, 0),
@@ -740,6 +747,7 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64) (*msg.GetP
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
+					Mode:         ppc.Mode,
 					Pgid:         int32(pgidToi),
 					Version:      pc.Version,
 					State:        int32(pc.PgState),
@@ -789,6 +797,7 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64) (*msg.GetP
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
+					Mode:         ppc.Mode,
 					Pgid:         int32(pgidToi),
 					Version:      pc.Version,
 					State:        int32(pc.PgState),
@@ -828,6 +837,10 @@ func ProcessDeletePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	}
 
 	pool := AllPools.pools[PoolID(pid)]
+	if pool.Mode == msg.PoolMode_IMMUTABLE {
+		AllPools.RwMutex.Unlock()
+		return fmt.Errorf("immutable pool deletion is not supported before replica-retirement barriers are implemented")
+	}
 	pool.RwMutex.Lock()
 	AllPools.RwMutex.Unlock()
 

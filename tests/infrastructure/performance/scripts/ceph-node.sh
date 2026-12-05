@@ -18,6 +18,18 @@ log() {
 write_cluster_config() {
     local fsid
     fsid="$(cat /proc/sys/kernel/random/uuid)"
+    local memory_mb="${CEPH_OSD_MEMORY_TARGET_MB:-2048}"
+    local cache_mb="${CEPH_BLUESTORE_CACHE_MB:-512}"
+    local disk_size="${CEPH_OSD_DISK_SIZE:-4G}"
+    if [[ ! "$memory_mb" =~ ^[1-9][0-9]*$ || ! "$cache_mb" =~ ^[1-9][0-9]*$ ||
+          ! "$disk_size" =~ ^[1-9][0-9]*[GM]$ ]]; then
+        log "invalid memory/cache MiB or disk size (use e.g. 4G/24G)"
+        return 2
+    fi
+    if (( cache_mb >= memory_mb )); then
+        log "BlueStore cache must leave memory for the OSD and RocksDB"
+        return 2
+    fi
 
     cat >"$config" <<EOF
 [global]
@@ -31,16 +43,26 @@ auth_cluster_required = cephx
 auth_service_required = cephx
 auth_client_required = cephx
 osd pool default size = 3
-osd pool default min size = 2
-osd objectstore = filestore
-osd journal size = 512
+osd pool default min size = 3
+osd objectstore = bluestore
+# Native Ceph dev/test backing file, confined to the run's Named Volume.
+# No loop-device allocation, physical-device formatting or full preallocation.
+bluestore block size = ${disk_size}
+bluestore block create = true
+bluestore block preallocate file = false
+bluestore compression mode = none
+bluestore csum type = crc32c
+bluestore cache autotune = false
+bluestore cache size = $((cache_mb * 1024 * 1024))
+# Match the OmniStore benchmark's disabled OCF data cache. Keep the required
+# metadata/RocksDB caches, charged to the same per-OSD container memory limit.
+bluestore default buffered read = false
+bluestore default buffered write = false
+bluestore cache meta ratio = 0.5
+bluestore cache kv ratio = 0.46
+bluestore cache kv onode ratio = 0.04
+osd memory target = $((memory_mb * 1024 * 1024))
 osd crush chooseleaf type = 1
-# FileStore stores object names as filesystem paths. Docker Desktop's backing
-# filesystem cannot represent Ceph's default 2048-byte object name limit.
-# JuiceFS object names are well below this limit, so keep the RADOS baseline
-# within the FileStore/filesystem limit instead of allowing OSD startup to fail.
-osd max object name len = 255
-osd max object namespace len = 255
 mon allow pool delete = true
 EOF
 
@@ -54,7 +76,8 @@ EOF
         --gen-key \
         -n client.admin \
         --cap mon 'allow *' \
-        --cap osd 'allow *'
+        --cap osd 'allow *' \
+        --cap mgr 'allow *'
 
     # The initial monitor database is created from the monitor keyring. Import
     # client.admin before monitor mkfs so the first quorum can authenticate
@@ -107,7 +130,8 @@ start_monitor() {
         --err-to-stderr=true
     )
 
-    mkdir -p "$mon_data"
+    mkdir -p "$mon_data" /run/ceph
+    chown "$ceph_user:$ceph_group" /run/ceph
     chown -R "$ceph_user:$ceph_group" /var/lib/ceph
     if [[ ! -f "$mon_data/keyring" ]]; then
         ceph-mon --cluster "$cluster" --mkfs \
@@ -131,17 +155,39 @@ start_osd() {
     local osd_data="/var/lib/ceph/osd/${cluster}-${osd_id}"
 
     wait_for_quorum
-    mkdir -p "$osd_data"
+    mkdir -p "$osd_data" /run/ceph
+    chown "$ceph_user:$ceph_group" /run/ceph
     chown -R "$ceph_user:$ceph_group" /var/lib/ceph
 
-    if [[ ! -f "$osd_data/keyring" ]]; then
-        ceph --conf "$config" --name client.admin --keyring "$admin_keyring" \
-            auth get-or-create "osd.${osd_id}" \
-            mon 'allow profile osd' \
-            osd 'allow *' \
-            mgr 'allow profile osd' \
-            -o "$osd_data/keyring"
-        ceph-osd --conf "$config" --osd-data "$osd_data" --mkfs -i "$osd_id"
+    if [[ -f "$osd_data/type" && "$(cat "$osd_data/type")" != bluestore ]]; then
+        log "refusing to reuse a non-BlueStore OSD; use a fresh test project"
+        return 1
+    fi
+    if [[ ! -f "$osd_data/type" ]]; then
+        local osd_uuid secret_file secret
+        # Persist identity/credentials before registering; retrying an
+        # interrupted mkfs uses the same UUID/key rather than another OSD.
+        if [[ ! -s "$osd_data/fsid" ]]; then
+            cat /proc/sys/kernel/random/uuid >"$osd_data/fsid"
+        fi
+        osd_uuid="$(cat "$osd_data/fsid")"
+        if [[ ! -s "$osd_data/keyring" ]]; then
+            ceph-authtool "$osd_data/keyring" --create-keyring --gen-key -n "osd.${osd_id}"
+        fi
+        secret="$(ceph-authtool "$osd_data/keyring" -n "osd.${osd_id}" --print-key)"
+        secret_file="$(mktemp "$osd_data/.new-osd.XXXXXX")"
+        chmod 0600 "$secret_file"
+        printf '{"cephx_secret":"%s"}\n' "$secret" >"$secret_file"
+        local allocated_id rc=0
+        allocated_id="$(ceph --conf "$config" --name client.admin --keyring "$admin_keyring" \
+            osd new "$osd_uuid" "$osd_id" -i "$secret_file")" || rc=$?
+        rm -f -- "$secret_file"
+        (( rc == 0 )) || return "$rc"
+        [[ "$allocated_id" == "$osd_id" ]] || { log "Monitor returned unexpected OSD ID"; return 1; }
+        chown -R "$ceph_user:$ceph_group" "$osd_data"
+        ceph-osd --conf "$config" --osd-data "$osd_data" --mkfs \
+            --osd-objectstore bluestore --osd-uuid "$osd_uuid" -i "$osd_id"
+        [[ "$(cat "$osd_data/type")" == bluestore ]]
         chown -R "$ceph_user:$ceph_group" "$osd_data"
     fi
 

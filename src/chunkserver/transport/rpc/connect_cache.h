@@ -111,10 +111,11 @@ public:
         auto on_connected = [this,
                              shard_id,
                              node_id,
+                             address = addr, port,
                              callback = std::move(callback)]
           (bool is_ok, connect_ptr conn, std::shared_ptr<msg::rdma::client::connection> rdma_conn,
            std::shared_ptr<msg::tcp::client::connection> tcp_conn) mutable {
-              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn)};
+              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn), address, port};
               if (is_ok) {
                   _cache[shard_id][node_id] = cached;
               }
@@ -146,6 +147,7 @@ public:
                              shard_id,
                              node_id,
                              ctx,
+                             address = addr, port,
                              callback = std::move(callback)]
           (bool is_ok, connect_ptr conn, std::shared_ptr<msg::rdma::client::connection> rdma_conn,
            std::shared_ptr<msg::tcp::client::connection> tcp_conn) mutable {
@@ -154,7 +156,7 @@ public:
                   return;
               }
 
-              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn)};
+              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn), address, port};
               _cache[shard_id][node_id] = cached;
               invoke_simple_callback(callback, cached);
               ctx->complete(err::E_SUCCESS);
@@ -179,6 +181,31 @@ public:
         if (iter == _cache[shard_id].end()) {
             observability::observe_transport_pool_lookup(transport_name(), false);
             return nullptr;
+        }
+        // A short restart may never cross Monitor's heartbeat-down threshold.
+        // Immutable PGs have no Raft heartbeat to repair their transport, so
+        // the cache itself must reconnect a terminated channel. Endpoint
+        // refreshes remain authoritative; an old reconnect cannot replace one.
+        if (iter->second.channel->is_terminated()) {
+            if (!iter->second.reconnecting) {
+                iter->second.reconnecting = true;
+                const auto previous = iter->second.channel;
+                const auto address = iter->second.address;
+                const auto port = iter->second.port;
+                observability::observe_transport_event(transport_name(), "reconnect");
+                emplace_connection(shard_id, address, port,
+                  [this, shard_id, node_id, previous, address, port]
+                  (bool ok, connect_ptr channel, std::shared_ptr<msg::rdma::client::connection> rdma,
+                   std::shared_ptr<msg::tcp::client::connection> tcp) {
+                      auto current = _cache[shard_id].find(node_id);
+                      if (current == _cache[shard_id].end() || current->second.channel != previous) return;
+                      current->second.reconnecting = false;
+                      if (ok) current->second = cached_connection{
+                          std::move(channel), std::move(rdma), std::move(tcp), address, port};
+                  });
+            }
+            observability::observe_transport_pool_lookup(transport_name(), false);
+            return nullptr; // Retry only after a live channel is installed.
         }
         observability::observe_transport_pool_lookup(transport_name(), true);
         return iter->second.channel;
@@ -223,6 +250,9 @@ private:
         connect_ptr channel{};
         std::shared_ptr<msg::rdma::client::connection> rdma{};
         std::shared_ptr<msg::tcp::client::connection> tcp{};
+        std::string address;
+        uint16_t port{0};
+        bool reconnecting{false};
     };
 
     using connection_callback = std::function<void(

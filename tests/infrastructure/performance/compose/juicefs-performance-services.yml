@@ -10,6 +10,21 @@ x-performance-logging: &performance-logging
     max-file: "3"
 
 services:
+  # The RADOS Compose uses the same per-role limits. These are performance
+  # settings only: ordinary deployment/integration resources stay unchanged.
+  omnistore-monitor-1: &monitor-resources
+    cpus: ${OMNISTORE_PERF_MON_CPUS:-1}
+    mem_limit: ${OMNISTORE_PERF_MON_MEMORY_LIMIT:-1g}
+  omnistore-monitor-2: *monitor-resources
+  omnistore-monitor-3: *monitor-resources
+  omnistore-osd-1: &osd-resources
+    cpus: ${OMNISTORE_PERF_OSD_CPUS:-2}
+    mem_limit: ${OMNISTORE_PERF_OSD_MEMORY_LIMIT:-3g}
+  omnistore-osd-2: *osd-resources
+  omnistore-osd-3: *osd-resources
+  juicefs-meta:
+    cpus: ${OMNISTORE_PERF_REDIS_CPUS:-1}
+    mem_limit: ${OMNISTORE_PERF_REDIS_MEMORY_LIMIT:-512m}
   juicefs-performance:
     profiles: ["e2e"]
     build:
@@ -18,6 +33,8 @@ services:
       context: ../../../..
       dockerfile: OmniChunkStore/tests/infrastructure/performance/dockerfiles/juicefs-performance-test.Dockerfile
     image: omnistorage-juicefs-performance:local
+    cpus: ${OMNISTORE_PERF_CLIENT_CPUS:-2}
+    mem_limit: ${OMNISTORE_PERF_CLIENT_MEMORY_LIMIT:-2g}
     hostname: juicefs-performance
     init: true
     logging: *performance-logging

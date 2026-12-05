@@ -13,11 +13,12 @@ import (
 // sdkMetrics is deliberately private: the SDK emits bounded, reusable metric
 // families, while the application owns the registry and the /metrics server.
 type sdkMetrics struct {
-	requests      *prometheus.CounterVec
-	duration      *prometheus.HistogramVec
-	stageDuration *prometheus.HistogramVec
-	bytes         *prometheus.CounterVec
-	retries       *prometheus.CounterVec
+	requests            *prometheus.CounterVec
+	duration            *prometheus.HistogramVec
+	stageDuration       *prometheus.HistogramVec
+	objectStageDuration *prometheus.HistogramVec
+	bytes               *prometheus.CounterVec
+	retries             *prometheus.CounterVec
 }
 
 func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
@@ -42,8 +43,19 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Subsystem: "sdk",
 			Name:      "stage_duration_seconds",
 			Help:      "OmniStore SDK stage duration in seconds.",
-			Buckets:   prometheus.DefBuckets,
+			// Include sub-millisecond transport stages, not only HTTP-scale
+			// default buckets whose first boundary is five milliseconds.
+			Buckets: []float64{0.000001, 0.000005, 0.00001, 0.00005, 0.0001,
+				0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 60},
 		}, []string{"operation", "stage", "result"}),
+		objectStageDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "omnistore",
+			Subsystem: "sdk",
+			Name:      "object_stage_duration_seconds",
+			Help:      "SDK transport stage completion wait by requested read range or write payload size; overlaps aggregate stages.",
+			Buckets: []float64{0.000001, 0.000005, 0.00001, 0.00005, 0.0001,
+				0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 10, 60},
+		}, []string{"operation", "stage", "size_class", "result"}),
 		bytes: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "omnistore",
 			Subsystem: "sdk",
@@ -57,12 +69,38 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Help:      "Retry attempts performed by OmniStore SDK operations.",
 		}, []string{"operation"}),
 	}
-	for _, collector := range []prometheus.Collector{m.requests, m.duration, m.stageDuration, m.bytes, m.retries} {
+	for _, collector := range []prometheus.Collector{m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.retries} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}
 	}
 	return m, nil
+}
+
+func objectSizeClass(size uint64) string {
+	switch {
+	case size == 0:
+		return "empty"
+	case size <= 256*1024:
+		return "le_256k"
+	case size <= 1024*1024:
+		return "le_1m"
+	case size <= 4*1024*1024:
+		return "le_4m"
+	default:
+		return "gt_4m"
+	}
+}
+
+func (m *sdkMetrics) observeObjectStageDuration(operation, stage string, size uint64, elapsed time.Duration, err error) {
+	if m == nil {
+		return
+	}
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	m.objectStageDuration.WithLabelValues(operation, stage, objectSizeClass(size), result).Observe(elapsed.Seconds())
 }
 
 func (m *sdkMetrics) observeStage(operation, stage string, started time.Time, err error) {

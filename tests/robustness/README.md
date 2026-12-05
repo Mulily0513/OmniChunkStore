@@ -1,68 +1,124 @@
-# OmniStore Robustness Tests
+# OmniStore 故障恢复测试
 
-Robustness tests verify data correctness and recovery under failures. They are
-modeled after the etcd robustness framework: generate client traffic, inject a
-controlled fault, persist an operation history, and validate the recovered
-cluster against the acknowledged-write model.
+使用真实 Docker 集群，分别验证 Mutable 和 Immutable Pool 的数据正确性。
+测试共用故障注入、历史记录和集群编排，不共用存储语义模型。
 
-The first implementation intentionally keeps the model small and explicit:
+## 入口
 
-- a successful `WriteAt` must remain readable with the same bytes;
-- failed or timed-out writes remain diagnostic history and are treated as
-  possible committed values, never as guaranteed values;
-- the cluster must return its PGs to `active` after the fault is healed;
-- all test data uses the temporary Compose project and its own data volumes.
-
-The design follows the useful parts of the etcd and TiKV robustness suites
-without copying their control-plane assumptions:
-
-- etcd-style durable operation history and a replayable expected-state model;
-- TiKV-style separation between workload, fault injection, recovery gates, and
-  final validation;
-- process and network faults are explicit scenario modules, so adding a new
-  fault does not change the object model or validator.
-
-This is intentionally a correctness-first smoke suite, not a complete chaos
-framework. It currently proves one acknowledged-write invariant under one
-fault at a time. Repeated runs and multi-fault schedules can be added after
-the single-fault recovery contract is green.
-
-Run the default process-kill scenario with:
+在仓库根目录执行：
 
 ```bash
-make robustness
+make robustness-mutable
+make robustness-immutable
+make robustness                 # Mutable 清理完成后，再启动 Immutable
 ```
 
-The fault can be selected without changing the workload:
+每套使用独立的新集群和数据卷。任何阶段失败都会返回非零状态，组合入口
+在第一套失败时停止。日志保留在 `tests/results/<run-id>/`，临时容器、网络和
+数据卷由 `tests/lib/orchestrate.sh` 清理；已有开发集群和共享构建缓存不删除。
+
+## 职责与目录
+
+```text
+robustness/
+├── mutable/
+│   ├── traffic/workload.go     # WriteAt 覆盖与读取
+│   ├── model/                  # 确认写入及未知结果候选值
+│   └── validate/               # 恢复后大小和内容校验
+├── immutable/
+│   ├── traffic/workload.go     # 新 ID Put、幂等、冲突、删除及防复活
+│   ├── model/                  # 唯一内容、发布结果和永久删除
+│   └── validate/               # 校验确认数据与 tombstone；重试未知 Put
+├── history/                    # 共用 JSONL 格式和持久化记录器
+├── traffic/                    # 共用 CLI、并发调度与模型分发
+├── fault/                      # 共用进程、网络及保留数据卷重启
+├── report/report.sh            # 分类型操作计数
+├── execute.sh                  # 流量 → 故障 → 恢复 → 验证
+├── run.sh                      # 选择 Pool 类型，调用公共集群编排
+├── go.mod
+└── go.sum
+```
+
+```mermaid
+flowchart LR
+    A[全新集群与指定类型 Pool] --> B[产生已确认写入]
+    B --> C[持续流量期间注入故障]
+    C --> D[原节点恢复与就绪检查]
+    D --> E[对应模型验证与报告]
+    E --> F[收集诊断并清理本次集群]
+```
+
+## 两种验证契约
+
+| 项目 | Mutable | Immutable |
+| --- | --- | --- |
+| 写入 | 每个 worker 连续覆盖自己拥有的同一 Chunk | 每步创建新 ID，重复 Put 相同字节 |
+| 成功写入 | 恢复后保留最终确认内容，允许后续超时写入的已记录候选值 | 确认创建必须仍可读取，内容不能改变 |
+| 未知结果 | 超时写入可能已提交，不等于未写入 | 仅对未确认创建用原 ID、原字节重试 |
+| 删除 | 当前流量不生成删除 | 每四步删除一个 ID，验证不可见和永久禁止复用 |
+| 冲突 | 当前模型为单 worker 拥有一个 ID | 不同内容必须冲突；冲突内容不是合法候选值 |
+| 恢复 | 原有 Mutable/Raft 恢复路径 | 固定 Primary、固定副本成员全部回来后验证 |
+
+Immutable 验证器不会通过重新 Put 来修复“已经确认、后来丢失”的数据。
+确认删除后即使对象不存在，也必须拒绝创建，确保 tombstone 没有丢失。
+超时 Delete 允许对象仍是原内容或已经不可见，不允许变成其他内容。
+
+## 故障和参数
 
 ```bash
-OMNISTORE_ROBUSTNESS_FAULT=network-isolate make robustness
-OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness
+OMNISTORE_ROBUSTNESS_FAULT=network-isolate make robustness-immutable
+OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness-mutable
 ```
 
-Results are written under `tests/results/<run-id>/`. The important artifacts
-are `history.jsonl`, `workload.log`, `validate.log`, `summary.txt`, and the
-cluster diagnostics collected by the common test orchestrator.
+| 参数 | 默认值／含义 |
+| --- | --- |
+| `OMNISTORE_ROBUSTNESS_FAULT` | `process-kill`；另有 `process-stop`、`network-isolate`、`storage-restart` |
+| `OMNISTORE_ROBUSTNESS_FAULT_SERVICE` | `omnistore-osd-1` |
+| `OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC` | 进程停止后等待 3 秒再启动 |
+| `OMNISTORE_ROBUSTNESS_NETWORK_DURATION` | 隔离 10 秒；恢复原 IP 和服务别名 |
+| `OMNISTORE_ROBUSTNESS_PG_COUNT` | 8 PG |
+| `OMNISTORE_ROBUSTNESS_PG_SIZE` | 3 副本 |
+| `OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION` | 90 秒流量 |
+| `OMNISTORE_ROBUSTNESS_WORKERS` | 4 |
+| `OMNISTORE_ROBUSTNESS_INTERVAL` | Mutable 10ms；Immutable 500ms，限制新块数量 |
+| `OMNISTORE_ROBUSTNESS_OSD_DISK_SIZE` | 每 OSD：Mutable 12G；Immutable 4G |
+| `OMNISTORE_ROBUSTNESS_FAULT_DELAY` | 流量启动 5 秒后检查确认写入，再注入故障 |
+| `OMNISTORE_ROBUSTNESS_REQUEST_TIMEOUT` | 2s |
+| `OMNISTORE_ROBUSTNESS_MAX_RETRIES` | 2 次 SDK 重试 |
+| `OMNISTORE_SDK_CONNECTIONS_PER_OSD` | 不设置时使用 SDK 默认值 4；显式值 1–64，同时作用于流量与恢复验证 |
 
-The test is successful only when all of these gates pass:
+默认 Immutable 流量使用小 payload，但本地 Blob 分配仍有粒度开销；
+降低 interval 或延长运行时间时，应同步规划容量。不要用填满 Docker Desktop
+整体磁盘的方式测试 ENOSPC。
 
-1. the fresh cluster reaches the requested OSD and PG baseline;
-2. the workload records at least one acknowledged write before the fault;
-3. the fault is injected against the selected service;
-4. all expected OSDs re-register and all PGs stay `active` for the settle
-   window;
-5. every acknowledged object passes `Stat`, exact-size, read, and SHA-256
-   validation. If a write timed out during the fault, the validator accepts
-   only the acknowledged value or the exact payload of that timed-out request.
+## 结果与边界
 
-This suite currently avoids destructive disk-full and corruption injection.
-Those scenarios require isolated quota-controlled fixtures so they cannot
-damage Docker Desktop or a developer cluster.
+主要结果为 `history.jsonl`、`workload.log`、`validate.log`、
+`summary.txt` 以及公共编排器收集的状态、日志和指标。
 
-## Current baseline
+这是受控单故障 smoke 测试，不是完整线性一致性、掉电持久性或生产可用性认证。
+已有 Mutable 模型也不等于多客户端并发覆盖的线性一致性检查。
 
-The framework itself builds and the model tests pass in Docker. The current
-OSD process-kill scenario is intentionally red: after OSD1 is restarted, it
-repeatedly fails to create the local PG log for `1.6` with SPDK `-28`, and the
-PGs eventually become `undersize`. This is recorded as an OmniStore recovery
-defect, not hidden by weakening the validator or changing JuiceFS code.
+Immutable 当前不支持自动换 Primary、丢盘补副本或在线成员变更。恢复测试保留
+原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
+`storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。
+精确 PREPARE/PUBLISH 崩溃点、Flush 失败、受控 ENOSPC、数据损坏和反复随机故障
+仍需后续补充。
+
+## 本轮验证记录
+
+模型／验证器／历史记录单测、`go test -race ./...`、`go vet ./...`、容器内
+Go 测试和 Shell 语法检查通过。这些模型测试也已接入 `make unit`。
+
+真实短测使用 8 PG、3 副本、2 workers、20 秒流量、2 秒 PG 稳定窗口，
+复用现有镜像与二进制，没有重新构建镜像。注意默认稳定窗口仍为 30 秒；
+下列短测不是默认 90 秒流程全部通过的证明。
+
+| 类型 | 结果 | 日志目录 |
+| --- | --- | --- |
+| Mutable | SIGKILL 后恢复，最终 Stat 返回 RetryLater，未通过 | `tests/results/20261005-234411-8075/` |
+| Immutable | SIGKILL 后恢复，未知 Put 的原字节重试返回 RetryLater，未通过 | `tests/results/20261006-000252-10722/` |
+
+以上尚不能定性为数据丢失，也没有证明完整恢复；没有放宽校验、增加 SDK 重试
+或修改存储实现来掩盖结果。首次短测的验证阶段依赖下载失败已通过显式使用
+挂载的 `/go/pkg/mod` 共享缓存修正。所有本轮临时集群及其数据卷已经清理。

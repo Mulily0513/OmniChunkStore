@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -31,12 +32,43 @@ func (t Target) Address() string {
 // Client discovers the cluster map through the Monitor protobuf RPC and then
 // asks an OSD for the current PG leader over the shared data-plane Protobuf
 // RPC protocol.
-// It deliberately owns no cache yet; a fresh map keeps the MVP correct while
-// leader changes and Monitor failover are being wired up.
+// Maps and discovered leaders are short-lived hints, not authority. The OSD
+// still checks leadership/membership on every request; retryable failures
+// invalidate the hints before rediscovery.
 type Client struct {
 	monitors         []string
 	monitorTransport *transportgrpc.Client
 	transport        *datatcp.Client
+	mu               sync.Mutex
+	generation       uint64
+	maps             map[uint64]cachedMap
+	leaders          map[pgKey]cachedTarget
+}
+
+const routeCacheTTL = time.Second
+
+type pgKey struct{ pool, pg uint64 }
+type cachedMap struct {
+	cluster ClusterMap
+	expires time.Time
+}
+type cachedTarget struct {
+	target  Target
+	expires time.Time
+}
+
+// Invalidate discards placement hints after a retryable data error. Generation
+// fencing prevents an older, concurrent discovery from repopulating the cache.
+func (c *Client) Invalidate(poolID uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.generation++
+	delete(c.maps, poolID)
+	for key := range c.leaders {
+		if key.pool == poolID {
+			delete(c.leaders, key)
+		}
+	}
 }
 
 // SetMonitorStageObserver forwards bounded gRPC transport timings from the
@@ -79,6 +111,9 @@ func (c *Client) ResolveWithExcludedOSDs(
 	objectID string,
 	excludedOSDs map[int32]struct{},
 ) (Target, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return Target{}, ctx.Err()
+	}
 	if c == nil || len(c.monitors) == 0 {
 		return Target{}, fmt.Errorf("placement client is not configured")
 	}
@@ -97,6 +132,9 @@ func (c *Client) ResolveWithExcludedOSDs(
 }
 
 func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Target, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if c == nil || len(c.monitors) == 0 {
 		return nil, fmt.Errorf("placement client is not configured")
 	}
@@ -139,6 +177,15 @@ func (c *Client) resolvePG(
 	pg PG,
 	excludedOSDs map[int32]struct{},
 ) (Target, error) {
+	key := pgKey{poolID, uint64(pg.ID)}
+	c.mu.Lock()
+	generation := c.generation
+	cached, ok := c.leaders[key]
+	c.mu.Unlock()
+	_, excluded := excludedOSDs[cached.target.OSDID]
+	if ok && !excluded && time.Now().Before(cached.expires) && containsReplica(pg.Replicas, cached.target.OSDID) {
+		return cached.target, nil
+	}
 	var lastErr error
 	for _, osdID := range pg.Replicas {
 		if _, excluded := excludedOSDs[osdID]; excluded {
@@ -164,30 +211,48 @@ func (c *Client) resolvePG(
 			continue
 		}
 		if response.GetState() != 0 {
-			lastErr = dataStateError(response.GetState())
+			lastErr = fmt.Errorf("pool %d PG %d: OSD %d get_leader state=%d: %w",
+				poolID, pg.ID, osdID, response.GetState(), dataStateError(response.GetState()))
 			continue
 		}
 		leaderID := response.GetLeaderId()
 		if _, excluded := excludedOSDs[leaderID]; excluded {
-			lastErr = &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater}
+			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises excluded leader %d: %w",
+				poolID, pg.ID, osdID, leaderID,
+				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
 			continue
 		}
 		if !containsReplica(pg.Replicas, leaderID) {
-			lastErr = &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater}
+			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises leader %d outside replicas %v: %w",
+				poolID, pg.ID, osdID, leaderID, pg.Replicas,
+				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
 			continue
 		}
 		leaderAddress := string(response.GetLeaderAddr())
 		leaderPort := response.GetLeaderPort()
 		if leaderAddress == "" || leaderPort <= 0 || leaderPort > 65535 {
-			lastErr = &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater}
+			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises invalid leader %d endpoint %q:%d: %w",
+				poolID, pg.ID, osdID, leaderID, leaderAddress, leaderPort,
+				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
 			continue
 		}
-		return Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Host: leaderAddress, Port: uint16(leaderPort)}, nil
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Host: leaderAddress, Port: uint16(leaderPort)}
+		c.mu.Lock()
+		if generation == c.generation {
+			if c.leaders == nil {
+				c.leaders = make(map[pgKey]cachedTarget)
+			}
+			c.leaders[key] = cachedTarget{target, time.Now().Add(routeCacheTTL)}
+		}
+		c.mu.Unlock()
+		return target, nil
 	}
 	if lastErr != nil {
 		return Target{}, lastErr
 	}
-	return Target{}, &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater}
+	return Target{}, fmt.Errorf("pool %d PG %d: no eligible replica in %v (excluded=%v, OSDs=%v): %w",
+		poolID, pg.ID, pg.Replicas, excludedOSDs, cluster.OSDs,
+		&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
 }
 
 func containsReplica(replicas []int32, osdID int32) bool {
@@ -213,6 +278,32 @@ func dataStateError(state int32) error {
 }
 
 func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return ClusterMap{}, ctx.Err()
+	}
+	c.mu.Lock()
+	generation := c.generation
+	cached, ok := c.maps[poolID]
+	c.mu.Unlock()
+	if ok && time.Now().Before(cached.expires) {
+		return cached.cluster, nil
+	}
+	cluster, err := c.fetchClusterMap(ctx, poolID)
+	if err != nil {
+		return ClusterMap{}, err
+	}
+	c.mu.Lock()
+	if generation == c.generation {
+		if c.maps == nil {
+			c.maps = make(map[uint64]cachedMap)
+		}
+		c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
+	}
+	c.mu.Unlock()
+	return cluster, nil
+}
+
+func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap, error) {
 	request, err := NewGetClusterMapRequest(poolID)
 	if err != nil {
 		return ClusterMap{}, err

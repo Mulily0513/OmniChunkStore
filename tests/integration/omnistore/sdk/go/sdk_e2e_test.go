@@ -57,6 +57,33 @@ func TestDockerClusterGoSDK(t *testing.T) {
 		t.Fatalf("Stat = %+v, %v", info, err)
 	}
 
+	// The BlobStore read helper is shared with Mutable, including unaligned
+	// write read/modify/write. Exercise disjoint buffers across three cluster
+	// boundaries and verify that the patch preserves all surrounding bytes.
+	large := make([]byte, int(omnistore.MaxChunkSize))
+	for i := range large {
+		large[i] = byte(i % 251)
+	}
+	if n, err := client.WriteAt(ctx, ref, 0, large); err != nil || n != len(large) {
+		t.Fatalf("cross-cluster WriteAt = %d, %v", n, err)
+	}
+	checkLarge := func() {
+		t.Helper()
+		read := make([]byte, len(large))
+		if n, err := client.ReadAt(ctx, ref, 0, read); err != nil || n != len(large) || !bytes.Equal(read, large) {
+			t.Fatalf("cross-cluster ReadAt = %d, %v, data matches=%v", n, err, bytes.Equal(read, large))
+		}
+	}
+	checkLarge()
+	const patchOffset = uint32(1<<20 - 7)
+	patch := bytes.Repeat([]byte{0xc3}, 1<<20+19)
+	if n, err := client.WriteAt(ctx, ref, patchOffset, patch); err != nil || n != len(patch) {
+		t.Fatalf("unaligned cross-cluster WriteAt = %d, %v", n, err)
+	}
+	copy(large[int(patchOffset):], patch)
+	checkLarge()
+	t.Log("Mutable full and unaligned read/modify/write across BlobStore clusters verified")
+
 	if err := client.Delete(ctx, ref); err != nil {
 		t.Fatal(err)
 	}

@@ -83,6 +83,7 @@ create_test_pool() {
     local timeout_sec="${OMNISTORE_TEST_POOL_TIMEOUT_SEC:-180}"
     local pg_count="${OMNISTORE_TEST_PG_COUNT:-1}"
     local pg_size="${OMNISTORE_TEST_PG_SIZE:-3}"
+    local pool_mode="${OMNISTORE_TEST_POOL_MODE:-mutable}"
     local client_service="omnistore-client"
     local monitor_host="${OMNISTORE_TEST_MONITOR_HOST:-omnistore-monitor-1}"
 
@@ -91,27 +92,31 @@ create_test_pool() {
         return 1
     fi
 
-    echo "[test] waiting up to ${timeout_sec}s for all OSDs to register (pgcount=${pg_count}, pgsize=${pg_size})"
+    case "$pool_mode" in
+        mutable|immutable) ;;
+        *) echo "[test] unsupported Pool mode: $pool_mode" >&2; return 1 ;;
+    esac
+
+    echo "[test] waiting up to ${timeout_sec}s for all OSDs to register (mode=${pool_mode}, pgcount=${pg_count}, pgsize=${pg_size})"
     "${compose[@]}" run --rm -T --no-deps \
         --entrypoint bash \
         -e "OMNISTORE_TEST_POOL_TIMEOUT_SEC=$timeout_sec" \
         -e "OMNISTORE_TEST_PG_COUNT=$pg_count" \
         -e "OMNISTORE_TEST_PG_SIZE=$pg_size" \
+        -e "OMNISTORE_TEST_POOL_MODE=$pool_mode" \
         -e "OMNISTORE_TEST_MONITOR_HOST=$monitor_host" \
         "$client_service" \
         -lc '
             set -euo pipefail
             client=/workspace/OmniChunkStore/build/bin/admin
-            source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
-            config=/tmp/omnistore-client.json
-            sed "s#\"mon_rpc_address\": \"[^\"]*\"#\"mon_rpc_address\": \"${OMNISTORE_TEST_MONITOR_HOST}\"#" \
-                "${source_config}" >"${config}"
             timeout_sec="${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"
             pg_count="${OMNISTORE_TEST_PG_COUNT}"
             pg_size="${OMNISTORE_TEST_PG_SIZE}"
             for attempt in $(seq 1 "${timeout_sec}"); do
-                output="$(${client} -conf="${config}" -op=createpool -poolname=fb -pgcount="${pg_count}" -pgsize="${pg_size}" -failure_domain=osd 2>&1 || true)"
-                if grep -Eiq '\''pool .* created|pool already exists'\'' <<<"${output}"; then
+                output="$(${client} --monitor="${OMNISTORE_TEST_MONITOR_HOST}:3333" pool create \
+                    --name=fb --mode="${OMNISTORE_TEST_POOL_MODE}" \
+                    --pg-count="${pg_count}" --pg-size="${pg_size}" --failure-domain=osd 2>&1 || true)"
+                if grep -Eiq '\''pool .* created'\'' <<<"${output}"; then
                     echo "${output}"
                     exit 0
                 fi

@@ -1,0 +1,177 @@
+--- a/module/bdev/uring/bdev_uring.c
++++ b/module/bdev/uring/bdev_uring.c
+@@ -40,6 +40,8 @@
+ 	uint64_t				io_pending;
+ 	struct spdk_poller			*poller;
+ 	struct io_uring				uring;
++	int					efd;
++	struct spdk_interrupt			*intr;
+ };
+ 
+ struct bdev_uring_task {
+@@ -70,6 +72,25 @@
+ 	return sizeof(struct bdev_uring_task);
+ }
+ 
++/* Submission never completes an I/O inline. Keep unsubmitted SQEs pending
++ * for the native poller when the kernel accepts only part of the batch. */
++static int
++bdev_uring_submit_pending(struct bdev_uring_group_channel *group)
++{
++	int rc;
++
++	if (group->io_pending == 0) {
++		return 0;
++	}
++	rc = io_uring_submit(&group->uring);
++	if (rc > 0) {
++		assert((uint64_t)rc <= group->io_pending);
++		group->io_pending -= rc;
++		group->io_inflight += rc;
++	}
++	return rc;
++}
++
+ static struct spdk_bdev_module uring_if = {
+ 	.name		= "uring",
+ 	.module_init	= bdev_uring_init,
+@@ -195,6 +216,9 @@
+ 		      iovcnt, nbytes, offset);
+ 
+ 	group_ch->io_pending++;
++	if (spdk_interrupt_mode_is_enabled()) {
++		bdev_uring_submit_pending(group_ch);
++	}
+ 	return nbytes;
+ }
+ 
+@@ -222,6 +246,9 @@
+ 		      iovcnt, nbytes, offset);
+ 
+ 	group_ch->io_pending++;
++	if (spdk_interrupt_mode_is_enabled()) {
++		bdev_uring_submit_pending(group_ch);
++	}
+ 	return nbytes;
+ }
+ 
+@@ -243,6 +270,9 @@
+ 	task->len = 0;
+ 	task->ch = uring_ch;
+ 	group->io_pending++;
++	if (spdk_interrupt_mode_is_enabled()) {
++		bdev_uring_submit_pending(group);
++	}
+ 	return 0;
+ }
+ 
+@@ -309,13 +339,11 @@
+ 	if (to_submit > 0) {
+ 		/* If there are I/O to submit, use io_uring_submit here.
+ 		 * It will automatically call spdk_io_uring_enter appropriately. */
+-		ret = io_uring_submit(&group_ch->uring);
++		ret = bdev_uring_submit_pending(group_ch);
+ 		if (ret < 0) {
+ 			return SPDK_POLLER_BUSY;
+ 		}
+ 
+-		group_ch->io_pending = 0;
+-		group_ch->io_inflight += to_submit;
+ 	}
+ 
+ 	to_complete = group_ch->io_inflight;
+@@ -329,6 +357,23 @@
+ 	} else {
+ 		return SPDK_POLLER_IDLE;
+ 	}
++}
++
++static int
++bdev_uring_group_interrupt(void *arg)
++{
++	struct bdev_uring_group_channel *group = arg;
++	uint64_t notification;
++	ssize_t rc;
++
++	rc = read(group->efd, &notification, sizeof(notification));
++	if (rc < 0 && errno != EAGAIN && errno != EINTR) {
++		SPDK_ERRLOG("Cannot acknowledge uring completion notification: %s\n",
++			    spdk_strerror(errno));
++		return -errno;
++	}
++	/* Notifications are hints, not CQE counts. Reap the actual ring. */
++	return bdev_uring_group_poll(group);
+ }
+ 
+ static void
+@@ -804,7 +849,10 @@
+ bdev_uring_group_create_cb(void *io_device, void *ctx_buf)
+ {
+ 	struct bdev_uring_group_channel *ch = ctx_buf;
++	int rc;
+ 
++	ch->efd = -1;
++
+ 	/* Do not use IORING_SETUP_IOPOLL until the Linux kernel can support not only
+ 	 * local devices but also devices attached from remote target */
+ 	if (io_uring_queue_init(SPDK_URING_QUEUE_DEPTH, &ch->uring, 0) < 0) {
+@@ -812,8 +860,41 @@
+ 		return -1;
+ 	}
+ 
+-	ch->poller = SPDK_POLLER_REGISTER(bdev_uring_group_poll, ch, 0);
++	if (spdk_interrupt_mode_is_enabled()) {
++		ch->efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
++		if (ch->efd < 0) {
++			goto error_ring;
++		}
++		rc = io_uring_register_eventfd(&ch->uring, ch->efd);
++		if (rc != 0) {
++			goto error_fd;
++		}
++		ch->intr = SPDK_INTERRUPT_REGISTER(ch->efd, bdev_uring_group_interrupt, ch);
++		if (ch->intr == NULL) {
++			goto error_registration;
++		}
++	}
++	/* Native timer is only a progress fallback for submission pressure.
++	 * Ordinary completion uses CQ notification, not a timer deadline. */
++	ch->poller = SPDK_POLLER_REGISTER(bdev_uring_group_poll, ch,
++					spdk_interrupt_mode_is_enabled() ? 1000 : 0);
++	if (ch->poller == NULL) {
++		if (ch->intr != NULL) {
++			spdk_interrupt_unregister(&ch->intr);
++			goto error_registration;
++		}
++		goto error_ring;
++	}
+ 	return 0;
++
++error_registration:
++	io_uring_unregister_eventfd(&ch->uring);
++error_fd:
++	close(ch->efd);
++	ch->efd = -1;
++error_ring:
++	io_uring_queue_exit(&ch->uring);
++	return -1;
+ }
+ 
+ static void
+@@ -821,9 +902,14 @@
+ {
+ 	struct bdev_uring_group_channel *ch = ctx_buf;
+ 
+-	io_uring_queue_exit(&ch->uring);
+-
+ 	spdk_poller_unregister(&ch->poller);
++	if (ch->intr != NULL) {
++		spdk_interrupt_unregister(&ch->intr);
++		io_uring_unregister_eventfd(&ch->uring);
++		close(ch->efd);
++		ch->efd = -1;
++	}
++	io_uring_queue_exit(&ch->uring);
+ }
+ 
+ struct spdk_bdev *

@@ -11,6 +11,8 @@
 #include <google/protobuf/message.h>
 
 #include <spdk/thread.h>
+#include <spdk/env.h>
+#include <spdk/log.h>
 
 #include <arpa/inet.h>
 #include <cerrno>
@@ -73,8 +75,14 @@ public:
         }
 
         void start() {
-            _writer = std::thread([this] { write_requests(); });
-            _reader = std::thread([this] { read_responses(); });
+            _writer = std::thread([this] {
+                ::spdk_unaffinitize_thread();
+                write_requests();
+            });
+            _reader = std::thread([this] {
+                ::spdk_unaffinitize_thread();
+                read_responses();
+            });
         }
 
     bool is_running() const noexcept {
@@ -123,8 +131,27 @@ public:
             call.submitted_at = std::chrono::steady_clock::now();
             const auto request_id = _next_request_id.fetch_add(1, std::memory_order_relaxed);
             const auto serialize_started_at = std::chrono::steady_clock::now();
-            std::string body;
-            if (!request->SerializeToString(&body)) {
+            const auto service_name = method->service()->full_name();
+            const auto method_name = method->name();
+            const auto body_size = request->ByteSizeLong();
+            if (service_name.size() > rpc_max_service_len ||
+                method_name.size() > rpc_max_method_len ||
+                body_size > rpc_max_body_len) {
+                controller->SetFailed("rpc request is too large");
+                done->Run();
+                return;
+            }
+            const auto header = make_header(
+              0, request_id, static_cast<uint32_t>(service_name.size()),
+              static_cast<uint32_t>(method_name.size()), static_cast<uint32_t>(body_size));
+            std::string frame;
+            frame.reserve(sizeof(header) + service_name.size() + method_name.size() + body_size);
+            frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
+            frame.append(service_name);
+            frame.append(method_name);
+            // Protobuf writes directly into the final frame; no intermediate
+            // body allocation and no second full-payload frame copy.
+            if (!request->AppendToString(&frame)) {
                 observability::observe_stage("tcp_rpc", "request_serialize", 0, 1);
                 controller->SetFailed("serialize request failed");
                 done->Run();
@@ -133,47 +160,30 @@ public:
             observability::observe_stage(
               "tcp_rpc", "request_serialize",
               std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - serialize_started_at).count(),
-              0);
+                std::chrono::steady_clock::now() - serialize_started_at).count(), 0);
 
-            const auto service_name = method->service()->full_name();
-            const auto method_name = method->name();
-            if (service_name.size() > rpc_max_service_len ||
-                method_name.size() > rpc_max_method_len ||
-                body.size() > rpc_max_body_len) {
-                controller->SetFailed("rpc request is too large");
+            bool terminated;
+            {
+                std::lock_guard<std::mutex> lk(_pending_mutex);
+                terminated = !_running.load(std::memory_order_acquire);
+                if (!terminated) {
+                    _pending.emplace(request_id, call);
+                }
+            }
+            // A failure callback may synchronously remove this connection and
+            // call stop()/fail_pending(). Never invoke caller code while holding
+            // either transport mutex (Raft heartbeat failures do exactly this).
+            if (terminated) {
+                controller->SetFailed("connection terminated");
                 done->Run();
                 return;
             }
 
-            {
-                std::lock_guard<std::mutex> lk(_pending_mutex);
-                if (!_running.load(std::memory_order_acquire)) {
-                    controller->SetFailed("connection terminated");
-                    done->Run();
-                    return;
-                }
-                _pending.emplace(request_id, call);
-            }
-
-            const auto header = make_header(
-              0,
-              request_id,
-              static_cast<uint32_t>(service_name.size()),
-              static_cast<uint32_t>(method_name.size()),
-              static_cast<uint32_t>(body.size()));
-
-            std::string frame;
-            frame.reserve(sizeof(header) + service_name.size() + method_name.size() + body.size());
-            frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
-            frame.append(service_name);
-            frame.append(method_name);
-            frame.append(body);
-
+            pending_call failed{};
+            bool queued = false;
             {
                 std::lock_guard<std::mutex> lk(_write_mutex);
                 if (!_running.load(std::memory_order_acquire)) {
-                    pending_call failed{};
                     {
                         std::lock_guard<std::mutex> pending_lk(_pending_mutex);
                         auto it = _pending.find(request_id);
@@ -182,14 +192,20 @@ public:
                             _pending.erase(it);
                         }
                     }
-                    if (failed.done) {
-                        failed.controller->SetFailed("connection terminated");
-                        failed.done->Run();
-                    }
-                    return;
+                } else {
+                    _write_queue.push_back(queued_request{
+                      std::move(frame), std::chrono::steady_clock::now()});
+                    queued = true;
                 }
-                _write_queue.push_back(queued_request{
-                  std::move(frame), std::chrono::steady_clock::now()});
+            }
+            if (!queued) {
+                // fail_pending() may already own completion; only the thread
+                // that removed this request from _pending may finish it here.
+                if (failed.done) {
+                    failed.controller->SetFailed("connection terminated");
+                    failed.done->Run();
+                }
+                return;
             }
             _write_cv.notify_one();
         }

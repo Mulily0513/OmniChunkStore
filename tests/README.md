@@ -44,6 +44,15 @@ tests/
 │   └── rados/
 │       ├── run.sh              # RADOS 后端性能测试入口
 │       └── cluster.sh          # Ceph/Redis 测试集群生命周期
+├── robustness/
+│   ├── mutable/                # Mutable 流量、模型和验证
+│   ├── immutable/              # Immutable 流量、模型和验证
+│   ├── history/                # 共用持久化操作历史
+│   ├── traffic/                # 共用执行器和流量调度
+│   ├── fault/                  # 共用故障注入
+│   ├── report/
+│   ├── run.sh                  # 选择类型或顺序运行两种
+│   └── execute.sh              # 故障场景生命周期
 ├── infrastructure/
 │   ├── common/
 │   │   ├── compose/
@@ -83,7 +92,7 @@ make performance-rados
 
 - `make unit`：编译并运行 C++、Monitor 和 SDK 单元测试；
 - `make integration`：依次运行 OmniStore 和 JuiceFS 集成测试；
-- `make robustness`：在 Docker 临时集群中注入节点故障并验证已确认写入的数据恢复；
+- `make robustness`：顺序运行 Mutable、Immutable 故障恢复测试，各自使用全新 Docker 临时集群；
 - `make performance`：在 8 PG、3 副本的 Docker 集群上运行 JuiceFS benchmark。
 - `make performance-rados`：在 Ceph RADOS Pool 上运行相同参数的 JuiceFS benchmark，作为对照基线。
 
@@ -94,7 +103,8 @@ make integration-omnistore
 make integration-juicefs
 ```
 
-测试入口统一使用 `unit`、`integration` 和 `performance`。
+故障恢复可以单独运行 `make robustness-mutable` 和
+`make robustness-immutable`，具体契约与参数见 [robustness/README.md](robustness/README.md)。
 
 JuiceFS 集成测试统一使用 `Mulily0513/juicefs` 的
 `omnistore-integration` 分支。本地运行 `make integration` 时，如果

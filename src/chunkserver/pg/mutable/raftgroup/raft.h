@@ -32,9 +32,9 @@
 #include "runtime/utils.h"
 #include "pg/mutable/raftgroup/raft_client_protocol.h"
 #include "pg/mutable/raftgroup/append_entry_buffer.h"
-#include "localstore/kv_store.h"
+#include "localstore/kvstore/kv_store.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
-#include "localstore/object_recovery.h"
+#include "localstore/objectstore/object_recovery.h"
 #include "observability/metrics.h"
 
 constexpr int32_t TIMER_PERIOD_MSEC = 500;    //毫秒

@@ -22,9 +22,9 @@
 #include <stdlib.h>
 #include <string>
 
-#include "localstore/rolling_blob.h"
+#include "localstore/logstore/rolling_blob.h"
 #include "localstore/spdk_buffer.h"
-#include "localstore/kv_store.h"
+#include "localstore/kvstore/kv_store.h"
 #include "runtime/itos.h"
 #include "runtime/utils.h"
 

@@ -140,13 +140,29 @@ else
         local proto_file="$2"
         local output_dir="$3"
         local output_file="${4:-${proto_file%.proto}.pb.go}"
+        local generator="${5:-gogo}"
         local generated_file="${proto_file%.proto}.pb.go"
+        local plugin_args=()
+        if [ "$generator" = gogofast ]; then
+            local plugin
+            plugin="$(command -v protoc-gen-gogofast || true)"
+            if [ -z "$plugin" ]; then
+                plugin="$tmp_dir/protoc-gen-gogofast"
+                # Build from the SDK's pinned module dependency, not @latest.
+                (cd "$repo_root/sdk/go" && go build -o "$plugin" \
+                    github.com/gogo/protobuf/protoc-gen-gogofast)
+            fi
+            plugin_args=("--plugin=protoc-gen-gogofast=$plugin")
+        fi
         rm -f "$tmp_dir/$generated_file"
-        (cd "$proto_dir" && protoc --gogo_out=plugins=grpc:"$tmp_dir" "$proto_file")
+        (cd "$proto_dir" && protoc "${plugin_args[@]}" \
+            "--${generator}_out=plugins=grpc:$tmp_dir" "$proto_file")
         install -m 0644 "$tmp_dir/$generated_file" "$output_dir/$output_file"
     }
 
     generate_go_proto "$monitor_proto_dir" monitor.proto "$monitor_go_include_dir" messages.pb.go
     generate_go_proto "$monitor_proto_dir" monitor.proto "$sdk_go_monitor_dir" messages.pb.go
-    generate_go_proto "$chunkserver_proto_dir" chunkserver.proto "$sdk_go_data_dir" chunkserver.pb.go
+    # Keep the wire schema and unknown fields; generate the data-plane codecs
+    # with the existing gogo project instead of its allocating reflection path.
+    generate_go_proto "$chunkserver_proto_dir" chunkserver.proto "$sdk_go_data_dir" chunkserver.pb.go gogofast
 fi

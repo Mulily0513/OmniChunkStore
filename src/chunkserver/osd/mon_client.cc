@@ -210,7 +210,7 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
     }
 
     _pg_map.set_pool_update(pool_id, info.pgid(), pool_version, 1);
-    auto new_pg_done = [this, pool_id, pool_name, pool_version, pg_id = info.pgid(), pg_version = info.version(), osds = info.osdid()]
+    auto new_pg_done = [this, pool_id, pool_name, pool_version, pg_id = info.pgid(), pg_version = info.version(), osds = info.osdid(), immutable = info.mode() == msg::IMMUTABLE]
       (void *, int perrno){
         if(perrno != 0){
             SPDK_ERRLOG("create pg %d.%d failed: %s\n", pool_id, pg_id, spdk_strerror(perrno));
@@ -234,6 +234,10 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
         _pg_map.pool_pg_map[pool_id].emplace(pit->pg_id, std::move(pit));
         _pg_map.set_pool_update(pool_id, pg_id, pool_version, 0);
         _pg_map.add_pools(pool_id, pool_name);
+        if (immutable && !osds.empty() && osds.Get(0) == _pm->get_current_node_id()) {
+            send_leader_be_elected_notify_request(_pm->get_current_node_id(), pool_id, pg_id,
+                                                  std::vector<int32_t>(osds.begin(), osds.end()), {});
+        }
     };  
 
     std::vector<utils::osd_info_t> osds{};
@@ -245,7 +249,8 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
         }
         osds.push_back(*(_osd_map.data.at(osd_id)));
     }
-    _pm->create_partition(pool_id, info.pgid(), info.coreindex() ,std::move(osds), 0, std::move(new_pg_done), nullptr);  
+    _pm->create_partition(pool_id, info.pgid(), info.coreindex() ,std::move(osds), 0, std::move(new_pg_done), nullptr,
+                          info.mode() == msg::IMMUTABLE);
 }
 
 class change_membership_complete : public utils::context {
@@ -348,6 +353,13 @@ void monitor_client::check_and_active_pg(monitor::client::pg_map::pool_id_type p
         auto osd_it = _osd_map.data.find(osd_id);
         if (osd_it != _osd_map.data.end() && osd_it->second) {
             osds.push_back(*osd_it->second);
+        }
+    }
+    if (info.mode() == msg::IMMUTABLE) {
+        osds.clear();
+        for (const auto osd_id : info.osdid()) {
+            auto it = _osd_map.data.find(osd_id);
+            if (it != _osd_map.data.end() && it->second) osds.push_back(*it->second);
         }
     }
 

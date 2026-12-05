@@ -33,6 +33,44 @@ type ProtoRPCError struct {
 	Status  uint32
 }
 
+// Map only the supported SDK operations. Arbitrary RPC method/service names
+// must not become metric labels with unbounded cardinality.
+func rpcOperation(method string) string {
+	switch method {
+	case "process_read":
+		return "read"
+	case "process_write":
+		return "write"
+	case "process_put":
+		return "put"
+	case "process_stat":
+		return "stat"
+	case "process_list":
+		return "list"
+	case "process_delete":
+		return "delete"
+	default:
+		return "other"
+	}
+}
+
+// Use the requested range for reads (known even before a response arrives),
+// and payload length for writes. Other/control RPCs carry no object bytes.
+// Generated protobuf getters avoid coupling transport to a specific message.
+func rpcObjectBytes(method string, request gogoproto.Message) uint64 {
+	switch method {
+	case "process_read":
+		if r, ok := request.(interface{ GetLength() uint64 }); ok {
+			return r.GetLength()
+		}
+	case "process_write", "process_put":
+		if r, ok := request.(interface{ GetData() []byte }); ok {
+			return uint64(len(r.GetData()))
+		}
+	}
+	return 0
+}
+
 func (e *ProtoRPCError) Error() string {
 	return fmt.Sprintf("protobuf RPC failed: service=%s method=%s status=%d", e.Service, e.Method, e.Status)
 }
@@ -58,32 +96,57 @@ func (c *Client) CallProto(
 	if len(service) > protobufRPCMaxService || len(method) > protobufRPCMaxMethod {
 		return fmt.Errorf("protobuf RPC service or method is too long")
 	}
-	marshalStarted := time.Now()
-	body, err := gogoproto.Marshal(request)
-	c.observeStage("request_marshal", time.Since(marshalStarted), err)
-	if err != nil {
-		return fmt.Errorf("marshal protobuf request: %w", err)
-	}
-	if len(body) > protobufRPCMaxBody {
-		return fmt.Errorf("protobuf RPC request is too large: %d", len(body))
-	}
-
+	operation := rpcOperation(method)
+	objectBytes := rpcObjectBytes(method, request)
 	pool, err := c.protoPool(address)
 	if err != nil {
 		return err
 	}
 	dialer := net.Dialer{Timeout: c.DialTimeout}
 	acquired, err := pool.acquire(ctx, dialer, address)
-	c.observeStage("pool_wait", acquired.wait, err)
+	c.observeStage(operation, "pool_wait", objectBytes, acquired.wait, err)
 	if acquired.dial > 0 {
-		c.observeStage("connect", acquired.dial, err)
+		c.observeStage(operation, "connect", objectBytes, acquired.dial, err)
 	}
 	if err != nil {
 		return err
 	}
 	conn := acquired.conn
-	reusable := false
+	// No bytes have been written yet: local marshal failures can reuse it.
+	reusable := true
 	defer func() { pool.release(conn, reusable) }()
+
+	marshalStarted := time.Now()
+	// Acquire admission before allocating wire memory. Waiters must not each
+	// hold a full encoded object. Bound idle scratch independently of GC.
+	var buffer *gogoproto.Buffer
+	select {
+	case buffer = <-c.wireBuffers:
+	default:
+	}
+	if buffer == nil {
+		buffer = gogoproto.NewBuffer(nil)
+	}
+	buffer.Reset()
+	defer func() {
+		// Do not retain unusually large general-purpose RPC payloads.
+		if cap(buffer.Bytes()) <= 8*1024*1024 {
+			buffer.Reset()
+			select {
+			case c.wireBuffers <- buffer:
+			default:
+			}
+		}
+	}()
+	err = buffer.Marshal(request)
+	body := buffer.Bytes()
+	c.observeStage(operation, "request_marshal", objectBytes, time.Since(marshalStarted), err)
+	if err != nil {
+		return fmt.Errorf("marshal protobuf request: %w", err)
+	}
+	if len(body) > protobufRPCMaxBody {
+		return fmt.Errorf("protobuf RPC request is too large: %d", len(body))
+	}
 
 	seq := atomic.AddUint64(&c.sequence, 1)
 	setDeadline(conn, ctx, c.RequestTimeout)
@@ -98,29 +161,23 @@ func (c *Client) CallProto(
 	binary.BigEndian.PutUint32(header[24:28], uint32(len(body)))
 	binary.BigEndian.PutUint32(header[28:32], 0)
 	requestWriteStarted := time.Now()
-	if err := writeFull(conn, header); err != nil {
-		c.observeStage("request_write", time.Since(requestWriteStarted), err)
+	// net.Buffers uses writev for TCP: one frame submission, without copying
+	// the large protobuf body into another contiguous buffer.
+	frame := net.Buffers{header, []byte(service), []byte(method), body}
+	reusable = false
+	if _, err := frame.WriteTo(conn); err != nil {
+		c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), err)
 		return err
 	}
-	if err := writeFull(conn, []byte(service)); err != nil {
-		c.observeStage("request_write", time.Since(requestWriteStarted), err)
-		return err
-	}
-	if err := writeFull(conn, []byte(method)); err != nil {
-		c.observeStage("request_write", time.Since(requestWriteStarted), err)
-		return err
-	}
-	if err := writeFull(conn, body); err != nil {
-		c.observeStage("request_write", time.Since(requestWriteStarted), err)
-		return err
-	}
-	c.observeStage("request_write", time.Since(requestWriteStarted), nil)
+	c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), nil)
 
 	responseReadStarted := time.Now()
 	if _, err := io.ReadFull(conn, header); err != nil {
-		c.observeStage("response_read", time.Since(responseReadStarted), err)
+		c.observeStage(operation, "response_header_read", objectBytes, time.Since(responseReadStarted), err)
+		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
 		return err
 	}
+	c.observeStage(operation, "response_header_read", objectBytes, time.Since(responseReadStarted), nil)
 	flags := binary.BigEndian.Uint16(header[6:8])
 	responseSeq := binary.BigEndian.Uint64(header[8:16])
 	serviceLen := binary.BigEndian.Uint32(header[16:20])
@@ -133,12 +190,23 @@ func (c *Client) CallProto(
 		serviceLen != 0 || methodLen != 0 || responseLen > protobufRPCMaxBody {
 		return &ProtoRPCError{Service: service, Method: method, Status: status}
 	}
-	responseBody := make([]byte, responseLen)
+	// WriteTo has completed; this request's scratch buffer can now receive
+	// the response. It stays leased until protobuf decoding has completed.
+	responseBody := buffer.Bytes()
+	if uint64(cap(responseBody)) < uint64(responseLen) {
+		responseBody = make([]byte, responseLen)
+	} else {
+		responseBody = responseBody[:responseLen]
+	}
+	buffer.SetBuf(responseBody)
+	bodyReadStarted := time.Now()
 	if _, err := io.ReadFull(conn, responseBody); err != nil {
-		c.observeStage("response_read", time.Since(responseReadStarted), err)
+		c.observeStage(operation, "response_body_read", objectBytes, time.Since(bodyReadStarted), err)
+		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
 		return err
 	}
-	c.observeStage("response_read", time.Since(responseReadStarted), nil)
+	c.observeStage(operation, "response_body_read", objectBytes, time.Since(bodyReadStarted), nil)
+	c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), nil)
 	// The complete response frame has been consumed, so application-level
 	// errors can still reuse the connection. Framing or I/O errors leave it
 	// non-reusable and release() closes it.
@@ -148,10 +216,10 @@ func (c *Client) CallProto(
 	}
 	unmarshalStarted := time.Now()
 	if err := gogoproto.Unmarshal(responseBody, response); err != nil {
-		c.observeStage("response_unmarshal", time.Since(unmarshalStarted), err)
+		c.observeStage(operation, "response_unmarshal", objectBytes, time.Since(unmarshalStarted), err)
 		return fmt.Errorf("unmarshal protobuf response: %w", err)
 	}
-	c.observeStage("response_unmarshal", time.Since(unmarshalStarted), nil)
+	c.observeStage(operation, "response_unmarshal", objectBytes, time.Since(unmarshalStarted), nil)
 	return nil
 }
 

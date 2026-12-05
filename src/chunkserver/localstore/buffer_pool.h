@@ -26,7 +26,8 @@ class spdk_buffer;
 
 struct spdk_mempool* buffer_pool();
 
-void buffer_pool_init();
+// A failed reservation is a startup error, not a usable empty pool.
+bool buffer_pool_init();
 
 void buffer_pool_fini();
 

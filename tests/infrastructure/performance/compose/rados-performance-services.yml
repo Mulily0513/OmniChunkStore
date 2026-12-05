@@ -13,6 +13,9 @@ services:
       context: ../../../..
       dockerfile: OmniChunkStore/tests/infrastructure/performance/dockerfiles/juicefs-rados-performance-test.Dockerfile
     image: omnistorage-juicefs-rados-performance:local
+    platform: linux/arm64
+    cpus: ${OMNISTORE_PERF_CLIENT_CPUS:-2}
+    mem_limit: ${OMNISTORE_PERF_CLIENT_MEMORY_LIMIT:-2g}
     hostname: juicefs-rados-performance
     init: true
     logging: *rados-client-logging
