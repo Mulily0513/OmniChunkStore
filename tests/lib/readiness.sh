@@ -75,7 +75,7 @@ wait_for_osd_ready() {
         "$client_service" \
         -lc '
             set -euo pipefail
-            client=/workspace/OmniChunkStore/build/bin/admin
+            client=/workspace/OmniChunkStore/build/bin/omnistorectl
             source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
             config=/tmp/omnistore-client.json
             sed "s#\"mon_rpc_address\": \"[^\"]*\"#\"mon_rpc_address\": \"${OMNISTORE_TEST_MONITOR_HOST}\"#" \
@@ -83,11 +83,10 @@ wait_for_osd_ready() {
             timeout_sec="${OMNISTORE_TEST_OSD_TIMEOUT_SEC}"
             IFS="," read -r -a expected_osds <<<"${OMNISTORE_TEST_EXPECTED_OSDS}"
             for attempt in $(seq 1 "${timeout_sec}"); do
-                output="$(${client} -conf="${config}" -op=getosdmap 2>&1 || true)"
-                normalized_output="$(tr -d "\\r" <<<"${output}")"
+                output="$(${client} --config="${config}" osd list --output json 2>&1 || true)"
                 ready_count=0
                 for osd_id in "${expected_osds[@]}"; do
-                    if grep -Eiq "^[[:space:]]*${osd_id}[[:space:]].*[[:space:]]up[[:space:]]+in[[:space:]]*$" <<<"${normalized_output}"; then
+                    if jq -e --argjson id "$osd_id" ".osds // [] | any(.osdid == \$id and .isup and .isin)" <<<"${output}" >/dev/null 2>&1; then
                         ready_count=$((ready_count + 1))
                     fi
                 done
@@ -129,7 +128,7 @@ wait_for_active_pg() {
         "$client_service" \
         -lc '
             set -euo pipefail
-            client=/workspace/OmniChunkStore/build/bin/admin
+            client=/workspace/OmniChunkStore/build/bin/omnistorectl
             source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
             config=/tmp/omnistore-client.json
             sed "s#\"mon_rpc_address\": \"[^\"]*\"#\"mon_rpc_address\": \"${OMNISTORE_TEST_MONITOR_HOST}\"#" \
@@ -139,8 +138,8 @@ wait_for_active_pg() {
             expected_pg_count="${OMNISTORE_TEST_PG_COUNT}"
             stable_since=0
             for attempt in $(seq 1 "${timeout_sec}"); do
-                output="$(${client} -conf="${config}" -op=getpgmap 2>&1 || true)"
-                active_count="$(awk '\''/[[:space:]]active[[:space:]]/ { count++ } END { print count + 0 }'\'' <<<"${output}")"
+                output="$(${client} --config="${config}" pg list --output json 2>&1 || true)"
+                active_count="$(jq "[.pgs[]?.pi[]? | select(.state == 2)] | length" <<<"${output}" 2>/dev/null || echo 0)"
                 if [[ "${active_count}" -ge "${expected_pg_count}" ]]; then
                     if [[ "${stable_since}" -eq 0 ]]; then
                         stable_since="${SECONDS}"

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -14,12 +15,14 @@ type cliOptions struct {
 	config   string
 	monitors []string
 	timeout  time.Duration
+	output   string
 }
 
 func newRootCommand() *cobra.Command {
 	opts := &cliOptions{}
 	root := &cobra.Command{
-		Use:           "admin",
+		Use:           "omnistorectl",
+		Args:          cobra.NoArgs,
 		Short:         "Manage an OmniStore cluster",
 		SilenceErrors: true,
 		SilenceUsage:  true,
@@ -29,6 +32,13 @@ func newRootCommand() *cobra.Command {
 	}
 	root.PersistentFlags().StringVarP(&opts.config, "config", "c", "/etc/omnistore/omnistore.json", "monitor config file")
 	root.PersistentFlags().StringArrayVarP(&opts.monitors, "monitor", "m", nil, "monitor endpoint (repeatable, host[:port])")
+	root.PersistentFlags().StringVarP(&opts.output, "output", "o", "text", "query output format: text or json")
+	root.PersistentPreRunE = func(_ *cobra.Command, _ []string) error {
+		if opts.output != "text" && opts.output != "json" {
+			return fmt.Errorf("--output must be text or json")
+		}
+		return nil
+	}
 	root.PersistentFlags().DurationVar(&opts.timeout, "timeout", 5*time.Second, "connection and request timeout")
 
 	root.AddCommand(newClusterCommand(opts))
@@ -39,8 +49,8 @@ func newRootCommand() *cobra.Command {
 	return root
 }
 
-func clientFromOptions(opts *cliOptions) (*adminClient, error) {
-	return newAdminClient(opts.config, opts.monitors, opts.timeout)
+func clientFromOptions(opts *cliOptions) (*monitorClient, error) {
+	return newMonitorClient(opts.config, opts.monitors, opts.timeout)
 }
 
 func newClusterCommand(opts *cliOptions) *cobra.Command {
@@ -58,11 +68,11 @@ func newClusterCommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printCLIClusterStatus(status)
-			return nil
+			return opts.print(cmd, status, func() { printCLIClusterStatus(cmd.OutOrStdout(), status) })
 		},
 	})
-	cluster.AddCommand(&cobra.Command{
+	var detail bool
+	clusterMap := &cobra.Command{
 		Use:   "map",
 		Short: "Show the OSD and PG placement map",
 		Args:  cobra.NoArgs,
@@ -75,10 +85,12 @@ func newClusterCommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printCLIClusterMap(clusterMap)
-			return nil
+			return opts.print(cmd, clusterMap, func() { printCLIClusterMap(cmd.OutOrStdout(), clusterMap, detail) })
 		},
-	})
+	}
+	clusterMap.Flags().BoolVar(&detail, "detail", false, "include OSD shard and port details")
+	cluster.AddCommand(watchable(clusterMap, time.Second))
+	cluster.AddCommand(newClusterFlagCommand(opts, "set", true), newClusterFlagCommand(opts, "unset", false))
 	return cluster
 }
 
@@ -97,8 +109,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printCLIPools(response.GetPi())
-			return nil
+			return opts.print(cmd, response, func() { printCLIPools(cmd.OutOrStdout(), response.GetPi()) })
 		},
 	})
 
@@ -133,7 +144,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if response.GetErrorcode() != 0 {
 				return fmt.Errorf("pool creation rejected: %s", response.GetErrorcode().String())
 			}
-			fmt.Printf("pool %q created (id=%d)\n", name, response.GetPoolid())
+			fmt.Fprintf(cmd.OutOrStdout(), "pool %q created (id=%d)\n", name, response.GetPoolid())
 			return nil
 		},
 	}
@@ -164,7 +175,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if !response.GetOk() {
 				return fmt.Errorf("pool %q was not deleted", deleteName)
 			}
-			fmt.Printf("pool %q deleted\n", deleteName)
+			fmt.Fprintf(cmd.OutOrStdout(), "pool %q deleted\n", deleteName)
 			return nil
 		},
 	}
@@ -192,12 +203,11 @@ func newOSDCommand(opts *cliOptions) *cobra.Command {
 			if response.GetErrorcode() != 0 {
 				return fmt.Errorf("OSD map request rejected: %s", response.GetErrorcode().String())
 			}
-			printCLIOSDs(response.GetOsds(), detail)
-			return nil
+			return opts.print(cmd, response, func() { printCLIOSDs(cmd.OutOrStdout(), response.GetOsds(), detail) })
 		},
 	}
 	list.Flags().BoolVar(&detail, "detail", false, "include shard and port details")
-	osd.AddCommand(list)
+	osd.AddCommand(watchable(list, 5*time.Second), newOSDConfigCommand(opts))
 
 	osd.AddCommand(newOSDStateCommand(opts, "in", "Mark an OSD in", true))
 	osd.AddCommand(newOSDStateCommand(opts, "out", "Mark an OSD out", false))
@@ -235,7 +245,7 @@ func newOSDStateCommand(opts *cliOptions, name, short string, in bool) *cobra.Co
 					return fmt.Errorf("OSD %d was not marked out", id)
 				}
 			}
-			fmt.Printf("OSD %d marked %s\n", id, name)
+			fmt.Fprintf(cmd.OutOrStdout(), "OSD %d marked %s\n", id, name)
 			return nil
 		},
 	}
@@ -243,7 +253,7 @@ func newOSDStateCommand(opts *cliOptions, name, short string, in bool) *cobra.Co
 
 func newPGCommand(opts *cliOptions) *cobra.Command {
 	pg := &cobra.Command{Use: "pg", Short: "Inspect placement groups"}
-	pg.AddCommand(&cobra.Command{
+	pg.AddCommand(watchable(&cobra.Command{
 		Use:   "list",
 		Short: "List placement groups and replicas",
 		Args:  cobra.NoArgs,
@@ -256,10 +266,9 @@ func newPGCommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			printCLIPGs(response)
-			return nil
+			return opts.print(cmd, response, func() { printCLIPGs(cmd.OutOrStdout(), response) })
 		},
-	})
+	}, 5*time.Second), newPGReplicasCommand(opts))
 	return pg
 }
 
@@ -273,7 +282,111 @@ func newTUICommand(opts *cliOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return runDashboard(client)
+			return runDashboard(cmd.Context(), client)
 		},
 	}
+}
+
+func (opts *cliOptions) print(cmd *cobra.Command, response interface{}, text func()) error {
+	if opts.output == "json" {
+		return json.NewEncoder(cmd.OutOrStdout()).Encode(response)
+	}
+	text()
+	return nil
+}
+
+func watchable(cmd *cobra.Command, defaultInterval time.Duration) *cobra.Command {
+	var watch bool
+	var interval time.Duration
+	cmd.Flags().BoolVar(&watch, "watch", false, "refresh until interrupted")
+	cmd.Flags().DurationVar(&interval, "interval", defaultInterval, "watch refresh interval")
+	query := cmd.RunE
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		if !watch {
+			return query(cmd, args)
+		}
+		if interval <= 0 {
+			return fmt.Errorf("--interval must be positive")
+		}
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			if err := query(cmd, args); err != nil && cmd.Context().Err() == nil {
+				return err
+			}
+			select {
+			case <-cmd.Context().Done():
+				return nil
+			case <-ticker.C:
+			}
+		}
+	}
+	return cmd
+}
+
+func newClusterFlagCommand(opts *cliOptions, action string, enabled bool) *cobra.Command {
+	return &cobra.Command{
+		Use:   action + " <noout|no-rebalance>",
+		Short: action + " a cluster flag",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			if err := client.setClusterFlag(cmd.Context(), args[0], enabled); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", action, args[0])
+			return nil
+		},
+	}
+}
+
+func newOSDConfigCommand(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "config <osd-id>",
+		Short: "Show the Monitor-provided OSD configuration",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			id, err := strconv.ParseInt(args[0], 10, 32)
+			if err != nil || id <= 0 {
+				return fmt.Errorf("invalid OSD id %q", args[0])
+			}
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			response, err := client.osdConfig(cmd.Context(), int32(id))
+			if err != nil {
+				return err
+			}
+			return opts.print(cmd, response, func() { fmt.Fprintln(cmd.OutOrStdout(), response.GetConfig()) })
+		},
+	}
+}
+
+func newPGReplicasCommand(opts *cliOptions) *cobra.Command {
+	var poolID int32
+	cmd := &cobra.Command{
+		Use:   "replicas",
+		Short: "Show the number of PG replicas per OSD core",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if poolID < 0 {
+				return fmt.Errorf("--pool-id must not be negative")
+			}
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			response, err := client.pgReplicas(cmd.Context(), poolID)
+			if err != nil {
+				return err
+			}
+			return opts.print(cmd, response, func() { printReplicaCounts(cmd.OutOrStdout(), response) })
+		},
+	}
+	cmd.Flags().Int32Var(&poolID, "pool-id", 0, "filter by pool ID (0 means all pools)")
+	return cmd
 }

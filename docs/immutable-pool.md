@@ -15,7 +15,7 @@ Immutable 数据路径没有 Raft 实例、数据日志、选举或心跳计时�
 ## 使用
 
 ```sh
-admin --monitor <monitor>:3333 pool create \
+omnistorectl --monitor <monitor>:3333 pool create \
   --name immutable --mode immutable --pg-count 8 --pg-size 3
 ```
 
@@ -134,7 +134,7 @@ Immutable 使用新 ID Put、相同字节重试、冲突、删除和防复活模
 SDK 重试分类修复后，`make integration-juicefs` 再次完整通过，日志目录为
 `tests/results/20261004-040409-63865/`，覆盖现有 object/chunk/fs/vfs/gateway/sync、
 compact 和 FUSE/命令行/网关 E2E。它验证的是现有 Mutable 路径没有回归，
-不代表 JuiceFS 已迁入 Immutable。C++ 单元测试、Monitor/admin Go 测试及
+不代表 JuiceFS 已迁入 Immutable。C++ 单元测试、Monitor/omnistorectl Go 测试及
 Go SDK `go test -race ./...` 均通过。
 
 测试均复用已有构建镜像，结束后已移除各自临时集群及数据卷；未清理其他项目的资源。
@@ -146,6 +146,6 @@ Go SDK `go test -race ./...` 均通过。
 两轮均覆盖 create-only、取消、加密、缓存、FS/VFS、文件 gateway、compact 和
 FUSE/S3 gateway/WebDAV/ioctl；直接对象覆盖和 sync checkpoint 不在此范围。
 读并发回归使用 16 个调用者、4 MiB 同一对象、SDK 不重试，避免靠增大重试掩盖 busy。
-Go SDK race 测试、适配单元测试、admin Go 测试和 C++ Immutable 单元测试通过。
+Go SDK race 测试、适配单元测试、omnistorectl Go 测试和 C++ Immutable 单元测试通过。
 首次迁入测试因读独占标记失败，日志保留在 `tests/results/20261004-043410-67119/`。
 demo 和 performance 编排已更新并静态校验；本次没有执行性能 benchmark。

@@ -18,7 +18,7 @@ osd有四个主要的参数：
  --uuid  可选的osd uuid，仅用于初始化磁盘；省略时由osd自动生成
  --id   可选的兼容参数；正常启动时osd id由monitor根据持久化uuid分配
 
-其中“--mkfs”和“--uuid”只用于初始化磁盘。首次初始化时，osd会将uuid写入blobstore的super blob；后续启动从本地磁盘读取uuid，直接向monitor注册并复用原来的osd id，不再需要人工执行`fakeapplyid`。
+其中“--mkfs”和“--uuid”只用于初始化磁盘。首次初始化时，osd会将uuid写入blobstore的super blob；后续启动从本地磁盘读取uuid，直接向monitor注册并复用原来的osd id，无需手工申请 OSD ID。
 
 Docker部署中，每个osd使用独立且稳定的`osd_local_dir`保存磁盘路径、后端类型和运行时状态。该目录属于部署实例，不代表monitor分配的osd id。
 启动osd之前必须先初始化磁盘，用于在磁盘里初始化一个blobstore。

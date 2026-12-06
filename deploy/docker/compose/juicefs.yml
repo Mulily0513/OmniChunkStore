@@ -56,7 +56,7 @@ services:
     command:
       - |
         set -euo pipefail
-        client=/workspace/OmniChunkStore/build/bin/admin
+        client=/workspace/OmniChunkStore/build/bin/omnistorectl
         monitors=omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333
         source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
         config=/tmp/omnistore-client.json
@@ -88,10 +88,10 @@ services:
         # Creating a pool only publishes the desired PG map. Wait until all
         # OSDs are up/in and every PG is active before starting JuiceFS.
         for attempt in $$(seq 1 "$${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"); do
-          osd_output="$$("$${client}" -conf="$${config}" -op=getosdmap 2>&1 || true)"
-          pg_output="$$("$${client}" -conf="$${config}" -op=getpgmap 2>&1 || true)"
-          ready_osds="$$(awk '$$3 == "up" && $$4 == "in" { count++ } END { print count + 0 }' <<<"$${osd_output}")"
-          active_pgs="$$(awk '$$2 ~ /active/ { count++ } END { print count + 0 }' <<<"$${pg_output}")"
+          osd_output="$$("$${client}" --config="$${config}" osd list --output json 2>&1 || true)"
+          pg_output="$$("$${client}" --config="$${config}" pg list --output json 2>&1 || true)"
+          ready_osds="$$(jq '[.osds[]? | select(.isup and .isin)] | length' <<<"$${osd_output}" 2>/dev/null || echo 0)"
+          active_pgs="$$(jq '[.pgs[]?.pi[]? | select(.state == 2)] | length' <<<"$${pg_output}" 2>/dev/null || echo 0)"
           if [[ "$${ready_osds}" -ge 3 && "$${active_pgs}" -ge "$${OMNISTORE_JUICEFS_PG_COUNT}" ]]; then
             echo "$${osd_output}"
             echo "$${pg_output}"

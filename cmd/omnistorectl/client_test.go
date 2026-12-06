@@ -39,12 +39,12 @@ func TestNormalizeEndpointsDeduplicatesAndSplits(t *testing.T) {
 	}
 }
 
-func TestNewAdminClientUsesOverridesWithoutConfig(t *testing.T) {
-	client, err := newAdminClient("/path/that/does/not/exist", []string{"monitor-1:3333"}, time.Second)
+func TestNewMonitorClientUsesOverridesWithoutConfig(t *testing.T) {
+	client, err := newMonitorClient("/path/that/does/not/exist", []string{"monitor-1:3333"}, time.Second)
 	if err != nil {
-		t.Fatalf("newAdminClient returned error: %v", err)
+		t.Fatalf("newMonitorClient returned error: %v", err)
 	}
 	if len(client.endpoints) != 1 || client.endpoints[0] != "monitor-1:3333" {
-		t.Fatalf("newAdminClient endpoints = %v", client.endpoints)
+		t.Fatalf("newMonitorClient endpoints = %v", client.endpoints)
 	}
 }

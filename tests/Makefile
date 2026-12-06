@@ -24,6 +24,8 @@ unit:
 			echo "[unit] $${test_binary}"; \
 			"$${test_dir}/$${test_binary}"; \
 		done; \
+		cd /workspace/OmniChunkStore; \
+		go test ./cmd/omnistorectl; \
 		cd /workspace/OmniChunkStore/src/monitor; \
 		go test -vet=off ./config ./observability ./osdmanager ./placement ./coordination ./server; \
 		cd /workspace/OmniChunkStore/sdk/go; \

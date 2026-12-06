@@ -16,7 +16,7 @@ import (
 const dashboardRefreshInterval = 3 * time.Second
 
 type dashboardModel struct {
-	client  *adminClient
+	client  *monitorClient
 	spinner spinner.Model
 	table   table.Model
 	status  *msg.GetClusterStatusResponse
@@ -37,7 +37,7 @@ type dashboardLoadedMsg struct {
 
 type dashboardTickMsg time.Time
 
-func newDashboardModel(client *adminClient) dashboardModel {
+func newDashboardModel(client *monitorClient) dashboardModel {
 	columns := []table.Column{
 		{Title: "ID", Width: 6},
 		{Title: "POOL", Width: 24},
@@ -70,8 +70,8 @@ func newDashboardModel(client *adminClient) dashboardModel {
 	}
 }
 
-func runDashboard(client *adminClient) error {
-	_, err := tea.NewProgram(newDashboardModel(client), tea.WithAltScreen()).Run()
+func runDashboard(ctx context.Context, client *monitorClient) error {
+	_, err := tea.NewProgram(newDashboardModel(client), tea.WithAltScreen(), tea.WithContext(ctx)).Run()
 	return err
 }
 
@@ -115,7 +115,7 @@ func (m dashboardModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func loadDashboard(client *adminClient) tea.Cmd {
+func loadDashboard(client *monitorClient) tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), client.requestTimeout)
 		defer cancel()

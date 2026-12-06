@@ -43,7 +43,7 @@ OMNISTORE_DEPS_INSTALL_DIR ?= $(abspath $(BUILD_DIR)/deps_install)
 CMAKE_BUILD_TYPE ?= Release
 GO ?= go
 
-.PHONY: deps chunkserver monitor admin sdk proto-go proto-check
+.PHONY: deps chunkserver monitor omnistorectl sdk proto-go proto-check
 
 deps:
 	cmake -S . -B "$(DEPS_BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)" -DOMNISTORE_DEPS_ONLY=ON -DOMNISTORE_DEPS_SKIP_BUILD=OFF -DDEPS_INSTALL_DIR="$(OMNISTORE_DEPS_INSTALL_DIR)"
@@ -52,7 +52,7 @@ chunkserver:
 	cmake -S . -B "$(BUILD_DIR)" -DCMAKE_BUILD_TYPE="$(CMAKE_BUILD_TYPE)" -DOMNISTORE_DEPS_ONLY=OFF -DOMNISTORE_DEPS_SKIP_BUILD=ON -DOMNISTORE_BUILD_GO=OFF -DDEPS_INSTALL_DIR="$(OMNISTORE_DEPS_INSTALL_DIR)"
 	cmake --build "$(BUILD_DIR)" --target omnistore-chunkserver
 
-monitor admin:
+monitor omnistorectl:
 	mkdir -p "$(BUILD_DIR)/bin"
 	$(GO) build -o "$(BUILD_DIR)/bin/$@" "./cmd/$@"
 

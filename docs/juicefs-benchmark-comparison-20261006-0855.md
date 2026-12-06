@@ -92,7 +92,7 @@ OMNISTORE_PERF_BIG_FILE_SIZE=256M \
 OMNISTORE_PERF_SMALL_FILE_COUNT=1000 make performance-rados
 ```
 
-跳过构建要求已存在与当前源码对应的 ChunkServer/Monitor/Admin 二进制；
+跳过构建要求已存在与当前源码对应的 ChunkServer/Monitor/omnistorectl 二进制；
 源码变化后必须先构建，不能把旧二进制结果当作新版本。
 
 本轮 ChunkServer SHA-256 未变化：

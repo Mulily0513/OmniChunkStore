@@ -20,18 +20,20 @@ omnistore_add_go_binary(
   SOURCES ${MONITOR_GO_SOURCES})
 install(PROGRAMS "${OMNISTORE_BIN_DIR}/monitor" DESTINATION bin)
 
-set(ADMIN_GO_SOURCES
+set(OMNISTORECTL_GO_SOURCES
   "${PROJECT_SOURCE_DIR}/go.mod"
   "${PROJECT_SOURCE_DIR}/go.sum"
-  "${PROJECT_SOURCE_DIR}/cmd/admin/main.go"
+  "${PROJECT_SOURCE_DIR}/src/monitor/go.mod"
+  "${PROJECT_SOURCE_DIR}/src/monitor/go.sum"
+  "${PROJECT_SOURCE_DIR}/src/monitor/transport/protocol/generated/messages.pb.go"
 )
-file(GLOB_RECURSE ADMIN_PACKAGE_SOURCES CONFIGURE_DEPENDS
-  "${PROJECT_SOURCE_DIR}/cmd/admin/*.go")
-list(APPEND ADMIN_GO_SOURCES ${ADMIN_PACKAGE_SOURCES} ${MONITOR_GO_SOURCES})
+file(GLOB_RECURSE OMNISTORECTL_PACKAGE_SOURCES CONFIGURE_DEPENDS
+  "${PROJECT_SOURCE_DIR}/cmd/omnistorectl/*.go")
+list(APPEND OMNISTORECTL_GO_SOURCES ${OMNISTORECTL_PACKAGE_SOURCES})
 
 omnistore_add_go_binary(
-  omnistore_admin
-  ./cmd/admin
-  "${OMNISTORE_BIN_DIR}/admin"
-  SOURCES ${ADMIN_GO_SOURCES})
-install(PROGRAMS "${OMNISTORE_BIN_DIR}/admin" DESTINATION bin)
+  omnistorectl
+  ./cmd/omnistorectl
+  "${OMNISTORE_BIN_DIR}/omnistorectl"
+  SOURCES ${OMNISTORECTL_GO_SOURCES})
+install(PROGRAMS "${OMNISTORE_BIN_DIR}/omnistorectl" DESTINATION bin)

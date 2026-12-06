@@ -16,19 +16,19 @@ configure_noout() {
         "$client_service" \
         -lc '
             set -euo pipefail
-            client=/workspace/OmniChunkStore/build/bin/admin
+            client=/workspace/OmniChunkStore/build/bin/omnistorectl
             source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
             config=/tmp/omnistore-client.json
             sed "s#\"mon_rpc_address\": \"[^\"]*\"#\"mon_rpc_address\": \"${OMNISTORE_TEST_MONITOR_HOST}\"#" \
                 "${source_config}" >"${config}"
             timeout_sec="${OMNISTORE_TEST_MONITOR_RPC_TIMEOUT_SEC:-120}"
             for attempt in $(seq 1 "${timeout_sec}"); do
-                if output="$(${client} -conf="${config}" -set=noout 2>&1)"; then
+                if output="$(${client} --config="${config}" cluster set noout 2>&1)"; then
                     echo "${output}"
                     exit 0
                 fi
                 if (( attempt == 1 || attempt % 15 == 0 )); then
-                    echo "[test] monitor admin RPC is not ready (attempt ${attempt}/${timeout_sec}): ${output}" >&2
+                    echo "[test] monitor management RPC is not ready (attempt ${attempt}/${timeout_sec}): ${output}" >&2
                 fi
                 if (( attempt == timeout_sec )); then
                     echo "${output}" >&2
@@ -108,7 +108,7 @@ create_test_pool() {
         "$client_service" \
         -lc '
             set -euo pipefail
-            client=/workspace/OmniChunkStore/build/bin/admin
+            client=/workspace/OmniChunkStore/build/bin/omnistorectl
             timeout_sec="${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"
             pg_count="${OMNISTORE_TEST_PG_COUNT}"
             pg_size="${OMNISTORE_TEST_PG_SIZE}"

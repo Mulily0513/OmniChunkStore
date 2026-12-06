@@ -16,7 +16,7 @@ list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
 option(OMNISTORE_DEPS_SKIP_BUILD "Use previously installed dependencies" ON)
 option(OMNISTORE_DEPS_ONLY "Build managed dependencies only" OFF)
-option(OMNISTORE_BUILD_GO "Include Monitor and Admin in the CMake build" ON)
+option(OMNISTORE_BUILD_GO "Include Monitor and omnistorectl in the CMake build" ON)
 
 # CCACHE_DIR is initially provided by vtools
 set(CCACHE_DIR $ENV{CCACHE_DIR} CACHE PATH "ccache directory")

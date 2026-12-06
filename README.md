@@ -183,7 +183,7 @@ OmniChunkStore/
 ├── cmd/
 │   ├── monitor/               # Monitor 可执行程序入口
 │   ├── chunkserver/           # ChunkServer/OSD 可执行程序入口
-│   └── admin/                 # 管理命令行工具
+│   └── omnistorectl/                 # 管理命令行工具
 ├── src/
 │   ├── monitor/               # Go 控制面服务实现
 │   └── chunkserver/           # C++ 数据面服务实现

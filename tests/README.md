@@ -24,7 +24,7 @@ tests/
 │   ├── compose.sh                 # Compose 项目和覆盖文件
 │   ├── cluster.sh                 # 集群启动和 OSD 启动顺序
 │   ├── readiness.sh               # Monitor、OSD、Redis、PG 就绪检查
-│   ├── admin.sh                   # noout、Pool、PG 和容量检查
+│   ├── cluster-control.sh                   # noout、Pool、PG 和容量检查
 │   └── diagnostics.sh             # 日志、磁盘检查和清理
 ├── integration/
 │   ├── omnistore/

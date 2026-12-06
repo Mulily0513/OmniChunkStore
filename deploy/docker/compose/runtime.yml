@@ -256,7 +256,7 @@ services:
     depends_on:
       omnistore-monitor-1:
         condition: service_healthy
-    entrypoint: ["/workspace/OmniChunkStore/build/bin/admin"]
+    entrypoint: ["/workspace/OmniChunkStore/build/bin/omnistorectl"]
     command: ["-conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json", "-op=listpools"]
 
 volumes:

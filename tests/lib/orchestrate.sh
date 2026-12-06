@@ -44,7 +44,7 @@ exec > >(tee "$result_dir/test.log") 2>&1
 source "$script_dir/compose.sh"
 source "$script_dir/diagnostics.sh"
 source "$script_dir/readiness.sh"
-source "$script_dir/admin.sh"
+source "$script_dir/cluster-control.sh"
 source "$script_dir/cluster.sh"
 if [[ -n "$cluster_setup_script" ]]; then
     # Alternate backends can provide only their cluster lifecycle while
@@ -106,7 +106,7 @@ if [[ "${OMNISTORE_TEST_BUILD_OMNISTORE:-1}" == "0" ]]; then
 fi
 if [[ "$build_omnistore" == "auto" ]]; then
     if [[ -x "$repo_root/build/bin/chunkserver" ]] &&
-        [[ -x "$repo_root/build/bin/admin" ]]; then
+        [[ -x "$repo_root/build/bin/omnistorectl" ]]; then
         build_omnistore=0
     else
         build_omnistore=1

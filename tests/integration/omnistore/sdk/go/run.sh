@@ -26,13 +26,13 @@ fi
 docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" \
   omnistore-build \
-  bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/admin --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration ./...'
+  bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration ./...'
 
 # Both PGs have three replicas. Choose a node that is not either fixed Primary,
 # so this tests replication failure rather than merely an unreachable Primary.
 pg_map="$(docker compose "${compose_args[@]}" run --rm -T --no-deps \
   "${env_args[@]}" omnistore-build \
-  bash -lc '/workspace/OmniChunkStore/build/bin/admin --monitor "$OMNISTORE_E2E_MONITORS" pg list')"
+  bash -lc '/workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pg list')"
 printf '[go-sdk] placement before fault:\n%s\n' "$pg_map"
 follower="$(awk '/^2\./ { row=$0; sub(/^.*\[/, "", row); sub(/[^0-9].*$/, "", row); primary[row]=1; count++ }
   END { if (count != 2) exit 1; for (node=1; node<=3; node++) if (!primary[node]) { print node; exit } exit 1 }' <<< "$pg_map")"

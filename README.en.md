@@ -185,7 +185,7 @@ OmniChunkStore/
 ├── cmd/
 │   ├── monitor/               # Monitor executable entrypoint
 │   ├── chunkserver/           # ChunkServer/OSD executable entrypoint
-│   └── admin/                 # Administration CLI
+│   └── omnistorectl/                 # Administration CLI
 ├── src/
 │   ├── monitor/               # Go control-plane service implementation
 │   └── chunkserver/           # C++ data-plane service implementation

@@ -8,11 +8,11 @@ in the binding directories. The generators use protobuf 3.12.4 and gogo
 protobuf v1.3.2 built with Go 1.25.10. The project Docker build image pins the C++ gRPC generator
 to the matching Jammy package.
 
-CMake 3.20 or later generates C++ bindings under its build directory. Monitor, Admin and
+CMake 3.20 or later generates C++ bindings under its build directory. Monitor, omnistorectl and
 the Go SDK can build directly from the checked-in Go bindings:
 
 ```sh
-make monitor admin sdk
+make monitor omnistorectl sdk
 make deps
 make chunkserver
 ```

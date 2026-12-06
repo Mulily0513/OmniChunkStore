@@ -21,7 +21,7 @@ cpu_mask="${OMNISTORE_PG_CPU_MASK:-0x8}"
 mem_size_mb="${OMNISTORE_PG_MEM_SIZE_MB:-1024}"
 no_huge="${OMNISTORE_PG_NO_HUGE:-true}"
 test_timeout_sec="${OMNISTORE_TEST_TIMEOUT_SEC:-120}"
-client_binary="${OMNISTORE_CLIENT_BINARY:-/workspace/OmniChunkStore/build/bin/admin}"
+client_binary="${OMNISTORE_CLIENT_BINARY:-/workspace/OmniChunkStore/build/bin/omnistorectl}"
 
 compose_project="${OMNISTORE_COMPOSE_PROJECT:-}"
 if [[ -n "$compose_project" ]]; then
@@ -42,6 +42,7 @@ die() {
 }
 
 command -v docker >/dev/null 2>&1 || die "docker is required"
+command -v jq >/dev/null 2>&1 || die "jq is required"
 [ -x "$host_snapshot_binary" ] || die "missing $host_snapshot_binary; run omnistore-build first"
 
 running_services="$("${compose[@]}" ps --status running --services)"
@@ -51,23 +52,19 @@ for service in \
     grep -Fxq "$service" <<<"$running_services" || die "$service is not running"
 done
 
-cluster_map="$("${compose[@]}" run --rm --no-deps \
+osd_map="$("${compose[@]}" run --rm -T --no-deps \
     --entrypoint timeout "$client_service" \
     "$test_timeout_sec" "$client_binary" \
-    -conf="$client_config" -op=getclustermap -detail 2>&1)" || {
-    echo "$cluster_map" >&2
-    die "failed to query cluster map"
+    --config="$client_config" osd list --output json)" || {
+    die "failed to query OSD map"
 }
 
-osd_line="$(grep -E "osdid:${osd_id}([[:space:]]|$)" <<<"$cluster_map" | head -n 1)"
-[ -n "$osd_line" ] || die "OSD $osd_id was not found in the cluster map"
-osd_addr="$(sed -n 's/.*address:"\([^"]*\)".*/\1/p' <<<"$osd_line")"
-# The protobuf text format may render the first field as either
-# `value:<port:...` or `value:<... port:...`; match the field itself instead
-# of requiring a particular whitespace/angle-bracket layout.
-osd_port="$(sed -n 's/.*sharded_ports:<key:0 value:<[^>]*port:\([0-9][0-9]*\).*/\1/p' <<<"$osd_line")"
-[ -n "$osd_addr" ] || die "failed to resolve address for OSD $osd_id"
-[ -n "$osd_port" ] || die "failed to resolve TCP port for OSD $osd_id"
+osd="$(jq -ce --arg id "$osd_id" '.osds[]? | select((.osdid | tostring) == $id)' <<<"$osd_map")" ||
+    die "OSD $osd_id was not found in the OSD map"
+osd_addr="$(jq -er '.address | select(length > 0)' <<<"$osd")" ||
+    die "failed to resolve address for OSD $osd_id"
+osd_port="$(jq -er '.sharded_ports["0"].port | select(. > 0)' <<<"$osd")" ||
+    die "failed to resolve shard 0 port for OSD $osd_id"
 
 echo "[snapshot-pg-stress] target=${osd_addr}:${osd_port} pool=${pool_id} pg=${pg_id} object=${object_name}"
 

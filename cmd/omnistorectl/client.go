@@ -21,23 +21,23 @@ import (
 
 const defaultMonitorRPCPort = 3333
 
-// adminClient is the semantic client used by the new CLI. It deliberately
+// monitorClient is the client used by the CLI. It deliberately
 // keeps endpoint failover here, so commands do not need to know how a monitor
 // cluster elects its leader.
-type adminClient struct {
+type monitorClient struct {
 	endpoints      []string
 	dialTimeout    time.Duration
 	requestTimeout time.Duration
 }
 
-type adminConfig struct {
+type monitorConfig struct {
 	Monitors []string `json:"monitors"`
 	MonHost  []string `json:"mon_host"`
 	Address  string   `json:"mon_rpc_address"`
 	Port     int      `json:"mon_rpc_port"`
 }
 
-func newAdminClient(configPath string, overrides []string, timeout time.Duration) (*adminClient, error) {
+func newMonitorClient(configPath string, overrides []string, timeout time.Duration) (*monitorClient, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
@@ -53,7 +53,7 @@ func newAdminClient(configPath string, overrides []string, timeout time.Duration
 			return nil, fmt.Errorf("read monitor config %q: %w", configPath, err)
 		}
 
-		var cfg adminConfig
+		var cfg monitorConfig
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("parse monitor config %q: %w", configPath, err)
 		}
@@ -77,7 +77,7 @@ func newAdminClient(configPath string, overrides []string, timeout time.Duration
 		return nil, fmt.Errorf("no monitor endpoint found in %q", configPath)
 	}
 
-	return &adminClient{
+	return &monitorClient{
 		endpoints:      endpoints,
 		dialTimeout:    timeout,
 		requestTimeout: timeout,
@@ -128,7 +128,7 @@ func uniqueStrings(values []string) []string {
 	return result
 }
 
-func (c *adminClient) request(ctx context.Context, request *msg.Request) (*msg.Response, error) {
+func (c *monitorClient) request(ctx context.Context, request *msg.Request) (*msg.Response, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -166,7 +166,7 @@ func unexpectedResponse(response *msg.Response, expected string) error {
 	return fmt.Errorf("monitor returned an unexpected response; expected %s", expected)
 }
 
-func (c *adminClient) status(ctx context.Context) (*msg.GetClusterStatusResponse, error) {
+func (c *monitorClient) status(ctx context.Context) (*msg.GetClusterStatusResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetClusterStatusRequest{
 			GetClusterStatusRequest: &msg.GetClusterStatusRequest{},
@@ -175,13 +175,13 @@ func (c *adminClient) status(ctx context.Context) (*msg.GetClusterStatusResponse
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_GetClusterStatusResponse); ok {
-		return payload.GetClusterStatusResponse, nil
+	if payload := response.GetGetClusterStatusResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "cluster status")
 }
 
-func (c *adminClient) listPools(ctx context.Context) (*msg.ListPoolsResponse, error) {
+func (c *monitorClient) listPools(ctx context.Context) (*msg.ListPoolsResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_ListPoolsRequest{
 			ListPoolsRequest: &msg.ListPoolsRequest{},
@@ -190,13 +190,13 @@ func (c *adminClient) listPools(ctx context.Context) (*msg.ListPoolsResponse, er
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_ListPoolsResponse); ok {
-		return payload.ListPoolsResponse, nil
+	if payload := response.GetListPoolsResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "pool list")
 }
 
-func (c *adminClient) clusterMap(ctx context.Context) (*msg.GetClusterMapResponse, error) {
+func (c *monitorClient) clusterMap(ctx context.Context) (*msg.GetClusterMapResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetClusterMapRequest{
 			GetClusterMapRequest: &msg.GetClusterMapRequest{
@@ -208,13 +208,13 @@ func (c *adminClient) clusterMap(ctx context.Context) (*msg.GetClusterMapRespons
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_GetClusterMapResponse); ok {
-		return payload.GetClusterMapResponse, nil
+	if payload := response.GetGetClusterMapResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "cluster map")
 }
 
-func (c *adminClient) osdMap(ctx context.Context) (*msg.GetOsdMapResponse, error) {
+func (c *monitorClient) osdMap(ctx context.Context) (*msg.GetOsdMapResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetOsdmapRequest{
 			GetOsdmapRequest: &msg.GetOsdMapRequest{Osdid: 0, Currentversion: -1},
@@ -223,13 +223,13 @@ func (c *adminClient) osdMap(ctx context.Context) (*msg.GetOsdMapResponse, error
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_GetOsdmapResponse); ok {
-		return payload.GetOsdmapResponse, nil
+	if payload := response.GetGetOsdmapResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "OSD map")
 }
 
-func (c *adminClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error) {
+func (c *monitorClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetPgmapRequest{
 			GetPgmapRequest: &msg.GetPgMapRequest{PoolVersions: make(map[int32]int64)},
@@ -238,13 +238,13 @@ func (c *adminClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error) 
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_GetPgmapResponse); ok {
-		return payload.GetPgmapResponse, nil
+	if payload := response.GetGetPgmapResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "PG map")
 }
 
-func (c *adminClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
+func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_CreatePoolRequest{
 			CreatePoolRequest: &msg.CreatePoolRequest{
@@ -260,13 +260,13 @@ func (c *adminClient) createPool(ctx context.Context, name string, pgCount, pgSi
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_CreatePoolResponse); ok {
-		return payload.CreatePoolResponse, nil
+	if payload := response.GetCreatePoolResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "pool create")
 }
 
-func (c *adminClient) deletePool(ctx context.Context, name string) (*msg.DeletePoolResponse, error) {
+func (c *monitorClient) deletePool(ctx context.Context, name string) (*msg.DeletePoolResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_DeletePoolRequest{
 			DeletePoolRequest: &msg.DeletePoolRequest{Name: name},
@@ -275,13 +275,13 @@ func (c *adminClient) deletePool(ctx context.Context, name string) (*msg.DeleteP
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_DeletePoolResponse); ok {
-		return payload.DeletePoolResponse, nil
+	if payload := response.GetDeletePoolResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "pool delete")
 }
 
-func (c *adminClient) setOsdIn(ctx context.Context, osdID int32) (*msg.OsdInResponse, error) {
+func (c *monitorClient) setOsdIn(ctx context.Context, osdID int32) (*msg.OsdInResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_OsdInRequest{
 			OsdInRequest: &msg.OsdInRequest{Osdid: osdID},
@@ -290,13 +290,13 @@ func (c *adminClient) setOsdIn(ctx context.Context, osdID int32) (*msg.OsdInResp
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_OsdInResponse); ok {
-		return payload.OsdInResponse, nil
+	if payload := response.GetOsdInResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "OSD in")
 }
 
-func (c *adminClient) setOsdOut(ctx context.Context, osdID int32) (*msg.OsdOutResponse, error) {
+func (c *monitorClient) setOsdOut(ctx context.Context, osdID int32) (*msg.OsdOutResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_OsdOutRequest{
 			OsdOutRequest: &msg.OsdOutRequest{Osdid: osdID},
@@ -305,8 +305,59 @@ func (c *adminClient) setOsdOut(ctx context.Context, osdID int32) (*msg.OsdOutRe
 	if err != nil {
 		return nil, err
 	}
-	if payload, ok := response.Union.(*msg.Response_OsdOutResponse); ok {
-		return payload.OsdOutResponse, nil
+	if payload := response.GetOsdOutResponse(); payload != nil {
+		return payload, nil
 	}
 	return nil, unexpectedResponse(response, "OSD out")
+}
+
+func (c *monitorClient) setClusterFlag(ctx context.Context, flag string, enabled bool) error {
+	request := &msg.Request{}
+	switch flag {
+	case "noout":
+		request.Union = &msg.Request_NoOutRequest{NoOutRequest: &msg.NoOutRequest{Set: enabled}}
+	case "no-rebalance":
+		request.Union = &msg.Request_NoReblanceRequest{NoReblanceRequest: &msg.NoReblanceRequest{Set: enabled}}
+	default:
+		return fmt.Errorf("unknown cluster flag %q", flag)
+	}
+	response, err := c.request(ctx, request)
+	if err != nil {
+		return err
+	}
+	if flag == "noout" && response.GetNoOutResponse().GetOk() ||
+		flag == "no-rebalance" && response.GetNoReblanceResponse().GetOk() {
+		return nil
+	}
+	return fmt.Errorf("Monitor rejected cluster flag %q", flag)
+}
+
+func (c *monitorClient) osdConfig(ctx context.Context, id int32) (*msg.OsdConfigResponse, error) {
+	response, err := c.request(ctx, &msg.Request{Union: &msg.Request_OsdConfigRequest{
+		OsdConfigRequest: &msg.OsdConfigRequest{Osdid: id},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if payload := response.GetOsdConfigResponse(); payload != nil {
+		return payload, nil
+	}
+	return nil, unexpectedResponse(response, "OSD configuration")
+}
+
+func (c *monitorClient) pgReplicas(ctx context.Context, id int32) (*msg.GetPgOsdInfoResponse, error) {
+	var pools []int32
+	if id != 0 {
+		pools = []int32{id}
+	}
+	response, err := c.request(ctx, &msg.Request{Union: &msg.Request_PgOsdInfoRequest{
+		PgOsdInfoRequest: &msg.GetPgOsdInfoRequest{PoolIds: pools},
+	}})
+	if err != nil {
+		return nil, err
+	}
+	if payload := response.GetPgOsdInfoResponse(); payload != nil {
+		return payload, nil
+	}
+	return nil, unexpectedResponse(response, "PG replica placement")
 }
