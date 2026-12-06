@@ -1,3 +1,4 @@
+FROM golang:1.25.10-bookworm AS go-toolchain
 FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -17,7 +18,6 @@ RUN apt-get update \
         cmake \
         curl \
         git \
-        golang \
         iproute2 \
         jq \
         libabsl-dev \
@@ -34,13 +34,14 @@ RUN apt-get update \
         libtool \
         make \
         meson \
+        nasm \
         netcat-openbsd \
         ninja-build \
         patchelf \
         pkg-config \
-        protobuf-compiler \
-        protobuf-compiler-grpc \
-        libprotobuf-dev \
+        protobuf-compiler=3.12.4-1ubuntu7.22.04.6 \
+        protobuf-compiler-grpc=1.30.2-3build6 \
+        libprotobuf-dev=3.12.4-1ubuntu7.22.04.6 \
         python3 \
         python3-pip \
         python3-pyelftools \
@@ -48,5 +49,8 @@ RUN apt-get update \
         uuid-dev \
         uuid-runtime \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /workspace

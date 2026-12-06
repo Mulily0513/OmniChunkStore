@@ -8,7 +8,7 @@ Profiling is on-demand and out of the request hot path.
   to the data path.
 
 Keep generated profiles under the test result directory and do not commit
-them. See `scripts/` for the standard collection entry points.
+them. See [the collection scripts](../../deploy/observability/profiling/scripts/) for the standard collection entry points.
 
 The recommended workflow is:
 

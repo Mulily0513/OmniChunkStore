@@ -13,8 +13,8 @@ package server
 import (
 	"context"
 	"fmt"
-	"monitor/log"
 	etcdapi "monitor/metadata"
+	"monitor/observability"
 	osdmanager "monitor/osdmanager"
 	placement "monitor/placement"
 	"monitor/transport/protocol/generated"
@@ -26,7 +26,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 	switch payload := request.Union.(type) {
 	case *msg.Request_CreatePoolRequest:
 		// Access the fields of the CreatePoolRequest
-		log.Info(ctx, "Received CreatePoolRequest")
+		observability.Info(ctx, "Received CreatePoolRequest")
 		pn := payload.CreatePoolRequest.GetName()
 		ps := payload.CreatePoolRequest.GetPgsize()
 		pc := payload.CreatePoolRequest.GetPgcount()
@@ -61,7 +61,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 	case *msg.Request_DeletePoolRequest:
 		// Access the fields of the CreatePoolRequest
-		log.Info(ctx, "Received CreatePoolRequest")
+		observability.Info(ctx, "Received CreatePoolRequest")
 		pn := payload.DeletePoolRequest.GetName()
 
 		isOk := true
@@ -81,7 +81,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_ListPoolsRequest:
-		log.Info(ctx, "Received ListPoolsRequest")
+		observability.Info(ctx, "Received ListPoolsRequest")
 
 		pis, _ := placement.ProcessListPoolsMessage(ctx)
 		response := &msg.Response{
@@ -96,13 +96,13 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 	case *msg.Request_ApplyIdRequest:
 		// Access the fields of the ApplyIdRequest
-		log.Info(ctx, "Received ApplyIdRequest")
+		observability.Info(ctx, "Received ApplyIdRequest")
 		_uuid := payload.ApplyIdRequest.GetUuid()
 		rc := msg.ApplyIDErrorCode_ApplyIdOk
 		oid := -1
 		_, err := uuid.Parse(_uuid)
 		if err != nil {
-			log.Error(ctx, "Error received ApplyIdRequest, error uuid:", _uuid)
+			observability.Error(ctx, "Error received ApplyIdRequest, error uuid:", _uuid)
 			rc = msg.ApplyIDErrorCode_InvalidUUid
 		} else {
 			oid, rc = osdmanager.ProcessApplyIDMessage(ctx, client, _uuid)
@@ -133,7 +133,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		host := payload.BootRequest.GetHost()
 		core_num := payload.BootRequest.GetCoreNum()
 		osd_config := payload.BootRequest.GetConfig()
-		log.Info(ctx, "Received BootRequest from osd ", id, " address ", addr)
+		observability.Info(ctx, "Received BootRequest from osd ", id, " address ", addr)
 
 		errnum := osdmanager.ProcessBootMessage(ctx, client, id, uuid, size, sharded_ports, host, addr, core_num, osd_config)
 
@@ -154,7 +154,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		pgId := payload.LeaderBeElectedRequest.GetPgId()
 		osdListM := payload.LeaderBeElectedRequest.GetOsdList()
 		newOsdListM := payload.LeaderBeElectedRequest.GetNewOsdList()
-		log.Info(ctx, "Received LeaderBeElectedRequest, pg ", poolId, ".", pgId)
+		observability.Info(ctx, "Received LeaderBeElectedRequest, pg ", poolId, ".", pgId)
 
 		var osdList []int
 		var newOsdList []int
@@ -185,7 +185,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		poolId := payload.PgMemberChangeFinishRequest.GetPoolId()
 		pgId := payload.PgMemberChangeFinishRequest.GetPgId()
 		osdListM := payload.PgMemberChangeFinishRequest.GetOsdList()
-		log.Info(ctx, "Received PgMemberChangeFinishRequest, pg ", poolId, ".", pgId)
+		observability.Info(ctx, "Received PgMemberChangeFinishRequest, pg ", poolId, ".", pgId)
 
 		var osdList []int
 		for _, val := range osdListM {
@@ -208,7 +208,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_OsdStopRequest:
-		log.Info(ctx, "Received StopRequest")
+		observability.Info(ctx, "Received StopRequest")
 		id := payload.OsdStopRequest.GetId()
 
 		ok := osdmanager.ProcessOsdStopMessage(ctx, client, id)
@@ -225,8 +225,8 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_HeartbeatRequest:
-		log.Info(ctx, "Received HeartbeatRequest:")
-		log.Info(ctx, "ID:", payload.HeartbeatRequest.GetId())
+		observability.Info(ctx, "Received HeartbeatRequest:")
+		observability.Info(ctx, "ID:", payload.HeartbeatRequest.GetId())
 
 		// Create a HeartbeatResponse
 		response := &msg.Response{
@@ -249,7 +249,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		cv := payload.GetClusterMapRequest.GomRequest.GetCurrentversion()
 		osdId := payload.GetClusterMapRequest.GomRequest.GetOsdid()
 		odi, mapVersion, rc := osdmanager.ProcessGetOsdMapMessage(ctx, cv, osdId)
-		log.Info(ctx, "Received GetClusterMapRequest from osd ", osdId)
+		observability.Info(ctx, "Received GetClusterMapRequest from osd ", osdId)
 
 		// Create a GetPgMapResponse
 		response := &msg.Response{
@@ -268,7 +268,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_GetPgmapRequest:
-		log.Info(ctx, "Received GetPgMapRequest:")
+		observability.Info(ctx, "Received GetPgMapRequest:")
 		pv := payload.GetPgmapRequest.GetPoolVersions()
 
 		gpmr, _ := placement.ProcessGetPgMapMessage(ctx, pv, false)
@@ -283,7 +283,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_GetOsdmapRequest:
-		log.Info(ctx, "Received GetOsdMapRequest:")
+		observability.Info(ctx, "Received GetOsdMapRequest:")
 		cv := payload.GetOsdmapRequest.GetCurrentversion()
 		osdId := payload.GetOsdmapRequest.GetOsdid()
 		odi, mapVersion, rc := osdmanager.ProcessGetOsdMapMessage(ctx, cv, osdId)
@@ -302,7 +302,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_OsdOutRequest:
-		log.Info(ctx, "Received OsdOutRequest")
+		observability.Info(ctx, "Received OsdOutRequest")
 		osdid := payload.OsdOutRequest.GetOsdid()
 
 		ok := osdmanager.ProcessOsdOutMessage(ctx, client, osdid)
@@ -319,7 +319,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_OsdInRequest:
-		log.Info(ctx, "Received OsdInRequest")
+		observability.Info(ctx, "Received OsdInRequest")
 		osdid := payload.OsdInRequest.GetOsdid()
 
 		ok := osdmanager.ProcessOsdInMessage(ctx, client, osdid)
@@ -336,7 +336,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_NoReblanceRequest:
-		log.Info(ctx, "Received NoReblanceRequest")
+		observability.Info(ctx, "Received NoReblanceRequest")
 		set := payload.NoReblanceRequest.GetSet()
 
 		ok := osdmanager.ProcessNoReblanceMessage(ctx, client, set)
@@ -353,7 +353,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_NoOutRequest:
-		log.Info(ctx, "Received NoOutRequest")
+		observability.Info(ctx, "Received NoOutRequest")
 		set := payload.NoOutRequest.GetSet()
 
 		ok := osdmanager.ProcessNoOutMessage(ctx, client, set)
@@ -370,7 +370,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_GetClusterStatusRequest:
-		log.Info(ctx, "Received GetClusterStatusRequest")
+		observability.Info(ctx, "Received GetClusterStatusRequest")
 
 		status := osdmanager.PorcessGetClusterStatusMessage(ctx, client)
 
@@ -383,7 +383,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_DataStatisticsRequest:
-		log.Info(ctx, "Received DataStatisticsRequest")
+		observability.Info(ctx, "Received DataStatisticsRequest")
 
 		data := payload.DataStatisticsRequest.GetData()
 
@@ -400,7 +400,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_OsdConfigRequest:
-		log.Info(ctx, "Received OsdConfigRequest")
+		observability.Info(ctx, "Received OsdConfigRequest")
 		osd_id := payload.OsdConfigRequest.GetOsdid()
 		response := &msg.Response{
 			Union: &msg.Response_OsdConfigResponse{
@@ -413,7 +413,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	case *msg.Request_PgOsdInfoRequest:
-		log.Warn(ctx, "Received GetPgOsdInfoRequest")
+		observability.Warn(ctx, "Received GetPgOsdInfoRequest")
 		poolIds := payload.PgOsdInfoRequest.GetPoolIds()
 
 		gpo, _ := placement.ProcessGetPgOsdInfoMessage(ctx, poolIds)
@@ -427,7 +427,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		return response, nil
 
 	default:
-		log.Info(ctx, "Unknown payload type")
+		observability.Info(ctx, "Unknown payload type")
 		return nil, fmt.Errorf("unknown payload type")
 	}
 

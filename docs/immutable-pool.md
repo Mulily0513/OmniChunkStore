@@ -52,8 +52,8 @@ SPDK 恢复 PG 配置和对象索引，不复制 Ceph 的 PG 日志和 Peering �
 其他不支持 FLUSH 的设备仍返回错误，不会把未持久化的数据报告为写成功。
 
 代码位于 `src/chunkserver/pg/immutable/`：`pg` 管理 Chunk 状态，`replication`
-协调副本，`recovery` 创建/恢复配置；公共 Put 协议位于 `api/proto/chunkserver/`，
-副本内部协议位于 `src/chunkserver/transport/protocol/`。
+协调副本，`recovery` 创建/恢复配置；公共 Put 协议位于 `proto/`，
+副本内部协议位于 `proto/`。
 
 ## 明确限制
 

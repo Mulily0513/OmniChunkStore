@@ -14,8 +14,8 @@ import (
 	"context"
 	"encoding/json"
 	"monitor/config"
-	"monitor/log"
 	etcdapi "monitor/metadata"
+	"monitor/observability"
 	"monitor/placement"
 	"monitor/transport/protocol/generated"
 	"net"
@@ -143,18 +143,18 @@ func osdIsUp(osdid int) (bool, bool) {
 }
 
 func (task *OsdTask) Process(ctx context.Context, client *etcdapi.EtcdClient) {
-	log.Info(ctx, "osd: ", task.osdid, " stateSwitch: ", task.stateSwitch)
+	observability.Info(ctx, "osd: ", task.osdid, " stateSwitch: ", task.stateSwitch)
 	isUp, exists := osdIsUp(task.osdid)
 	if !exists {
-		log.Warn(ctx, "skip stale OSD task for unknown osd ", task.osdid)
+		observability.Warn(ctx, "skip stale OSD task for unknown osd ", task.osdid)
 		return
 	}
 	if task.stateSwitch == UpToDown && isUp {
-		log.Info(ctx, "skip stale down task for recovered osd ", task.osdid)
+		observability.Info(ctx, "skip stale down task for recovered osd ", task.osdid)
 		return
 	}
 	if task.stateSwitch == DownToUp && !isUp {
-		log.Info(ctx, "skip stale recovery task for down osd ", task.osdid)
+		observability.Info(ctx, "skip stale recovery task for down osd ", task.osdid)
 		return
 	}
 
@@ -217,17 +217,17 @@ func LoadOSDMapFromEtcd(ctx context.Context, client *etcdapi.EtcdClient) (err er
 			return nil
 		}
 		AllOSDInfo.RwMutex.Unlock()
-		log.Error(ctx, getErr)
+		observability.Error(ctx, getErr)
 		return getErr
 	}
 
 	if err := json.Unmarshal([]byte(osdMap), AllOSDInfo); err != nil {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 
-	log.Info(ctx, "Load OSDs done, osd count is:", len(AllOSDInfo.Osdinfo), "version is", AllOSDInfo.Version)
+	observability.Info(ctx, "Load OSDs done, osd count is:", len(AllOSDInfo.Osdinfo), "version is", AllOSDInfo.Version)
 
 	//since all osd info is loaded, we can start heart beat
 	AllHeartBeatInfo = make(map[OSDID]*HeartBeatInfo)
@@ -239,7 +239,7 @@ func LoadOSDMapFromEtcd(ctx context.Context, client *etcdapi.EtcdClient) (err er
 	}
 	AllOSDInfo.RwMutex.Unlock()
 
-	log.Info(ctx, "heartbeat info updated")
+	observability.Info(ctx, "heartbeat info updated")
 
 	return nil
 }
@@ -251,25 +251,25 @@ func LoadClusterStates(ctx context.Context, client *etcdapi.EtcdClient) (err err
 		if getErr == etcdapi.ErrorKeyNotFound {
 			return nil
 		}
-		log.Error(ctx, getErr)
+		observability.Error(ctx, getErr)
 		return getErr
 	}
 
 	var clusterState ClusterState
 	if jerr := json.Unmarshal([]byte(data), &clusterState); jerr != nil {
-		log.Error(ctx, jerr, string(data))
+		observability.Error(ctx, jerr, string(data))
 		return jerr
 	}
 
 	CState = clusterState
-	log.Info(ctx, "load cluster state done. noReblance ", CState.NoReblance, " noOut ", CState.NoOut)
+	observability.Info(ctx, "load cluster state done. noReblance ", CState.NoReblance, " noOut ", CState.NoOut)
 	return nil
 }
 
 func saveClusterStates(ctx context.Context, client *etcdapi.EtcdClient) (err error) {
 	pc_buf, err := json.Marshal(CState)
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 
@@ -277,7 +277,7 @@ func saveClusterStates(ctx context.Context, client *etcdapi.EtcdClient) (err err
 
 	err = client.Put(ctx, key, string(pc_buf))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 	return nil
@@ -286,7 +286,7 @@ func saveClusterStates(ctx context.Context, client *etcdapi.EtcdClient) (err err
 func saveClusterUnprocessedEvent(ctx context.Context, client *etcdapi.EtcdClient) (err error) {
 	pc_buf, err := json.Marshal(CSUnprocessedEvent)
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 
@@ -294,7 +294,7 @@ func saveClusterUnprocessedEvent(ctx context.Context, client *etcdapi.EtcdClient
 
 	err = client.Put(ctx, key, string(pc_buf))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 	return nil
@@ -307,18 +307,18 @@ func LoadClusterUnprocessedEvent(ctx context.Context, client *etcdapi.EtcdClient
 		if getErr == etcdapi.ErrorKeyNotFound {
 			return nil
 		}
-		log.Error(ctx, getErr)
+		observability.Error(ctx, getErr)
 		return getErr
 	}
 
 	var unprocessedEvent UnprocessedEvent
 	if jerr := json.Unmarshal([]byte(data), &unprocessedEvent); jerr != nil {
-		log.Error(ctx, jerr, string(data))
+		observability.Error(ctx, jerr, string(data))
 		return jerr
 	}
 
 	CSUnprocessedEvent = unprocessedEvent
-	log.Info(ctx, "load unprocessed event of cluster done. OutToIn ", CSUnprocessedEvent.OutToIn)
+	observability.Info(ctx, "load unprocessed event of cluster done. OutToIn ", CSUnprocessedEvent.OutToIn)
 	if !CState.NoReblance && CSUnprocessedEvent.OutToIn {
 		CSUnprocessedEvent.OutToIn = false
 		saveClusterUnprocessedEvent(ctx, client)
@@ -333,7 +333,7 @@ func outToInHandler(ctx context.Context, client *etcdapi.EtcdClient, osdId int) 
 			CSUnprocessedEvent.OutToIn = true
 			err := saveClusterUnprocessedEvent(ctx, client)
 			if err != nil {
-				log.Error(ctx, "save unprocessed event to etcd failed.")
+				observability.Error(ctx, "save unprocessed event to etcd failed.")
 				CSUnprocessedEvent.OutToIn = false
 				osdTaskQueue.Enqueue(OsdTask{osdid: osdId, stateSwitch: OutToIn})
 			}
@@ -384,17 +384,17 @@ func ProcessApplyIDMessage(ctx context.Context, client *etcdapi.EtcdClient, uuid
 	AllOSDInfo.RwMutex.Unlock()
 
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return -1, msg.ApplyIDErrorCode_InternalError
 	}
 
 	err = client.Put(ctx, config.ConfigOSDMapKey, string(osdMap))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return -1, msg.ApplyIDErrorCode_InternalError
 	}
 
-	log.Info(ctx, "successfully update osdmap after newly apply")
+	observability.Info(ctx, "successfully update osdmap after newly apply")
 	return oid, msg.ApplyIDErrorCode_ApplyIdOk
 }
 
@@ -403,19 +403,19 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	// Monitor allocation, so a boot request must prove that both refer to the
 	// same registered device before its address and state are updated.
 	if uuid == "" {
-		log.Warn(ctx, "OSD boot request has an empty UUID")
+		observability.Warn(ctx, "OSD boot request has an empty UUID")
 		return OSD_ERR_NOT_APPLY
 	}
 
 	if !isValidAddress(address) {
-		log.Warn(ctx, "invalid OSD address.", address)
+		observability.Warn(ctx, "invalid OSD address.", address)
 		return OSD_ERR_ADDRESS_INVALID
 	}
 
 	for _, shard_port := range sharded_ports {
 		port := shard_port.Port
 		if !isValidPort(port) {
-			log.Warn(ctx, "invalide port: ", port)
+			observability.Warn(ctx, "invalide port: ", port)
 			return OSD_ERR_ADDRESS_INVALID
 		}
 	}
@@ -423,15 +423,15 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	if placement.OSDCoreNum == 0 {
 		placement.OSDCoreNum = core_num
 	} else if placement.OSDCoreNum != core_num {
-		log.Warn(ctx, "wrong core number, should be ", placement.OSDCoreNum)
+		observability.Warn(ctx, "wrong core number, should be ", placement.OSDCoreNum)
 		return OSD_ERR_CORE_NUM
 	}
 
 	shard_port_m := make(map[uint32]ShardPort)
 	for shard_id, shard_port := range sharded_ports {
 		shardPort := ShardPort{
-			Coreid:  shard_port.Coreid,
-			Port:    shard_port.Port,
+			Coreid: shard_port.Coreid,
+			Port:   shard_port.Port,
 		}
 		shard_port_m[shard_id] = shardPort
 	}
@@ -440,12 +440,12 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	oinfo, ok := AllOSDInfo.Osdinfo[OSDID(id)]
 	if !ok {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Warn(ctx, "osd is not found in our database.")
+		observability.Warn(ctx, "osd is not found in our database.")
 		return OSD_ERR_NOT_APPLY
 	}
 	if oinfo.Uuid != uuid {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Warn(ctx, "osd UUID does not match the registered OSD ID", id, uuid)
+		observability.Warn(ctx, "osd UUID does not match the registered OSD ID", id, uuid)
 		return OSD_ERR_ID_CONFLICT
 	}
 
@@ -460,7 +460,7 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 		if oinfo.Address != address || oinfo.Host != host || oinfo.CoreNum != core_num {
 			oinfo.RwMutex.Unlock()
 			AllOSDInfo.RwMutex.Unlock()
-			log.Warn(ctx, "osd is up with a different endpoint.")
+			observability.Warn(ctx, "osd is up with a different endpoint.")
 			return OSD_ERR_ID_CONFLICT
 		}
 		if AllHeartBeatInfo == nil {
@@ -476,7 +476,7 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 		if client != nil {
 			osdTaskQueue.Enqueue(OsdTask{osdid: int(id), stateSwitch: DownToUp})
 		}
-		log.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
+		observability.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
 		return SUCCESS
 	}
 	oinfo.Config = osd_config
@@ -501,7 +501,7 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 		oinfo.IsUp = true
 		oinfo.Size = size
 		oinfo.CoreNum = core_num
-		log.Info(ctx, "IsPendingCreate is false, this is an update osd")
+		observability.Info(ctx, "IsPendingCreate is false, this is an update osd")
 	}
 
 	AllOSDInfo.Osdinfo[OSDID(id)] = oinfo
@@ -520,13 +520,13 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	AllOSDInfo.RwMutex.Unlock()
 
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return OSD_ERR_UPDATE_STATE_FAILED
 	}
 
 	err = client.Put(ctx, config.ConfigOSDMapKey, string(osdmap))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return OSD_ERR_UPDATE_STATE_FAILED
 	}
 
@@ -537,51 +537,51 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	// an unchanged state.
 	if newIsUp {
 		if !oldIsUp {
-			log.Info(ctx, "osd ", id, "from down to up.")
+			observability.Info(ctx, "osd ", id, "from down to up.")
 		} else {
-			log.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
+			observability.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
 		}
 		osdTaskQueue.Enqueue(OsdTask{osdid: int(id), stateSwitch: DownToUp})
 	}
 
 	//osd由out变为in
 	if !oldIsIn && newIsIn {
-		log.Info(ctx, "osd ", id, "from out to in.")
+		observability.Info(ctx, "osd ", id, "from out to in.")
 		outToInHandler(ctx, client, int(id))
 	}
 
-	log.Info(ctx, "successfully put to ectd for newly booted osd ", id)
+	observability.Info(ctx, "successfully put to ectd for newly booted osd ", id)
 	// GetOSDTree(ctx, true, false)
 	return SUCCESS
 }
 
 func ProcessGetOsdMapMessage(ctx context.Context, cv int64, oid int32) ([]*msg.OsdDynamicInfo, int64, msg.OsdMapErrorCode) {
-	log.Info(ctx, "ProcessGetOsdMapMessage")
+	observability.Info(ctx, "ProcessGetOsdMapMessage")
 
 	AllOSDInfo.RwMutex.RLock()
 	if len(AllOSDInfo.Osdinfo) == 0 {
 		AllOSDInfo.RwMutex.RUnlock()
-		log.Info(ctx, "no osd created yet")
+		observability.Info(ctx, "no osd created yet")
 		return nil, -1, msg.OsdMapErrorCode_noOsdsExist
 	}
 
 	//update heartbeat
 	if _, ok := AllOSDInfo.Osdinfo[OSDID(oid)]; ok {
-		log.Info(ctx, "true heartbeat message")
+		observability.Info(ctx, "true heartbeat message")
 		AllHeartBeatInfo[OSDID(oid)].lastHeartBeat = time.Now()
 	} else {
 		// this is a normal getosdmap, not for heartbeat
-		log.Info(ctx, "true getosdmap message")
+		observability.Info(ctx, "true getosdmap message")
 	}
 
 	if cv > AllOSDInfo.Version {
 		AllOSDInfo.RwMutex.RUnlock()
-		log.Info(ctx, "client have higher version, maybe i'm not leader any more")
+		observability.Info(ctx, "client have higher version, maybe i'm not leader any more")
 		return nil, -1, msg.OsdMapErrorCode_clientVersionHigher
 	}
 	if cv == AllOSDInfo.Version {
 		AllOSDInfo.RwMutex.RUnlock()
-		log.Info(ctx, "client have equal version, maybe i'm not leader any more")
+		observability.Info(ctx, "client have equal version, maybe i'm not leader any more")
 		return nil, cv, msg.OsdMapErrorCode_ok
 	}
 
@@ -607,24 +607,24 @@ func ProcessGetOsdMapMessage(ctx context.Context, cv int64, oid int32) ([]*msg.O
 	}
 	AllOSDInfo.RwMutex.RUnlock()
 
-	log.Info(ctx, "ProcessGetOsdMapMessage done", odi)
+	observability.Info(ctx, "ProcessGetOsdMapMessage done", odi)
 	return odi, AllOSDInfo.Version, msg.OsdMapErrorCode_ok
 }
 
 func ProcessOsdStopMessage(ctx context.Context, client *etcdapi.EtcdClient, id int32) bool {
-	log.Info(ctx, "ProcessOsdStopMessage osd ", id)
+	observability.Info(ctx, "ProcessOsdStopMessage osd ", id)
 
 	AllOSDInfo.RwMutex.Lock()
 	if len(AllOSDInfo.Osdinfo) == 0 {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "no osd created yet")
+		observability.Info(ctx, "no osd created yet")
 		return false
 	}
 
 	osdState, ok := AllOSDInfo.Osdinfo[OSDID(id)]
 	if !ok {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "osd is not found in our database,")
+		observability.Info(ctx, "osd is not found in our database,")
 		return false
 	}
 	osdState.RwMutex.Lock()
@@ -646,83 +646,83 @@ func ProcessOsdStopMessage(ctx context.Context, client *etcdapi.EtcdClient, id i
 	AllOSDInfo.RwMutex.Unlock()
 
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
 	err = client.Put(ctx, config.ConfigOSDMapKey, string(osdmap))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
-	log.Info(ctx, "successfully put to ectd for newly booted osd ", id)
+	observability.Info(ctx, "successfully put to ectd for newly booted osd ", id)
 	// GetOSDTree(ctx, true, false)
 	return true
 }
 
 func ProcessOsdOutMessage(ctx context.Context, client *etcdapi.EtcdClient, osdid int32) bool {
-	log.Info(ctx, "ProcessOsdOutMessage osd ", osdid)
+	observability.Info(ctx, "ProcessOsdOutMessage osd ", osdid)
 
 	AllOSDInfo.RwMutex.Lock()
 	if len(AllOSDInfo.Osdinfo) == 0 {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "no osd created yet")
+		observability.Info(ctx, "no osd created yet")
 		return false
 	}
 
 	osdState, ok := AllOSDInfo.Osdinfo[OSDID(osdid)]
 	if !ok {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "osd is not found in our database,")
+		observability.Info(ctx, "osd is not found in our database,")
 		return false
 	}
 	osdState.RwMutex.Lock()
 	if !osdState.IsIn {
 		osdState.RwMutex.Unlock()
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "osd ", osdid, " is in the out state.")
+		observability.Info(ctx, "osd ", osdid, " is in the out state.")
 		return true
 	}
 	osdState.IsIn = false
 	osdState.RwMutex.Unlock()
 
 	osdTaskQueue.Enqueue(OsdTask{osdid: int(osdid), stateSwitch: InToOut})
-	log.Info(ctx, "osd ", osdid, " from in to out.")
+	observability.Info(ctx, "osd ", osdid, " from in to out.")
 
 	AllOSDInfo.Version++
 	osdmap, err := json.Marshal(AllOSDInfo)
 	AllOSDInfo.RwMutex.Unlock()
 
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
 	err = client.Put(ctx, config.ConfigOSDMapKey, string(osdmap))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
-	log.Info(ctx, "successfully put to ectd for out osd ", osdid)
+	observability.Info(ctx, "successfully put to ectd for out osd ", osdid)
 	return true
 }
 
 func ProcessOsdInMessage(ctx context.Context, client *etcdapi.EtcdClient, osdid int32) bool {
-	log.Info(ctx, "ProcessOsdInMessage osd ", osdid)
+	observability.Info(ctx, "ProcessOsdInMessage osd ", osdid)
 
 	AllOSDInfo.RwMutex.Lock()
 	if len(AllOSDInfo.Osdinfo) == 0 {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "no osd created yet")
+		observability.Info(ctx, "no osd created yet")
 		return false
 	}
 
 	osdState, ok := AllOSDInfo.Osdinfo[OSDID(osdid)]
 	if !ok {
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "osd is not found in our database,")
+		observability.Info(ctx, "osd is not found in our database,")
 		return false
 	}
 
@@ -730,21 +730,21 @@ func ProcessOsdInMessage(ctx context.Context, client *etcdapi.EtcdClient, osdid 
 	if osdState.IsIn {
 		osdState.RwMutex.Unlock()
 		AllOSDInfo.RwMutex.Unlock()
-		log.Info(ctx, "osd ", osdid, " is in the in state.")
+		observability.Info(ctx, "osd ", osdid, " is in the in state.")
 		return true
 	}
 	isUp := osdState.IsUp
 	if !isUp {
 		osdState.RwMutex.Unlock()
 		AllOSDInfo.RwMutex.Unlock()
-		log.Warn(ctx, "osd ", osdid, " is down, can not set in state.")
+		observability.Warn(ctx, "osd ", osdid, " is down, can not set in state.")
 		return false
 	}
 	osdState.IsIn = true
 	osdState.RwMutex.Unlock()
 
 	if isUp {
-		log.Info(ctx, "osd ", osdid, " from out to in.")
+		observability.Info(ctx, "osd ", osdid, " from out to in.")
 		outToInHandler(ctx, client, int(osdid))
 	}
 	AllOSDInfo.Version++
@@ -752,22 +752,22 @@ func ProcessOsdInMessage(ctx context.Context, client *etcdapi.EtcdClient, osdid 
 	AllOSDInfo.RwMutex.Unlock()
 
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
 	err = client.Put(ctx, config.ConfigOSDMapKey, string(osdmap))
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return false
 	}
 
-	log.Info(ctx, "successfully put to ectd for in osd ", osdid)
+	observability.Info(ctx, "successfully put to ectd for in osd ", osdid)
 	return true
 }
 
 func ProcessNoReblanceMessage(ctx context.Context, client *etcdapi.EtcdClient, set bool) bool {
-	log.Info(ctx, "process  NoReblanceRequest, NoReblance: ", CState.NoReblance, ", set: ", set)
+	observability.Info(ctx, "process  NoReblanceRequest, NoReblance: ", CState.NoReblance, ", set: ", set)
 	if CState.NoReblance != set {
 		CState.NoReblance = set
 		err := saveClusterStates(ctx, client)
@@ -787,7 +787,7 @@ func ProcessNoReblanceMessage(ctx context.Context, client *etcdapi.EtcdClient, s
 }
 
 func ProcessNoOutMessage(ctx context.Context, client *etcdapi.EtcdClient, set bool) bool {
-	log.Info(ctx, "process  NoOutRequest, NoOut: ", CState.NoOut, ", set: ", set)
+	observability.Info(ctx, "process  NoOutRequest, NoOut: ", CState.NoOut, ", set: ", set)
 	if CState.NoOut != set {
 		CState.NoOut = set
 		err := saveClusterStates(ctx, client)
@@ -818,7 +818,7 @@ func CheckOsdHeartbeat(ctx context.Context, client *etcdapi.EtcdClient) {
 						isChange = true
 						hi.successCounter = 0
 						osdTaskQueue.Enqueue(OsdTask{osdid: info.Osdid, stateSwitch: DownToUp})
-						log.Warn(ctx, "osd ", info.Osdid, " from down to up.")
+						observability.Warn(ctx, "osd ", info.Osdid, " from down to up.")
 					}
 				}
 				if hi.lastHeartBeat.Add(osdDownInterval+osdDownOutInterval).Before(time.Now()) && info.IsIn {
@@ -826,7 +826,7 @@ func CheckOsdHeartbeat(ctx context.Context, client *etcdapi.EtcdClient) {
 						info.IsIn = false
 						isChange = true
 						osdTaskQueue.Enqueue(OsdTask{osdid: info.Osdid, stateSwitch: InToOut})
-						log.Warn(ctx, "osd ", info.Osdid, " from in to out.")
+						observability.Warn(ctx, "osd ", info.Osdid, " from in to out.")
 					}
 				}
 			} else {
@@ -839,7 +839,7 @@ func CheckOsdHeartbeat(ctx context.Context, client *etcdapi.EtcdClient) {
 					// than one heartbeat interval.  Queue it so the heartbeat
 					// checker remains responsive to a recovered OSD.
 					osdTaskQueue.Enqueue(OsdTask{osdid: info.Osdid, stateSwitch: UpToDown})
-					log.Warn(ctx, "osd ", info.Osdid, " from up to down.")
+					observability.Warn(ctx, "osd ", info.Osdid, " from up to down.")
 				}
 			}
 		}
@@ -848,15 +848,15 @@ func CheckOsdHeartbeat(ctx context.Context, client *etcdapi.EtcdClient) {
 			osdMap, err := json.Marshal(AllOSDInfo)
 			AllOSDInfo.RwMutex.Unlock()
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 			}
 
 			err = client.Put(ctx, config.ConfigOSDMapKey, string(osdMap))
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 			}
 
-			log.Info(ctx, "successfully update osdmap after heartbeat change")
+			observability.Info(ctx, "successfully update osdmap after heartbeat change")
 		} else {
 			AllOSDInfo.RwMutex.Unlock()
 		}
@@ -906,7 +906,7 @@ func PorcessGetClusterStatusMessage(ctx context.Context, client *etcdapi.EtcdCli
 	cur := time.Now()
 	ms := uint64(cur.Sub(csIos.start).Milliseconds())
 
-	// log.Warn(ctx, "ms ", ms)
+	// observability.Warn(ctx, "ms ", ms)
 	cluster.ObjectNum = 0
 	if ms == 0 {
 		cluster.CliReadBytes = 0
@@ -930,7 +930,7 @@ func UpdateClusterIos(ctx context.Context, client *etcdapi.EtcdClient) {
 	clusterTicker := time.NewTicker(clusterInterval)
 	for range clusterTicker.C {
 		status := PrintStatus(csIos.read_bytes, csIos.write_bytes, csIos.read_ios, csIos.write_ios, 0, 0)
-		log.Info(ctx, "cluster status: ", status)
+		observability.Info(ctx, "cluster status: ", status)
 		csIos.mutex.Lock()
 		csIos.read_ios = 0
 		csIos.read_bytes = 0

@@ -19,7 +19,6 @@ import (
 	"math"
 	"math/rand"
 	"monitor/config"
-	"monitor/log"
 	etcdapi "monitor/metadata"
 	"monitor/observability"
 	msg "monitor/transport/protocol/generated"
@@ -104,11 +103,11 @@ func FlattenTree(ctx context.Context, treeMap *map[Level]*map[string]*BucketTree
 	finish := observability.TrackContextStage(ctx, "placement_calculation")
 	defer finish(nil)
 	if treeMap == nil || osdNodeMap == nil {
-		log.Error(ctx, "Invalid tree input:", treeMap, osdNodeMap)
+		observability.Error(ctx, "Invalid tree input:", treeMap, osdNodeMap)
 		return nil, nil, 0
 	}
 	if failureDomain == "" {
-		log.Error(ctx, "no failureDomain specified!")
+		observability.Error(ctx, "no failureDomain specified!")
 		return nil, nil, 0
 	}
 
@@ -120,62 +119,62 @@ func FlattenTree(ctx context.Context, treeMap *map[Level]*map[string]*BucketTree
 	var tree *map[string]*BucketTreeNode
 	treeBuf := make(map[string]*BucketTreeNode, 0)
 
-	log.Info(ctx, "RootEnable:", poolRootEnable, ", pool.Root:", poolRoot, ", failureDomain:", failureDomain)
+	observability.Info(ctx, "RootEnable:", poolRootEnable, ", pool.Root:", poolRoot, ", failureDomain:", failureDomain)
 	if !poolRootEnable {
 		//如果不指定 pool.root，也使用 failureDomain 对应的 level
 		tree = (*treeMap)[Level(failureDomain)]
-		log.Warn(ctx, "no root specified, use failureDomain level:", failureDomain)
+		observability.Warn(ctx, "no root specified, use failureDomain level:", failureDomain)
 	} else {
 		//如果指定了pool.root，遍历pool.root树下所有osd。先放在treeBuf中，然后把地址给tree变量
 		if hostTreeMap, ok := (*treeMap)[Level("host")]; ok {
-			log.Info(ctx, "search host Tree Map:", *hostTreeMap)
+			observability.Info(ctx, "search host Tree Map:", *hostTreeMap)
 			if poolRootTree, ok3 := (*hostTreeMap)[poolRoot]; ok3 {
-				log.Info(ctx, "found", poolRoot, "in level host")
+				observability.Info(ctx, "found", poolRoot, "in level host")
 				poolRootTraversal(ctx, poolRootTree, &treeBuf, failureDomain)
 				tree = &treeBuf
 				goto treeHasGot
 			} else {
-				log.Info(ctx, "cannot found", poolRoot, "in level host")
+				observability.Info(ctx, "cannot found", poolRoot, "in level host")
 			}
 		}
 
 		if rackTreeMap, ok := (*treeMap)[Level("rack")]; ok {
-			log.Info(ctx, "search rack Tree Map:", *rackTreeMap)
+			observability.Info(ctx, "search rack Tree Map:", *rackTreeMap)
 			if poolRootTree, ok := (*rackTreeMap)[poolRoot]; ok {
-				log.Info(ctx, "found", poolRoot, "in level rack")
+				observability.Info(ctx, "found", poolRoot, "in level rack")
 				poolRootTraversal(ctx, poolRootTree, &treeBuf, failureDomain)
 				tree = &treeBuf
 				goto treeHasGot
 			} else {
-				log.Info(ctx, "cannot found", poolRoot, "in level rack")
+				observability.Info(ctx, "cannot found", poolRoot, "in level rack")
 			}
 		}
 
 		if rootTreeMap, ok := (*treeMap)[Level("root")]; ok {
-			log.Info(ctx, "search root Tree Map:", *rootTreeMap)
+			observability.Info(ctx, "search root Tree Map:", *rootTreeMap)
 			if poolRootTree, ok := (*rootTreeMap)[poolRoot]; ok {
-				log.Info(ctx, "found", poolRoot, "in level root")
+				observability.Info(ctx, "found", poolRoot, "in level root")
 				poolRootTraversal(ctx, poolRootTree, &treeBuf, failureDomain)
 				tree = &treeBuf
 				goto treeHasGot
 			} else {
-				log.Info(ctx, "cannot found", poolRoot, "in level root")
+				observability.Info(ctx, "cannot found", poolRoot, "in level root")
 			}
 		}
 
 		//如果没找到 pool.root，也使用 failureDomain 对应的 level
 		tree = (*treeMap)[Level(failureDomain)]
-		log.Warn(ctx, "cannot found", poolRoot, "in any level, use failureDomain level:", failureDomain)
+		observability.Warn(ctx, "cannot found", poolRoot, "in any level, use failureDomain level:", failureDomain)
 	}
 
 treeHasGot:
 
 	if tree == nil || len(*tree) == 0 {
-		log.Warn(ctx, "Invalid tree for failure domain:", failureDomain)
+		observability.Warn(ctx, "Invalid tree for failure domain:", failureDomain)
 		return nil, nil, 0
 	}
 
-	log.Info(ctx, "tree", *tree)
+	observability.Info(ctx, "tree", *tree)
 	domainTree := make([]*DomainNode, len(*tree)) // * for sort. TODO: is sort necessary?
 	// 到这里tree表示的是满足failure domain的map，其中每一个节点下可以选择一个osd
 	// 如果failure domain是host，tree就类似 host1:[1 2 3], host2:[4 5 6]
@@ -201,10 +200,10 @@ treeHasGot:
 		sortedList.Slice = &domainTree[i].ChildNode
 		sort.Sort(sortedList)
 
-		log.Debug(ctx, "osd list for", id, ":")
+		observability.Debug(ctx, "osd list for", id, ":")
 		for _, osd := range domainTree[i].ChildNode {
 			if osd != nil {
-				log.Debug(ctx, *osd)
+				observability.Debug(ctx, *osd)
 			}
 		}
 
@@ -216,13 +215,13 @@ treeHasGot:
 	// TODO: how to handle host1: [1,4], host2: [2], host3: [3]?
 	for _, osd := range osdInfoMap {
 		osd.UniformWeight = getUniformWeight(osd.Weight, weight, pgCount, pgSize)
-		log.Debug(ctx, "osd", osd.OSDID, "weight:", osd.Weight, osd.UniformWeight, weight, " core_num:", osd.CoreNUm, "pg:", pgCount, pgSize)
+		observability.Debug(ctx, "osd", osd.OSDID, "weight:", osd.Weight, osd.UniformWeight, weight, " core_num:", osd.CoreNUm, "pg:", pgCount, pgSize)
 	}
 
 	// Order doesn't matter in fact, but keep order here for easier debug.
 	sort.Sort(ByHostID{domainTree})
 
-	log.Info(ctx, "FlattenTree done:", domainTree)
+	observability.Info(ctx, "FlattenTree done:", domainTree)
 
 	return &domainTree, &osdInfoMap, weight
 }
@@ -238,10 +237,10 @@ func poolRootTraversal(ctx context.Context, poolRoot *BucketTreeNode, tree *map[
 		return
 	}
 
-	log.Info(ctx, "poolRootTraversal:", poolRoot.BucketName, "level:", poolRoot.Level)
+	observability.Info(ctx, "poolRootTraversal:", poolRoot.BucketName, "level:", poolRoot.Level)
 	if string(poolRoot.Level) == failureDomain {
 		(*tree)[poolRoot.BucketName] = poolRoot
-		log.Debug(ctx, "*tree:", *tree)
+		observability.Debug(ctx, "*tree:", *tree)
 		return
 	}
 
@@ -291,13 +290,13 @@ func getUniformWeight(weight float64, totalWeight float64, pgCount int, pgSize i
 
 func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig, coreNum uint32) (*map[string]PGConfig, error) {
 	if pool == nil {
-		log.Warn(ctx, "pool nil!")
+		observability.Warn(ctx, "pool nil!")
 		return nil, EPoolNotInstance
 	}
 
 	osdTreeMap, osdNodeMap, terr := GetOSDTree(ctx, false, true)
 	if terr != nil {
-		log.Error(ctx, "GetOSDTree failed!")
+		observability.Error(ctx, "GetOSDTree failed!")
 		return nil, EOsdTreeNotExist
 	}
 
@@ -307,9 +306,9 @@ func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig
 		PreviousPGList: make(map[string]PGConfig),
 	}
 
-	log.Info(ctx, "osdNodeMap size:", len(*osdNodeMap), ", PGSize:", optimizeCfg.PGSize)
+	observability.Info(ctx, "osdNodeMap size:", len(*osdNodeMap), ", PGSize:", optimizeCfg.PGSize)
 	if len(*osdNodeMap) < (optimizeCfg.PGSize/2+1) || optimizeCfg.PGSize == 0 {
-		log.Error(ctx, "Too few osd nodes.")
+		observability.Error(ctx, "Too few osd nodes.")
 		return nil, ENoEnoughOsd
 	}
 
@@ -318,11 +317,11 @@ func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig
 
 	poolPGResult, oerr := SimpleInitial(ctx, optimizeCfg, pool.PGSize, coreNum)
 	if oerr != nil {
-		log.Error(ctx, oerr, "create pg failed.")
+		observability.Error(ctx, oerr, "create pg failed.")
 		return nil, EPgDistributionError
 	}
 
-	// log.Warn(ctx, "pool", pool.Poolid, ":", pool.Name, "result:", poolPGResult)
+	// observability.Warn(ctx, "pool", pool.Poolid, ":", pool.Name, "result:", poolPGResult)
 	return &poolPGResult.OptimizedPgMap.PgMap, nil
 }
 
@@ -479,19 +478,19 @@ func addPgOsd(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, pg
 
 	for i := 0; i < addOsdNum; i++ {
 		if !containsDomain(pgDomainMap, pgId, minPgDomain) {
-			log.Debug(ctx, "pg:", pgId, " minPgDomain ", minPgDomain)
+			observability.Debug(ctx, "pg:", pgId, " minPgDomain ", minPgDomain)
 			(*domainPgNum)[minPgDomain]++
 			(*pgOnDomainMap)[minPgDomain] = append((*pgOnDomainMap)[minPgDomain], pgId)
 			(*pgDomainMap)[pgId] = append((*pgDomainMap)[pgId], minPgDomain)
 			addOsd = getMinPgOsd(cfg, minPgDomain, pgNumPerOsd)
 		} else if !containsDomain(pgDomainMap, pgId, secondMinPgDomain) {
-			log.Debug(ctx, "pg:", pgId, " secondMinPgDomain ", secondMinPgDomain)
+			observability.Debug(ctx, "pg:", pgId, " secondMinPgDomain ", secondMinPgDomain)
 			(*domainPgNum)[secondMinPgDomain]++
 			(*pgOnDomainMap)[secondMinPgDomain] = append((*pgOnDomainMap)[secondMinPgDomain], pgId)
 			(*pgDomainMap)[pgId] = append((*pgDomainMap)[pgId], secondMinPgDomain)
 			addOsd = getMinPgOsd(cfg, secondMinPgDomain, pgNumPerOsd)
 		} else if !containsDomain(pgDomainMap, pgId, thirdMinPgDomain) {
-			log.Debug(ctx, "pg:", pgId, " thirdMinPgDomain ", thirdMinPgDomain)
+			observability.Debug(ctx, "pg:", pgId, " thirdMinPgDomain ", thirdMinPgDomain)
 			(*domainPgNum)[thirdMinPgDomain]++
 			(*pgOnDomainMap)[thirdMinPgDomain] = append((*pgOnDomainMap)[thirdMinPgDomain], pgId)
 			(*pgDomainMap)[pgId] = append((*pgDomainMap)[pgId], thirdMinPgDomain)
@@ -513,7 +512,7 @@ func addPgOsd(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, pg
 		pg.NewOsdList = newOsdList
 		pg.NewCoreIndex = pg.CoreIndex
 		AllPools.pools[poolid].PoolPgMap.PgMap[strconv.Itoa(pgId)] = pg
-		log.Info(ctx, "pg: ", pgId, " PgState ", pg.PgState, " osdList: ", pg.OsdList, " NewOsdList: ", pg.NewOsdList)
+		observability.Info(ctx, "pg: ", pgId, " PgState ", pg.PgState, " osdList: ", pg.OsdList, " NewOsdList: ", pg.NewOsdList)
 	}
 	return isRemap
 }
@@ -537,7 +536,7 @@ func transferPG(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, 
 	}
 
 	if !containsDomain(pgDomainMap, pgId, minPgDomain) {
-		log.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " minPgDomain ", minPgDomain)
+		observability.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " minPgDomain ", minPgDomain)
 		(*domainPgNum)[maxPgDomain]--
 		(*domainPgNum)[minPgDomain]++
 		(*pgOnDomainMap)[maxPgDomain] = removeArrInt((*pgOnDomainMap)[maxPgDomain], pgId)
@@ -545,7 +544,7 @@ func transferPG(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, 
 		changePgDomain(pgDomainMap, pgId, maxPgDomain, minPgDomain)
 		dstOsd = getMinPgOsd(cfg, minPgDomain, pgNumPerOsd)
 	} else if !containsDomain(pgDomainMap, pgId, secondMinPgDomain) {
-		log.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " secondMinPgDomain ", secondMinPgDomain)
+		observability.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " secondMinPgDomain ", secondMinPgDomain)
 		(*domainPgNum)[maxPgDomain]--
 		(*domainPgNum)[secondMinPgDomain]++
 		(*pgOnDomainMap)[maxPgDomain] = removeArrInt((*pgOnDomainMap)[maxPgDomain], pgId)
@@ -553,7 +552,7 @@ func transferPG(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, 
 		changePgDomain(pgDomainMap, pgId, maxPgDomain, secondMinPgDomain)
 		dstOsd = getMinPgOsd(cfg, secondMinPgDomain, pgNumPerOsd)
 	} else if !containsDomain(pgDomainMap, pgId, thirdMinPgDomain) {
-		log.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " thirdMinPgDomain ", thirdMinPgDomain)
+		observability.Debug(ctx, "pg:", pgId, " maxPgDomain ", maxPgDomain, " thirdMinPgDomain ", thirdMinPgDomain)
 		(*domainPgNum)[maxPgDomain]--
 		(*domainPgNum)[thirdMinPgDomain]++
 		(*pgOnDomainMap)[maxPgDomain] = removeArrInt((*pgOnDomainMap)[maxPgDomain], pgId)
@@ -563,7 +562,7 @@ func transferPG(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, 
 	} else {
 		return false
 	}
-	log.Debug(ctx, "+++ pool: ", poolid, " pg: ", pgId, ",  srcOsd: ", srcOsd, ", dstOsd: ", dstOsd)
+	observability.Debug(ctx, "+++ pool: ", poolid, " pg: ", pgId, ",  srcOsd: ", srcOsd, ", dstOsd: ", dstOsd)
 	(*pgNumPerOsd)[srcOsd]--
 	(*pgNumPerOsd)[dstOsd]++
 	newOsdList = append(newOsdList, dstOsd)
@@ -572,7 +571,7 @@ func transferPG(ctx context.Context, cfg *OptimizeCfg, poolid PoolID, pgId int, 
 	pg.NewOsdList = newOsdList
 	pg.NewCoreIndex = pg.CoreIndex
 	AllPools.pools[poolid].PoolPgMap.PgMap[strconv.Itoa(pgId)] = pg
-	log.Info(ctx, "pg: ", pgId, " PgState ", pg.PgState, " osdList: ", pg.OsdList, " NewOsdList: ", pg.NewOsdList)
+	observability.Info(ctx, "pg: ", pgId, " PgState ", pg.PgState, " osdList: ", pg.OsdList, " NewOsdList: ", pg.NewOsdList)
 
 	return true
 }
@@ -581,7 +580,7 @@ func reblancePool(ctx context.Context,
 	osdTreeMap *map[Level]*map[string]*BucketTreeNode,
 	osdNodeMap *map[string]OSDTreeNode,
 	pool *PoolConfig) bool {
-	log.Info(ctx, "reblance pool ", pool.Poolid, ":", pool.Name)
+	observability.Info(ctx, "reblance pool ", pool.Poolid, ":", pool.Name)
 	optimizeCfg := &OptimizeCfg{
 		PGCount:        pool.PGCount,
 		PGSize:         getEffectivePGSize(pool.PGSize, GetFailureDomainNum(osdTreeMap, pool.FailureDomain)),
@@ -602,13 +601,13 @@ func reblancePool(ctx context.Context,
 	 */
 	domainPgNum, pgOnDomainMap, pgNumPerOsd, pgDomainMap, osdDomainMap := getDomainPg(optimizeCfg, PoolID(pool.Poolid))
 	for domainName, pgList := range *pgOnDomainMap {
-		log.Debug(ctx, "+++ pool: ", pool.Poolid, " domain: ", domainName, " pg num: ", (*domainPgNum)[domainName], ", pg list: ", pgList)
+		observability.Debug(ctx, "+++ pool: ", pool.Poolid, " domain: ", domainName, " pg num: ", (*domainPgNum)[domainName], ", pg list: ", pgList)
 	}
 	for osdId, pgnum := range *pgNumPerOsd {
-		log.Debug(ctx, "+++ pool: ", pool.Poolid, " osdId: ", osdId, " pg num: ", pgnum)
+		observability.Debug(ctx, "+++ pool: ", pool.Poolid, " osdId: ", osdId, " pg num: ", pgnum)
 	}
 	for pgid, domainList := range *pgDomainMap {
-		log.Debug(ctx, "+++ pool: ", pool.Poolid, " pgid: ", pgid, " domain list: ", domainList)
+		observability.Debug(ctx, "+++ pool: ", pool.Poolid, " pgid: ", pgid, " domain list: ", domainList)
 	}
 
 	if len(*domainPgNum) == 0 {
@@ -650,7 +649,7 @@ func reblancePool(ctx context.Context,
 	for loop := 0; loop < pool.PGCount; loop++ {
 		maxPgDomain := getMaxValue(domainPgNum)
 		minPgDomain, secondMinPgDomain, thirdMinPgDomain := top3MinValue(domainPgNum)
-		log.Debug(ctx, "+++ pool: ", pool.Poolid, ", maxPgDomain: ", maxPgDomain, ", minPgDomain: ", minPgDomain,
+		observability.Debug(ctx, "+++ pool: ", pool.Poolid, ", maxPgDomain: ", maxPgDomain, ", minPgDomain: ", minPgDomain,
 			", secondMinPgDomain: ", secondMinPgDomain, ", thirdMinPgDomain: ", thirdMinPgDomain)
 
 		breakFlag = true
@@ -661,11 +660,11 @@ func reblancePool(ctx context.Context,
 			//遍历承担pg最多的那个domain上的pg
 			for i := 0; i < len((*pgOnDomainMap)[maxPgDomain]); i++ {
 				pgId := (*pgOnDomainMap)[maxPgDomain][i]
-				log.Debug(ctx, "+++ pool: ", pool.Poolid, ", maxPgDomain: ", maxPgDomain, ", pgId: ", pgId)
+				observability.Debug(ctx, "+++ pool: ", pool.Poolid, ", maxPgDomain: ", maxPgDomain, ", pgId: ", pgId)
 				//检测maxPgDomain是否在pg中
 				if containsDomain(pgDomainMap, pgId, maxPgDomain) {
 					if !transferable(PoolID(pool.Poolid), pgId) {
-						log.Info(ctx, "+++ pool: ", pool.Poolid, ", pg: ", pgId, " can not transfre.")
+						observability.Info(ctx, "+++ pool: ", pool.Poolid, ", pg: ", pgId, " can not transfre.")
 						continue
 					}
 
@@ -691,13 +690,13 @@ func reblancePool(ctx context.Context,
 
 func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 	if AllPools.pools == nil {
-		log.Info(ctx, "AllPoolsConfig nil!")
+		observability.Info(ctx, "AllPoolsConfig nil!")
 		return
 	}
 
 	osdTreeMap, osdNodeMap, terr := GetOSDTree(ctx, true, true)
 	if terr != nil {
-		log.Error(ctx, "GetOSDTree failed!")
+		observability.Error(ctx, "GetOSDTree failed!")
 		return
 	}
 
@@ -736,14 +735,14 @@ func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 			pc_buf, err := json.Marshal(pool)
 			pool.RwMutex.Unlock()
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return
 			}
 			key := fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID)
 
 			err = client.Put(ctx, key, string(pc_buf))
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return
 			}
 		} else {
@@ -754,13 +753,13 @@ func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 
 func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateSwitch STATESWITCH) {
 	if AllPools.pools == nil {
-		log.Info(ctx, "AllPoolsConfig nil!")
+		observability.Info(ctx, "AllPoolsConfig nil!")
 		return
 	}
 
 	osdTreeMap, osdNodeMap, terr := GetOSDTree(ctx, true, true)
 	if terr != nil {
-		log.Error(ctx, "GetOSDTree failed!")
+		observability.Error(ctx, "GetOSDTree failed!")
 		return
 	}
 
@@ -786,7 +785,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 			continue
 		}
 
-		log.Info(ctx, "check pool", poolID, ":", pool.Name)
+		observability.Info(ctx, "check pool", poolID, ":", pool.Name)
 		if pool.Mode == msg.PoolMode_IMMUTABLE {
 			// Report health without invoking Mutable membership changes.
 			changed := false
@@ -822,7 +821,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 			pool.RwMutex.Unlock()
 			if changed && marshalErr == nil {
 				if err := client.Put(ctx, fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID), string(data)); err != nil {
-					log.Error(ctx, err)
+					observability.Error(ctx, err)
 				}
 			}
 			continue
@@ -839,7 +838,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 					//状态变更的osd不在pg的osd列表中
 					continue
 				}
-				log.Info(ctx, "pg ", poolID, ".", pgID, " is in PgRemapped state.")
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " is in PgRemapped state.")
 				if !pg.PgInState(PgDown) {
 					if stateSwitch == InToOut {
 						PushPgTask(pgID, osdid, stateSwitch)
@@ -862,7 +861,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 					if pg.PgInState(PgDown) {
 						if stateSwitch == InToOut {
 							//osd from in to out
-							log.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating | PgDown, osd from in to out")
+							observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating | PgDown, osd from in to out")
 							pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
 							if ok {
 								//pg处于redistributionPg && PgDown，此时有osd状态有in变为out，pg状态不会变为PgRemapped
@@ -875,7 +874,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 					} else {
 						if stateSwitch == InToOut {
 							//osd from in to out
-							log.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating, osd from in to out")
+							observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating, osd from in to out")
 							PushPgTask(pgID, osdid, stateSwitch)
 						}
 					}
@@ -884,9 +883,9 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 					if stateSwitch == InToOut || stateSwitch == DownToUp {
 						//osd from in to out
 						if stateSwitch == InToOut {
-							log.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from in to out")
+							observability.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from in to out")
 						} else if stateSwitch == DownToUp {
-							log.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from down to up")
+							observability.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from down to up")
 						}
 
 						pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
@@ -898,7 +897,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 				} else if pg.PgInState(PgDown) {
 					//pg is down
 					if stateSwitch == DownToUp && shouldChange(ctx, pg.OsdList, pgSize, osdid) {
-						log.Info(ctx, "pg ", poolID, ".", pgID, "in PgDown, osd from down to up")
+						observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgDown, osd from down to up")
 						pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
 						if ok {
 							isRemap = true
@@ -911,7 +910,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 				pgConfig := AllPools.pools[poolID].PoolPgMap.PgMap[pgID]
 				//检查pg状态是否需要变更
 				state := CheckPgState(ctx, pgConfig.OsdList, pool.PGSize)
-				log.Info(ctx, "pg ", poolID, ".", pgID, " state ", state)
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " state ", state)
 				if state == 0 {
 					if !pgConfig.PgInState(PgCreating) && !pgConfig.PgInState(PgRemapped) &&
 						(pgConfig.PgInState(PgUndersize) || pgConfig.PgInState(PgDown) || !pgConfig.PgInState(PgActive)) {
@@ -924,7 +923,7 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 					pgConfig.SetPgState(state)
 					AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = pgConfig
 				}
-				log.Info(ctx, "pg ", poolID, ".", pgID, " pgstate ", pgConfig.PgState)
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " pgstate ", pgConfig.PgState)
 			}
 		}
 		if isRemap || isPgStateChange {
@@ -932,14 +931,14 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 			pc_buf, err := json.Marshal(AllPools.pools[poolID])
 			pool.RwMutex.Unlock()
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return
 			}
 			key := fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID)
 
 			err = client.Put(ctx, key, string(pc_buf))
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return
 			}
 		} else {
@@ -976,7 +975,7 @@ func redistributionPg(ctx context.Context,
 		PreviousPGList: AllPools.pools[poolId].PoolPgMap.PgMap,
 	}
 	addNum := optimizeCfg.PGSize - len(newOsdList)
-	log.Info(ctx, "pg: ", poolId, ".", pgId, " PGSize: ", optimizeCfg.PGSize, " osdList: ", oldOsdList, " newOsdList: ", newOsdList,
+	observability.Info(ctx, "pg: ", poolId, ".", pgId, " PGSize: ", optimizeCfg.PGSize, " osdList: ", oldOsdList, " newOsdList: ", newOsdList,
 		" addNum: ", addNum)
 	if addNum <= 0 {
 		return nil, false
@@ -985,7 +984,7 @@ func redistributionPg(ctx context.Context,
 	optimizeCfg.OSDTree, optimizeCfg.OSDInfoMap, optimizeCfg.TotalWeight = FlattenTree(ctx, osdTreeMap, osdNodeMap,
 		pool.PGCount, pool.PGSize, pool.FailureDomain, pool.Root, pool.Root != "")
 	addOsdList := calculatePgOsds(ctx, optimizeCfg, poolId, pgId, addNum, oldOsdList)
-	log.Info(ctx, "pg: ", poolId, ".", pgId, " addOsdList: ", addOsdList)
+	observability.Info(ctx, "pg: ", poolId, ".", pgId, " addOsdList: ", addOsdList)
 	if len(addOsdList) == 0 {
 		return nil, false
 	}
@@ -995,7 +994,7 @@ func redistributionPg(ctx context.Context,
 	pgConfig.SetPgState(PgRemapped)
 	pgConfig.NewOsdList = newOsdList
 	pgConfig.NewCoreIndex = pgConfig.CoreIndex
-	log.Info(ctx, "pg: ", poolId, ".", pgId, " Version: ", pgConfig.Version, " PgState: ", pgConfig.PgState,
+	observability.Info(ctx, "pg: ", poolId, ".", pgId, " Version: ", pgConfig.Version, " PgState: ", pgConfig.PgState,
 		" OsdList: ", pgConfig.OsdList, " NewOsdList: ", pgConfig.NewOsdList)
 	return &pgConfig, true
 }
@@ -1078,7 +1077,7 @@ func calculatePgOsds(ctx context.Context, cfg *OptimizeCfg, poolId PoolID, pgId 
 	var addOsdList []int
 	var minPgDomain string
 
-	log.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerOsd: ", pgNumPerOsd)
+	observability.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerOsd: ", pgNumPerOsd)
 	for _, domain := range *cfg.OSDTree {
 		var pgNum int32
 		noContain := false
@@ -1099,7 +1098,7 @@ func calculatePgOsds(ctx context.Context, cfg *OptimizeCfg, poolId PoolID, pgId 
 		}
 	}
 
-	log.Info(ctx, "pg: ", poolId, ".", pgId, " domainPgNum: ", domainPgNum)
+	observability.Info(ctx, "pg: ", poolId, ".", pgId, " domainPgNum: ", domainPgNum)
 	if len(domainPgNum) == 0 {
 		return addOsdList
 	}
@@ -1107,10 +1106,10 @@ func calculatePgOsds(ctx context.Context, cfg *OptimizeCfg, poolId PoolID, pgId 
 	for i := 0; i < addNum; i++ {
 	getMin:
 		minPgDomain = getMinValue(&domainPgNum)
-		log.Info(ctx, "pg: ", poolId, ".", pgId, " minPgDomain: ", minPgDomain)
+		observability.Info(ctx, "pg: ", poolId, ".", pgId, " minPgDomain: ", minPgDomain)
 		if cfg.FailureDomain == "osd" {
 			id, _ := strconv.Atoi(minPgDomain)
-			log.Info(ctx, "pg: ", poolId, ".", pgId, " id: ", id)
+			observability.Info(ctx, "pg: ", poolId, ".", pgId, " id: ", id)
 			addOsdList = append(addOsdList, id)
 			pgNumPerOsd[id]++
 		} else {
@@ -1123,22 +1122,22 @@ func calculatePgOsds(ctx context.Context, cfg *OptimizeCfg, poolId PoolID, pgId 
 						}
 						pgNumPerDomainOsd[osd.OSDID.String()] = pgNumPerOsd[int(osd.OSDID)]
 					}
-					log.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerDomainOsd: ", pgNumPerDomainOsd)
+					observability.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerDomainOsd: ", pgNumPerDomainOsd)
 					if len(pgNumPerDomainOsd) == 0 {
 						delete(domainPgNum, minPgDomain)
 						goto getMin
 					}
 					minPgOsd := getMinValue(&pgNumPerDomainOsd)
 					id, _ := strconv.Atoi(minPgOsd)
-					log.Info(ctx, "pg: ", poolId, ".", pgId, " minPgOsd: ", minPgOsd, " id: ", id)
+					observability.Info(ctx, "pg: ", poolId, ".", pgId, " minPgOsd: ", minPgOsd, " id: ", id)
 					addOsdList = append(addOsdList, id)
 					pgNumPerOsd[id]++
 				}
 			}
 		}
-		log.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerOsd: ", pgNumPerOsd)
+		observability.Info(ctx, "pg: ", poolId, ".", pgId, " pgNumPerOsd: ", pgNumPerOsd)
 		domainPgNum[minPgDomain]++
-		log.Info(ctx, "pg: ", poolId, ".", pgId, " domainPgNum: ", domainPgNum)
+		observability.Info(ctx, "pg: ", poolId, ".", pgId, " domainPgNum: ", domainPgNum)
 	}
 
 	return addOsdList
@@ -1146,22 +1145,22 @@ func calculatePgOsds(ctx context.Context, cfg *OptimizeCfg, poolId PoolID, pgId 
 
 // saveNewPGsTxn save all to /config/pgmap/poolID, output.
 func saveNewPGsTxn(ctx context.Context, client *etcdapi.EtcdClient, pid PoolID) error {
-	log.Info(ctx, "saveNewPGsTxn")
+	observability.Info(ctx, "saveNewPGsTxn")
 
 	configPGBuffer, err := json.Marshal(AllPools.pools[pid])
 	if err != nil {
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return err
 	}
 
 	poolKey := config.ConfigPoolsKeyPrefix + strconv.Itoa(int(pid))
 	if rerr := client.Put(ctx, poolKey, string(configPGBuffer)); rerr != nil {
-		log.Error(ctx, rerr)
+		observability.Error(ctx, rerr)
 		return rerr
 	}
 
-	log.Info(ctx, "key:", poolKey, ", value:", string(configPGBuffer))
-	log.Warn(ctx, "pool", pid, "PG committed!")
+	observability.Info(ctx, "key:", poolKey, ", value:", string(configPGBuffer))
+	observability.Warn(ctx, "pool", pid, "PG committed!")
 
 	return nil
 }
@@ -1303,7 +1302,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 		// 如果pg size比host数还大，没法分
 		return nil, errors.New("PGSize > OSDTree, no enough hosts")
 	}
-	log.Info(ctx, "SimpleInitial cfg:", *cfg)
+	observability.Info(ctx, "SimpleInitial cfg:", *cfg)
 
 	// 把cfg中的参数拿出来
 	pg_count := int(cfg.PGCount)
@@ -1328,7 +1327,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 
 	// 因为每个pg下的数组里第一个元素更可能成为leader，所以一定要保证随机
 	leader_host_idx := getRandIndex(host_count, pg_count)
-	log.Debug(ctx, "leader_host_idx:", leader_host_idx)
+	observability.Debug(ctx, "leader_host_idx:", leader_host_idx)
 	for i := 0; i < pg_count; i++ {
 		pg_host_array[i][0] = leader_host_idx[i]
 	}
@@ -1346,7 +1345,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 			}
 		}
 	}
-	log.Debug(ctx, "pg_host_array:", pg_host_array)
+	observability.Debug(ctx, "pg_host_array:", pg_host_array)
 
 	// 统计每个host上目前有几个pg
 	pg_num_on_host := make([]int, host_count)
@@ -1359,7 +1358,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 			pg_on_host_map[host_idx] = append(pg_on_host_map[host_idx], i)
 		}
 	}
-	log.Info(ctx, "Step 1 done. pg_num_on_host:", pg_num_on_host, "pg_per_host", pg_per_host)
+	observability.Info(ctx, "Step 1 done. pg_num_on_host:", pg_num_on_host, "pg_per_host", pg_per_host)
 
 	/**
 	 *  Step 2: 如果host还不够均衡，这里应该把他们手动均衡
@@ -1373,7 +1372,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 		// 查找承担pg最多和最少的host
 		max_host := max_index(pg_num_on_host[:]) // 使用切片传递参数，避免拷贝
 		min_host, second_min_host, third_min_host := top3_min_index(pg_num_on_host[:])
-		log.Debug(ctx, "min:", pg_num_on_host[min_host], "max:", pg_num_on_host[max_host])
+		observability.Debug(ctx, "min:", pg_num_on_host[min_host], "max:", pg_num_on_host[max_host])
 
 		break_flag = true
 		if pg_num_on_host[min_host] < pg_per_host ||
@@ -1402,7 +1401,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 			break
 		}
 	}
-	log.Info(ctx, "Step 2 done. pg_num_on_host:", pg_num_on_host)
+	observability.Info(ctx, "Step 2 done. pg_num_on_host:", pg_num_on_host)
 
 	/**
 	 *  Step 3: 从host分配osd和cpu核。如果failure domain是osd，那么每个host下只有一个osd
@@ -1433,7 +1432,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 			}
 		}
 	}
-	log.Info(ctx, "Step 3 done.")
+	observability.Info(ctx, "Step 3 done.")
 
 	/**
 	 *  Step 4: 构造返回值
@@ -1480,7 +1479,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 			}
 			sortOsdList(host_map[host_idx], osdEle)
 		}
-		log.Info(ctx, "pg id ", i, " core id: ", core_id, ppc.CoreIndex)
+		observability.Info(ctx, "pg id ", i, " core id: ", core_id, ppc.CoreIndex)
 
 		oldPgCfg, ok := oldPGs[strconv.Itoa(i)]
 		if ok == false {
@@ -1503,7 +1502,7 @@ func SimpleInitial(ctx context.Context, cfg *OptimizeCfg, poolPgSize int, coreNu
 		result.OptimizedPgMap.PgMap[strconv.Itoa(i)] = ppc
 	}
 
-	log.Info(ctx, "Step 4 done.")
+	observability.Info(ctx, "Step 4 done.")
 
 	return &result, nil
 }
@@ -1523,25 +1522,25 @@ func transfer_one(ctx context.Context, pg []int, max_host int, min_host int, sec
 	idx := find(pg, max_host, 1, -1)
 
 	if !contains(pg, min_host, 0, -1) { // 只要pg中min_host没有出现过，比如[1,3,5]不能把5迁移到1上
-		log.Debug(ctx, "pg:", pg, "max_host", max_host, "min_host", min_host)
+		observability.Debug(ctx, "pg:", pg, "max_host", max_host, "min_host", min_host)
 		pg[idx] = min_host // 然后将其换成min_host
-		log.Debug(ctx, "pg:", pg)
+		observability.Debug(ctx, "pg:", pg)
 
 		pg_num_on_host[max_host]--
 		pg_num_on_host[min_host]++
 		return true
 	} else if !contains(pg, second_min_host, 0, -1) { // 最小的不满足条件，就尝试第二小的
-		log.Debug(ctx, "pg:", pg, "max_host", max_host, "second_min_host", second_min_host)
+		observability.Debug(ctx, "pg:", pg, "max_host", max_host, "second_min_host", second_min_host)
 		pg[idx] = second_min_host
-		log.Debug(ctx, "pg:", pg)
+		observability.Debug(ctx, "pg:", pg)
 
 		pg_num_on_host[max_host]--
 		pg_num_on_host[second_min_host]++
 		return true
 	} else if !contains(pg, third_min_host, 0, -1) { // 第二小的不满足条件，就尝试第三小的
-		log.Debug(ctx, "pg:", pg, "max_host", max_host, "third_min_host", third_min_host)
+		observability.Debug(ctx, "pg:", pg, "max_host", max_host, "third_min_host", third_min_host)
 		pg[idx] = third_min_host
-		log.Debug(ctx, "pg:", pg)
+		observability.Debug(ctx, "pg:", pg)
 
 		pg_num_on_host[max_host]--
 		pg_num_on_host[third_min_host]++

@@ -3,6 +3,7 @@
  */
 #include "tracing.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <mutex>
@@ -14,6 +15,10 @@
 #include "opentelemetry/sdk/resource/resource.h"
 #include "opentelemetry/sdk/trace/batch_span_processor_factory.h"
 #include "opentelemetry/sdk/trace/batch_span_processor_options.h"
+#include "opentelemetry/sdk/trace/samplers/always_off_factory.h"
+#include "opentelemetry/sdk/trace/samplers/always_on_factory.h"
+#include "opentelemetry/sdk/trace/samplers/parent_factory.h"
+#include "opentelemetry/sdk/trace/samplers/trace_id_ratio_factory.h"
 #include "opentelemetry/sdk/trace/tracer_provider.h"
 #include "opentelemetry/sdk/trace/tracer_provider_factory.h"
 #include "opentelemetry/trace/propagation/http_trace_context.h"
@@ -28,18 +33,19 @@ namespace trace = opentelemetry::trace;
 namespace trace_sdk = opentelemetry::sdk::trace;
 namespace otlp = opentelemetry::exporter::otlp;
 
+std::atomic<bool> tracing_enabled{false};
 std::mutex provider_mutex;
 std::shared_ptr<trace_sdk::TracerProvider> provider;
 
 class TraceCarrier final : public opentelemetry::context::propagation::TextMapCarrier {
 public:
-    explicit TraceCarrier(std::string traceparent)
-      : _traceparent(std::move(traceparent)) {}
+    explicit TraceCarrier(std::string_view traceparent)
+      : _traceparent(traceparent) {}
 
     opentelemetry::nostd::string_view Get(
       opentelemetry::nostd::string_view key) const noexcept override {
         if (key == opentelemetry::nostd::string_view("traceparent")) {
-            return _traceparent;
+            return {_traceparent.data(), _traceparent.size()};
         }
         return {};
     }
@@ -48,7 +54,7 @@ public:
              opentelemetry::nostd::string_view) noexcept override {}
 
 private:
-    std::string _traceparent;
+    std::string_view _traceparent;
 };
 
 const char* configured_endpoint() noexcept {
@@ -56,11 +62,33 @@ const char* configured_endpoint() noexcept {
     return endpoint && endpoint[0] != '\0' ? endpoint : nullptr;
 }
 
+std::unique_ptr<trace_sdk::Sampler> configured_sampler() {
+    const auto* configured = std::getenv("OTEL_TRACES_SAMPLER");
+    const std::string_view name = configured ? configured : "";
+    if (name == "always_off") {
+        return trace_sdk::AlwaysOffSamplerFactory::Create();
+    }
+    if (name == "traceidratio" || name == "parentbased_traceidratio") {
+        const auto* argument = std::getenv("OTEL_TRACES_SAMPLER_ARG");
+        char* end = nullptr;
+        const auto ratio = argument ? std::strtod(argument, &end) : 1.0;
+        if ((!argument || (end != argument && *end == '\0')) && ratio >= 0 && ratio <= 1) {
+            auto sampler = trace_sdk::TraceIdRatioBasedSamplerFactory::Create(ratio);
+            if (name == "parentbased_traceidratio") {
+                return trace_sdk::ParentBasedSamplerFactory::Create(std::move(sampler));
+            }
+            return sampler;
+        }
+    }
+    return trace_sdk::AlwaysOnSamplerFactory::Create();
+}
+
 } // namespace
 
 void initialize() noexcept {
     const auto* endpoint = configured_endpoint();
-    if (!endpoint) {
+    const auto* exporter_type = std::getenv("OTEL_TRACES_EXPORTER");
+    if (!endpoint || (exporter_type && std::string_view(exporter_type) == "none")) {
         return;
     }
 
@@ -85,9 +113,11 @@ void initialize() noexcept {
         auto resource = opentelemetry::sdk::resource::Resource::Create({
           {"service.name", "omnistore-chunkserver"},
         });
-        provider = trace_sdk::TracerProviderFactory::Create(std::move(processor), resource);
+        provider = trace_sdk::TracerProviderFactory::Create(std::move(processor), resource,
+                                                           configured_sampler());
         std::shared_ptr<trace::TracerProvider> api_provider = provider;
         trace::Provider::SetTracerProvider(api_provider);
+        tracing_enabled.store(true, std::memory_order_release);
     } catch (...) {
         // Tracing is diagnostic. A missing or unavailable collector must never
         // prevent the OSD from serving storage requests.
@@ -97,6 +127,7 @@ void initialize() noexcept {
 void shutdown() noexcept {
     try {
         std::lock_guard lock(provider_mutex);
+        tracing_enabled.store(false, std::memory_order_release);
         if (provider) {
             provider->ForceFlush();
         }
@@ -125,6 +156,7 @@ namespace {
 Span start_span(const char* operation,
                 const trace::SpanKind kind,
                 const std::string& traceparent) {
+    if (!tracing_enabled.load(std::memory_order_acquire)) return {};
     try {
         auto tracer = trace::Provider::GetTracerProvider()->GetTracer("omnistore/chunkserver");
         trace::StartSpanOptions options;

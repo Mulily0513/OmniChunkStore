@@ -7,8 +7,8 @@ import (
 	"context"
 	"fmt"
 	"monitor/config"
-	"monitor/log"
 	etcdapi "monitor/metadata"
+	"monitor/observability"
 	osdmanager "monitor/osdmanager"
 	"monitor/placement"
 	monitorgrpc "monitor/transport/grpc"
@@ -18,7 +18,7 @@ import (
 // LeaderCallback restores the monitor state and starts leader-only services
 // after the election component grants leadership to this monitor.
 func LeaderCallback(whoAmI string, ctx context.Context, client *etcdapi.EtcdClient) {
-	log.Info(ctx, "i'm the leader, i'm ", whoAmI)
+	observability.Info(ctx, "i'm the leader, i'm ", whoAmI)
 	osdmanager.LoadOSDMapFromEtcd(ctx, client)
 	placement.LoadPoolConfig(ctx, client)
 	// Cluster states must be loaded before unprocessed cluster events.
@@ -41,5 +41,5 @@ func LeaderCallback(whoAmI string, ctx context.Context, client *etcdapi.EtcdClie
 // active leader. Follower-side behavior belongs to the server lifecycle, not
 // to the election mechanism itself.
 func FollowerCallback(leaderID string, ctx context.Context) {
-	log.Info(ctx, "i'm the follower, leader is ", leaderID)
+	observability.Info(ctx, "i'm the follower, leader is ", leaderID)
 }

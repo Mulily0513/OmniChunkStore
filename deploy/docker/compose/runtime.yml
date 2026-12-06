@@ -22,6 +22,7 @@ x-build-service: &build-service
     # the JuiceFS test image; Docker Desktop can intermittently time out on
     # proxy.golang.org.
     GOPROXY: ${GOPROXY:-https://goproxy.cn|https://goproxy.io|direct}
+    GOMODCACHE: /go/pkg/mod
   volumes:
     - ../../../../:/workspace
     - omnistore-deps:/workspace/.cache/omnistore-deps
@@ -44,13 +45,10 @@ services:
       - -lc
       - |
         set -euo pipefail
-        cd /workspace/OmniChunkStore/tools/protocol-gen
-        ./build.sh -t cpp
-        if ! command -v protoc-gen-gogo >/dev/null 2>&1; then
-          GOBIN=/usr/local/bin go install github.com/gogo/protobuf/protoc-gen-gogo@v1.3.2
-        fi
-        ./build.sh -t golang
         export PKG_CONFIG_PATH="$${OMNISTORE_DEPS_INSTALL_DIR}/lib/pkgconfig:$${OMNISTORE_DEPS_INSTALL_DIR}/lib64/pkgconfig:$${OMNISTORE_DEPS_INSTALL_DIR}/share/pkgconfig"
+        cd /workspace/OmniChunkStore
+        git config --global --add safe.directory /workspace/OmniChunkStore
+        make deps DEPS_BUILD_DIR=build
         cmake \
           -S /workspace/OmniChunkStore \
           -B /workspace/OmniChunkStore/build \
@@ -58,7 +56,9 @@ services:
           -U "spdk_*" \
           -DCMAKE_BUILD_TYPE=Release \
           -DDEPS_INSTALL_DIR=/workspace/.cache/omnistore-deps \
-          -DOMNISTORE_DEPS_SKIP_BUILD=OFF
+          -DOMNISTORE_DEPS_ONLY=OFF \
+          -DOMNISTORE_BUILD_GO=ON \
+          -DOMNISTORE_DEPS_SKIP_BUILD=ON
         cmake --build /workspace/OmniChunkStore/build --parallel "$${CMAKE_BUILD_PARALLEL_LEVEL}"
 
   omnistore-monitor-1:

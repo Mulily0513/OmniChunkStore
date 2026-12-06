@@ -17,8 +17,8 @@ import (
 	"strconv"
 
 	"monitor/config"
-	"monitor/log"
 	etcdapi "monitor/metadata"
+	"monitor/observability"
 )
 
 // BucketConfig is /prefix/config/topology/XXX/YYY
@@ -145,13 +145,13 @@ func GetOSDTree(ctx context.Context, onlyUp bool, onlyIn bool) (treeMap *map[Lev
 		osdState.RwMutex.RLock()
 		if !osdState.IsUp && onlyUp {
 			osdState.RwMutex.RUnlock()
-			log.Info(ctx, "osd state not up!", osdID)
+			observability.Info(ctx, "osd state not up!", osdID)
 			continue
 		}
 
 		if !osdState.IsIn && onlyIn {
 			osdState.RwMutex.RUnlock()
-			log.Info(ctx, "osd state not in!", osdID)
+			observability.Info(ctx, "osd state not in!", osdID)
 			continue
 		}
 
@@ -213,11 +213,11 @@ func GetOSDTree(ctx context.Context, onlyUp bool, onlyIn bool) (treeMap *map[Lev
 		}
 	}
 
-	log.Info(ctx, "GetOSDTree done.")
+	observability.Info(ctx, "GetOSDTree done.")
 	for _, level := range allTreeMap {
 		if level != nil {
 			for _, bucket := range *level {
-				log.Info(ctx, bucket.BucketName, ": level:", bucket.Level, ", child num:", len(bucket.ChildNode))
+				observability.Info(ctx, bucket.BucketName, ": level:", bucket.Level, ", child num:", len(bucket.ChildNode))
 			}
 		}
 	}
@@ -266,12 +266,12 @@ func addOSDToHostTree(ctx context.Context,
 func updateBucket(ctx context.Context, prefix string, client *etcdapi.EtcdClient) (*map[string]BucketConfig, error) {
 	kvs, getErr := client.GetWithPrefix(ctx, prefix)
 	if getErr != nil {
-		log.Error(ctx, getErr)
+		observability.Error(ctx, getErr)
 		return nil, getErr
 	}
 
 	if len(kvs) == 0 {
-		log.Info(ctx, "no", prefix, "config yet")
+		observability.Info(ctx, "no", prefix, "config yet")
 		return nil, nil
 	}
 
@@ -282,7 +282,7 @@ func updateBucket(ctx context.Context, prefix string, client *etcdapi.EtcdClient
 
 		bucketConfig := BucketConfig{}
 		if err := json.Unmarshal([]byte(v), &bucketConfig); err != nil {
-			log.Error(ctx, err)
+			observability.Error(ctx, err)
 			return nil, err
 		}
 
@@ -290,9 +290,9 @@ func updateBucket(ctx context.Context, prefix string, client *etcdapi.EtcdClient
 		bucketMap[bucketConfig.Name] = bucketConfig
 	}
 
-	log.Warn(ctx, "updateBucket", prefix, "done:")
+	observability.Warn(ctx, "updateBucket", prefix, "done:")
 	for k, v := range bucketMap {
-		log.Info(ctx, k, v)
+		observability.Info(ctx, k, v)
 	}
 
 	return &bucketMap, nil

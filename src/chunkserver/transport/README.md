@@ -7,16 +7,12 @@ transport/
 ├── tcp/        # TCP RPC client/server 和消息分帧
 ├── rdma/       # RDMA client/server 和内存传输
 ├── rpc/        # TCP/RDMA 共用的 RPC 抽象
-├── protocol/   # ChunkServer 内部 PG/Raft 和节点管理协议定义
-└── generated/  # C++ Protobuf 生成的 .pb.cc/.pb.h 文件
     ├── monitor/ # Monitor 公共控制面协议
     ├── public/  # 对外共享的数据面协议
     └── internal/ # ChunkServer 内部协议
 ```
 
-对外共享的控制面和数据面协议定义统一放在仓库根目录的 `proto/`；本目录的
-`protocol/` 只保留 ChunkServer 内部使用的协议。C++ 生成代码统一输出到
-`generated/` 下按协议边界分组，由 `tools/protocol-gen/build.sh` 生成，不手工编辑。
+控制面、数据面和内部协议的源文件统一放在仓库根目录的 `proto/`。CMake 调用 `proto/generate.sh` 将 C++ 绑定生成到构建目录的 `generated/transport/generated/`。
 
 运行时公共头文件位于同级的 `../runtime/`，TCP、RDMA 和 RPC
 实现直接按本目录的模块组织；外部上层通过 Go SDK 或协议接口访问，

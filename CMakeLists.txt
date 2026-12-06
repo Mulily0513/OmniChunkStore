@@ -8,14 +8,15 @@
 # MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
 # See the Mulan PSL v2 for more details.
 
-cmake_minimum_required(VERSION 3.12.0)
+cmake_minimum_required(VERSION 3.20)
 project(OmniChunkStore VERSION 0.1 LANGUAGES CXX)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS 1)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
 
-include(ProtocolGeneration)
-include(Go)
+option(OMNISTORE_DEPS_SKIP_BUILD "Use previously installed dependencies" ON)
+option(OMNISTORE_DEPS_ONLY "Build managed dependencies only" OFF)
+option(OMNISTORE_BUILD_GO "Include Monitor and Admin in the CMake build" ON)
 
 # CCACHE_DIR is initially provided by vtools
 set(CCACHE_DIR $ENV{CCACHE_DIR} CACHE PATH "ccache directory")
@@ -91,20 +92,6 @@ string(JOIN " " BASE_LD_FLAGS ${BASE_LD_FLAGS_LIST})
 string(JOIN ":" PKG_CONFIG_PATH ${PKG_CONFIG_PATH_LIST})
 
 
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(PROTOBUF REQUIRED IMPORTED_TARGET protobuf)
-pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)
-
-if(NOT TARGET protobuf)
-  add_library(protobuf INTERFACE IMPORTED)
-  target_link_libraries(protobuf INTERFACE PkgConfig::PROTOBUF)
-endif()
-
-if(NOT TARGET grpcpp)
-  add_library(grpcpp INTERFACE IMPORTED)
-  target_link_libraries(grpcpp INTERFACE PkgConfig::GRPCPP)
-endif()
-
 set(ENV{PKG_CONFIG_PATH}  "${PKG_CONFIG_PATH}")
 set(CMAKE_CXX_FLAGS  "${CMAKE_CXX_FLAGS} ${BASE_CXX_FLAGS}")
 if ("${CMAKE_CXX_COMPILER_ID}" STREQUAL "GNU")
@@ -134,13 +121,8 @@ set(CMAKE_FIND_PACKAGE_NO_PACKAGE_REGISTRY ON CACHE INTERNAL "" FORCE)
 string(TOUPPER ${CMAKE_BUILD_TYPE} BUILD_TYPE)
 set(CMAKE_C_FLAGS_BUILD_TYPE ${CMAKE_C_FLAGS_${BUILD_TYPE}})
 set(CMAKE_CXX_FLAGS_BUILD_TYPE ${CMAKE_CXX_FLAGS_${BUILD_TYPE}})
-configure_file(cmake/ExternalLibrary.cmake.in ${OMNISTORE_DEPS_BUILD_DIR}/CMakeLists.txt @ONLY)
-
-# wire up dependency search paths.
-set(COMMON_INCLUDE_DIRS "${PROJECT_SOURCE_DIR}/src/chunkserver/")
-list(APPEND CMAKE_PREFIX_PATH "${OMNISTORE_DEPS_INSTALL_DIR}")
-set(BASE_LD_FLAGS "${BASE_LD_FLAGS} -L${OMNISTORE_DEPS_INSTALL_DIR}/lib")
 if(NOT OMNISTORE_DEPS_SKIP_BUILD)
+  configure_file(cmake/ExternalLibrary.cmake.in ${OMNISTORE_DEPS_BUILD_DIR}/CMakeLists.txt @ONLY)
   execute_process(COMMAND ${CMAKE_COMMAND} -G "${CMAKE_GENERATOR}" .
     RESULT_VARIABLE result
     WORKING_DIRECTORY ${OMNISTORE_DEPS_BUILD_DIR})
@@ -155,6 +137,33 @@ if(NOT OMNISTORE_DEPS_SKIP_BUILD)
   endif()
 endif()
 
+if(OMNISTORE_DEPS_ONLY)
+  return()
+endif()
+
+include(ProtocolGeneration)
+if(OMNISTORE_BUILD_GO)
+  include(Go)
+endif()
+
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PROTOBUF REQUIRED IMPORTED_TARGET protobuf)
+pkg_check_modules(GRPCPP REQUIRED IMPORTED_TARGET grpc++)
+
+if(NOT TARGET protobuf)
+  add_library(protobuf INTERFACE IMPORTED)
+  target_link_libraries(protobuf INTERFACE PkgConfig::PROTOBUF)
+endif()
+
+if(NOT TARGET grpcpp)
+  add_library(grpcpp INTERFACE IMPORTED)
+  target_link_libraries(grpcpp INTERFACE PkgConfig::GRPCPP)
+endif()
+
+# wire up dependency search paths.
+set(COMMON_INCLUDE_DIRS "${OMNISTORE_GENERATED_ROOT}" "${PROJECT_SOURCE_DIR}/src/chunkserver/")
+list(APPEND CMAKE_PREFIX_PATH "${OMNISTORE_DEPS_INSTALL_DIR}")
+set(BASE_LD_FLAGS "${BASE_LD_FLAGS} -L${OMNISTORE_DEPS_INSTALL_DIR}/lib")
 # ExternalProject completion stamps live in the host-mounted build directory,
 # while the install prefix is commonly a Docker volume.  A newly created
 # install volume can therefore be empty even though the dependency build tree

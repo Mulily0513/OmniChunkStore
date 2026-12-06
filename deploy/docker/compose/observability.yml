@@ -9,9 +9,9 @@ services:
       - --storage.tsdb.retention.time=6h
       - --web.enable-lifecycle
     volumes:
-      - ../../../../OmniChunkStore/observability/metrics/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-      - ../../../../OmniChunkStore/observability/metrics/recording-rules.yml:/etc/prometheus/recording-rules.yml:ro
-      - ../../../../OmniChunkStore/observability/metrics/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
+      - ../../../../OmniChunkStore/deploy/observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../../../OmniChunkStore/deploy/observability/prometheus/recording-rules.yml:/etc/prometheus/recording-rules.yml:ro
+      - ../../../../OmniChunkStore/deploy/observability/prometheus/alert-rules.yml:/etc/prometheus/alert-rules.yml:ro
     ports:
       - "9090:9090"
     networks:
@@ -49,7 +49,7 @@ services:
     image: otel/opentelemetry-collector-contrib:0.103.0
     command: ["--config=/etc/otelcol-contrib/config.yaml"]
     volumes:
-      - ../../../../OmniChunkStore/observability/traces/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
+      - ../../../../OmniChunkStore/deploy/observability/otel-collector.yml:/etc/otelcol-contrib/config.yaml:ro
     networks:
       - omnistore-net
     depends_on:

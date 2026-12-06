@@ -1,3 +1,18 @@
+# Retain the original fork's source while using the upstream GitHub
+# repository and its pinned upstream submodules.
+if(DEFINED FORK_PATCH_FILE)
+  execute_process(COMMAND git apply --cached --reverse --check "${FORK_PATCH_FILE}"
+    WORKING_DIRECTORY "${SOURCE_DIR}" RESULT_VARIABLE fork_applied
+    OUTPUT_QUIET ERROR_QUIET)
+  if(NOT fork_applied EQUAL 0)
+    execute_process(COMMAND git apply --index --whitespace=nowarn "${FORK_PATCH_FILE}"
+      WORKING_DIRECTORY "${SOURCE_DIR}" RESULT_VARIABLE fork_result ERROR_VARIABLE fork_error)
+    if(NOT fork_result EQUAL 0)
+      message(FATAL_ERROR "Cannot apply OmniStore SPDK compatibility patch: ${fork_error}")
+    endif()
+  endif()
+endif()
+
 # Add the missing io_uring Flush operation. fdatasync persists device-file data
 # and the filesystem metadata needed to read it, including newly allocated
 # sparse extents. BlobStore records are device-file data, not inode timestamps.

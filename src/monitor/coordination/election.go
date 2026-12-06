@@ -14,8 +14,8 @@ package coordination
 import (
 	"context"
 	"fmt"
-	"monitor/log"
 	"monitor/metadata"
+	"monitor/observability"
 	"sync"
 	"time"
 )
@@ -67,7 +67,7 @@ func (l *LeaderElection) Run(ctx context.Context) error {
 			return ctx.Err()
 		case <-l.leaderChangeChan:
 			if l.IsLeader {
-				log.Info(ctx, "become leader, going to process leader logic")
+				observability.Info(ctx, "become leader, going to process leader logic")
 				l.leaderCallback(l.candidateID, ctx, l.etcdClient)
 			} else {
 				l.followerCallback(l.getLeaderID(ctx), ctx)
@@ -99,7 +99,7 @@ func (l *LeaderElection) electLeader(ctx context.Context) {
 				if err != nil {
 					fmt.Printf("Failed to campaign for leader: %v\r\n", err)
 				} else if isSuccess {
-					log.Info(ctx, "in elect Leader, good in put keys in etcd, become leader")
+					observability.Info(ctx, "in elect Leader, good in put keys in etcd, become leader")
 					l.Mutex.Lock()
 					l.IsLeader = true
 					l.leaderChangeChan <- struct{}{}

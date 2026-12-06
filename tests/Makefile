@@ -25,7 +25,7 @@ unit:
 			"$${test_dir}/$${test_binary}"; \
 		done; \
 		cd /workspace/OmniChunkStore/src/monitor; \
-		go test -vet=off ./config ./log ./observability ./osdmanager ./placement ./coordination ./server; \
+		go test -vet=off ./config ./observability ./osdmanager ./placement ./coordination ./server; \
 		cd /workspace/OmniChunkStore/sdk/go; \
 		go test ./...; \
 		cd /workspace/OmniChunkStore/tests/robustness; \

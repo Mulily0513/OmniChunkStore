@@ -20,3 +20,9 @@ when `OTEL_EXPORTER_OTLP_ENDPOINT` is configured. Its data requests create
 server spans and preserve the incoming `traceparent`; without an endpoint the
 official no-op provider is used. The Docker observability overlay connects OSD
 spans to the shared OTel Collector and Jaeger instance.
+
+ChunkServer uses asynchronous batch export. Set `OTEL_TRACES_SAMPLER` to
+`always_off`, `traceidratio`, or `parentbased_traceidratio` to adjust sampling.
+For ratio samplers, set `OTEL_TRACES_SAMPLER_ARG` to a number in [0, 1].
+The default samples all spans when an exporter endpoint is configured.
+Set `OTEL_TRACES_EXPORTER=none` to disable export.

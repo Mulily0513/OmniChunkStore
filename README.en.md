@@ -180,9 +180,8 @@ Integration and performance suites use Docker. A meaningful performance comparis
 
 ```text
 OmniChunkStore/
-├── api/proto/                 # Shared Protobuf source files
-│   ├── monitor/               # Public Monitor protocol
-│   └── chunkserver/           # Public ChunkServer protocol
+├── cmake/
+├── proto/                    # Protobuf schemas and generation
 ├── cmd/
 │   ├── monitor/               # Monitor executable entrypoint
 │   ├── chunkserver/           # ChunkServer/OSD executable entrypoint
@@ -194,6 +193,7 @@ OmniChunkStore/
 │       ├── localstore/
 │       │   ├── core/
 │       │   ├── objectstore/
+│       │   ├── logstore/
 │       │   └── kvstore/
 │       ├── observability/
 │       ├── osd/
@@ -208,9 +208,10 @@ OmniChunkStore/
 │       │   └── rdma/
 │       └── tests/
 ├── sdk/go/                    # Go Chunk SDK
-├── deploy/                   # Deployment manifests, configuration, and images
+├── deploy/
+│   ├── docker/               # Deployment manifests, configuration, and images
+│   └── observability/
 ├── tests/                    # Unit, integration, robustness, and performance tests
-├── observability/            # Metrics, Trace, and Profiling tooling configuration
 └── docs/                     # Staged architecture diagrams and design material
 ```
 

@@ -20,7 +20,6 @@ import (
 	"sync"
 
 	"monitor/config"
-	"monitor/log"
 	etcdapi "monitor/metadata"
 	"monitor/observability"
 	"monitor/transport/protocol/generated"
@@ -240,28 +239,28 @@ func LoadPoolConfig(ctx context.Context, client *etcdapi.EtcdClient) (err error)
 
 	kvs, getErr := client.GetWithPrefix(ctx, config.ConfigPoolsKeyPrefix)
 	if getErr != nil {
-		log.Error(ctx, getErr)
+		observability.Error(ctx, getErr)
 		return getErr
 	}
 
 	if len(kvs) == 0 {
-		log.Info(ctx, "no pool created yet")
+		observability.Info(ctx, "no pool created yet")
 		return nil
 	}
 
 	for _, kv := range kvs {
-		log.Info(ctx, "pool key:", kv.Key, ", value:", string(kv.Value))
+		observability.Info(ctx, "pool key:", kv.Key, ", value:", string(kv.Value))
 
 		k := string(kv.Key)
 		poolID, err := strconv.Atoi(strings.TrimPrefix(k, config.ConfigPoolsKeyPrefix))
 		if err != nil {
-			log.Info(ctx, "failed to get poolId")
+			observability.Info(ctx, "failed to get poolId")
 			continue
 		}
 
 		var poolConfig PoolConfig
 		if jerr := json.Unmarshal([]byte(kv.Value), &poolConfig); jerr != nil {
-			log.Error(ctx, jerr, string(kv.Key), string(kv.Value))
+			observability.Error(ctx, jerr, string(kv.Key), string(kv.Value))
 			return jerr
 		}
 
@@ -277,12 +276,12 @@ func LoadPoolConfig(ctx context.Context, client *etcdapi.EtcdClient) (err error)
 			pgsTaskQueue[pgid] = NewQueue()
 		}
 
-		log.Debug(ctx, "pool", poolID)
+		observability.Debug(ctx, "pool", poolID)
 	}
 
-	log.Info(ctx, "loadPoolConfig done")
+	observability.Info(ctx, "loadPoolConfig done")
 	// for k, v := range AllPools {
-	// log.Info(ctx, k, v)
+	// observability.Info(ctx, k, v)
 	// }
 
 	return nil
@@ -293,7 +292,7 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 	AllPools.RwMutex.RLock()
 	if AllPools.pools == nil {
 		AllPools.RwMutex.RUnlock()
-		log.Warn(ctx, "AllPoolsConfig nil!")
+		observability.Warn(ctx, "AllPoolsConfig nil!")
 		return
 	}
 	for poolID := range AllPools.pools {
@@ -318,7 +317,7 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 			continue
 		}
 
-		log.Info(ctx, "check pool", poolID, ":", pool.Name)
+		observability.Info(ctx, "check pool", poolID, ":", pool.Name)
 		ppg := &pool.PoolPgMap
 
 		for pgID, pg := range ppg.PgMap {
@@ -328,11 +327,11 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 			if !pg.PgInState(PgUndersize) && !pg.PgInState(PgDown) {
 				pg.SetPgState(PgUndersize)
 				isChange = true
-				log.Info(ctx, "pg ", poolID, ".", pgID, " to PgUndersize state.")
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " to PgUndersize state.")
 			} else if pg.PgInState(PgUndersize) && CheckPgState(ctx, pg.OsdList, pool.PGSize) == PgDown {
 				pg.SetPgState(PgDown)
 				isChange = true
-				log.Info(ctx, "pg ", poolID, ".", pgID, " to PgDown state.")
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " to PgDown state.")
 			} else {
 				continue
 			}
@@ -348,14 +347,14 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 			pool.RwMutex.Unlock()
 
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				continue
 			}
 
 			key := fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID)
 			err = client.Put(ctx, key, string(pc_buf))
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				continue
 			}
 		} else {
@@ -400,7 +399,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	if err != nil {
 		delete(AllPools.pools, PoolID(pid))
 		poolConf.RwMutex.Unlock()
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return -1, err
 	}
 	poolConf.PoolPgMap.PgMap = *PgMap
@@ -412,7 +411,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	if err != nil {
 		delete(AllPools.pools, PoolID(pid))
 		poolConf.RwMutex.Unlock()
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return -1, EInternalError
 	}
 
@@ -422,7 +421,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	if err != nil {
 		delete(AllPools.pools, PoolID(pid))
 		poolConf.RwMutex.Unlock()
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return -1, EInternalError
 	}
 	poolConf.RwMutex.Unlock()
@@ -431,7 +430,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 		lastSeenPoolId = int32(pid)
 	}
 
-	log.Info(ctx, "successfully put to ectd for newly created pool", pid)
+	observability.Info(ctx, "successfully put to ectd for newly created pool", pid)
 	return int32(pid), nil
 }
 
@@ -471,12 +470,12 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 					pgConf.SetPgState(PgActive)
 				}
 				pgConf.Version++
-				log.Info(ctx, "pg", poolId, ".", pgId, " in PgCreating.")
+				observability.Info(ctx, "pg", poolId, ".", pgId, " in PgCreating.")
 			} else if pgConf.PgInState(PgRemapped) {
 				//pg remap过程中，leader down掉或切换，导致remap中断
 				if Compare_arry(pgConf.OsdList, osdList) {
 					outNum := getPgOsdOutNum(ctx, osdList, poolConf.PGSize)
-					log.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. outNum ", outNum)
+					observability.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. outNum ", outNum)
 					if outNum > 0 {
 						pgConf.Version++
 					} else {
@@ -506,7 +505,7 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 					}
 
 					pgConf.Version++
-					log.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. pg osdList == newOsdList")
+					observability.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. pg osdList == newOsdList")
 				} else {
 					poolConf.RwMutex.Unlock()
 					return nil
@@ -523,13 +522,13 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 			ProcessPgTask(ctx, client, strconv.FormatUint(pgId, 10))
 		} else {
 			poolConf.RwMutex.Unlock()
-			log.Info(ctx, "not find pg ", poolId, ".", pgId)
+			observability.Info(ctx, "not find pg ", poolId, ".", pgId)
 			return fmt.Errorf("not find pool %d.%d", poolId, pgId)
 		}
 
 		pc_buf, err := json.Marshal(poolConf)
 		if err != nil {
-			log.Error(ctx, err)
+			observability.Error(ctx, err)
 			return nil
 		}
 
@@ -537,12 +536,12 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 
 		err = client.Put(ctx, key, string(pc_buf))
 		if err != nil {
-			log.Error(ctx, err)
+			observability.Error(ctx, err)
 			return nil
 		}
 	} else {
 		AllPools.RwMutex.RUnlock()
-		log.Info(ctx, "not find pool ", poolId)
+		observability.Info(ctx, "not find pool ", poolId)
 		return fmt.Errorf("not find pool %d", poolId)
 	}
 
@@ -572,7 +571,7 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 		if pgConf, gok := poolConf.PoolPgMap.PgMap[pgIdStr]; gok {
 			if result != 0 {
 				if pgConf.PgInState(PgRemapped) {
-					log.Info(ctx, "PgMemberChangeFinishRequest, pg", poolId, ".", pgId, " in PgRemapped. result ", result)
+					observability.Info(ctx, "PgMemberChangeFinishRequest, pg", poolId, ".", pgId, " in PgRemapped. result ", result)
 				}
 				return nil
 			}
@@ -584,7 +583,7 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 				return nil
 			}
 
-			log.Info(ctx, "Finalize pg member change, pg", poolId, ".", pgId,
+			observability.Info(ctx, "Finalize pg member change, pg", poolId, ".", pgId,
 				" old osdList ", pgConf.OsdList, " new osdList ", osdList,
 				" remapped ", pgConf.PgInState(PgRemapped))
 
@@ -616,7 +615,7 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 			poolConf.PoolPgMap.Version++
 			AllPools.pools[PoolID(poolId)] = poolConf
 		} else {
-			log.Info(ctx, "not find pg ", poolId, ".", pgId)
+			observability.Info(ctx, "not find pg ", poolId, ".", pgId)
 			return fmt.Errorf("not find pool %d.%d", poolId, pgId)
 		}
 		if isUpdate {
@@ -625,7 +624,7 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 
 			pc_buf, err := json.Marshal(poolConf)
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return nil
 			}
 
@@ -633,13 +632,13 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 
 			err = client.Put(ctx, key, string(pc_buf))
 			if err != nil {
-				log.Error(ctx, err)
+				observability.Error(ctx, err)
 				return nil
 			}
 		}
 	} else {
 		AllPools.RwMutex.RUnlock()
-		log.Info(ctx, "not find pool ", poolId)
+		observability.Info(ctx, "not find pool ", poolId)
 		return fmt.Errorf("not find pool %d", poolId)
 	}
 
@@ -690,12 +689,12 @@ func ProcessListPoolsMessage(ctx context.Context) ([]*msg.Poolinfo, error) {
 func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNewPools bool) (*msg.GetPgMapResponse, error) {
 	finish := observability.TrackContextStage(ctx, "pg_query")
 	defer finish(nil)
-	log.Info(ctx, "ProcessGetPgMapMessage", pvs)
+	observability.Info(ctx, "ProcessGetPgMapMessage", pvs)
 
 	var pool_array []PoolID
 	AllPools.RwMutex.RLock()
 	if len(AllPools.pools) == 0 {
-		log.Info(ctx, "no pool created yet")
+		observability.Info(ctx, "no pool created yet")
 		AllPools.RwMutex.RUnlock()
 		return nil, fmt.Errorf("no pool created yet")
 	}
@@ -728,10 +727,10 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 		ppc.RwMutex.RLock()
 		AllPools.RwMutex.RUnlock()
 
-		log.Info(ctx, pid, *ppc)
+		observability.Info(ctx, pid, *ppc)
 		_, known := pvs[int32(pid)]
 		if addAll || (discoverNewPools && !known) {
-			log.Info(ctx, "add all")
+			observability.Info(ctx, "add all")
 			pginfos := &msg.PGInfos{
 				Pi: make([]*msg.PGInfo, 0),
 			}
@@ -762,7 +761,7 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 				gpmr.PoolidPgmapversion[int32(pid)] = ppc.PoolPgMap.Version
 			}
 		} else {
-			log.Info(ctx, "user specified pools")
+			observability.Info(ctx, "user specified pools")
 			clientVersion, ok := pvs[int32(pid)]
 			if !ok {
 				ppc.RwMutex.RUnlock()
@@ -814,7 +813,7 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 		}
 		ppc.RwMutex.RUnlock()
 	}
-	log.Info(ctx, "ProcessGetPgMapMessage done, got pools: ", len(gpmr.PoolidPgmapversion), gpmr)
+	observability.Info(ctx, "ProcessGetPgMapMessage done, got pools: ", len(gpmr.PoolidPgmapversion), gpmr)
 
 	return gpmr, nil
 }
@@ -849,7 +848,7 @@ func ProcessDeletePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	err := client.Delete(ctx, key)
 	if err != nil {
 		pool.RwMutex.Unlock()
-		log.Error(ctx, err)
+		observability.Error(ctx, err)
 		return EInternalError
 	}
 
@@ -857,7 +856,7 @@ func ProcessDeletePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	delete(AllPools.pools, PoolID(pid))
 	pool.RwMutex.Unlock()
 
-	log.Info(ctx, "successfully deleted pool from etcd", pid)
+	observability.Info(ctx, "successfully deleted pool from etcd", pid)
 	return nil
 }
 
@@ -872,7 +871,7 @@ func ProcessPgTask(ctx context.Context, client *etcdapi.EtcdClient, pgId string)
 		for i := 0; i < queueSize; i++ {
 			item := queue.Dequeue()
 			if task, ok := item.(pgTask); ok {
-				log.Info(ctx, "process pg task for pg ", pgId, " : osd ", task.osdid, " state ", task.stateSwitch)
+				observability.Info(ctx, "process pg task for pg ", pgId, " : osd ", task.osdid, " state ", task.stateSwitch)
 				CheckPgs(ctx, client, task.osdid, task.stateSwitch)
 			}
 		}
@@ -897,9 +896,9 @@ func printAllPool(ctx context.Context) {
 		pool.RwMutex.RLock()
 		AllPools.RwMutex.RUnlock()
 
-		log.Warn(ctx, "---- pool ", poolId, " PGSize ", pool.PGSize, " Version ", pool.PoolPgMap.Version)
+		observability.Warn(ctx, "---- pool ", poolId, " PGSize ", pool.PGSize, " Version ", pool.PoolPgMap.Version)
 		for pgId, pg := range pool.PoolPgMap.PgMap {
-			log.Warn(ctx, "pg ", pgId, " Version ", pg.Version, " PgState ", pg.PgState)
+			observability.Warn(ctx, "pg ", pgId, " Version ", pg.Version, " PgState ", pg.PgState)
 		}
 		pool.RwMutex.RUnlock()
 	}
@@ -934,7 +933,7 @@ func ProcessGetPgOsdInfoMessage(ctx context.Context, poolIds []int32) (*msg.GetP
 	AllPools.RwMutex.RLock()
 	if len(AllPools.pools) == 0 {
 		AllPools.RwMutex.RUnlock()
-		log.Info(ctx, "no pool created yet")
+		observability.Info(ctx, "no pool created yet")
 		return nil, fmt.Errorf("no pool created yet")
 	}
 	for poolID := range AllPools.pools {
@@ -974,7 +973,7 @@ func ProcessGetPgOsdInfoMessage(ctx context.Context, poolIds []int32) (*msg.GetP
 			ppc.RwMutex.RUnlock()
 		}
 	}
-	log.Info(ctx, "ProcessGetPgOsdInfoMessage done")
+	observability.Info(ctx, "ProcessGetPgOsdInfoMessage done")
 	return gpo, nil
 }
 

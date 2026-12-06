@@ -13,6 +13,9 @@ project(build-deps LANGUAGES CXX)
 cmake_host_system_information(
   RESULT build_concurrency_factor
   QUERY NUMBER_OF_LOGICAL_CORES)
+if(DEFINED ENV{CMAKE_BUILD_PARALLEL_LEVEL} AND NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
+  set(build_concurrency_factor "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
+endif()
 set(info_dir --infodir=@OMNISTORE_DEPS_INSTALL_DIR@/share/info)
 include(ExternalProject)
 
@@ -102,11 +105,18 @@ ExternalProject_Add(liburing
     make -C <SOURCE_DIR> -j${build_concurrency_factor}
   INSTALL_COMMAND
     make -C <SOURCE_DIR> install
+    COMMAND ${CMAKE_COMMAND} -E make_directory @OMNISTORE_DEPS_INSTALL_DIR@/liburing
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing.h @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.h
+    COMMAND ${CMAKE_COMMAND} -E copy_directory @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.a @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.a
+    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.so.2.6 @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.so
   )
 
 ExternalProject_Add(spdk
-  GIT_REPOSITORY https://gitee.com/wuxingyi/spdk.git
-  GIT_TAG v24.05.x
+  # The previous v24.05.x fork source is reproduced by applying the
+  # exact source diff from 4a02c7a72 to its upstream v24.05 base.
+  GIT_REPOSITORY https://github.com/spdk/spdk.git
+  GIT_TAG 40a5c2189767d8624461ce1066219124ea17471e
   # Keep submodule fetches aligned with the SPDK features we actually build.
   GIT_SUBMODULES
     dpdk
@@ -117,6 +127,7 @@ ExternalProject_Add(spdk
   UPDATE_COMMAND ""
   PATCH_COMMAND ${CMAKE_COMMAND}
     -DSOURCE_DIR=<SOURCE_DIR>
+    -DFORK_PATCH_FILE=@CMAKE_SOURCE_DIR@/cmake/patches/spdk-omnistore.patch
     -DPATCH_FILE=@CMAKE_SOURCE_DIR@/cmake/patches/spdk-uring-flush.patch
     -DCQ_PATCH_FILE=@CMAKE_SOURCE_DIR@/cmake/patches/spdk-uring-cq.patch
     -P @CMAKE_SOURCE_DIR@/cmake/ApplySPDKPatch.cmake
@@ -136,11 +147,6 @@ ExternalProject_Add(spdk
     make -j${build_concurrency_factor} ${spdk_build_args}
   INSTALL_COMMAND
     make install
-    COMMAND ${CMAKE_COMMAND} -E make_directory @OMNISTORE_DEPS_INSTALL_DIR@/liburing
-    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing.h @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.h
-    COMMAND ${CMAKE_COMMAND} -E copy_directory @OMNISTORE_DEPS_INSTALL_DIR@/include/liburing @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing
-    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.a @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.a
-    COMMAND ${CMAKE_COMMAND} -E copy @OMNISTORE_DEPS_INSTALL_DIR@/lib/liburing.so.2.6 @OMNISTORE_DEPS_INSTALL_DIR@/liburing/liburing.so
   DEPENDS liburing
   )
 
@@ -156,6 +162,7 @@ if(@OMNISTORE_ENABLE_OCF@)
 endif()
 
 ExternalProject_Add_StepDependencies(spdk patch
+  @CMAKE_SOURCE_DIR@/cmake/patches/spdk-omnistore.patch
   @CMAKE_SOURCE_DIR@/cmake/ApplySPDKPatch.cmake
   @CMAKE_SOURCE_DIR@/cmake/patches/spdk-uring-flush.patch
   @CMAKE_SOURCE_DIR@/cmake/patches/spdk-uring-cq.patch)
@@ -201,8 +208,8 @@ if (absl_FOUND)
   message("Using system absl from ${absl_DIR}")
 else ()
   ExternalProject_Add(abseil
-    GIT_REPOSITORY  https://gitee.com/wuxingyi/abseil-cpp
-    GIT_TAG lts_2024_07_22
+    GIT_REPOSITORY  https://github.com/abseil/abseil-cpp.git
+    GIT_TAG 20240722.0
     UPDATE_COMMAND ""
     INSTALL_DIR    @OMNISTORE_DEPS_INSTALL_DIR@
     BUILD_IN_SOURCE ON

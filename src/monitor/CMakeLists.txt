@@ -18,7 +18,6 @@ omnistore_add_go_binary(
   ./cmd/monitor
   "${OMNISTORE_BIN_DIR}/monitor"
   SOURCES ${MONITOR_GO_SOURCES})
-add_dependencies(omnistore_monitor omnistore_protocol_go)
 install(PROGRAMS "${OMNISTORE_BIN_DIR}/monitor" DESTINATION bin)
 
 set(ADMIN_GO_SOURCES
@@ -28,12 +27,11 @@ set(ADMIN_GO_SOURCES
 )
 file(GLOB_RECURSE ADMIN_PACKAGE_SOURCES CONFIGURE_DEPENDS
   "${PROJECT_SOURCE_DIR}/cmd/admin/*.go")
-list(APPEND ADMIN_GO_SOURCES ${ADMIN_PACKAGE_SOURCES})
+list(APPEND ADMIN_GO_SOURCES ${ADMIN_PACKAGE_SOURCES} ${MONITOR_GO_SOURCES})
 
 omnistore_add_go_binary(
   omnistore_admin
   ./cmd/admin
   "${OMNISTORE_BIN_DIR}/admin"
   SOURCES ${ADMIN_GO_SOURCES})
-add_dependencies(omnistore_admin omnistore_protocol_go)
 install(PROGRAMS "${OMNISTORE_BIN_DIR}/admin" DESTINATION bin)

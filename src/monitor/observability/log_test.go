@@ -8,7 +8,7 @@
  * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
  * See the Mulan PSL v2 for more details.
  */
-package log
+package observability
 
 import (
 	"context"

@@ -8,8 +8,8 @@ import (
 	"flag"
 	"monitor/config"
 	"monitor/coordination"
-	"monitor/log"
 	etcdapi "monitor/metadata"
+	"monitor/observability"
 	monitorserver "monitor/server"
 	"os"
 	"os/signal"
@@ -24,7 +24,7 @@ func waitForShutdownSignal(ctx context.Context, cancel context.CancelFunc) {
 	defer signal.Stop(sigChan)
 
 	<-sigChan
-	log.Info(ctx, "server stopped when got stopping signal")
+	observability.Info(ctx, "server stopped when got stopping signal")
 	cancel()
 }
 
@@ -40,30 +40,30 @@ func main() {
 	runtime.GOMAXPROCS(*maxCore)
 	config.SetupConfig(*configPath, *id)
 
-	log.NewFileLogger(config.CONFIG.LogPath, config.CONFIG.LogLevel)
-	defer log.Close()
+	observability.NewFileLogger(config.CONFIG.LogPath, config.CONFIG.LogLevel)
+	defer observability.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	monitorserver.StartObservability(ctx)
 
-	log.Info(ctx, "read config file: ", *configPath)
-	log.Info(ctx, "omnistore monitor started with config:", config.CONFIG)
+	observability.Info(ctx, "read config file: ", *configPath)
+	observability.Info(ctx, "omnistore monitor started with config:", config.CONFIG)
 
 	etcdServer, err := etcdapi.NewServer(&config.CONFIG)
 	if err != nil {
-		log.Error(ctx, "create etcd server failed: ", err.Error())
+		observability.Error(ctx, "create etcd server failed: ", err.Error())
 		panic(err.Error())
 	}
 	defer etcdServer.Close()
 
 	select {
 	case <-etcdServer.Server.ReadyNotify():
-		log.Info(ctx, "embedded etcd server started, continue to start etcd client and other services")
+		observability.Info(ctx, "embedded etcd server started, continue to start etcd client and other services")
 
 		etcdClient, err := etcdapi.NewEtcdClient(config.CONFIG.EtcdServer)
 		if err != nil {
-			log.Error(ctx, "failed to start election, error is:", err)
+			observability.Error(ctx, "failed to start election, error is:", err)
 			return
 		}
 
@@ -78,7 +78,7 @@ func main() {
 
 		go func() {
 			if err := leaderElection.Run(ctx); err != nil {
-				log.Error(ctx, "failed to start election, error is:", err)
+				observability.Error(ctx, "failed to start election, error is:", err)
 			}
 		}()
 
@@ -86,9 +86,9 @@ func main() {
 
 	case <-time.After(42 * time.Second):
 		etcdServer.Server.Stop()
-		log.Error(ctx, "too long to start etcd server")
+		observability.Error(ctx, "too long to start etcd server")
 
 	case err := <-etcdServer.Err():
-		log.Info(ctx, "failed to start etcd server ", err)
+		observability.Info(ctx, "failed to start etcd server ", err)
 	}
 }

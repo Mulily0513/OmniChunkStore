@@ -112,8 +112,9 @@ create_test_pool() {
             timeout_sec="${OMNISTORE_TEST_POOL_TIMEOUT_SEC}"
             pg_count="${OMNISTORE_TEST_PG_COUNT}"
             pg_size="${OMNISTORE_TEST_PG_SIZE}"
+            endpoints="${OMNISTORE_TEST_MONITOR_HOST}:3333,omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333"
             for attempt in $(seq 1 "${timeout_sec}"); do
-                output="$(${client} --monitor="${OMNISTORE_TEST_MONITOR_HOST}:3333" pool create \
+                output="$(${client} --monitor="$endpoints" pool create \
                     --name=fb --mode="${OMNISTORE_TEST_POOL_MODE}" \
                     --pg-count="${pg_count}" --pg-size="${pg_size}" --failure-domain=osd 2>&1 || true)"
                 if grep -Eiq '\''pool .* created'\'' <<<"${output}"; then

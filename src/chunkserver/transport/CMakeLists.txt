@@ -1,7 +1,7 @@
 compile_library(
   NAME node_msg
   SRCS
-    generated/node_msg.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/node_msg.pb.cc
   DEPS
     protobuf
 )
@@ -10,7 +10,7 @@ add_dependencies(omnistore_node_msg omnistore_protocol_cpp)
 compile_library(
   NAME raft_msg
   SRCS
-    generated/raft_msg.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/raft_msg.pb.cc
   DEPS
     protobuf
     node_msg
@@ -20,7 +20,7 @@ add_dependencies(omnistore_raft_msg omnistore_protocol_cpp)
 compile_library(
   NAME chunkserver_protocol
   SRCS
-    generated/chunkserver.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/chunkserver.pb.cc
   DEPS
     protobuf
 )
@@ -29,7 +29,7 @@ add_dependencies(omnistore_chunkserver_protocol omnistore_protocol_cpp)
 compile_library(
   NAME internal_osd
   SRCS
-    generated/internal_osd.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/internal_osd.pb.cc
   DEPS
     protobuf
     node_msg

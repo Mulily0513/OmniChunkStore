@@ -4,8 +4,8 @@
 compile_library(
   NAME monitor_client
   SRCS
-    ../../transport/generated/monitor.pb.cc
-    ../../transport/generated/monitor.grpc.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.pb.cc
+    ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.grpc.pb.cc
     log_components.cc
     client.cc
   DEPS

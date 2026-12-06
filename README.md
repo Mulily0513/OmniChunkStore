@@ -178,9 +178,8 @@ make performance-rados     # RADOS 对照测试
 
 ```text
 OmniChunkStore/
-├── api/proto/                 # 跨组件共享的 Protobuf 源文件
-│   ├── monitor/               # Monitor 公共协议
-│   └── chunkserver/           # ChunkServer 公共协议
+├── cmake/
+├── proto/                    # Protobuf 源文件和生成脚本
 ├── cmd/
 │   ├── monitor/               # Monitor 可执行程序入口
 │   ├── chunkserver/           # ChunkServer/OSD 可执行程序入口
@@ -192,6 +191,7 @@ OmniChunkStore/
 │       ├── localstore/
 │       │   ├── core/
 │       │   ├── objectstore/
+│       │   ├── logstore/
 │       │   └── kvstore/
 │       ├── observability/
 │       ├── osd/
@@ -206,9 +206,10 @@ OmniChunkStore/
 │       │   └── rdma/
 │       └── tests/
 ├── sdk/go/                    # Go Chunk SDK
-├── deploy/                   # 部署清单、配置和镜像
+├── deploy/
+│   ├── docker/               # 部署清单、配置和镜像
+│   └── observability/
 ├── tests/                    # 单元、集成、故障恢复和性能测试
-├── observability/            # Metrics、Trace 和 Profiling 工具配置
 └── docs/                     # 暂存的架构图和设计材料
 ```
 

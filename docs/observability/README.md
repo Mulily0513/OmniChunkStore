@@ -4,7 +4,7 @@ OmniStore uses three complementary signals:
 
 - **Metrics** describe aggregate health and performance. Prometheus scrapes
   the Monitor endpoint at `/metrics`; component names and labels are defined
-  in [`metrics/catalog.yml`](metrics/catalog.yml).
+  in [`catalog.yml`](catalog.yml).
 - **Traces** describe one request as it crosses component boundaries. The SDK
   and Monitor establish W3C `traceparent` contexts, and the shared data-plane
   protobuf contract carries that context into ChunkServer. The Monitor process
@@ -68,14 +68,20 @@ exporter is optional and starts only when `metrics_port` is non-zero in the OSD
 configuration. It is isolated from the SPDK RPC listener and never changes the
 storage result when metric collection fails.
 
-## Directory map
+## Optional deployment
 
-| Directory | Responsibility |
-| --- | --- |
-| `metrics/` | metric names, Prometheus scrape configuration, recording rules, and alerts |
-| `traces/` | propagation and sampling contract |
-| `profiling/` | pprof/perf collection entry points; profiling stays out of the data path |
-| `dashboards/` | Grafana dashboard definitions, added incrementally with stable metrics |
+From the repository root, the Compose overlay adds Prometheus, the
+OpenTelemetry Collector, and Jaeger to the runtime network:
+
+```sh
+docker compose -f deploy/docker/compose/runtime.yml -f deploy/docker/compose/observability.yml \
+  up -d prometheus omnistore-otel-collector jaeger
+docker compose -f deploy/docker/compose/runtime.yml -f deploy/docker/compose/observability.yml \
+  stop prometheus omnistore-otel-collector jaeger
+```
+
+Configuration is under [deploy/observability](../../deploy/observability).
+See the [tracing contract](tracing.md) and the [profiling scripts](profiling.md).
 
 The Go SDK exposes metrics only when the application passes a Prometheus
 registerer through `Config.MetricsRegisterer`; it never starts an HTTP server

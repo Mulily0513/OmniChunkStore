@@ -6,7 +6,6 @@ package server
 import (
 	"context"
 	"monitor/config"
-	"monitor/log"
 	"monitor/observability"
 	osdmanager "monitor/osdmanager"
 	"net"
@@ -37,12 +36,12 @@ func StartObservability(ctx context.Context) {
 	metricsOnce.Do(func() {
 		shutdownTracing, traceErr := observability.StartTracing(ctx)
 		if traceErr != nil {
-			log.Error(ctx, "failed to start Monitor OpenTelemetry exporter: ", traceErr)
+			observability.Error(ctx, "failed to start Monitor OpenTelemetry exporter: ", traceErr)
 		} else if shutdownTracing != nil {
 			go func() {
 				<-ctx.Done()
 				if err := shutdownTracing(context.Background()); err != nil {
-					log.Error(context.Background(), "failed to shutdown Monitor OpenTelemetry exporter: ", err)
+					observability.Error(context.Background(), "failed to shutdown Monitor OpenTelemetry exporter: ", err)
 				}
 			}()
 		}
@@ -50,7 +49,7 @@ func StartObservability(ctx context.Context) {
 		address := net.JoinHostPort(config.CONFIG.MetricsAddress, strconv.Itoa(config.CONFIG.PrometheusPort))
 		_, err := observability.Start(ctx, address, monitorMetrics, config.CONFIG.ProfilingEnabled)
 		if err != nil {
-			log.Error(ctx, "failed to start Monitor observability server: ", err)
+			observability.Error(ctx, "failed to start Monitor observability server: ", err)
 			return
 		}
 
@@ -67,6 +66,6 @@ func StartObservability(ctx context.Context) {
 				}
 			}
 		}()
-		log.Info(ctx, "Monitor observability server started at ", address)
+		observability.Info(ctx, "Monitor observability server started at ", address)
 	})
 }
