@@ -12,7 +12,7 @@
 #include "spdk/thread.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/utils.h"
-#include "status.h"
+#include "error.h"
 #include "observability/metrics.h"
 
 SPDK_LOG_REGISTER_COMPONENT(entry_buffer)
@@ -53,9 +53,9 @@ void append_entries_buffer::stop(){
        _request.pop();
        auto response = item.response;
        auto comp = item.complete;
-       response->set_success(err::RAFT_ERR_PG_SHUTDOWN);
+       response->set_success(err::PG_SHUTDOWN);
        response->set_node_id(_raft->raft_get_nodeid());
-       comp->complete(err::RAFT_ERR_PG_SHUTDOWN);
+       comp->complete(err::PG_SHUTDOWN);
     }
 }
 

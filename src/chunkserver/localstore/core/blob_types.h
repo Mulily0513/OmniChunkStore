@@ -110,7 +110,7 @@ struct free_xattr {
     constexpr static blob_type type = blob_type::free;
 
     static void get_xattr_value(void *arg, const char *name, const void **value, size_t *value_len) {
-        struct super_xattr* ctx = (struct super_xattr*)arg;
+        auto* ctx = static_cast<free_xattr*>(arg);
 
         if(!strcmp("type", name))  {
             *value = &(ctx->type);

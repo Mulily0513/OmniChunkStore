@@ -17,7 +17,7 @@
 #include "transport/rpc/connect_cache.h"
 #include "transport/generated/raft_msg.pb.h"
 #include "transport/rpc/rpc_controller.h"
-#include "status.h"
+#include "error.h"
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
@@ -91,7 +91,7 @@ public:
         core_shard.invoke_on(
           _shard_id,
           [this](){
-            const auto result = ctrlr.Failed() ? err::RAFT_ERR_NO_CONNECTED : err::E_SUCCESS;
+            const auto result = ctrlr.Failed() ? err::PEER_NOT_CONNECTED : err::E_SUCCESS;
             _span.set_error(result);
             _span.end();
             if constexpr (std::is_same_v<request_type, msg_appendentries_t>) {
@@ -203,7 +203,7 @@ public:
                         "create connect to node %d (address %s, port %d) in core %u failed\n",
                         node_id, address.c_str(), port, _shard_cores[shard_id]);
 
-                    utils::switch_core_func(ctx, err::RAFT_ERR_UNKNOWN);
+                    utils::switch_core_func(ctx, err::PG_OPERATION_FAILED);
                     return;
                   }
                   auto &stub = _stubs[shard_id];
@@ -235,7 +235,7 @@ public:
                   shard_id, node_id, address, port,
                   [this, shard_id, node_id, complete](bool ok, msg::rpc_connection* conn) {
                       if (ok) _stubs[shard_id][node_id] = std::make_shared<rpc_service_raft_Stub>(conn);
-                      complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
+                      complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
                   }
                 );
               });
@@ -264,7 +264,7 @@ public:
                   shard_id, node_id,
                   [this, shard_id, node_id, complete](bool ok) {
                       if (ok) _stubs[shard_id].erase(node_id);
-                      complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
+                      complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
                   }
                 );
               });
@@ -289,7 +289,7 @@ public:
               shard_id, node_id,
               [this, shard_id, node_id, complete](bool ok) {
                   if (ok) _stubs[shard_id].erase(node_id);
-                  complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
+                  complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
                   }
             );
           });

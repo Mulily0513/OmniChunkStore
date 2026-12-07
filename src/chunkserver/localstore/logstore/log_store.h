@@ -1,9 +1,25 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #pragma once
 
-#include "localstore/core/rolling_blob.h"
+#include "runtime/memory/spdk_buffer.h"
+#include <spdk/blob.h>
+#include <spdk/env.h>
+#include <functional>
+#include <memory>
+#include <tuple>
 
 #include <span>
+
+class rolling_blob;
+
+struct rblob_rw_result {
+    uint64_t start_pos;
+    uint64_t len;
+};
+
+using rblob_rw_complete = std::function<void (void *, rblob_rw_result, int)>;
+using rblob_op_complete = std::function<void (void *, int)>;
+using check_and_handle_data_func = std::function<std::tuple<bool, uint64_t, uint64_t> (buffer_list &, uint64_t)>;
 
 namespace localstore {
 
@@ -11,8 +27,15 @@ namespace localstore {
 // belong to the caller when using the legacy byte-range operations.
 class log_store {
 public:
-    explicit log_store(rolling_blob* blob) : _blob(blob) {}
-    ~log_store() { if (_blob && !_closed) _blob->stop(); }
+    explicit log_store(rolling_blob* blob);
+    ~log_store();
+
+    using open_complete = std::function<void(std::unique_ptr<log_store>, int)>;
+    static void create(spdk_blob_store*, spdk_io_channel*, uint64_t bytes,
+                       const spdk_blob_xattr_opts&, open_complete);
+    static void open(spdk_blob_store*, spdk_io_channel*, spdk_blob_id, open_complete);
+    static std::unique_ptr<log_store> adopt(spdk_blob_store*, spdk_io_channel*, spdk_blob*);
+    void load_legacy_bounds(rblob_op_complete, void*);
 
     // Sequences in the checksummed format are the logical byte positions of
     // record headers. They are ordered, directly addressable and need no
@@ -48,39 +71,25 @@ public:
 
     // Legacy Raft and KV WAL keep their existing on-disk framing, cursor
     // recovery, and durability policy. These operations issue the same I/O.
-    void append(buffer_list data, rblob_rw_complete cb, void* arg) {
-        _blob->append(std::move(data), std::move(cb), arg);
-    }
+    void append(buffer_list data, rblob_rw_complete cb, void* arg);
     void read(uint64_t pos, uint64_t length, buffer_list data, rblob_rw_complete cb,
-              void* arg, bool recovery = false) {
-        _blob->read(pos, length, std::move(data), std::move(cb), arg, recovery);
-    }
+              void* arg, bool recovery = false);
     void read(uint64_t pos, uint64_t length, spdk_buffer data, rblob_rw_complete cb,
-              void* arg, bool recovery = false) {
-        _blob->read(pos, length, data, std::move(cb), arg, recovery);
-    }
-    void recover_legacy(check_and_handle_data_func decode, rblob_op_complete cb, void* arg) {
-        _blob->load(std::move(cb), arg, std::move(decode));
-    }
-    void trim_back(uint64_t length, rblob_op_complete cb, void* arg) {
-        _blob->trim_back(length, std::move(cb), arg);
-    }
-    void trim_front(uint64_t length, rblob_op_complete cb, void* arg) {
-        _blob->trim_front(length, std::move(cb), arg);
-    }
+              void* arg, bool recovery = false);
+    void recover_legacy(check_and_handle_data_func decode, rblob_op_complete cb, void* arg);
+    void trim_back(uint64_t length, rblob_op_complete cb, void* arg);
+    void trim_front(uint64_t length, rblob_op_complete cb, void* arg);
     void close(rblob_op_complete cb, void* arg);
-    void remove_blob(spdk_blob_store* store, rblob_op_complete cb, void* arg) {
-        _blob->remove_blob(store, std::move(cb), arg);
-    }
-    uint64_t back_pos() const { return _blob->back_pos(); }
-    uint64_t front_pos() const { return _blob->front_pos(); }
-    uint64_t used() const { return _blob->used(); }
-    uint64_t size() const { return _blob->size(); }
-    uint64_t remain() const { return _blob->remain(); }
-    void set_front(uint64_t pos) { _blob->set_front(pos); }
-    bool should_trim(float threshold) const { return _blob->should_trim(threshold); }
-    uint64_t get_trim_pos(float fraction) const { return _blob->get_trim_pos(fraction); }
-    std::string dump_state() const { return _blob->dump_state(); }
+    void remove_blob(spdk_blob_store* store, rblob_op_complete cb, void* arg);
+    uint64_t back_pos() const;
+    uint64_t front_pos() const;
+    uint64_t used() const;
+    uint64_t size() const;
+    uint64_t remain() const;
+    void finish_legacy_replay(uint64_t pos);
+    bool should_trim(float threshold) const;
+    uint64_t get_trim_pos(float fraction) const;
+    std::string dump_state() const;
 
 private:
     std::unique_ptr<rolling_blob> _blob;

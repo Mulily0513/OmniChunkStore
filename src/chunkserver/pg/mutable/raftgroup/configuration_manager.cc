@@ -49,7 +49,7 @@ int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_
           result,
           [cfg_complete, final_result](bool ok) mutable {
               if (cfg_complete) {
-                  cfg_complete->complete(ok ? final_result : err::RAFT_ERR_NO_CONNECTED);
+                  cfg_complete->complete(ok ? final_result : err::PEER_NOT_CONNECTED);
               }
           });
     };
@@ -174,7 +174,7 @@ int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_
     case cfg_state::CFG_JOINT:
     {
         if(result != 0){
-            if(result == err::RAFT_ERR_NOT_LEADER || result == err::RAFT_ERR_PG_DELETED){
+            if(result == err::PG_NOT_LEADER || result == err::PG_DELETED){
                 finish_func(result);
                 // _raft->raft_flush();
                 return 1;
@@ -223,7 +223,7 @@ int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_
         SPDK_INFOLOG(pg_group, "in pg %s , state: %d node_id: %d rsp_current_idx: %ld result: %d\n", 
                 _pg_name.c_str(), (int)get_state(), node->raft_node_get_id(), _configuration_index, result);
         if(result != 0){
-            if(result == err::RAFT_ERR_NOT_LEADER || result == err::RAFT_ERR_PG_DELETED){
+            if(result == err::PG_NOT_LEADER || result == err::PG_DELETED){
                 finish_func(result);
                 // _raft->raft_flush();
                 return 1;

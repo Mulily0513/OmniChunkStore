@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "localstore/logstore/log_store.h"
 #include "runtime/memory/buffer_pool.h"
 #include "runtime/memory/spdk_buffer.h"
 #include "localstore/core/blob_types.h"
@@ -30,17 +31,6 @@
 #include <memory>
 #include <errno.h>
 #include <sstream>
-
-class rolling_blob;
-
-struct rblob_rw_result {
-    uint64_t start_pos;
-    uint64_t len;
-};
-
-using rblob_rw_complete = std::function<void (void *, rblob_rw_result, int)>;
-using rblob_op_complete = std::function<void (void *, int)>;
-using check_and_handle_data_func = std::function<std::tuple<bool, uint64_t, uint64_t> (buffer_list &, uint64_t)>;
 
 struct rblob_rw_ctx {
   bool is_read;
@@ -62,19 +52,6 @@ struct rblob_rw_ctx {
 
 struct rblob_md_ctx {
   bool is_load;
-  rolling_blob* rblob;
-
-  rblob_op_complete cb_fn;
-  void* arg;
-};
-
-struct rblob_trim_ctx {
-  struct spdk_blob *blob;
-  struct spdk_io_channel *channel;
-
-  uint64_t lba;
-  uint64_t len;
-  struct rblob_trim_ctx* next;
   rolling_blob* rblob;
 
   rblob_op_complete cb_fn;
@@ -160,6 +137,14 @@ public:
         struct rblob_rw_ctx* ctx;
         uint64_t length = bl.bytes();
 
+        if (_failed || _appending || _truncating) {
+            cb_fn(arg, {front.pos, length}, _failed ? -EIO : -EBUSY);
+            return;
+        }
+        if (!length || length % unit_size || length > UINT64_MAX - front.pos) {
+            cb_fn(arg, {front.pos, length}, -EINVAL);
+            return;
+        }
         if (length > available()) {
             SPDK_ERRLOG("append no space. length:%lu available:%lu\n", length, available());
             cb_fn(arg, {front.pos, length}, -ENOSPC);
@@ -185,7 +170,7 @@ public:
             ctx->arg = arg;
 
             SPDK_DEBUGLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu\n", ctx->start_pos, ctx->lba, ctx->len);
-            inflight_rw.emplace(start_pos + length, false);
+            _appending = true;
             spdk_blob_io_writev(blob, channel, ctx->iov.data(), ctx->iov.size(),
                                 ctx->lba / unit_size, ctx->len / unit_size, rw_done, ctx);
             return;
@@ -218,7 +203,7 @@ public:
 
         SPDK_DEBUGLOG(blob_log, "blob append pos from:%lu (lba:%lu) len:%lu and from:%lu (lba:%lu) len:%lu\n",
                        ctx->start_pos, ctx->lba, first_len, next->start_pos, next->lba, second_len);
-        inflight_rw.emplace(next->start_pos + second_len, false); // 只等待第二次写的偏移
+        _appending = true;
         spdk_blob_io_writev(blob, channel, ctx->iov.data(), ctx->iov.size(),
                                 ctx->lba / unit_size, ctx->len / unit_size, rw_done, ctx);
     }
@@ -239,7 +224,9 @@ public:
             return;
         }
 
-        if (length > used() && !is_load) {
+        if (_failed) { cb_fn(arg, {start, length}, -EIO); return; }
+
+        if (!is_load && (start > front.pos || length > front.pos - start)) {
             SPDK_ERRLOG("read over length. length:%lu > used:%lu\n", length, used());
             cb_fn(arg, {start, length}, -ENOSPC);
             return;
@@ -313,118 +300,81 @@ public:
         return;
     }
 
-    void trim_back(uint64_t length, rblob_op_complete cb_fn, void* arg) {
-        if (length > used()) {
-            SPDK_ERRLOG("trim back overflow. length:%lu used:%lu\n", length, used());
-            cb_fn(arg, -ENOSPC);
-            return;
-        }
-
-        struct rblob_trim_ctx* ctx = new rblob_trim_ctx;
-        ctx->next = nullptr;
-        ctx->rblob = this;
-
-        // 如果前方有足够的空间，直接trim
-        if (!is_rolled() || length <= back_to_end()) {
-            // SPDK_NOTICELOG("trim back case 1. pos from  %lu to %lu, lba from  %lu to %lu\n",
-            //     back.pos, back.pos + length,
-            //     pos_to_lba(back.pos), pos_to_lba(back.pos + length));
-            ctx->lba = back.lba;
-            ctx->len = length;
-            ctx->cb_fn = std::move(cb_fn);
-            ctx->arg = arg;
-
-            // trim比较特殊，在异步trim完成之前，就直接修改偏移
-            back.pos += length;
-            back.lba = pos_to_lba(back.pos);
-
-            spdk_blob_io_unmap(blob, channel, ctx->lba / unit_size, ctx->len / unit_size, trim_done, ctx);
-            return;
-        }
-
-        // 否则就分成两份
-        struct rblob_trim_ctx* next = new rblob_trim_ctx;
-        ctx->next = next;
-        next->blob = blob;
-        next->channel = channel;
-        next->next = nullptr;
-        next->rblob = this;
-        next->cb_fn = std::move(cb_fn);
-        next->arg = arg;
-
-        uint64_t first_len = back_to_end();
-        uint64_t second_len = length - first_len;
-        ctx->lba = back.lba;
-        ctx->len = first_len;
-        next->lba = pos_to_lba(0);
-        next->len = second_len;
-
-        // trim比较特殊，现在设计成可以在异步trim完成之前，就直接修改偏移
-        back.pos += length;
-        back.lba = pos_to_lba(back.pos);
-
-        // SPDK_NOTICELOG("trim back case 2. lba %lu len %lu and lba %lu len %lu, ctx:%p next:%p\n",
-        //     ctx->lba, ctx->len, next->lba, next->len, ctx, next);
-        spdk_blob_io_unmap(blob, channel, ctx->lba / unit_size, ctx->len / unit_size, trim_done, ctx);
-        return;
+    void trim_back(uint64_t length, rblob_op_complete done, void* arg) {
+        trim_range(length, false, std::move(done), arg);
     }
 
-    void trim_front(uint64_t length, rblob_op_complete cb_fn, void* arg) {
-        if (length > used()) {
-            SPDK_ERRLOG("trim front overflow. length:%lu used:%lu\n", length, used());
-            cb_fn(arg, -ENOSPC);
-            return;
-        }
-
-        struct rblob_trim_ctx* ctx = new rblob_trim_ctx;
-        ctx->next = nullptr;
-        ctx->rblob = this;
-
-        // 如果front后方有足够的空间，直接trim
-        if (!is_rolled() || begin_to_front() == 0 || length <= begin_to_front()) {
-            auto pos = front.pos - length;
-            ctx->lba = pos_to_lba(pos);
-            ctx->len = length;
-            ctx->cb_fn = std::move(cb_fn);
-            ctx->arg = arg;
-
-            // trim比较特殊，在异步trim完成之前，就直接修改偏移
-            front.pos -=  length;
-            front.lba = pos_to_lba(front.pos);
-
-            SPDK_INFOLOG(blob_log, "trim front case 1. pos [%lu - %lu), lba [%lu - %lu)\n",
-                    pos, front.pos, pos_to_lba(pos), pos_to_lba(front.pos));
-            spdk_blob_io_unmap(blob, channel, ctx->lba / unit_size, ctx->len / unit_size, trim_done, ctx);
-            return;
-        }
-
-        // 否则就分成两份
-        struct rblob_trim_ctx* next = new rblob_trim_ctx;
-        ctx->next = next;
-        next->blob = blob;
-        next->channel = channel;
-        next->next = nullptr;
-        next->rblob = this;
-        next->cb_fn = std::move(cb_fn);
-        next->arg = arg;
-
-        uint64_t first_len = begin_to_front();
-        uint64_t second_len = length - first_len;
-        ctx->lba = pos_to_lba(begin());
-        ctx->len = first_len;
-        next->lba = pos_to_lba(end() - second_len);
-        next->len = second_len;
-
-        // trim比较特殊，现在设计成可以在异步trim完成之前，就直接修改偏移
-        front.pos -=  length;
-        front.lba = pos_to_lba(front.pos);
-
-        SPDK_INFOLOG(blob_log, "trim front case 2. first lba %lu len %lu, second lba %lu len %lu\n",
-                ctx->lba, ctx->len, next->lba, next->len);
-        spdk_blob_io_unmap(blob, channel, ctx->lba / unit_size, ctx->len / unit_size, trim_done, ctx);
-        return;
+    void trim_front(uint64_t length, rblob_op_complete done, void* arg) {
+        trim_range(length, true, std::move(done), arg);
     }
 
+private:
+    struct trim_operation {
+        rolling_blob* owner;
+        uint64_t start;
+        uint64_t remaining;
+        uint64_t boundary;
+        bool tail;
+        rblob_op_complete done;
+        void* arg;
+    };
+
+    void trim_range(uint64_t length, bool tail, rblob_op_complete done, void* arg) {
+        if (_failed || _trimming || (tail && _appending)) {
+            done(arg, _failed ? -EIO : -EBUSY);
+            return;
+        }
+        if (length > used() || length % unit_size) {
+            done(arg, -EINVAL);
+            return;
+        }
+        if (!length) { done(arg, 0); return; }
+
+        _trimming = true;
+        _truncating = tail;
+        const auto start = tail ? front.pos - length : back.pos;
+        auto* op = new trim_operation{this, start, length, start, tail, std::move(done), arg};
+        unmap_next(op);
+    }
+
+    static void unmap_next(trim_operation* op) {
+        auto& ring = *op->owner;
+        const auto lba = ring.pos_to_lba(op->start);
+        const auto length = std::min(op->remaining, ring.pos_to_end(op->start));
+        op->start += length;
+        op->remaining -= length;
+        spdk_blob_io_unmap(ring.blob, ring.channel, lba / unit_size, length / unit_size,
+            [](void* arg, int rc) {
+                auto* op = static_cast<trim_operation*>(arg);
+                auto& ring = *op->owner;
+                if (rc) { trim_complete(op, rc); return; }
+                if (op->remaining) { unmap_next(op); return; }
+                // The first byte of the retained tail was recorded separately
+                // from the advancing unmap cursor.
+                const auto previous = op->tail ? ring.front.pos : ring.back.pos;
+                if (op->tail) ring.set_front(op->boundary);
+                else ring.set_back(op->start);
+                ring.sync_md([op, previous](void*, int rc) {
+                    if (rc) {
+                        if (op->tail) op->owner->set_front(previous);
+                        else op->owner->set_back(previous);
+                    }
+                    trim_complete(op, rc);
+                }, nullptr);
+            }, op);
+    }
+
+    static void trim_complete(trim_operation* raw, int rc) {
+        std::unique_ptr<trim_operation> op(raw);
+        auto& ring = *op->owner;
+        ring._trimming = false;
+        ring._truncating = false;
+        // An earlier portion of a wrapped unmap may already be gone.
+        if (rc) ring._failed = true;
+        op->done(op->arg, rc);
+    }
+
+public:
     static void rw_done(void *arg, int rberrno) {
         struct rblob_rw_ctx* ctx = (struct rblob_rw_ctx*)arg;
 
@@ -436,7 +386,7 @@ public:
         if (rberrno) {
             SPDK_ERRLOG("rolling_blob lba:%lu len:%lu rw failed:%s\n", ctx->lba, ctx->len, spdk_strerror(rberrno));
             auto* completion = ctx->next ? ctx->next : ctx;
-            if (!ctx->is_read) ctx->rb->inflight_rw.erase(completion->start_pos + completion->len);
+            if (!ctx->is_read) ctx->rb->_appending = false;
             const auto result = rblob_rw_result{completion->start_pos - completion->prefix,
                                                 completion->len + completion->prefix};
             completion->cb_fn(completion->arg, result, rberrno);
@@ -463,34 +413,11 @@ public:
         // SPDK_NOTICELOG("rw_done finish:%lu len:%lu\n", ctx->lba, ctx->len);
         if (!ctx->is_read) {
             // 如果是写，可能要移动一下front
-            ctx->rb->maybe_advance_front(ctx->start_pos + ctx->len);
+            ctx->rb->set_front(ctx->start_pos + ctx->len);
+            ctx->rb->_appending = false;
         }
 
         ctx->cb_fn(ctx->arg, {ctx->start_pos - ctx->prefix, ctx->len + ctx->prefix}, rberrno);
-        delete(ctx);
-    }
-
-    static void trim_done(void *arg, int rberrno) {
-        struct rblob_trim_ctx* ctx = (struct rblob_trim_ctx*)arg;
-
-        if (rberrno) {
-            SPDK_ERRLOG("rolling_blob lba:%lu len:%lu trim back failed:%s\n", ctx->lba, ctx->len, spdk_strerror(rberrno));
-            auto* completion = ctx->next ? ctx->next : ctx;
-            completion->cb_fn(completion->arg, rberrno);
-            delete ctx->next;
-            delete ctx;
-            return;
-        }
-
-        if (ctx->next) {
-          struct rblob_trim_ctx* next = ctx->next;
-          spdk_blob_io_unmap(next->blob, next->channel, next->lba / unit_size, next->len / unit_size, trim_done, next);
-          delete(ctx);
-          return;
-        }
-
-        // 每次trim完要同步一次super block
-        ctx->rblob->sync_md(std::move(ctx->cb_fn), ctx->arg);
         delete(ctx);
     }
 
@@ -732,16 +659,8 @@ private:
         return end() - front.pos % size();
     }
 
-    uint64_t back_to_end() {
-        return end() - back.pos % size();
-    }
-
     uint64_t pos_to_end(uint64_t pos) {
         return end() - pos % size();
-    }
-
-    uint64_t begin_to_front() {
-        return front.pos % size();
     }
 
     // 可用区域的 begin 和 end
@@ -750,29 +669,6 @@ private:
 
     uint64_t pos_to_lba(uint64_t pos) { return pos % size() + super_size; }
 
-    /// TODO(sunyifang): 之前设计时认为可以并发写，所以使用 inflight_rw 保存每次写的位置。
-    ///               但现在不再考虑支持并发写,准备删除掉 inflight_rw.
-    void maybe_advance_front(uint64_t offset) {
-        auto it = inflight_rw.find(offset);
-        if (it != inflight_rw.end()) {
-            it->second = true;
-        }
-
-        uint64_t advance = front.pos;
-        while (!inflight_rw.empty()) {
-            it = inflight_rw.begin();
-
-            if (!it->second)
-                break;
-
-            advance = it->first;
-            inflight_rw.erase(it);
-        }
-
-        front.pos = advance;
-        front.lba = pos_to_lba(front.pos);
-        // SPDK_NOTICELOG("front.pos:%lu front.lba:%lu\n", front.pos, front.lba);
-    }
 
 
 private:
@@ -790,7 +686,10 @@ private:
     location back;
     spdk_buffer super;
 
-    std::map<uint64_t, bool> inflight_rw;
+    bool _appending = false;
+    bool _trimming = false;
+    bool _truncating = false;
+    bool _failed = false;
 
     // 创建完，需要向blob中写入xattr，所以需要访问blob
 };

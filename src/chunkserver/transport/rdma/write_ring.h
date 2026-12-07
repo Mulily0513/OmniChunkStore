@@ -15,6 +15,8 @@
 struct ibv_mr;
 struct ibv_pd;
 
+namespace google::protobuf { class MessageLite; }
+
 namespace msg::rdma {
 class write_ring_registry {
 public:
@@ -60,9 +62,11 @@ public:
 
     std::shared_ptr<const queue> acquire(ibv_pd* pd, const std::string& peer_address,
                                         uint32_t slot_count, uint32_t slot_size, uint64_t lease_us);
-    std::shared_ptr<const queue> get(uint64_t queue_id);
+    int parse_slot(uint64_t queue_id, uint32_t slot_index, uint32_t size,
+                   google::protobuf::MessageLite& message);
 
 private:
+    std::shared_ptr<const queue> get(uint64_t queue_id);
     std::shared_ptr<queue> create_write_ring(ibv_pd* pd, std::string peer_address,
                                           uint32_t slot_count, uint32_t slot_size, uint64_t lease_us);
     static int poll_expired(void* arg);

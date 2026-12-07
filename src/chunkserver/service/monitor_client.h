@@ -43,7 +43,7 @@ namespace monitor {
 inline constexpr uint16_t default_port = 3333;
 
 
-class client {
+class monitor_client {
 
 public:
 
@@ -52,11 +52,11 @@ public:
         unknown_server_status,
         server_error,
         fail,
-        OSD_ERR_NOT_APPLY = -156,
-        OSD_ERR_ID_CONFLICT = -157,
-        OSD_ERR_ADDRESS_INVALID = -158,
-        OSD_ERR_UPDATE_STATE_FAILED = -159,
-        OSD_ERR_CORE_NUM            = -160,
+        OSD_NOT_REGISTERED = -156,
+        OSD_ID_CONFLICT = -157,
+        OSD_ADDRESS_INVALID = -158,
+        OSD_UPDATE_STATE_FAILED = -159,
+        OSD_INVALID_CORE_COUNT            = -160,
     };
 
     struct pools {
@@ -88,14 +88,14 @@ public:
     using on_response_callback_type = std::function<void(const response_status, request_context*)>;
 
     struct request_context {
-        client* this_client{nullptr};
+        monitor_client* this_client{nullptr};
         std::unique_ptr<msg::Request> req{};
         response_type response_data{};
         on_response_callback_type cb{};
     };
 
     struct stop_context {
-        client* this_client{nullptr};
+        monitor_client* this_client{nullptr};
         std::optional<std::function<void()>> on_stop_cb{std::nullopt};
     };
 
@@ -507,9 +507,9 @@ public:
 
 public:
 
-    client() = delete;
+    monitor_client() = delete;
 
-    client(
+    monitor_client(
       const std::vector<endpoint>& endpoints,
       std::optional<on_cluster_map_initialized_type>&& cluster_map_init_cb = std::nullopt,
       int osd_id = -1,
@@ -523,15 +523,15 @@ public:
       , _log_time_check{dur}
       , _cluster_map_init_cb{std::move(cluster_map_init_cb)} {}
 
-    client(const client&) = delete;
+    monitor_client(const monitor_client&) = delete;
 
-    client(client&&) = default;
+    monitor_client(monitor_client&&) = default;
 
-    client& operator=(const client&) = delete;
+    monitor_client& operator=(const monitor_client&) = delete;
 
-    client& operator=(client&&) = delete;
+    monitor_client& operator=(monitor_client&&) = delete;
 
-    ~client() noexcept {
+    ~monitor_client() noexcept {
         if (_cluster) {
             _cluster->stop();
         }
@@ -603,7 +603,7 @@ public:
     };
 
     virtual void delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &, uint64_t,
-                std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) {};
+                std::unordered_map<monitor::monitor_client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) {};
 
     virtual void change_pg_membership(const msg::PGInfo &,
                         pg_map::pool_id_type,
@@ -626,7 +626,7 @@ private:
     bool consume_request();
 
     struct rpc_completion {
-        client* owner{nullptr};
+        monitor_client* owner{nullptr};
         cached_request_class request_class{cached_request_class::none};
         request_context* request_ctx{nullptr};
         std::shared_ptr<msg::Request> retry_request{nullptr};
@@ -713,10 +713,10 @@ private:
 };
 
 struct delete_pg_context {
-    client *cli;
-    client::pg_map::pool_id_type pool_id;
-    client::pg_map::pg_id_type pg_id;
-    client::pg_map::version_type pool_version;
+    monitor_client *cli;
+    monitor_client::pg_map::pool_id_type pool_id;
+    monitor_client::pg_map::pg_id_type pg_id;
+    monitor_client::pg_map::version_type pool_version;
 };
 
 void delete_pg_done(void *arg, int perrono);

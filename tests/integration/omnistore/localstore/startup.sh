@@ -100,3 +100,23 @@ if [[ "${OMNISTORE_STARTUP_OCF:-0}" == 1 ]]; then
         > "$result_dir/cache-disabled-mkfs.log" 2>&1
     echo '[startup] passed: OCF memory pressure fails cleanly; same device formats with cache disabled'
 fi
+
+# Run native LogStore and KV recovery against a separate, disposable AIO bdev.
+truncate -s 256M "$scratch/logstore"
+jq -n --arg path "$scratch/logstore" '{subsystems:[{subsystem:"bdev",config:[
+    {method:"bdev_aio_create",params:{name:"LogTest",filename:$path,block_size:512}},
+    {method:"bdev_error_create",params:{base_name:"LogTest"}}
+]}]}' > "$scratch/logstore.json"
+run_localstore() {
+    timeout 60 "$repo_root/build/tests/logstore_test" --no-huge -s 2048 \
+        -m "[${OMNISTORE_CORE_ID:-0}]" --json "$scratch/logstore.json"
+}
+run_localstore > "$result_dir/logstore.log" 2>&1
+status=0
+LOGSTORE_TEST_PHASE=crash run_localstore > "$result_dir/logstore-crash.log" 2>&1 || status=$?
+[[ "$status" == 42 ]]
+LOGSTORE_TEST_PHASE=recover run_localstore > "$result_dir/logstore-recover.log" 2>&1
+LOGSTORE_TEST_PHASE=trim-fault run_localstore > "$result_dir/logstore-trim-fault.log" 2>&1
+LOGSTORE_TEST_PHASE=kv-write run_localstore > "$result_dir/kv-write.log" 2>&1
+LOGSTORE_TEST_PHASE=kv-read run_localstore > "$result_dir/kv-read.log" 2>&1
+echo "[localstore] LogStore fault injection and KV checkpoint restart passed"

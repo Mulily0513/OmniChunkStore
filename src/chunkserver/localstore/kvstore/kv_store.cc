@@ -13,137 +13,55 @@
 #include "kv_recovery.h"
 #include "runtime/utils.h"
 
-struct make_kvs_ctx {
-    rolling_blob* rblob;
-
-    make_kvs_complete cb_fn;
-    void* arg;
-    spdk_blob_id checkpoint_blob_id;
-    spdk_blob_id new_checkpoint_blob_id;
-    struct kvstore* kvs;
-
-    uint32_t shard_id;
-};
-
-static void
-make_kvstore_sync_done(void *arg, int kverrno) {
-  struct make_kvs_ctx *ctx = (struct make_kvs_ctx *)arg;
-
-  if (kverrno) {
-      SPDK_ERRLOG("make_kvstore failed. error:%s\n", spdk_strerror(kverrno));
-      ctx->cb_fn(ctx->arg, nullptr, kverrno);
-      delete ctx;
-      return;
-  }
-
-  struct kvstore* kvs = new kvstore(ctx->rblob, ctx->shard_id);
-  ctx->cb_fn(ctx->arg, kvs, 0);
-  delete ctx;
+static void finish_open(std::unique_ptr<kvstore> store, const make_kvs_complete& done, void* arg) {
+    store->start();
+    done(arg, store.release(), 0);
 }
 
-void
-make_kvstore_blob_done(void *arg, struct rolling_blob* rblob, int kverrno) {
-  struct make_kvs_ctx *ctx = (struct make_kvs_ctx *)arg;
-  // uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
-  kv_xattr xattr{.shard_id = ctx->shard_id};
-
-  if (kverrno) {
-      SPDK_ERRLOG("make_kvstore failed. error:%s\n", spdk_strerror(kverrno));
-      ctx->cb_fn(ctx->arg, nullptr, kverrno);
-      delete ctx;
-      return;
-  }
-
-  ctx->rblob = rblob;
-  xattr.blob_set_xattr(rblob->handle());
-  spdk_blob_sync_md(rblob->handle(), make_kvstore_sync_done, ctx);
+void make_kvstore(spdk_blob_store* bs, spdk_io_channel* channel, make_kvs_complete done, void* arg) {
+    const auto shard = core_sharded::get_core_sharded().this_shard_id();
+    auto attrs = std::make_shared<kv_xattr>(kv_xattr{.shard_id = shard});
+    spdk_blob_xattr_opts opts{};
+    opts.names = (char**)kv_xattr::xattr_names;
+    opts.count = kv_xattr::xattr_count;
+    opts.ctx = attrs.get();
+    opts.get_value = kv_xattr::get_xattr_value;
+    localstore::log_store::create(bs, channel, 4_MB, opts,
+        [attrs, shard, done = std::move(done), arg](std::unique_ptr<localstore::log_store> log, int rc) {
+            if (rc) { done(arg, nullptr, rc); return; }
+            finish_open(std::make_unique<kvstore>(std::move(log), shard), done, arg);
+        });
 }
 
-void make_kvstore(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
-                   make_kvs_complete cb_fn, void* arg)
-{
-  uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
-  auto make_done = [shard_id, cb_fn = std::move(cb_fn)](void *arg, struct kvstore* kvs, int kverrno){
-    SPDK_INFOLOG(kvlog, "make kvstore done in shard %u, thread %lu\n",
-        shard_id, utils::get_spdk_thread_id());
-    if(kverrno == 0 && kvs){
-      //注意：kvstore的start方法里回注册一个poller，这个poller需要在这个kv所属的core里注册
-      kvs->start();
-    }
-    cb_fn(arg, kvs, kverrno);
-  };
-
-  struct make_kvs_ctx* ctx = new make_kvs_ctx{.cb_fn = std::move(make_done), .arg = arg, .shard_id = shard_id};
-  make_rolling_blob(bs, channel, 4_MB, make_kvstore_blob_done, ctx);
-}
-
-static void kv_replay_done(void *arg, int kverrno){
-  struct make_kvs_ctx *ctx = (struct make_kvs_ctx *)arg;
-
-  if (kverrno) {
-      SPDK_ERRLOG("load_kvstore failed. error:%s\n", spdk_strerror(kverrno));
-      ctx->cb_fn(ctx->arg, nullptr, kverrno);
-      delete ctx->kvs;
-      delete ctx;
-      return;
-  }
-
-  ctx->cb_fn(ctx->arg, ctx->kvs, 0);
-  delete ctx;
-}
-
-static void load_kv_md_done(void *arg, int kverrno){
-  struct make_kvs_ctx *ctx = (struct make_kvs_ctx *)arg;
-
-  if (kverrno) {
-      SPDK_ERRLOG("load_kvstore failed. error:%s\n", spdk_strerror(kverrno));
-      ctx->cb_fn(ctx->arg, nullptr, kverrno);
-      delete ctx;
-      return;
-  }
-
-  struct kvstore* kvs = new kvstore(ctx->rblob, ctx->shard_id);
-  ctx->kvs = kvs;
-  kvs->set_checkpoint_blobid(ctx->checkpoint_blob_id, ctx->new_checkpoint_blob_id);
-
-  ctx->kvs->replay(kv_replay_done, ctx);
-}
-
-static void open_rolling_blob_done(void *arg, struct rolling_blob* rblob, int kverrno){
-  struct make_kvs_ctx *ctx = (struct make_kvs_ctx *)arg;
-
-  if (kverrno) {
-      SPDK_ERRLOG("load_kvstore failed. error:%s\n", spdk_strerror(kverrno));
-      ctx->cb_fn(ctx->arg, nullptr, kverrno);
-      delete ctx;
-      return;
-  }
-  ctx->rblob = rblob;
-
-  rblob->load_md(load_kv_md_done, ctx);
-}
-
-void load_kvstore(spdk_blob_id blob_id, spdk_blob_id checkpoint_blob_id,
-                  spdk_blob_id new_checkpoint_blob_id, struct spdk_blob_store *bs,
-                  struct spdk_io_channel *channel,
-                  make_kvs_complete cb_fn, void* arg){
-  uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
-  auto make_done = [shard_id, cb_fn = std::move(cb_fn)](void *arg, struct kvstore* kvs, int kverrno){
-    SPDK_INFOLOG(kvlog, "load kvstore done in core %u\n", shard_id);
-    if(kverrno == 0 && kvs){
-      //注意：kvstore的start方法里回注册一个poller，这个poller需要在这个kv所属的core里注册
-      kvs->start();
-    }
-    cb_fn(arg, kvs, kverrno);
-  };
-
-  struct make_kvs_ctx* ctx = new make_kvs_ctx{
-                                  .cb_fn = std::move(make_done),
-                                  .arg = arg,
-                                  .checkpoint_blob_id = checkpoint_blob_id,
-                                  .new_checkpoint_blob_id = new_checkpoint_blob_id,
-                                  .shard_id = shard_id};
-  open_rolling_blob(blob_id, bs, channel, open_rolling_blob_done, ctx);
+void load_kvstore(spdk_blob_id id, spdk_blob_id checkpoint, spdk_blob_id pending,
+                  spdk_blob_store* bs, spdk_io_channel* channel, make_kvs_complete done, void* arg, spdk_blob_id retired) {
+    const auto shard = core_sharded::get_core_sharded().this_shard_id();
+    localstore::log_store::open(bs, channel, id,
+        [shard, checkpoint, pending, retired, done = std::move(done), arg](std::unique_ptr<localstore::log_store> log, int rc) mutable {
+            if (rc) { done(arg, nullptr, rc); return; }
+            auto* opened = log.release();
+            opened->load_legacy_bounds([opened, shard, checkpoint, pending, retired, done = std::move(done), arg](void*, int rc) mutable {
+                if (rc) {
+                    opened->close([opened, done = std::move(done), arg, rc](void*, int) {
+                        delete opened;
+                        done(arg, nullptr, rc);
+                    }, nullptr);
+                    return;
+                }
+                auto* store = new kvstore(std::unique_ptr<localstore::log_store>(opened), shard);
+                store->set_checkpoint_blobid(checkpoint, pending, retired);
+                store->replay([store, done = std::move(done), arg](void*, int rc) mutable {
+                    if (!rc) {
+                        finish_open(std::unique_ptr<kvstore>(store), done, arg);
+                        return;
+                    }
+                    store->stop([store, done = std::move(done), arg, rc](void*, int) {
+                        delete store;
+                        done(arg, nullptr, rc);
+                    }, nullptr);
+                }, nullptr);
+            }, nullptr);
+        });
 }
 
 void register_kv_blob_recovery(blob_scan_handlers& handlers,
@@ -156,7 +74,17 @@ void register_kv_blob_recovery(blob_scan_handlers& handlers,
                                 spdk_blob_get_id(blob), shard);
                     return -EINVAL;
                 }
-                (*recovered)[shard].*member = spdk_blob_get_id(blob);
+                auto& entry = (*recovered)[shard];
+                auto& id = entry.*member;
+                if (!id) {
+                    id = spdk_blob_get_id(blob);
+                } else if (member == &kv_recovery::checkpoint && !entry.retired_checkpoint) {
+                    // Promotion precedes old-checkpoint deletion and WAL reclaim.
+                    // If both remain, either image plus the retained WAL is valid.
+                    entry.retired_checkpoint = spdk_blob_get_id(blob);
+                } else {
+                    return -EUCLEAN;
+                }
                 return 0;
             }});
     };

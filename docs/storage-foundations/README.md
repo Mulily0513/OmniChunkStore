@@ -51,4 +51,4 @@
 5. **LocalStore**：比较 append-only、extent、对象布局和文件后端；包括覆盖写放大、校验、空间回收及崩溃恢复。
 6. **Network / data plane**：先确定元数据和数据流向，再决定 client SDK、代理、TCP/RDMA 与硬件 offload；单机 Soft-RoCE 的实验结果不能代替真实硬件性能。
 
-仓库当前可作为讨论起点的代码：Pool 定义区分 [mutable / immutable](../../proto/monitor.proto)；PG 管理器中有 [mutable 与 immutable 路径](../../src/chunkserver/pg/manager.cc)；OSD 支持选择不同 [本地 bdev 与传输配置](../../src/chunkserver/osd/osd.cc)。这些只说明仓库当前可见设计，不证明已具备上表所有系统的能力。建议逐项核对代码和测试，而不是直接采用某个大厂标签。
+仓库当前可作为讨论起点的代码：Pool 定义区分 [mutable / immutable](../../proto/monitor.proto)；PG 管理器中有 [mutable 与 immutable 路径](../../src/chunkserver/pg/manager.cc)；OSD 支持选择不同 [本地 bdev 与传输配置](../../src/chunkserver/osd.cc)。这些只说明仓库当前可见设计，不证明已具备上表所有系统的能力。建议逐项核对代码和测试，而不是直接采用某个大厂标签。

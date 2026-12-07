@@ -15,6 +15,21 @@
 SPDK_LOG_REGISTER_COMPONENT(kvlog)
 
 void kv_checkpoint::start_checkpoint(size_t size, checkpoint_op_complete cb_fn, void* arg) {
+    if (_retired_blob) {
+        struct retry {
+            kv_checkpoint* checkpoint;
+            size_t bytes;
+            checkpoint_op_complete done;
+            void* arg;
+        };
+        spdk_bs_delete_blob(_bs, _retired_blob, [](void* arg, int rc) {
+            std::unique_ptr<retry> next(static_cast<retry*>(arg));
+            if (rc) { next->done(next->arg, rc); return; }
+            next->checkpoint->_retired_blob = 0;
+            next->checkpoint->start_checkpoint(next->bytes, std::move(next->done), next->arg);
+        }, new retry{this, size, std::move(cb_fn), arg});
+        return;
+    }
     if (_new_blob.blobid) {
         cb_fn(arg, -EBUSY);
         return;
@@ -25,7 +40,7 @@ void kv_checkpoint::start_checkpoint(size_t size, checkpoint_op_complete cb_fn, 
     ctx->bs = _bs;
     ctx->arg = arg;
     uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
-    ctx->xattr = kv_checkpoint_xattr{.shard_id = shard_id};
+    ctx->xattr = kv_checkpoint_new_xattr{.shard_id = shard_id};
 
     struct spdk_blob_opts opts;
     spdk_blob_opts_init(&opts, sizeof(opts));
@@ -33,10 +48,10 @@ void kv_checkpoint::start_checkpoint(size_t size, checkpoint_op_complete cb_fn, 
     opts.num_clusters = SPDK_CEIL_DIV(size, spdk_bs_get_cluster_size(_bs));
     opts.thin_provision = false;
     opts.use_extent_table = false;
-    opts.xattrs.count = kv_checkpoint_xattr::xattr_count;
-    opts.xattrs.names = (char**)kv_checkpoint_xattr::xattr_names;
+    opts.xattrs.count = kv_checkpoint_new_xattr::xattr_count;
+    opts.xattrs.names = (char**)kv_checkpoint_new_xattr::xattr_names;
     opts.xattrs.ctx = &(ctx->xattr);
-    opts.xattrs.get_value = kv_checkpoint_xattr::get_xattr_value;
+    opts.xattrs.get_value = kv_checkpoint_new_xattr::get_xattr_value;
 
     ctx->cb_fn = std::move(cb_fn);
     spdk_bs_create_blob_ext(_bs, &opts, new_blob_create_complete, ctx);

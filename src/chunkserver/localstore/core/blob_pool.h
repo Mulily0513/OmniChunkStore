@@ -33,9 +33,9 @@ struct pool_create_ctx {
   void* arg;
 
   free_xattr xattr;
-  blob_type type;
   uint64_t idx;
   uint64_t max;
+  int open_error = 0;
   omnistore_blob blob;
 };
 
@@ -46,6 +46,7 @@ struct pool_delete_ctx {
   void* arg;
 
   omnistore_blob blob;
+  int first_error = 0;
 };
 /**
  * 加速blob的申请。
@@ -113,6 +114,11 @@ public:
           cb_fn(arg, 0);
           return;
       }
+      if (_working) {
+          _stop = std::move(cb_fn);
+          _stop_arg = arg;
+          return;
+      }
       close_blob(std::move(cb_fn), arg);
   }
 
@@ -139,9 +145,7 @@ private:
 
       if (bperrno) {
           SPDK_ERRLOG("blob_pool: close failed:%s\n", spdk_strerror(bperrno));
-          ctx->cb_fn(ctx->arg, bperrno);
-          delete ctx;
-          return;
+          if (!ctx->first_error) ctx->first_error = bperrno;
       }
 
       if (ctx->pool->size()) {
@@ -151,7 +155,7 @@ private:
       }
 
       SPDK_NOTICELOG("blob_pool: close all success, keep free blobs for restart\n");
-      ctx->cb_fn(ctx->arg, 0);
+      ctx->cb_fn(ctx->arg, ctx->first_error);
       delete ctx;
       return;
   }
@@ -169,7 +173,7 @@ private:
   }
 
   bool maybe_alloc_blob() {
-      if (is_working()) { return false; }
+      if (_working) { return false; }
 
       if (need_alloc_blob()) {
           uint64_t alloc_number = min_blob_num - _blobs.size() + 50;
@@ -182,24 +186,22 @@ private:
   bool need_alloc_blob() { return _blobs.size() < min_blob_num; }
 
   void allocate_blob(uint64_t number, pool_create_complete cb_fn, void* arg) {
-      if (is_working()) {
+      if (_working) {
           cb_fn(arg, -EBUSY);
           return;
       }
 
       if (number == 0) {
-          exit_working();
           cb_fn(arg, 0);
           return;
       }
 
-      enter_working();
+      _working = true;
       pool_create_ctx* ctx = new pool_create_ctx;
 
       ctx->pool = this;
       ctx->cb_fn = std::move(cb_fn);
       ctx->arg = arg;
-      ctx->type = blob_type::free;
       ctx->idx = 0;
       ctx->max = number;
       ctx->xattr = free_xattr();
@@ -226,9 +228,7 @@ private:
 
       if (bperrno) {
           SPDK_ERRLOG("blob_pool: create failed:%s\n", spdk_strerror(bperrno));
-          ctx->pool->exit_working();
-          ctx->cb_fn(ctx->arg, 0);
-          delete ctx;
+          allocation_done(ctx, bperrno);
           return;
       }
 
@@ -241,9 +241,12 @@ private:
 
       if (bperrno) {
           SPDK_ERRLOG("blob_pool: open failed:%s\n", spdk_strerror(bperrno));
-          ctx->pool->exit_working();
-          ctx->cb_fn(ctx->arg, 0);
-          delete ctx;
+          ctx->open_error = bperrno;
+          spdk_bs_delete_blob(ctx->pool->_bs, ctx->blob.blobid, [](void* arg, int rc) {
+              auto* ctx = static_cast<pool_create_ctx*>(arg);
+              if (rc) SPDK_ERRLOG("blob_pool: failed to reclaim unopened blob: %d\n", rc);
+              allocation_done(ctx, ctx->open_error);
+          }, ctx);
           return;
       }
 
@@ -251,29 +254,32 @@ private:
       ctx->pool->_blobs.push_back(std::exchange(ctx->blob, {}));
 
       ctx->idx++;
-      if (ctx->idx < ctx->max) {
+      if (ctx->idx < ctx->max && !ctx->pool->_stop) {
           ctx->pool->create_blob(ctx);
           return;
       }
 
-    //   SPDK_NOTICELOG("blob_pool: alloc all success. idx:%lu max:%lu pool size:%lu\n",
-    //                   ctx->idx, ctx->max, ctx->pool->_blobs.size());
-      ctx->pool->exit_working();
-      ctx->cb_fn(ctx->arg, 0);
-      delete ctx;
-      return;
+      allocation_done(ctx, 0);
   }
 
+  static void allocation_done(pool_create_ctx* ctx, int rc) {
+      auto* pool = ctx->pool;
+      pool->_working = false;
+      auto stop = std::move(pool->_stop);
+      auto* stop_arg = pool->_stop_arg;
+      auto done = std::move(ctx->cb_fn);
+      auto* arg = ctx->arg;
+      delete ctx;
+      done(arg, rc);
+      if (stop) pool->close_blob(std::move(stop), stop_arg);
+  }
 
 private:
-  bool is_working() { return _working; }
-  void enter_working() { _working = true; }
-  void exit_working() { _working = false; }
-
-private:
-  struct spdk_blob_store* _bs;
+  struct spdk_blob_store* _bs = nullptr;
   std::vector<omnistore_blob>    _blobs;
 
-  struct spdk_poller *_worker_poller;
+  struct spdk_poller *_worker_poller = nullptr;
+  pool_create_complete _stop;
+  void* _stop_arg = nullptr;
   bool                _working = false;
 };

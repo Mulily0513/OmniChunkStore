@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/types.h"
+#include "error.h"
 #include "spdk/stdinc.h"
 #include "spdk/env.h"
 #include "spdk/event.h"
@@ -20,17 +21,16 @@
 #include "pg/blob_recovery.h"
 #include "config/config.h"
 #include "observability/logging_config.h"
-#include "osd/osd_service.h"
+#include "service/osd_service.h"
 #include "transport/rdma/server.h"
 #include "transport/rpc/connect_cache.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/storage_manager.h"
-#include "localstore/objectstore/blob_recovery.h"
 #include "runtime/memory/buffer_pool.h"
 #include "observability/data_statistics.h"
 #include "runtime/get_core.h"
 #include "runtime/spdk_executor.h"
-#include "osd/controlplane/mon_client.h"
+#include "service/controlplane.h"
 #include "transport/tcp/server.h"
 #include "observability/metrics.h"
 #include "observability/tracing.h"
@@ -55,7 +55,7 @@
 
 enum class stop_state {
     data_statistics = 1,
-    monitor_client,
+    controlplane,
     pg_manager,
     connection_cache,
     rpc_server,
@@ -71,7 +71,7 @@ typedef struct
 	std::string osd_uuid;
 	std::string osd_local_dir;
     std::string transport_mode{"rdma"};
-    std::vector<monitor::client::endpoint> monitors{};
+    std::vector<monitor::monitor_client::endpoint> monitors{};
     std::vector<std::unique_ptr<msg::rdma::server>> rpc_servers{};
     std::vector<std::unique_ptr<msg::tcp::server>> tcp_rpc_servers{};
     std::vector<uint16_t> rpc_ports{};
@@ -105,7 +105,7 @@ static std::unique_ptr<google::protobuf::Service> global_replication_service{nul
 static std::unique_ptr<::osd_service> global_osd_service{nullptr};
 static std::shared_ptr<::connect_cache> global_conn_cache{nullptr};
 static std::shared_ptr<::pg_manager> global_pm{nullptr};
-static std::shared_ptr<monitor_client> g_monitor_client{nullptr};
+static std::shared_ptr<controlplane> g_monitor_client{nullptr};
 static server_t osd_server{};
 static int osd_exit_code{0};
 static stop_state cur_stop_state{stop_state::data_statistics};
@@ -431,8 +431,8 @@ static void service_init(pg_manager* pm, server_t *server, std::function<void(bo
 }
 
 void start_monitor(server_t* ctx) {
-    monitor::client::on_response_callback_type cb =
-      [] (const monitor::client::response_status s, monitor::client::request_context* req_ctx) {
+    monitor::monitor_client::on_response_callback_type cb =
+      [] (const monitor::monitor_client::response_status s, monitor::monitor_client::request_context* req_ctx) {
             int result = s;
             if (result != err::E_SUCCESS) {
                 SPDK_ERRLOG("ERROR: OSD boot failed: %s\n", err::string_status(result));
@@ -501,7 +501,7 @@ static void pm_init(void *arg){
     // Do not construct pg_manager until the Monitor has assigned the
     // logical OSD ID. The local UUID is sufficient for this registration
     // client, while PG/Raft state must always use the assigned ID.
-    g_monitor_client = std::make_shared<monitor_client>(
+    g_monitor_client = std::make_shared<controlplane>(
       server->monitors,
       nullptr,
       -1,
@@ -607,223 +607,41 @@ void disk_init_complete(void *arg, int rberrno) {
     storage_init_complete(arg, 0);
 }
 
-static std::vector<pg_blob_index> recovered_partitions;
-static std::vector<localstore::object_blob_index> recovered_objects;
+static pg_recovery recovered_pgs;
 
-static blob_scan_handlers osd_recovery_handlers() {
-    auto count = core_sharded::get_core_sharded().count();
-    recovered_partitions = std::vector<pg_blob_index>(count);
-    recovered_objects = std::vector<localstore::object_blob_index>(count);
-
-    blob_scan_handlers handlers;
-    localstore::register_object_blob_recovery(handlers, recovered_objects);
-    register_pg_blob_recovery(handlers, recovered_partitions);
-    return handlers;
-}
-
-class osd_load;
-struct osd_load_ctx{
-    server_t *server;
-    pg_manager* pm;
-    sharded<osd_load>  loads;
-};
-
-struct load_op_ctx{
-    osd_load_ctx* ctx;
-    osd_load* load;
-    utils::context* complete;
-    uint32_t shard_id;
-};
-
-class osd_load{
-public:
-    osd_load(std::map<std::string, struct spdk_blob*>&& log_blobs,
-            std::map<std::string, object_store::container>&& object_blobs)
-    : _log_blobs(std::move(log_blobs))
-    , _object_blobs(std::move(object_blobs)) {}
-
-    osd_load() {}
-
-    void set_blobs(std::map<std::string, struct spdk_blob*>&& log_blobs,
-            std::map<std::string, object_store::container>&& object_blobs) {
-        _log_blobs = std::move(log_blobs);
-        _object_blobs = std::move(object_blobs);
-    }
-
-    void start_load(uint32_t shard_id, utils::context* complete, osd_load_ctx* ctx){
-        iter_start();
-        if(iter_is_end()){
-            complete->complete(0);
-            return;
-        }
-        auto pg = iter->first;
-        struct spdk_blob* blob = iter->second;
-        uint64_t pool_id;
-        uint64_t pg_id;
-        if(!pg_to_id(pg, pool_id, pg_id)){
-            complete->complete(err::E_INVAL);
-            return;
-        }
-
-        object_store::container objects;
-        auto iter = _object_blobs.find(pg);
-        if(iter != _object_blobs.end()){
-            objects = std::move(iter->second);
-        }
-
-        auto blob_size = spdk_blob_get_num_clusters(blob) * spdk_bs_get_cluster_size(global_blobstore(shard_id));
-        SPDK_INFOLOG(osd, "load blob, blob id %ld blob size %lu\n", spdk_blob_get_id(blob), blob_size);
-        load_op_ctx *op_ctx = new load_op_ctx{.ctx = ctx, .load = this,
-                                            .complete = complete, .shard_id = shard_id};
-        ctx->pm->load_partition(shard_id, pool_id, pg_id, blob, std::move(objects), start_continue, op_ctx);
-    }
-
-    static void start_continue(void *arg, int lerrno){
-        load_op_ctx* ctx = (load_op_ctx *)arg;
-        if(lerrno){
-            ctx->complete->complete(lerrno);
-            delete ctx;
-            return;
-        }
-
-        auto iter = ctx->load->iter_next();
-        if(!ctx->load->iter_is_end()){
-            auto pg = iter->first;
-            struct spdk_blob* blob = iter->second;
-            uint64_t pool_id;
-            uint64_t pg_id;
-            if(!ctx->load->pg_to_id(pg, pool_id, pg_id)){
-                ctx->complete->complete(err::E_INVAL);
-                delete ctx;
-                return;
-            }
-
-            SPDK_INFOLOG(osd, "pg %s\n", pg.c_str());
-            object_store::container objects;
-            auto it = ctx->load->_object_blobs.find(pg);
-            if(it != ctx->load->_object_blobs.end()){
-                objects = std::move(it->second);
-            }
-
-            ctx->ctx->pm->load_partition(ctx->shard_id, pool_id, pg_id, blob, std::move(objects), start_continue, ctx);
-            return;
-        }
-
-        ctx->complete->complete(0);
-        delete ctx;
-    }
-
-    void iter_start() {
-        iter = _log_blobs.begin();
-    }
-
-    std::map<std::string, struct spdk_blob*>::iterator iter_next(){
-        iter++;
-        return iter;
-    }
-    bool iter_is_end() { return iter == _log_blobs.end(); }
-
-    std::map<std::string, object_store::container>::iterator find_objects(std::string pg){
-        return _object_blobs.find(pg);
-    }
-
-    bool pg_to_id(std::string pg, uint64_t& pool_id, uint64_t& pg_id){
-        auto pos = pg.find(".");
-        if(pos == std::string::npos)
-            return false;
-
-        try{
-            std::string val1 = pg.substr(0, pos);
-            std::string val2 = pg.substr(pos + 1, pg.size());
-            pool_id = stoull(val1);
-            pg_id = stoull(val2);
-        }
-        catch (std::invalid_argument){
-            return false;
-        }
-        return true;
-    }
-public:
-
-    std::map<std::string, struct spdk_blob*> _log_blobs;
-    std::map<std::string, object_store::container> _object_blobs;
-    std::map<std::string, struct spdk_blob*>::iterator iter;
-};
-
-struct pm_load_context : public utils::context{
-    server_t *server;
+struct pm_load_context : public utils::context {
+    server_t* server;
     pg_manager* pm;
 
-    pm_load_context(server_t *_server, pg_manager* _pm)
-    : server(_server)
-    , pm(_pm) {}
+    pm_load_context(server_t* server, pg_manager* pm) : server(server), pm(pm) {}
 
-    static void osd_load_done(void *arg){
-        osd_load_ctx* ctx = (osd_load_ctx* )arg;
-        // The monitor client may start polling before UUID registration and
-        // before the local PG logs finish loading.  Populate its durable PG
-        // map only after pg_manager::start() has restored every local
-        // Raft group, so the first cluster-map response can activate them.
-        g_monitor_client->load_pgs();
-        service_init(ctx->pm, ctx->server, [ctx] (bool is_ok) {
-            if (not is_ok) {
-                SPDK_ERRLOG("service init failed\n");
-                osd_exit_code = err::E_INVAL;
-                delete ctx;
-                std::raise(SIGINT);
-                return;
-            }
-
-            start_monitor(ctx->server);
-            delete ctx;
-        });
-    };
-
-    void finish(int r) override {
-		if(r != 0){
-            SPDK_ERRLOG("load osd failed: %s\n", spdk_strerror(r));
-            osd_exit_code = r;
+    void finish(int rc) override {
+        if (rc != 0) {
+            SPDK_ERRLOG("load osd failed: %s\n", spdk_strerror(rc));
+            osd_exit_code = rc;
             std::raise(SIGINT);
-			return;
-		}
+            return;
+        }
 
-        osd_load_ctx* ctx = new osd_load_ctx{.server = server, .pm = pm};
-        ctx->loads.start();
-        uint32_t shard_id = 0;
-
-        auto cur_thread = spdk_get_thread();
-        auto load_done = [this, cur_thread](void *arg, int lerrno){
-            osd_load_ctx* ctx = (osd_load_ctx* )arg;
-
-            ctx->loads.stop();
-            SPDK_INFOLOG(osd, "osd load done.\n");
-            if(lerrno != 0){
-                SPDK_ERRLOG("load osd failed: %s\n", spdk_strerror(lerrno));
-                delete ctx;
-                osd_exit_code = lerrno;
+        pm->recover(recovered_pgs, [server = server, pm = pm](void*, int result) {
+            if (result != 0) {
+                SPDK_ERRLOG("load osd failed: %s\n", spdk_strerror(result));
+                osd_exit_code = result;
                 std::raise(SIGINT);
                 return;
             }
-            if(spdk_get_thread() != cur_thread){
-                spdk_thread_send_msg(cur_thread, osd_load_done, arg);
-            } else {
-                osd_load_done(arg);
-            }
-        };
-        auto shard_num = core_sharded::get_core_sharded().count();
-        utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, load_done, ctx);
-
-        auto &shard = core_sharded::get_core_sharded();
-        for(shard_id = 0; shard_id < shard_num; shard_id++){
-            shard.invoke_on(
-              shard_id,
-              [this, shard_id, ctx, complete](){
-                ctx->loads.on_shard(shard_id).set_blobs(
-                    std::move(recovered_partitions[shard_id]), std::move(recovered_objects[shard_id]));
-
-                ctx->loads.on_shard(shard_id).start_load(shard_id, complete, ctx);
-              });
-        }
+            // Publish the recovered PG map before starting OSD services.
+            g_monitor_client->load_pgs();
+            service_init(pm, server, [server](bool ok) {
+                if (!ok) {
+                    SPDK_ERRLOG("service init failed\n");
+                    osd_exit_code = -EINVAL;
+                    std::raise(SIGINT);
+                    return;
+                }
+                start_monitor(server);
+            });
+        });
     }
 };
 
@@ -843,9 +661,9 @@ static void osd_service_load(void *arg){
 	g_monitor_client->start();
 	g_monitor_client->emplace_apply_id_request(
 	  server->osd_uuid,
-	  [server](const monitor::client::response_status status,
-            monitor::client::request_context* req_ctx) {
-	      if (status != monitor::client::response_status::ok) {
+	  [server](const monitor::monitor_client::response_status status,
+            monitor::monitor_client::request_context* req_ctx) {
+	      if (status != monitor::monitor_client::response_status::ok) {
 	          SPDK_ERRLOG("OSD UUID registration failed for %s\n", server->osd_uuid.c_str());
           osd_exit_code = -EINVAL;
           std::raise(SIGINT);
@@ -853,7 +671,7 @@ static void osd_service_load(void *arg){
       }
 
       auto* response = std::get_if<
-        std::unique_ptr<monitor::client::apply_id_response>>(&req_ctx->response_data);
+        std::unique_ptr<monitor::monitor_client::apply_id_response>>(&req_ctx->response_data);
       if (response == nullptr || !response->get() || response->get()->id < 0) {
           SPDK_ERRLOG("Monitor returned an invalid OSD ID for UUID %s\n", server->osd_uuid.c_str());
           osd_exit_code = -EINVAL;
@@ -976,7 +794,7 @@ static void storage_started(server_t *server) {
 
     SPDK_INFOLOG(osd, "start calling storage_load\n");
     storage_load(server->bdev_disk, storage_load_complete, server, &server->osd_uuid,
-                 osd_recovery_handlers());
+                 recovered_pgs.scan_handlers(core_sharded::get_core_sharded().count()));
 }
 
 static void on_app_started(void* arg) {
@@ -1185,7 +1003,7 @@ static void osd_stop(void *arg) noexcept {
     SPDK_NOTICELOG("Stop the osd service, thread id %lu\n", utils::get_spdk_thread_id());
     switch (cur_stop_state) {
     case stop_state::data_statistics: {
-        cur_stop_state = stop_state::monitor_client;
+        cur_stop_state = stop_state::controlplane;
         if(g_data_statistics){
             SPDK_NOTICELOG("Stopping the data statistics\n");
             g_data_statistics->stop(on_osd_stop);
@@ -1193,7 +1011,7 @@ static void osd_stop(void *arg) noexcept {
         }
         [[fallthrough]];
     }
-    case stop_state::monitor_client: {
+    case stop_state::controlplane: {
         cur_stop_state = stop_state::pg_manager;
         if (g_monitor_client) {
             SPDK_NOTICELOG("Stopping the monitor client\n");
@@ -1629,7 +1447,7 @@ run_chunkserver(int argc, char *argv[])
     opts.rpc_addr = sock_path.c_str();
 	/* Blocks until the application is exiting */
 	rc = spdk_app_start(&opts, on_app_started, &osd_server);
-    if(rc == err::E_INVAL){
+    if(rc == -EINVAL){
         std::cerr << "the disk " << osd_server.bdev_addr << " is probably invalid" << std::endl;
     }
 

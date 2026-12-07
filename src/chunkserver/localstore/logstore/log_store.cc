@@ -1,5 +1,5 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
-#include "localstore/logstore/log_store.h"
+#include "localstore/logstore/rolling_blob.h"
 #include "localstore/core/blob_manager.h"
 
 #include <spdk/crc32.h>
@@ -24,6 +24,70 @@ struct batch {
     void* arg;
 };
 }
+
+log_store::log_store(rolling_blob* blob) : _blob(blob) {}
+log_store::~log_store() { if (_blob && !_closed) _blob->stop(); }
+
+void log_store::create(spdk_blob_store* bs, spdk_io_channel* channel, uint64_t bytes,
+                       const spdk_blob_xattr_opts& xattrs, open_complete done) {
+    make_rolling_blob(bs, channel, bytes, [done = std::move(done)](void*, rolling_blob* blob, int rc) {
+        done(blob ? std::make_unique<log_store>(blob) : nullptr, rc);
+    }, nullptr, &xattrs);
+}
+
+void log_store::open(spdk_blob_store* bs, spdk_io_channel* channel, spdk_blob_id id, open_complete done) {
+    open_rolling_blob(id, bs, channel, [done = std::move(done)](void*, rolling_blob* blob, int rc) {
+        done(blob ? std::make_unique<log_store>(blob) : nullptr, rc);
+    }, nullptr);
+}
+
+std::unique_ptr<log_store> log_store::adopt(spdk_blob_store* bs, spdk_io_channel* channel, spdk_blob* blob) {
+    return std::make_unique<log_store>(make_rolling_blob(bs, channel, blob));
+}
+
+void log_store::load_legacy_bounds(rblob_op_complete cb, void* arg) {
+    _blob->load_md(std::move(cb), arg);
+}
+
+void log_store::append(buffer_list data, rblob_rw_complete cb, void* arg) {
+    _blob->append(std::move(data), std::move(cb), arg);
+}
+
+void log_store::read(uint64_t pos, uint64_t length, buffer_list data, rblob_rw_complete cb,
+                     void* arg, bool recovery) {
+    _blob->read(pos, length, std::move(data), std::move(cb), arg, recovery);
+}
+
+void log_store::read(uint64_t pos, uint64_t length, spdk_buffer data, rblob_rw_complete cb,
+                     void* arg, bool recovery) {
+    _blob->read(pos, length, data, std::move(cb), arg, recovery);
+}
+
+void log_store::recover_legacy(check_and_handle_data_func decode, rblob_op_complete cb, void* arg) {
+    _blob->load(std::move(cb), arg, std::move(decode));
+}
+
+void log_store::trim_back(uint64_t length, rblob_op_complete cb, void* arg) {
+    _blob->trim_back(length, std::move(cb), arg);
+}
+
+void log_store::trim_front(uint64_t length, rblob_op_complete cb, void* arg) {
+    _blob->trim_front(length, std::move(cb), arg);
+}
+
+void log_store::remove_blob(spdk_blob_store* bs, rblob_op_complete cb, void* arg) {
+    _blob->remove_blob(bs, std::move(cb), arg);
+}
+
+uint64_t log_store::back_pos() const { return _blob->back_pos(); }
+uint64_t log_store::front_pos() const { return _blob->front_pos(); }
+uint64_t log_store::used() const { return _blob->used(); }
+uint64_t log_store::size() const { return _blob->size(); }
+uint64_t log_store::remain() const { return _blob->remain(); }
+void log_store::finish_legacy_replay(uint64_t pos) { _blob->set_front(pos); }
+bool log_store::should_trim(float threshold) const { return _blob->should_trim(threshold); }
+uint64_t log_store::get_trim_pos(float fraction) const { return _blob->get_trim_pos(fraction); }
+std::string log_store::dump_state() const { return _blob->dump_state(); }
 
 void log_store::append_records(std::span<buffer_list> payloads, rblob_rw_complete done, void* arg) {
     const auto start = front_pos();

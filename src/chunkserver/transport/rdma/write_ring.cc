@@ -3,6 +3,8 @@
 #include "runtime/utils.h"
 
 #include <infiniband/verbs.h>
+#include <google/protobuf/message_lite.h>
+#include <cerrno>
 #include <spdk/env.h>
 #include <spdk/log.h>
 
@@ -212,6 +214,17 @@ std::shared_ptr<const write_ring_registry::queue> write_ring_registry::acquire(
 
     SPDK_INFOLOG(msg, "create write ring for peer %s\n", peer_address.c_str());
     return create_write_ring(pd, peer_address, slot_count, slot_size, lease_us);
+}
+
+int write_ring_registry::parse_slot(uint64_t queue_id, uint32_t slot_index, uint32_t size,
+                                    google::protobuf::MessageLite& message) {
+    auto queue = get(queue_id);
+    if (!queue) return -ENOENT;
+    if (slot_index >= queue->buffers().size()) return -EINVAL;
+
+    const auto& slot = queue->buffers()[slot_index];
+    if (size > slot.capacity()) return -EMSGSIZE;
+    return message.ParseFromArray(slot.bytes(), size) ? 0 : -EBADMSG;
 }
 
 } // namespace msg::rdma

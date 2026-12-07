@@ -25,42 +25,28 @@ storage_manager& global_storage(uint32_t shard_id) {
     return g_st_mgr.on_shard(shard_id);
 }
 
-static void
-_storage_init(utils::context *ctx, uint32_t shard_id) {
-  SPDK_INFOLOG(storage_log, "storage init, thread id %lu, shard %u\n", utils::get_spdk_thread_id(),
-      shard_id);
-  g_st_mgr.on_shard(shard_id).start(
-    shard_id,
-    [shard_id](void *arg, int serror){
-      utils::context *ctx = (utils::context *)arg;
-      SPDK_NOTICELOG("storage init done in shard %u.\n", core_sharded::get_core_sharded().this_shard_id());
-      ctx->complete(serror);
-    },
-    ctx
-  );
+namespace {
+template<typename Work>
+void on_storage_shards(Work work, storage_op_complete done, void* arg) {
+    auto& shards = core_sharded::get_core_sharded();
+    const auto count = shards.count();
+    auto* ctx = new utils::switch_core_context{
+        .cb_fn = std::move(done), .arg = arg, .thread = spdk_get_thread(), .serror = 0
+    };
+    auto* complete = new utils::multi_complete(count, count, utils::switch_core_func, ctx);
+    for (uint32_t id = 0; id < count; ++id) {
+        shards.invoke_on(id, [work, id, complete] {
+            work(id, [](void* arg, int rc) { static_cast<utils::context*>(arg)->complete(rc); }, complete);
+        });
+    }
 }
 
-static void
-start_kv_shards(storage_op_complete cb_fn, void* arg){
-  auto &shard = core_sharded::get_core_sharded();
-  auto cur_thread = spdk_get_thread();
-
-  auto shard_num = core_sharded::get_core_sharded().count();
-  auto ctx = new utils::switch_core_context{.cb_fn = std::move(cb_fn), .arg = arg, .thread = cur_thread, .serror = 0};
-  utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
-  g_st_mgr.start();
-
-  SPDK_INFOLOG(storage_log, "storage init in thread id: %lu, shard_num %u\n",
-      utils::get_spdk_thread_id(), shard_num);
-
-  for(uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(
-      shard_id,
-      [complete, shard_id](){
-        _storage_init(complete, shard_id);
-      }
-    );
-  }
+void start_kv_shards(storage_op_complete done, void* arg) {
+    g_st_mgr.start();
+    on_storage_shards([](uint32_t id, storage_op_complete complete, void* arg) {
+        g_st_mgr.on_shard(id).start(id, std::move(complete), arg);
+    }, std::move(done), arg);
+}
 }
 
 void storage_init(std::string& bdev_name, const std::string& uuid, bool force,
@@ -72,76 +58,16 @@ void storage_init(std::string& bdev_name, const std::string& uuid, bool force,
         }, arg);
 }
 
-static void
-_storage_fini(utils::context *ctx, uint32_t shard_id) {
-  SPDK_INFOLOG(storage_log, "storage fini, thread id %lu, shard %u\n",
-      utils::get_spdk_thread_id(), shard_id);
-
-  if(!g_st_mgr.shard_is_started(shard_id)){
-    ctx->complete(0);
-    return;
-  }
-  g_st_mgr.on_shard(shard_id).stop(
-    [shard_id](void *arg, int error){
-        if (error) {
-            SPDK_ERRLOG("storage_fini in shard %u, error:%s\n", shard_id, spdk_strerror(error));
-        }
-        utils::context *ctx = (utils::context *)arg;
-        SPDK_INFOLOG(storage_log, "storage fini done in shard %u.\n", shard_id);
-        ctx->complete(error);
-        return;
-    },
-    ctx
-  );
-}
-
-
-void
-storage_fini(storage_op_complete cb_fn, void* arg){
-  auto &shard = core_sharded::get_core_sharded();
-  auto cur_thread = spdk_get_thread();
-
-  auto fini_done = [cb_fn = std::move(cb_fn)](void *arg, int rerrno){
-    g_st_mgr.stop();
-    blobstore_fini([cb_fn, rerrno](void* arg, int unload_rc) {
-        cb_fn(arg, rerrno ? rerrno : unload_rc);
+void storage_fini(storage_op_complete done, void* arg) {
+    on_storage_shards([](uint32_t id, storage_op_complete complete, void* arg) {
+        if (!g_st_mgr.shard_is_started(id)) { complete(arg, 0); return; }
+        g_st_mgr.on_shard(id).stop(std::move(complete), arg);
+    }, [done = std::move(done)](void* arg, int rc) {
+        g_st_mgr.stop();
+        blobstore_fini([done, rc](void* arg, int unload_rc) {
+            done(arg, rc ? rc : unload_rc);
+        }, arg);
     }, arg);
-  };
-
-  auto shard_num = core_sharded::get_core_sharded().count();
-  auto ctx = new utils::switch_core_context{.cb_fn = std::move(fini_done), .arg = arg, .thread = cur_thread, .serror = 0};
-  utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
-
-  for(uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(
-      shard_id,
-      [complete, shard_id](){
-        _storage_fini(complete, shard_id);
-      }
-    );
-  }
-}
-
-namespace {
-void load_kv_shards(std::shared_ptr<const std::vector<kv_recovery>> recovered,
-                    storage_op_complete cb_fn, void* arg) {
-    auto& shards = core_sharded::get_core_sharded();
-    auto shard_count = shards.count();
-    auto* ctx = new utils::switch_core_context{
-        .cb_fn = std::move(cb_fn), .arg = arg, .thread = spdk_get_thread(), .serror = 0
-    };
-    auto* complete = new utils::multi_complete(shard_count, shard_count, utils::switch_core_func, ctx);
-    g_st_mgr.start();
-    for (uint32_t shard_id = 0; shard_id < shard_count; ++shard_id) {
-        shards.invoke_on(shard_id, [complete, recovered, shard_id]() {
-            const auto& blobs = (*recovered)[shard_id];
-            g_st_mgr.on_shard(shard_id).load(shard_id, blobs.wal, blobs.checkpoint,
-                blobs.new_checkpoint, [](void* arg, int rc) {
-                    static_cast<utils::context*>(arg)->complete(rc);
-                }, complete);
-        });
-    }
-}
 }
 
 void storage_load(std::string& bdev_name, storage_op_complete cb_fn, void* arg,
@@ -155,6 +81,12 @@ void storage_load(std::string& bdev_name, storage_op_complete cb_fn, void* arg,
             done(arg, rc);
             return;
         }
-        load_kv_shards(recovered, std::move(done), arg);
+        g_st_mgr.start();
+        on_storage_shards([recovered](uint32_t id, storage_op_complete complete, void* arg) {
+            const auto& blobs = (*recovered)[id];
+            g_st_mgr.on_shard(id).load(id, blobs.wal, blobs.checkpoint,
+                                      blobs.new_checkpoint, std::move(complete), arg,
+                                      blobs.retired_checkpoint);
+        }, std::move(done), arg);
     }, arg, osd_uuid, std::move(handlers));
 }

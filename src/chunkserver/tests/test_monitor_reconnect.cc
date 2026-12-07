@@ -1,7 +1,7 @@
 // Copyright (c) 2026 OmniStore contributors.
 // OmniStore is licensed under Mulan PSL v2.
 
-#include "osd/controlplane/client.h"
+#include "service/monitor_client.h"
 
 #include <grpcpp/server_builder.h>
 
@@ -32,7 +32,7 @@ void require(bool condition, const char* message) {
     }
 }
 
-int invoke(monitor::client::cluster& client) {
+int invoke(monitor::monitor_client::cluster& client) {
     auto completion = std::make_shared<std::promise<int>>();
     auto future = completion->get_future();
     require(client.call_async(msg::Request{},
@@ -55,7 +55,7 @@ int main() {
     require(server != nullptr && port > 0, "failed to start test Monitor");
 
     {
-        monitor::client::cluster client(
+        monitor::monitor_client::cluster client(
           {{"127.0.0.1", static_cast<uint16_t>(port)}}, 1, std::chrono::seconds(1));
         require(invoke(client) == 0, "initial Monitor RPC failed");
         for (int attempt = 0; attempt < 3; ++attempt) {
@@ -70,7 +70,7 @@ int main() {
     server->Wait();
     server.reset();
     {
-        monitor::client::cluster client(
+        monitor::monitor_client::cluster client(
           {{"127.0.0.1", static_cast<uint16_t>(port)}}, 1, std::chrono::seconds(1));
         require(invoke(client) != 0, "offline Monitor acknowledged a request");
         grpc::ServerBuilder restart;

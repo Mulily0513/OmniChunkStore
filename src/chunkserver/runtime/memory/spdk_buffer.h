@@ -225,20 +225,15 @@ public:
   }
 
   bool put(const char* ptr, size_t len) {
-      if (this->remain() < len) { return false; }
-
-      if (_itor->remain() < len) {
-          auto prev = _itor++;
-          size_t prev_bytes = prev->remain();
-          _itor->reset();
-
-          prev->append(ptr, prev_bytes);
-          _itor->append(ptr + prev_bytes, len - prev_bytes);
-          _used += len;
-          return true;
-      }
-      _itor->append(ptr, len);
+      if (remain() < len) return false;
       _used += len;
+      while (len) {
+          if (!_itor->remain()) (++_itor)->reset();
+          const auto chunk = std::min(len, _itor->remain());
+          _itor->append(ptr, chunk);
+          ptr += chunk;
+          len -= chunk;
+      }
       return true;
   }
 
@@ -248,6 +243,7 @@ public:
           return false;
       };
 
+      if (size > remain()) return false;
       str.resize(size);
       // std::cout << "get str_size:" << size << std::endl;
       if (!get(str.data(), size)) {
@@ -291,31 +287,16 @@ public:
   }
 
   bool get(char* ptr, size_t len) {
-      if (this->remain() < len) { return false; }
-
-      if (_itor->remain() < len) {
-          auto prev = _itor++;
-          size_t prev_bytes = prev->remain();
-          _itor->reset();
-
-          // SPDK_NOTICELOG("1 str size:%lu used:%lu remain:%lu len:%lu \n",
-          //     prev->size(), prev->used(), prev->remain(), len);
-          memcpy(ptr, prev->get_append(), prev_bytes);
-          memcpy(ptr + prev_bytes, _itor->get_append(), len - prev_bytes);
-          prev->inc(prev_bytes);
-          _itor->inc(len - prev_bytes);
-
-          _used += len;
-          return true;
-      }
-
-
-      memcpy(ptr, _itor->get_append(), len);
-      // std::string str(_itor->get_append(), len);
-      // std::cout << "get str:" << str.c_str() << " used:" << _used << " len:" << len << std::endl;
-      // SPDK_NOTICELOG("2 str:%s used:%lu\n", str.c_str(), _used);
-      _itor->inc(len);
+      if (remain() < len) return false;
       _used += len;
+      while (len) {
+          if (!_itor->remain()) (++_itor)->reset();
+          const auto chunk = std::min(len, _itor->remain());
+          std::memcpy(ptr, _itor->get_append(), chunk);
+          _itor->inc(chunk);
+          ptr += chunk;
+          len -= chunk;
+      }
       return true;
   }
 

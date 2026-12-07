@@ -71,8 +71,8 @@ struct kvstore_ckpt_ctx {
 
 class kvstore {
 public:
-    kvstore(rolling_blob* rblob, uint32_t shard_id)
-      : wal(rblob)
+    kvstore(std::unique_ptr<localstore::log_store> rblob, uint32_t shard_id)
+      : wal(std::move(rblob))
       , checkpoint(shard_id){
         uint32_t lcore = spdk_env_get_current_core();
         uint32_t sockid = spdk_env_get_socket_id(lcore);
@@ -105,8 +105,8 @@ public:
     }
 
     //只有在load_kvstore时才会调用
-    void set_checkpoint_blobid(spdk_blob_id checkpoint_blob_id, spdk_blob_id new_checkpoint_blob_id){
-        checkpoint.set_checkpoint_blobid(checkpoint_blob_id, new_checkpoint_blob_id);
+    void set_checkpoint_blobid(spdk_blob_id checkpoint_blob_id, spdk_blob_id new_checkpoint_blob_id, spdk_blob_id retired){
+        checkpoint.set_checkpoint_blobid(checkpoint_blob_id, new_checkpoint_blob_id, retired);
     }
 
     void stop(kvstore_rw_complete cb_fn, void* arg) {
@@ -120,12 +120,17 @@ public:
             _worker_poller = nullptr;
         }
 
-        wal.close(
+        if (working) {
+            pending_stop = std::move(cb_fn);
+            pending_stop_arg = arg;
+            return;
+        }
+        wal->close(
           [cb_fn = std::move(cb_fn), this](void* arg, int rberrno){
             SPDK_NOTICELOG("kvstore stop\n");
             checkpoint.stop(
-              [cb_fn = std::move(cb_fn), this](void* arg, int rberrno){
-                  cb_fn(arg, rberrno);
+              [cb_fn = std::move(cb_fn), rberrno](void* arg, int checkpoint_rc){
+                  cb_fn(arg, rberrno ? rberrno : checkpoint_rc);
               },
               arg);
           },
@@ -185,6 +190,11 @@ public:
             cb_fn(arg, 0);
             return;
         }
+        constexpr auto header = 2 * sizeof(uint64_t);
+        if (!write_buf.get_buf() || op_length > write_buf.size() - header) {
+            cb_fn(arg, !write_buf.get_buf() ? -ENOMEM : -E2BIG);
+            return;
+        }
         working = true;
 
         struct kvstore_write_ctx* ctx = new kvstore_write_ctx();
@@ -201,7 +211,7 @@ public:
         SPDK_DEBUGLOG(kvlog, "op size:%lu op_length:%lu op used:%lu commit used:%lu aligned size:%lu\n",
                 ctx->ops.size(), ctx->op_length, write_buf.used()-sizeof(uint64_t)*2, write_buf.used(), buf.size());
         bl.append_buffer(buf);
-        wal.append(bl, commit_done, ctx);
+        wal->append(bl, commit_done, ctx);
     }
 
     static void commit_done(void *arg, rblob_rw_result result, int rberrno) {
@@ -211,7 +221,7 @@ public:
             SPDK_ERRLOG("kvstore commit failed:%s\n", spdk_strerror(rberrno));
             ctx->kvs->op_log.insert(ctx->kvs->op_log.begin(), ctx->ops.begin(), ctx->ops.end());
             ctx->kvs->op_length += ctx->op_length;
-            ctx->cb_fn(ctx->arg, rberrno);
+            ctx->kvs->finish_work(std::move(ctx->cb_fn), ctx->arg, rberrno);
             delete ctx;
             return;
         }
@@ -221,10 +231,9 @@ public:
         }
 
         SPDK_DEBUGLOG(kvlog, "commit result start_pos:%lu len:%lu, used:%lu size:%lu remain:%lu\n",
-                result.start_pos, result.len, ctx->kvs->wal.used(), ctx->kvs->wal.size(), ctx->kvs->wal.remain());
-        SPDK_DEBUGLOG(kvlog, "commit_done, rblob back pos %lu  front pos %lu\n", ctx->kvs->wal.back_pos(), ctx->kvs->wal.front_pos());
-        ctx->kvs->working = false;
-        ctx->cb_fn(ctx->arg, 0);
+                result.start_pos, result.len, ctx->kvs->wal->used(), ctx->kvs->wal->size(), ctx->kvs->wal->remain());
+        SPDK_DEBUGLOG(kvlog, "commit_done, rblob back pos %lu  front pos %lu\n", ctx->kvs->wal->back_pos(), ctx->kvs->wal->front_pos());
+        ctx->kvs->finish_work(std::move(ctx->cb_fn), ctx->arg, 0);
         delete ctx;
     }
 
@@ -240,7 +249,7 @@ public:
         PutFixed64(write_buf, ops.size());
 
         for (auto& op : ops) {
-            SPDK_DEBUGLOG(kvlog, "++++++  key: %s value: %s\n", op.key.c_str(), op.value->c_str());
+            SPDK_DEBUGLOG(kvlog, "++++++  key: %s value: %s\n", op.key.c_str(), op.value ? op.value->c_str() : "(delete)");
             PutString(write_buf, op.key);
             PutOptString(write_buf, op.value);
         }
@@ -249,27 +258,21 @@ public:
         encode_fixed64(write_buf.get_buf(), data_size);
     }
 
-    std::vector<op> deserialize_op() {
-        bool rc;
-        uint64_t data_size = 0;
-        uint64_t op_size = 0;
-        std::string key;
-        std::optional<std::string> value;
-        std::vector<op> ops;
-
-        read_buf.reset();
-        rc = GetFixed64(read_buf, data_size);
-        rc = GetFixed64(read_buf, op_size);
-        if(data_size == 0 || op_size == 0)
-            return ops;
-
-        ops.reserve(op_size);
-        for (size_t i = 0; i < op_size; i++) {
-            rc = GetString(read_buf, key);
-            rc = GetOptString(read_buf, value);
-            ops.emplace_back(std::move(key), std::move(value));
+    bool deserialize_op(uint64_t size, std::vector<op>& ops) {
+        spdk_buffer input(read_buf.get_buf(), size);
+        uint64_t stored_size = 0;
+        uint64_t count = 0;
+        if (!GetFixed64(input, stored_size) || stored_size != size ||
+            !GetFixed64(input, count) || count > input.remain() / (2 * sizeof(uint64_t))) {
+            return false;
         }
-        return ops;
+        ops.reserve(count);
+        while (count--) {
+            op entry;
+            if (!GetString(input, entry.key) || !GetOptString(input, entry.value)) return false;
+            ops.push_back(std::move(entry));
+        }
+        return input.remain() == 0;
     }
 
 public:
@@ -293,8 +296,8 @@ public:
         if (working) { return false; }
 
         if (need_checkpoint()) {
-            SPDK_DEBUGLOG(kvlog, "need_checkpoint. op_length:%lu wal.remain:%lu\n",
-                        op_length, wal.remain());
+            SPDK_DEBUGLOG(kvlog, "need_checkpoint. op_length:%lu wal->remain:%lu\n",
+                        op_length, wal->remain());
             // save checkpoint之后commit
             save_checkpoint(
               [](void* arg, int ckerrno){
@@ -304,8 +307,8 @@ public:
               this);
             return true;
         } else if (need_commit()) {
-            SPDK_DEBUGLOG(kvlog, "need_commit. op_length:%lu op_size:%lu wal.remain:%lu\n",
-                        op_length, op_log.size(), wal.remain());
+            SPDK_DEBUGLOG(kvlog, "need_commit. op_length:%lu op_size:%lu wal->remain:%lu\n",
+                        op_length, op_log.size(), wal->remain());
             // 如果不需要save checkpoint，就判断是否需要commit
             commit([](void *, int){ }, nullptr);
             return true;
@@ -314,7 +317,7 @@ public:
     }
 
     /// TODO: 这里可以改成，判断rblob剩余空间，是否足够op_log下一次写入
-    bool need_checkpoint() { return op_length > wal.remain(); }
+    bool need_checkpoint() { return op_length > wal->remain(); }
 
 public:
     /**
@@ -327,26 +330,29 @@ public:
         }
         working = true;
 
-        uint64_t pr_size;
-        struct kvstore_ckpt_ctx* ctx = new kvstore_ckpt_ctx();
+        auto* ctx = new kvstore_ckpt_ctx{.kvs = this, .kv_ckpt = &checkpoint,
+            .cb_fn = std::move(cb_fn), .arg = arg};
+        uint64_t bytes = sizeof(uint64_t);
+        for (const auto& [key, value] : table) {
+            bytes += LengthString(key) + LengthString(value);
+        }
 
-        ctx->kvs = this;
-        ctx->cb_fn = std::move(cb_fn);
-        ctx->arg = arg;
-        ctx->kv_ckpt = &checkpoint;
-
-        buffer_list bl = make_buffer_list(1);
-        auto bl_encoder = buffer_list_encoder(bl);
-        bl_encoder.put(table.size());
-        for (auto& pr : table) {
-            // 如果当前sbuf不够存，那就在后面再追加一块内存
-            pr_size = LengthString(pr.first) + LengthString(pr.second);
-            if (pr_size > bl_encoder.remain()) {
-                bl.append_buffer(buffer_pool_get());
+        buffer_list bl;
+        const auto pages = SPDK_CEIL_DIV(bytes, 4096);
+        for (uint64_t page = 0; page < pages; ++page) {
+            auto buffer = buffer_pool_get();
+            if (!buffer.get_buf()) {
+                free_buffer_list(bl);
+                checkpoint_trim_complete(ctx, -ENOMEM);
+                return;
             }
-
-            bl_encoder.put(pr.first);
-            bl_encoder.put(pr.second);
+            bl.append_buffer(buffer);
+        }
+        buffer_list_encoder encoder(bl);
+        encoder.put(table.size());
+        for (const auto& [key, value] : table) {
+            encoder.put(key);
+            encoder.put(value);
         }
         ctx->bl = std::move(bl);
 
@@ -358,6 +364,10 @@ public:
     // 开始之后直接写
     static void checkpoint_start_complete(void *arg, int ckerror) {
         struct kvstore_ckpt_ctx* ctx = (kvstore_ckpt_ctx*)arg;
+        if (ckerror) {
+            checkpoint_failed(ctx, ckerror);
+            return;
+        }
 
         // SPDK_WARNLOG("checkpoint_start_complete\n");
         ctx->kv_ckpt->write_checkpoint(ctx->bl, checkpoint_write_complete, ctx);
@@ -366,6 +376,10 @@ public:
     // 写完就finish
     static void checkpoint_write_complete(void *arg, int ckerror) {
         struct kvstore_ckpt_ctx* ctx = (kvstore_ckpt_ctx*)arg;
+        if (ckerror) {
+            checkpoint_failed(ctx, ckerror);
+            return;
+        }
         auto shard_id = core_sharded::get_core_sharded().this_shard_id();
 
         SPDK_DEBUGLOG(kvlog, "checkpoint_write_complete in shard %u\n", shard_id);
@@ -381,9 +395,28 @@ public:
     // finish之后trim
     static void checkpoint_finish_complete(void *arg, int ckerror) {
         struct kvstore_ckpt_ctx* ctx = (kvstore_ckpt_ctx*)arg;
+        if (ckerror) {
+            checkpoint_failed(ctx, ckerror);
+            return;
+        }
 
         // SPDK_WARNLOG("checkpoint_finish_complete\n");
-        ctx->kvs->wal.trim_back(ctx->kvs->wal.used(), checkpoint_trim_complete, ctx);
+        const auto shard = core_sharded::get_core_sharded().this_shard_id();
+        storage_flush(shard, [ctx, shard](int rc) {
+            if (rc) { checkpoint_trim_complete(ctx, rc); return; }
+            ctx->kvs->wal->trim_back(ctx->kvs->wal->used(),
+                [ctx, shard](void*, int rc) {
+                    if (rc) { checkpoint_trim_complete(ctx, rc); return; }
+                    storage_flush(shard, [ctx](int rc) { checkpoint_trim_complete(ctx, rc); });
+                }, nullptr);
+        });
+    }
+
+    static void checkpoint_failed(kvstore_ckpt_ctx* ctx, int rc) {
+        ctx->kv_ckpt->delete_new_blob([ctx, rc](void*, int cleanup_rc) {
+            if (cleanup_rc) SPDK_ERRLOG("checkpoint cleanup failed: %d\n", cleanup_rc);
+            checkpoint_trim_complete(ctx, rc);
+        }, nullptr);
     }
 
     // trim后调用cb_fn
@@ -392,8 +425,7 @@ public:
 
         SPDK_DEBUGLOG(kvlog, "checkpoint_trim_complete in core %u\n", core_sharded::get_core_sharded().this_shard_id());
         free_buffer_list(ctx->bl);
-        ctx->kvs->working = false;
-        ctx->cb_fn(ctx->arg, ckerror);
+        ctx->kvs->finish_work(std::move(ctx->cb_fn), ctx->arg, ckerror);
         delete ctx;
     }
 
@@ -468,6 +500,7 @@ public:
       complete:
         if (!rc) {
             SPDK_ERRLOG("bl_encoder get failed.\n");
+            ckerror = -EBADMSG;
         }
         free_buffer_list(ctx->bl);
         ctx->cb_fn(ctx->arg, ckerror);
@@ -478,18 +511,28 @@ public:
 
     void replay(kvstore_rw_complete cb_fn, void* arg);
 
-public:
+private:
     absl::flat_hash_map<std::string, std::string> table;
     std::vector<op> op_log;
     uint64_t op_length = 0;
 
     spdk_buffer write_buf;
     spdk_buffer read_buf;
-    localstore::log_store wal;
+    std::unique_ptr<localstore::log_store> wal;
     kv_checkpoint checkpoint;
     // checkpoint和commit都由poller触发执行
-    struct spdk_poller *_worker_poller;
+    struct spdk_poller *_worker_poller = nullptr;
     bool working = false;
+    kvstore_rw_complete pending_stop;
+    void* pending_stop_arg = nullptr;
+
+    void finish_work(kvstore_rw_complete done, void* arg, int rc) {
+        working = false;
+        auto stop_done = std::move(pending_stop);
+        auto* stop_arg = pending_stop_arg;
+        done(arg, rc);
+        if (stop_done) stop(std::move(stop_done), stop_arg);
+    }
 
     friend class kvstore_loader;
 };
@@ -498,7 +541,7 @@ class kvstore_loader {
 public:
     kvstore_loader(kvstore* k)
     : kvs(k)
-    , rblob(&kvs->wal)
+    , rblob(kvs->wal.get())
     , read_buf(kvs->read_buf)
     , pos(rblob->back_pos())
     , end(rblob->front_pos()) { };
@@ -540,7 +583,7 @@ public:
         // 可能仍保留上一次读取的内容，不能继续反序列化旧数据，否则会在
         // EOF 处同步递归 replay，最终耗尽栈并导致 OSD 崩溃。
         if (result.len == 0) {
-            ctx->rblob->set_front(ctx->start_pos);
+            ctx->rblob->finish_legacy_replay(ctx->start_pos);
             ctx->cb_fn(ctx->arg, 0);
             delete ctx->kvloader;
             delete ctx;
@@ -549,6 +592,16 @@ public:
 
         ctx->read_buf.reset();
         GetFixed64(ctx->read_buf, data_size);
+        const auto remaining = ctx->rblob->size() - (ctx->start_pos - ctx->rblob->back_pos());
+        if (data_size && (data_size < 2 * sizeof(uint64_t) ||
+            data_size > ctx->read_buf.size() || SPDK_ALIGN_CEIL(data_size, 4096) > remaining)) {
+            const auto rc = ctx->start_pos < ctx->rblob->front_pos() ? -EBADMSG : 0;
+            if (!rc) ctx->rblob->finish_legacy_replay(ctx->start_pos);
+            ctx->cb_fn(ctx->arg, rc);
+            delete ctx->kvloader;
+            delete ctx;
+            return;
+        }
         // 每次都先读4096个字节，超出大小才会继续读
         if (data_size > ctx->len) {
             ctx->len = SPDK_ALIGN_CEIL(data_size, 4096);
@@ -559,7 +612,15 @@ public:
             return;
         }
 
-        auto ops = ctx->kvs->deserialize_op();
+        std::vector<op> ops;
+        if (data_size && !ctx->kvs->deserialize_op(data_size, ops)) {
+            const auto rc = ctx->start_pos < ctx->rblob->front_pos() ? -EBADMSG : 0;
+            if (!rc) ctx->rblob->finish_legacy_replay(ctx->start_pos);
+            ctx->cb_fn(ctx->arg, rc);
+            delete ctx->kvloader;
+            delete ctx;
+            return;
+        }
         for (auto& op : ops) {
             SPDK_INFOLOG(kvlog, "------  key: %s value: %s\n", op.key.c_str(), op.value.value_or("nullopt").c_str());
             ctx->kvs->apply_op(op.key, op.value);
@@ -582,7 +643,7 @@ public:
             ctx->rblob->read(ctx->start_pos, 4096, buf, replay_one_batch_done, ctx, true);
             return;
         }
-        ctx->rblob->set_front(ctx->start_pos);
+        ctx->rblob->finish_legacy_replay(ctx->start_pos);
         SPDK_DEBUGLOG(kvlog, "rblob back pos %lu  front pos %lu\n", ctx->rblob->back_pos(), ctx->rblob->front_pos());
 
         // 到这里说明replay完成了，到达终点
@@ -644,4 +705,4 @@ void make_kvstore(struct spdk_blob_store *bs,
 void load_kvstore(spdk_blob_id blob_id, spdk_blob_id checkpoint_blob_id,
                   spdk_blob_id new_checkpoint_blob_id, struct spdk_blob_store *bs,
                   struct spdk_io_channel *channel,
-                  make_kvs_complete cb_fn, void* arg);
+                  make_kvs_complete cb_fn, void* arg, spdk_blob_id retired = 0);

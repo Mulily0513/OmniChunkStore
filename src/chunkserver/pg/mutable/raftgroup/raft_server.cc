@@ -14,6 +14,7 @@
  * found in the raft/LICENSE file.
  */
 
+#include "raft_error.h"
 #include "pg/types.h"
 #include <string.h>
 #include <assert.h>
@@ -26,7 +27,7 @@
 #include "raft_log.h"
 #include "spdk/log.h"
 #include "spdk/env.h"
-#include "status.h"
+#include "error.h"
 #include "localstore/kvstore/kv_store.h"
 #include "runtime/md5.h"
 #include "observability/metrics.h"
@@ -37,11 +38,11 @@ constexpr long recovery_max_entry_num = 100;
 int raft_state_to_errno(raft_op_state state){
     switch (state){
     case raft_op_state::RAFT_INIT:
-        return err::RAFT_ERR_PG_INITIALIZING;
+        return err::PG_INITIALIZING;
     case raft_op_state::RAFT_DOWN:
-        return err::RAFT_ERR_PG_SHUTDOWN;
+        return err::PG_SHUTDOWN;
     case raft_op_state::RAFT_DELETE:
-        return err::RAFT_ERR_PG_DELETED;
+        return err::PG_DELETED;
     case raft_op_state::RAFT_ACTIVE:
         return err::E_SUCCESS;
     default:
@@ -419,20 +420,20 @@ int raft_server_t::raft_process_appendentries_reply(
     node->raft_set_suppress_heartbeats(false);
     if (!raft_is_leader()){
         SPDK_ERRLOG("node %d is not leader\n", raft_get_nodeid());
-        process_response(err::RAFT_ERR_NOT_LEADER, node->raft_get_end_idx());
-        return err::RAFT_ERR_NOT_LEADER;
+        process_response(err::PG_NOT_LEADER, node->raft_get_end_idx());
+        return err::PG_NOT_LEADER;
     }
 
-    if(r->success() == err::RAFT_ERR_NOT_FOUND_PG
-            || r->success() == err::E_ENOSPC
-            || r->success() == err::RAFT_ERR_SHUTDOWN){
+    if(r->success() == err::PG_NOT_FOUND
+            || r->success() == -ENOSPC
+            || r->success() == raft_error::SHUTDOWN){
         SPDK_ERRLOG("handle append entry request of pg %lu.%lu at node %d failed: %s\n",
                 _pool_id, _pg_id, r->node_id(), err::string_status(r->success()));
         process_response(r->success(), node->raft_get_end_idx());
         return r->success();
-    }else if(r->success() == err::RAFT_ERR_PG_SHUTDOWN
-            || r->success() == err::RAFT_ERR_PG_INITIALIZING
-            || r->success() == err::RAFT_ERR_PG_DELETED){
+    }else if(r->success() == err::PG_SHUTDOWN
+            || r->success() == err::PG_INITIALIZING
+            || r->success() == err::PG_DELETED){
         SPDK_WARNLOG("handle append entry request of pg %lu.%lu at node %d failed: %s\n",
                 _pool_id, _pg_id, r->node_id(), err::string_status(r->success()));
         process_response(r->success(), node->raft_get_end_idx());
@@ -447,15 +448,15 @@ int raft_server_t::raft_process_appendentries_reply(
         raft_become_follower();
         raft_set_current_leader(-1);
         SPDK_ERRLOG("node %d change from leader to follow: node id %d term %ld\n", raft_get_nodeid(), node->raft_node_get_id(), r->term());
-        process_response(err::RAFT_ERR_NOT_LEADER, node->raft_get_end_idx());
-        return err::RAFT_ERR_NOT_LEADER;
+        process_response(err::PG_NOT_LEADER, node->raft_get_end_idx());
+        return err::PG_NOT_LEADER;
     }
     else if (raft_get_current_term() != r->term()){
         SPDK_WARNLOG("current term %ld:  res term: %ld\n", raft_get_current_term(), r->term());
         return 1;
     }
 
-    if(r->success() == err::E_INVAL){
+    if(r->success() == -EINVAL){
         // A follower can report a stale or otherwise inconsistent index that
         // is ahead of this leader (for example after a restart with an
         // incomplete local log).  Recovery must never ask the leader's disk
@@ -474,7 +475,7 @@ int raft_server_t::raft_process_appendentries_reply(
         return 1;
     }
 
-    if(r->success() == err::RAFT_ERR_LOG_NOT_MATCH){
+    if(r->success() == raft_error::LOG_NOT_MATCH){
         const auto leader_idx = raft_get_current_idx();
         const auto follower_idx = r->current_idx();
         node->raft_node_set_next_idx(
@@ -516,7 +517,7 @@ int raft_server_t::raft_process_appendentries_reply(
             //should recovery
             dispatch_recovery(node);
         }else{
-            process_response(err::RAFT_ERR_UNKNOWN, node->raft_get_end_idx());
+            process_response(err::PG_OPERATION_FAILED, node->raft_get_end_idx());
         }
         return 1;
     }
@@ -664,7 +665,7 @@ int raft_server_t::raft_recv_appendentries(
         /* 1. Reply false if term < currentTerm (§5.1) */
         SPDK_INFOLOG(pg_group, "in pg: %lu.%lu, AE from %d term %ld is less than current term %ld\n",
               _pool_id, _pg_id, ae->node_id(), ae->term(), raft_get_current_term());
-        return hand_error(err::E_INVAL);
+        return hand_error(-EINVAL);
     }
 
     /* update current leader because ae->term is up to date */
@@ -685,7 +686,7 @@ int raft_server_t::raft_recv_appendentries(
         bool got = raft_get_entry_term(ae->prev_log_idx(), term);
         if (!got && raft_get_current_idx() < ae->prev_log_idx())
         {
-            e = err::E_INVAL;
+            e = -EINVAL;
             //follower滞后leader，需要recovery
             SPDK_WARNLOG("pg %lu.%lu AE from %d no log at prev_idx %ld , current idx %ld\n",
                     _pool_id, _pg_id, ae->node_id(), ae->prev_log_idx(), raft_get_current_idx());
@@ -700,7 +701,7 @@ int raft_server_t::raft_recv_appendentries(
             {
                 /* Should never happen; something is seriously wrong! */
                 SPDK_ERRLOG("pg %lu.%lu AE prev conflicts with committed entry\n", _pool_id, _pg_id);
-                e = err::RAFT_ERR_SHUTDOWN;
+                e = raft_error::SHUTDOWN;
                 r->set_success(e);
                 return hand_error(e);
             }
@@ -709,14 +710,14 @@ int raft_server_t::raft_recv_appendentries(
               ae->prev_log_idx(),
               [this, ae, r, hand_error = std::move(hand_error)](void *arg, int rberrno){
                 _current_idx = ae->prev_log_idx() - 1;
-                int err_num = err::RAFT_ERR_LOG_NOT_MATCH;
+                int err_num = raft_error::LOG_NOT_MATCH;
                 if(rberrno != 0)
                     err_num = rberrno;
                 r->set_success(err_num);
                 return hand_error(err_num);
               },
               nullptr);
-            return err::RAFT_ERR_LOG_NOT_MATCH;
+            return raft_error::LOG_NOT_MATCH;
         }
     }
 
@@ -812,7 +813,7 @@ int raft_server_t::raft_recv_appendentries(
                 SPDK_WARNLOG("in pg %lu.%lu, AE entry conflicts with committed entry ci:%ld comi:%ld lcomi:%ld pli:%ld \n",
                       _pool_id, _pg_id, raft_get_current_idx(), raft_get_commit_idx(),
                       ae->leader_commit(), ae->prev_log_idx());
-                e = err::RAFT_ERR_SHUTDOWN;
+                e = raft_error::SHUTDOWN;
                 r->set_success(e);
                 return hand_error(e);
             }
@@ -1015,7 +1016,7 @@ int raft_server_t::raft_process_requestvote_reply(
         case RAFT_REQUESTVOTE_ERR_UNKNOWN_NODE:
             // if (raft_get_my_node()->raft_node_is_voting() &&
                 // raft_is_connected() == RAFT_NODE_STATUS_DISCONNECTING)
-                // return err::RAFT_ERR_SHUTDOWN;
+                // return raft_error::SHUTDOWN;
             break;
 
         default:
@@ -1154,12 +1155,12 @@ int raft_server_t::raft_write_entry(std::shared_ptr<raft_entry_t> ety,
     };
 
     if (!raft_is_leader())
-        return handle_error(err::RAFT_ERR_NOT_LEADER);
+        return handle_error(err::PG_NOT_LEADER);
 
     if(raft_get_op_state() == raft_op_state::RAFT_DOWN){
-        return handle_error(err::RAFT_ERR_PG_SHUTDOWN);
+        return handle_error(err::PG_SHUTDOWN);
     }else if(raft_get_op_state() == raft_op_state::RAFT_DELETE){
-        return handle_error(err::RAFT_ERR_PG_DELETED);
+        return handle_error(err::PG_DELETED);
     }
 
     if (raft_entry_is_cfg_change(ety))
@@ -1167,7 +1168,7 @@ int raft_server_t::raft_write_entry(std::shared_ptr<raft_entry_t> ety,
         /* Multi-threading: need to fail here because user might be
          * snapshotting membership settings. */
         if (raft_get_snapshot_in_progress()){
-            return handle_error(err::RAFT_ERR_SNAPSHOT_IN_PROGRESS);
+            return handle_error(raft_error::SNAPSHOT_IN_PROGRESS);
         }
     }
 
@@ -1261,18 +1262,18 @@ void raft_server_t::raft_flush(){
     auto last_cache_idx = raft_get_last_cache_entry();
     if(!raft_is_leader()){
         SPDK_ERRLOG("not leader\n");
-        stop_flush(err::RAFT_ERR_NOT_LEADER);
+        stop_flush(err::PG_NOT_LEADER);
         return;
     }
     if(raft_get_op_state() == raft_op_state::RAFT_DOWN){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu: %s\n", raft_get_pool_id(), raft_get_pg_id(),
-                err::string_status(err::RAFT_ERR_PG_SHUTDOWN));
-        stop_flush(err::RAFT_ERR_PG_SHUTDOWN);
+                err::string_status(err::PG_SHUTDOWN));
+        stop_flush(err::PG_SHUTDOWN);
         return;
     }else if(raft_get_op_state() == raft_op_state::RAFT_DELETE){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu: %s\n", raft_get_pool_id(), raft_get_pg_id(),
-                err::string_status(err::RAFT_ERR_PG_DELETED));
-        stop_flush(err::RAFT_ERR_PG_DELETED);
+                err::string_status(err::PG_DELETED));
+        stop_flush(err::PG_DELETED);
         return;
     }
 
@@ -1305,7 +1306,7 @@ void raft_server_t::raft_flush(){
         SPDK_ERRLOG(
           "raft log cache gap in pg %lu.%lu at index %lu (last cache index %lu, current index %lu)\n",
           raft_get_pool_id(), raft_get_pg_id(), _first_idx, last_cache_idx, _current_idx);
-        stop_flush(err::RAFT_ERR_LOG_NOT_MATCH);
+        stop_flush(raft_error::LOG_NOT_MATCH);
         return;
     }
     if(raft_entry_is_cfg_change(entry)){
@@ -1718,8 +1719,8 @@ void raft_server_t::stop(raft_complete cb_fn, void* arg){
        todo:  如果这时，某个entry已经commit，但还没有apply，但是因raft停止给客户端返回的时失败结果。raft重新启动后，会重新apply
        这个entry，对客户端来说，这个entry对应的对象修改没有成功，但对raft来说却修改成功了，这个如何解决？
     */
-    stop_processing_entrys(err::RAFT_ERR_PG_SHUTDOWN);
-    stop_flush(err::RAFT_ERR_PG_SHUTDOWN);
+    stop_processing_entrys(err::PG_SHUTDOWN);
+    stop_flush(err::PG_SHUTDOWN);
     _log->stop(std::move(cb_fn), arg);
 }
 
@@ -1915,7 +1916,7 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
         auto election_timer = utils::get_time();
         raft_set_election_timer(election_timer);
         response->set_lease(election_timer + _election_timeout);
-        return err::E_INVAL;
+        return -EINVAL;
     }else if(request->term() > raft_get_current_term()){
         raft_set_current_term(request->term());
     }
@@ -1995,7 +1996,7 @@ int raft_server_t::raft_process_installsnapshot_reply(installsnapshot_response *
 
     if (!raft_is_leader()){
         _recovery_delete(snap_end_err, nullptr);
-        return err::RAFT_ERR_NOT_LEADER;
+        return err::PG_NOT_LEADER;
     }
 
     if (raft_get_current_term() < rsp->term()){
@@ -2005,7 +2006,7 @@ int raft_server_t::raft_process_installsnapshot_reply(installsnapshot_response *
         SPDK_ERRLOG("node %d change from leader to follow: node id %d term %ld\n",
                 raft_get_nodeid(), node->raft_node_get_id(), rsp->term());
         _recovery_delete(snap_end_err, nullptr);
-        return err::RAFT_ERR_NOT_LEADER;
+        return err::PG_NOT_LEADER;
     }
     else if (raft_get_current_term() != rsp->term()){
         _recovery_delete(snap_end_err, nullptr);
@@ -2078,7 +2079,7 @@ public:
             auto object = _response->add_objects();
             object->set_obj_name(obj_name);
             object->set_exist(false);
-            read_continue(ctx, err::E_ENOENT);
+            read_continue(ctx, -ENOENT);
         }else{
             obs->read(obj_name, 0, ctx->buf, object_unit_size, read_continue, ctx);
         }
@@ -2097,7 +2098,7 @@ public:
 
     static void read_continue(void *arg, int objerrno) {
         read_object_ctx *ctx = (read_object_ctx *)arg;
-        if(objerrno != 0 && objerrno != err::E_ENOENT){
+        if(objerrno != 0 && objerrno != -ENOENT){
             ctx->cb_fn(objerrno);
             spdk_free(ctx->buf);
             delete ctx;
@@ -2168,7 +2169,7 @@ int raft_server_t::raft_recv_snapshot_check(raft_node_id_t node_id,
         auto election_timer = utils::get_time();
         raft_set_election_timer(election_timer);
         response->set_lease(election_timer + _election_timeout);
-        return err::E_INVAL;
+        return -EINVAL;
     }else if(request->term() > raft_get_current_term()){
         raft_set_current_term(request->term());
     }
@@ -2202,8 +2203,8 @@ int raft_server_t::raft_recv_snapshot_check(raft_node_id_t node_id,
         SPDK_NOTICELOG(
           "pg: %lu.%lu, snapshot_check wait apply commit_idx=%ld last_applied_idx=%ld\n",
           _pool_id, _pg_id, raft_get_commit_idx(), _machine->get_last_applied_idx());
-        response->set_success(err::RAFT_ERR_SNAPSHOT_WAIT_APPLY);
-        complete->complete(err::RAFT_ERR_SNAPSHOT_WAIT_APPLY);
+        response->set_success(raft_error::SNAPSHOT_WAIT_APPLY);
+        complete->complete(raft_error::SNAPSHOT_WAIT_APPLY);
     }
     return 0;
 }
@@ -2420,7 +2421,7 @@ int raft_server_t::raft_process_snapshot_check_reply(snapshot_check_response *rs
 
     if (!raft_is_leader()){
         handle_error();
-        return err::RAFT_ERR_NOT_LEADER;
+        return err::PG_NOT_LEADER;
     }
 
     if (raft_get_current_term() < rsp->term()){
@@ -2430,14 +2431,14 @@ int raft_server_t::raft_process_snapshot_check_reply(snapshot_check_response *rs
         SPDK_ERRLOG("node %d change from leader to follow: node id %d term %ld\n",
                 raft_get_nodeid(), node->raft_node_get_id(), rsp->term());
         handle_error();
-        return err::RAFT_ERR_NOT_LEADER;
+        return err::PG_NOT_LEADER;
     }
     else if (raft_get_current_term() != rsp->term()){
         handle_error();
         return 1;
     }
 
-    if(rsp->success() == err::RAFT_ERR_SNAPSHOT_WAIT_APPLY){
+    if(rsp->success() == raft_error::SNAPSHOT_WAIT_APPLY){
         push_task(raft_server_t::task_type::SNAP_CHECK_TASK, rsp->node_id());
         return 1;
     }
@@ -2672,14 +2673,14 @@ void raft_server_t::dispatch_recovery(std::shared_ptr<raft_node> node){
     node->raft_node_set_recovering(true);
     if(!raft_is_leader()){
         node->raft_node_set_recovering(false);
-        cfg_change_check(err::RAFT_ERR_NOT_LEADER, 0);
+        cfg_change_check(err::PG_NOT_LEADER, 0);
         return;
     }
 
     if((raft_get_op_state() == raft_op_state::RAFT_DOWN)
             || (raft_get_op_state() == raft_op_state::RAFT_DELETE)){
         node->raft_node_set_recovering(false);
-        cfg_change_check(err::RAFT_ERR_PG_DELETED, 0);
+        cfg_change_check(err::PG_DELETED, 0);
         return;
     }
 
@@ -2920,7 +2921,7 @@ void raft_server_t::change_raft_membership(std::vector<raft_node_info>&& new_nod
 
 int raft_server_t::raft_configuration_entry(std::shared_ptr<raft_entry_t> ety, utils::context *complete){
     if(_configuration_manager.is_busy()){
-        auto err_num = err::RAFT_ERR_MEMBERSHIP_CHANGING;
+        auto err_num = err::PG_MEMBERSHIP_CHANGING;
         SPDK_INFOLOG(pg_group, "change the membership of the pg %lu.%lu failed: %s\n",
                 raft_get_pool_id(), raft_get_pg_id(), err::string_status(err_num));
         if (complete) {

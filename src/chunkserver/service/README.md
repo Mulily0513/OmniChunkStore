@@ -1,3 +1,10 @@
+# ChunkServer 服务与启动
+
+`../osd.cc` 负责启动、组装和关闭。这里的 `osd_service` 负责 RPC 参数及响应适配，`monitor_client` 负责 Monitor 通信、连接和集群视图，`controlplane` 负责 OSD 注册、状态上报和 PG 生命周期协调。
+
+OSD Service 与 ControlPlane 通过 `pg/manager.h` 调用 PG。PG Manager 负责请求路由和分发，PG 内部实现 Mutable、Immutable 和 Raft。PG 通过事件回调通知 ControlPlane，ControlPlane 将 Monitor 的成员变更确认传回 PG。应用层错误码在 `error.h`，内部复制协议专用值在 Raft 模块内。
+
+## OSD 存储配置
 
 当前的 OSD 把对象数据和日志数据放到一个磁盘里，使用一个 bdev 设备。OSD 支持三种后端：`aio`、`uring` 和 `nvme`。后端类型通过 OSD JSON 配置中的 `bdev_type` 指定，磁盘或文件路径仍通过 OSD 数据目录下的 `disk` 文件指定。
 

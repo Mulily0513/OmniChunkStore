@@ -13,7 +13,7 @@
 #include <pthread.h>
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
-#include "status.h"
+#include "error.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/core_sharded.h"
 
@@ -81,7 +81,7 @@ void raft_service<PartitionManager>::append_entries(google::protobuf::RpcControl
     if(!_pm->get_pg_shard(pool_id, pg_id, shard_id)){
         SPDK_WARNLOG("not find pg %lu.%lu\n", pool_id, pg_id);
         response->set_node_id(_pm->get_current_node_id());
-        response->set_success(err::RAFT_ERR_NOT_FOUND_PG);
+        response->set_success(err::PG_NOT_FOUND);
         done->Run();
         return;
     }
@@ -99,7 +99,7 @@ void raft_service<PartitionManager>::append_entries(google::protobuf::RpcControl
         if(!raft){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_node_id(_pm->get_current_node_id());
-            response->set_success(err::RAFT_ERR_NOT_FOUND_PG);
+            response->set_success(err::PG_NOT_FOUND);
             done->Run();
             return;
         }
@@ -146,7 +146,7 @@ void raft_service<PartitionManager>::vote(google::protobuf::RpcController* contr
         int err_num;
         if(!raft || ( err_num = raft_state_to_errno(raft->raft_get_op_state()) ) != err::E_SUCCESS){
             if(!raft)
-                err_num = err::RAFT_ERR_NOT_FOUND_PG;
+                err_num = err::PG_NOT_FOUND;
             SPDK_WARNLOG("handle vote request of pg %lu.%lu failed: %s\n",
                                request->pool_id(), request->pg_id(), err::string_status(err_num));
             response->set_node_id(_pm->get_current_node_id());
@@ -310,8 +310,8 @@ void raft_service<PartitionManager>::heartbeat(google::protobuf::RpcController* 
             SPDK_WARNLOG("not find pg %lu.%lu\n", pool_id, pg_id);
             complete->reps.push_back(nullptr);
             rsp->set_node_id(_pm->get_current_node_id());
-            rsp->set_success(err::RAFT_ERR_NOT_FOUND_PG);
-            complete->complete(err::RAFT_ERR_NOT_FOUND_PG);
+            rsp->set_success(err::PG_NOT_FOUND);
+            complete->complete(err::PG_NOT_FOUND);
             continue;
         }
 
@@ -326,8 +326,8 @@ void raft_service<PartitionManager>::heartbeat(google::protobuf::RpcController* 
             if(!raft){
                 SPDK_WARNLOG("not find pg %lu.%lu\n", meta.pool_id(), meta.pg_id());
                 rsp->set_node_id(_pm->get_current_node_id());
-                rsp->set_success(err::RAFT_ERR_NOT_FOUND_PG);
-                complete->complete(err::RAFT_ERR_NOT_FOUND_PG);
+                rsp->set_success(err::PG_NOT_FOUND);
+                complete->complete(err::PG_NOT_FOUND);
                 return;
             }
 
@@ -366,7 +366,7 @@ void raft_service<PartitionManager>::timeout_now(google::protobuf::RpcController
     if(!_pm->get_pg_shard(pool_id, pg_id, shard_id)){
         SPDK_WARNLOG("not find pg %lu.%lu\n", pool_id, pg_id);
         response->set_node_id(_pm->get_current_node_id());
-        response->set_success(err::RAFT_ERR_NOT_FOUND_PG);
+        response->set_success(err::PG_NOT_FOUND);
         done->Run();
         return;
     }
@@ -378,7 +378,7 @@ void raft_service<PartitionManager>::timeout_now(google::protobuf::RpcController
         if(!raft){
             SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
             response->set_node_id(_pm->get_current_node_id());
-            response->set_success(err::RAFT_ERR_NOT_FOUND_PG);
+            response->set_success(err::PG_NOT_FOUND);
             done->Run();
             return;
         }

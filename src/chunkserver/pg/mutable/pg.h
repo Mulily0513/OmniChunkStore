@@ -24,7 +24,6 @@ public:
     bool has_state_machine() const { return bool(_machine); }
     int request_status() const;
     int leader_id() const;
-    int identity_for_diagnostics() const;
     int stat(const std::string& object_name, uint32_t* size);
     int list(const std::string& prefix, const std::string& marker, uint32_t limit,
              std::vector<object_store::object_info>* entries, bool* has_more);

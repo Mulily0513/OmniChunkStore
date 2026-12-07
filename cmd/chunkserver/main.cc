@@ -2,7 +2,7 @@
  * omnistore is licensed under Mulan PSL v2.
  */
 
-#include "osd/osd.h"
+#include "osd.h"
 
 int main(int argc, char* argv[]) {
     return run_chunkserver(argc, argv);

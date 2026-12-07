@@ -45,7 +45,7 @@ public:
             int result = response.state();
             if (ctrlr.Failed()) {
                 _rcp->remove_connect(_shard_id, _target_node_id, [](void*, int){});
-                result = err::RAFT_ERR_NO_CONNECTED;
+                result = err::PEER_NOT_CONNECTED;
             }
             if (_cb) {
                 _cb(result);
@@ -173,7 +173,7 @@ int raft_client_protocol::send_appendentries(raft_server_t *raft, int32_t target
     if(!stub){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
-        return err::RAFT_ERR_NO_CONNECTED;
+        return err::PEER_NOT_CONNECTED;
     }
     stub->append_entries(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
@@ -190,7 +190,7 @@ int raft_client_protocol::send_create_pg(
     if (!conn) {
         SPDK_INFOLOG(pg_group, "pg %lu.%lu not connect to node %d in shard %u\n",
                      pool_id, pg_id, target_node_id, shard_id);
-        return err::RAFT_ERR_NO_CONNECTED;
+        return err::PEER_NOT_CONNECTED;
     }
 
     auto* request = new osd::create_pg_request();
@@ -217,7 +217,7 @@ int raft_client_protocol::send_vote(raft_server_t *raft, int32_t target_node_id,
     {
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
-        return  err::RAFT_ERR_NO_CONNECTED;
+        return  err::PEER_NOT_CONNECTED;
     }
     stub->vote(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
@@ -243,7 +243,7 @@ int raft_client_protocol::send_heartbeat(int32_t target_node_id, heartbeat_reque
             SPDK_WARNLOG("cannot reconnect to node %d: node is not in the PG configuration\n",
                          target_node_id);
             delete request;
-            return err::RAFT_ERR_NO_CONNECTED;
+            return err::PEER_NOT_CONNECTED;
         }
 
         const auto node_info = node->raft_get_node_info();
@@ -287,7 +287,7 @@ int raft_client_protocol::send_timeout_now(raft_server_t *raft, int32_t target_n
     if(!stub){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
-        return err::RAFT_ERR_NO_CONNECTED;
+        return err::PEER_NOT_CONNECTED;
     }
     stub->timeout_now(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
@@ -305,7 +305,7 @@ int raft_client_protocol::send_snapshot_check(raft_server_t *raft, int32_t targe
     {
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
-        return  err::RAFT_ERR_NO_CONNECTED;
+        return  err::PEER_NOT_CONNECTED;
     }
     stub->snapshot_check(&source->ctrlr, request, &source->response, done);       
     return err::E_SUCCESS;
@@ -321,7 +321,7 @@ int raft_client_protocol::send_install_snapshot(raft_server_t *raft, int32_t tar
     if(!stub){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
-        return  err::RAFT_ERR_NO_CONNECTED;
+        return  err::PEER_NOT_CONNECTED;
     }
     stub->install_snapshot(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;

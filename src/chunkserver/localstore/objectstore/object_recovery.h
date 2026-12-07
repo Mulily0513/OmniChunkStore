@@ -40,10 +40,11 @@ public:
    * 创建所有对象的recovery snapshot。
    */
   void recovery_create(std::map<std::string, xattr_val_type>&& xattr, recovery_op_complete cb_fn, void* arg) {
-      _obj_names.reserve(_obs->table.size());
-      for (auto& pr : _obs->table) {
-          _obj_names.emplace_back(pr.first);
-      }
+      _obs->visit_names([this](const std::string& name) {
+          _obj_names.push_back(name);
+          return 0;
+      });
+      if (_obj_names.empty()) { cb_fn(arg, 0); return; }
       recovery_op_ctx* ctx = new recovery_op_ctx{.recv = this, .obs = _obs, 
                                     .cb_fn = std::move(cb_fn), .arg = arg, .xattr = std::move(xattr)};
       iter_start();

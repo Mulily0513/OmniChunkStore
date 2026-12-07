@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "localstore/core/blob_manager.h"
-#include "localstore/logstore/log_store.h"
+#include "localstore/logstore/rolling_blob.h"
+#include "localstore/storage_manager.h"
 
 #include <spdk/bdev.h>
 #include <spdk/event.h>
@@ -126,6 +127,16 @@ struct fixture {
             }, nullptr);
             break;
         case 10:
+            if (phase == "trim-fault") {
+                fail_one(SPDK_BDEV_IO_TYPE_WRITE);
+                log->trim_front(2 * block, [this](void*, int rc) {
+                    check(rc == -EIO, "failed trim metadata write reports error", rc);
+                    check(log->front_pos() == capacity + 3 * block, "failed trim metadata write preserves cursor");
+                    stage = 16;
+                    next();
+                }, nullptr);
+                break;
+            }
             log->truncate(capacity + block, 0, complete, nullptr);
             break;
         case 11:
@@ -197,6 +208,49 @@ void start(void* arg) {
     auto& test = *static_cast<fixture*>(arg);
     check(buffer_pool_init(), "buffer pool");
     core_sharded::construct(core_sharded::system::begin(), core_sharded::system::capacity(), "logtest");
+    if (test.phase == "kv-write" || test.phase == "kv-read") {
+        auto finish = [](void*, int rc) {
+            check(!rc, "KV shutdown", rc);
+            core_sharded::stop_all();
+            spdk_app_stop(0);
+        };
+        auto ready = [&test, finish](void*, int rc) {
+            check(!rc, "KV open", rc);
+            core_sharded::get_core_sharded().invoke_on(0, [&test, finish] {
+                auto* kv = global_storage(0).kvs();
+                if (test.phase == "kv-read") {
+                    check(kv->get("checkpoint") == std::string(9000, 'v'), "checkpoint survived shutdown");
+                    check(kv->get("wal") == "after checkpoint", "WAL replay after checkpoint");
+                    storage_fini(finish, nullptr);
+                    return;
+                }
+                kv->put("checkpoint", std::string(9000, 'v'));
+                kv->commit([&test, kv, finish](void*, int rc) {
+                    check(!rc, "KV commit", rc);
+                    test.fail_one(SPDK_BDEV_IO_TYPE_FLUSH);
+                    kv->save_checkpoint([kv, finish](void*, int rc) {
+                        check(rc == -EIO, "failed checkpoint reports error", rc);
+                        check(kv->get("checkpoint") == std::string(9000, 'v'), "checkpoint failure retains state");
+                        kv->save_checkpoint([kv, finish](void*, int rc) {
+                            check(!rc, "KV checkpoint", rc);
+                            kv->put("wal", "after checkpoint");
+                            kv->commit([finish](void*, int rc) {
+                                check(!rc, "post-checkpoint commit", rc);
+                                storage_fini(finish, nullptr);
+                            }, nullptr);
+                        }, nullptr);
+                    }, nullptr);
+                }, nullptr);
+            });
+        };
+        if (test.phase == "kv-write") {
+            storage_init(test.bdev, "logstore-kv-test", true, ready, nullptr);
+        } else {
+            g_bs_space = {{0, disk_size}};
+            storage_load(test.bdev, ready, nullptr, nullptr);
+        }
+        return;
+    }
     if (test.phase == "recover") {
         g_bs_space = {{0, disk_size}};
         blob_scan_handlers handlers{{test_blob_type, {false, [&test](uint32_t, spdk_blob* blob) {

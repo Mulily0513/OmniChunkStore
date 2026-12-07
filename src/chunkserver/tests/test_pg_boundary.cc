@@ -21,20 +21,24 @@ struct is_complete : std::false_type {};
 template<class T>
 struct is_complete<T, std::void_t<decltype(sizeof(T))>> : std::true_type {};
 
-namespace monitor { class client; }
+namespace monitor { class monitor_client; }
 
 // PG exposes neither its mutable Raft internals nor the control-plane client.
-static_assert(!is_complete<monitor::client>::value);
+static_assert(!is_complete<monitor::monitor_client>::value);
 static_assert(!is_complete<raft_server_t>::value);
 static_assert(!is_complete<pg_group_t>::value);
 static_assert(!is_complete<chunk_state_machine>::value);
 static_assert(!is_complete<disk_log>::value);
-static_assert(std::is_same_v<decltype(std::declval<pg_manager&>().get_mutable_pg(0, 0, 0)), mutable_pg>);
+static_assert(!is_complete<mutable_pg>::value);
+static_assert(!is_complete<immutable::pg>::value);
 
 template<class T>
 constexpr bool exposes_raw_pg = requires(T& manager) { manager.get_pg(0, 0, 0); };
 
 static_assert(!exposes_raw_pg<pg_manager>);
+template<class T>
+constexpr bool exposes_routing = requires(T& manager) { manager.get_shard(); };
+static_assert(!exposes_routing<pg_manager>);
 
 const void* core_registry_peer_address();
 

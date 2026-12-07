@@ -82,7 +82,7 @@ public:
   }
 
   void load(uint32_t shard_id, spdk_blob_id blob_id, spdk_blob_id checkpoint_blob_id, spdk_blob_id new_checkpoint_blob_id, 
-          storage_op_complete cb_fn, void* arg){
+          storage_op_complete cb_fn, void* arg, spdk_blob_id retired){
       load_kvstore(
         blob_id, 
         checkpoint_blob_id, 
@@ -101,7 +101,7 @@ public:
             cb_fn(arg, 0);
             return;
         }, 
-        arg);
+        arg, retired);
   }
 
   kvstore* kvs() {

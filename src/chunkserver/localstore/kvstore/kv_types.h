@@ -17,87 +17,28 @@
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
-struct kv_xattr {
-    constexpr static char *xattr_names[] = {"type", "shard"};
+template<blob_type Type>
+struct kv_blob_xattr {
+    constexpr static char* xattr_names[] = {"type", "shard"};
     constexpr static size_t xattr_count = SPDK_COUNTOF(xattr_names);
-    constexpr static blob_type type = blob_type::kv;
+    constexpr static blob_type type = Type;
     uint32_t shard_id;
 
-    static void get_xattr_value(void *arg, const char *name, const void **value, size_t *value_len) {
-        struct kv_xattr* ctx = (struct kv_xattr*)arg;
-
-        if(!strcmp("type", name))  {
-            *value = &(ctx->type);
-            *value_len = sizeof(ctx->type);
-            return;
-        } else if(!strcmp("shard", name)){
-            *value = &(ctx->shard_id);
-            *value_len = sizeof(ctx->shard_id);
-            return;
+    static void get_xattr_value(void* arg, const char* name, const void** value, size_t* len) {
+        const auto* ctx = static_cast<const kv_blob_xattr*>(arg);
+        if (!std::strcmp(name, "type")) {
+            *value = &type;
+            *len = sizeof(type);
+        } else if (!std::strcmp(name, "shard")) {
+            *value = &ctx->shard_id;
+            *len = sizeof(ctx->shard_id);
+        } else {
+            *value = nullptr;
+            *len = 0;
         }
-        *value = NULL;
-        *value_len = 0;
-    }
-
-    void blob_set_xattr(struct spdk_blob *blob) {
-        spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
-        spdk_blob_set_xattr(blob, "shard", &shard_id, sizeof(shard_id));
     }
 };
 
-struct kv_checkpoint_xattr {
-    constexpr static char *xattr_names[] = {"type", "shard"};
-    constexpr static size_t xattr_count = SPDK_COUNTOF(xattr_names);
-    constexpr static blob_type type = blob_type::kv_checkpoint;
-    uint32_t shard_id;
-
-    static void get_xattr_value(void *arg, const char *name, const void **value, size_t *value_len) {
-        struct kv_checkpoint_xattr* ctx = (struct kv_checkpoint_xattr*)arg;
-
-        if(!strcmp("type", name))  {
-            *value = &(ctx->type);
-            *value_len = sizeof(ctx->type);
-            return;
-        } else if(!strcmp("shard", name)){
-            *value = &(ctx->shard_id);
-            *value_len = sizeof(ctx->shard_id);
-            return;
-        }
-        *value = NULL;
-        *value_len = 0;
-    }
-
-    void blob_set_xattr(struct spdk_blob *blob) {
-        spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
-        spdk_blob_set_xattr(blob, "shard", &shard_id, sizeof(shard_id));
-    }
-};
-
-struct kv_checkpoint_new_xattr {
-    constexpr static char *xattr_names[] = {"type", "shard"};
-    constexpr static size_t xattr_count = SPDK_COUNTOF(xattr_names);
-    constexpr static blob_type type = blob_type::kv_checkpoint_new;
-    uint32_t shard_id;
-
-    static void get_xattr_value(void *arg, const char *name, const void **value, size_t *value_len) {
-        struct kv_checkpoint_new_xattr* ctx = (struct kv_checkpoint_new_xattr*)arg;
-
-        if(!strcmp("type", name))  {
-            *value = &(ctx->type);
-            *value_len = sizeof(ctx->type);
-            return;
-        } else if(!strcmp("shard", name)){
-            *value = &(ctx->shard_id);
-            *value_len = sizeof(ctx->shard_id);
-            return;
-        }
-        *value = NULL;
-        *value_len = 0;
-    }
-
-    void blob_set_xattr(struct spdk_blob *blob) {
-        spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
-        spdk_blob_set_xattr(blob, "shard", &shard_id, sizeof(shard_id));
-    }
-};
+using kv_xattr = kv_blob_xattr<blob_type::kv>;
+using kv_checkpoint_new_xattr = kv_blob_xattr<blob_type::kv_checkpoint_new>;
 #pragma GCC diagnostic pop

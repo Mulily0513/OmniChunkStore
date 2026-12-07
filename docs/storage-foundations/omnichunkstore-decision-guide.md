@@ -7,7 +7,7 @@
 - Pool 的协议枚举区分 mutable 与 immutable：[monitor.proto](../../proto/monitor.proto)。
 - 数据面协议同时定义 create-only 的 put，以及带 offset 的 write/read：[chunkserver.proto](../../proto/chunkserver.proto)。接口声明不等于所有路径都具备完全相同的一致性保证。
 - PG 管理代码分别管理 mutable 与 immutable 路径：[pg/manager.cc](../../src/chunkserver/pg/manager.cc)。
-- OSD 具有 transport 与 bdev 选择；需针对具体模式、SDK、测试和部署版本验证：[osd.cc](../../src/chunkserver/osd/osd.cc)。
+- OSD 具有 transport 与 bdev 选择；需针对具体模式、SDK、测试和部署版本验证：[osd.cc](../../src/chunkserver/osd.cc)。
 
 以上只是本次读取到的代码入口，不是对当前所有实现能力、可靠性或生产成熟度的全面审计。
 

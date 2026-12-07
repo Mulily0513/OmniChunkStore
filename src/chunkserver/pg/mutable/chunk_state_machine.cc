@@ -16,7 +16,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "runtime/utils.h"
-#include "status.h"
+#include "error.h"
 #include "observability/metrics.h"
 #include <errno.h>
 #include <algorithm>
@@ -369,7 +369,7 @@ void chunk_state_machine::read_and_wait(
 
         if(!linearization()){
             SPDK_DEBUGLOG(osd, "!linearization\n");
-            read_complete->complete(err::RAFT_ERR_NOT_LEADER);
+            read_complete->complete(err::PG_NOT_LEADER);
             return;
         }
 

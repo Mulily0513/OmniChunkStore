@@ -10,9 +10,9 @@
  */
 
 #include "pg/types.h"
-#include "osd/controlplane/client.h"
+#include "service/monitor_client.h"
 #include "transport/generated/monitor.pb.h"
-#include "status.h"
+#include "error.h"
 
 namespace {
 static void make_sharded_ports(
@@ -31,12 +31,14 @@ static void make_sharded_ports(
 
 namespace monitor {
 
+SPDK_LOG_REGISTER_COMPONENT(mon)
+
 /*
  * spdk callbacks
  */
 
 int core_poller_handler(void* arg) {
-    auto* mon_cli = reinterpret_cast<client*>(arg);
+    auto* mon_cli = reinterpret_cast<monitor_client*>(arg);
     if (not mon_cli->is_running()) {
         return SPDK_POLLER_IDLE;
     }
@@ -51,7 +53,7 @@ int core_poller_handler(void* arg) {
 }
 
 int send_cluster_map_request(void* arg) {
-    auto* mon_cli = reinterpret_cast<client*>(arg);
+    auto* mon_cli = reinterpret_cast<monitor_client*>(arg);
     if (not mon_cli->is_running()) {
         return SPDK_POLLER_IDLE;
     }
@@ -63,24 +65,24 @@ int send_cluster_map_request(void* arg) {
 }
 
 void do_start(void* arg) {
-    auto* mon_cli = reinterpret_cast<client*>(arg);
+    auto* mon_cli = reinterpret_cast<monitor_client*>(arg);
     mon_cli->load_pgs();
     mon_cli->handle_start();
 }
 
 void do_stop(void* arg) {
-    auto* ctx = reinterpret_cast<client::stop_context*>(arg);
-    ctx->this_client->handle_stop(std::unique_ptr<client::stop_context>{ctx});
+    auto* ctx = reinterpret_cast<monitor_client::stop_context*>(arg);
+    ctx->this_client->handle_stop(std::unique_ptr<monitor_client::stop_context>{ctx});
 }
 
 void do_start_cluster_map_poller(void* arg) {
     SPDK_INFOLOG(mon, "Starting clustermap poller...\n");
-    auto* mon_cli = reinterpret_cast<client*>(arg);
+    auto* mon_cli = reinterpret_cast<monitor_client*>(arg);
     mon_cli->handle_start_cluster_map_poller();
 }
 
 void do_emplace_request(void* arg) {
-    auto ctx = reinterpret_cast<client::request_context*>(arg);
+    auto ctx = reinterpret_cast<monitor_client::request_context*>(arg);
     ctx->this_client->handle_emplace_request(ctx);
 }
 
@@ -88,7 +90,7 @@ void do_emplace_request(void* arg) {
  * methods
  */
 
-void client::start() {
+void monitor_client::start() {
     if (not _current_thread) {
         SPDK_ERRLOG("ERROR: Cant get current spdk thread\n");
         throw std::runtime_error{"cant get current spdk thread"};
@@ -97,7 +99,7 @@ void client::start() {
     ::spdk_thread_send_msg(_current_thread, do_start, this);
 }
 
-void client::handle_start() {
+void monitor_client::handle_start() {
 	if (_is_running || _is_terminate) {
 		return;
 	}
@@ -112,12 +114,12 @@ void client::handle_start() {
     _is_running = true;
 }
 
-void client::stop(std::optional<std::function<void()>>&& cb) {
+void monitor_client::stop(std::optional<std::function<void()>>&& cb) {
     auto* ctx = new stop_context{this, std::move(cb)};
     ::spdk_thread_send_msg(_current_thread, do_stop, ctx);
 }
 
-void client::handle_stop(std::unique_ptr<client::stop_context> ctx) {
+void monitor_client::handle_stop(std::unique_ptr<monitor_client::stop_context> ctx) {
     if (_is_terminate) {
         return;
     }
@@ -139,36 +141,36 @@ void client::handle_stop(std::unique_ptr<client::stop_context> ctx) {
     }
 }
 
-void client::start_cluster_map_poller() {
+void monitor_client::start_cluster_map_poller() {
     ::spdk_thread_send_msg(_current_thread, do_start_cluster_map_poller, this);
 }
 
-void client::handle_start_cluster_map_poller() {
+void monitor_client::handle_start_cluster_map_poller() {
     _get_cluster_map_poller.register_poller(
       monitor::send_cluster_map_request, this, _poll_period_us, "cluster_map");
 }
 
-void client::emplace_list_pool_request(on_response_callback_type&& cb) {
+void monitor_client::emplace_list_pool_request(on_response_callback_type&& cb) {
     auto req = std::make_unique<msg::Request>();
     [[maybe_unused]] auto _ = req->mutable_list_pools_request();
-    auto* ctx = new client::request_context{
+    auto* ctx = new monitor_client::request_context{
       this, std::move(req), std::monostate{}, std::move(cb)};
     enqueue_request(ctx);
 }
 
-void client::emplace_apply_id_request(const std::string& uuid, on_response_callback_type&& cb) {
+void monitor_client::emplace_apply_id_request(const std::string& uuid, on_response_callback_type&& cb) {
     auto req = std::make_unique<msg::Request>();
     req->mutable_apply_id_request()->set_uuid(uuid);
-    auto* ctx = new client::request_context{
+    auto* ctx = new monitor_client::request_context{
       this, std::move(req), std::monostate{}, std::move(cb)};
     enqueue_request(ctx);
 }
 
-void client::handle_emplace_request(client::request_context* ctx) {
+void monitor_client::handle_emplace_request(monitor_client::request_context* ctx) {
     _requests.push_back(std::unique_ptr<request_context>{ctx});
 }
 
-void client::send_cluster_map_request() {
+void monitor_client::send_cluster_map_request() {
     auto req = std::make_unique<msg::Request>();
     auto* cluster_req = req->mutable_get_cluster_map_request();
 
@@ -186,7 +188,7 @@ void client::send_cluster_map_request() {
     _internal_requests.push_back(std::move(req));
 }
 
-bool client::core_poller_handler() {
+bool monitor_client::core_poller_handler() {
     // Consume an already-received response before deciding that the monitor
     // connection is stale. Otherwise a response that arrived near the poll
     // boundary can be discarded by the reconnect path.
@@ -220,7 +222,7 @@ bool client::core_poller_handler() {
     return is_busy;
 }
 
-void client::create_pg(pg_map::pool_id_type pool_id, std::string& pool_name, pg_map::version_type pool_version, const msg::PGInfo &info){
+void monitor_client::create_pg(pg_map::pool_id_type pool_id, std::string& pool_name, pg_map::version_type pool_version, const msg::PGInfo &info){
     auto pit = std::make_unique<pg::pg_info_type>();
     pit->pg_id = info.pgid();
     pit->version = info.version();
@@ -260,14 +262,14 @@ void delete_pg_done(void *arg, int perrono) {
     delete ctx;
 }
 
-void client::remove_pg(pg_map::pool_id_type pool_id, pg_map::pg_id_type pg_id, pg_map::version_type pool_version){
+void monitor_client::remove_pg(pg_map::pool_id_type pool_id, pg_map::pg_id_type pg_id, pg_map::version_type pool_version){
     auto ctx = new delete_pg_context{.cli = this, .pool_id = pool_id, .pg_id = pg_id, .pool_version = pool_version};
 
     _pg_map.set_pool_update(pool_id, pg_id, pool_version, 1);
     delete_pg_done(ctx, 0);
 }
 
-void client::process_pg_map(const msg::GetPgMapResponse& pg_map_response) {
+void monitor_client::process_pg_map(const msg::GetPgMapResponse& pg_map_response) {
 
     auto& pv = pg_map_response.poolid_pgmapversion();
     auto& ec = pg_map_response.errorcode();
@@ -457,10 +459,10 @@ void client::process_pg_map(const msg::GetPgMapResponse& pg_map_response) {
     }
 }
 
-void client::connect_osd(pg::osd_info_t &) {
+void monitor_client::connect_osd(pg::osd_info_t &) {
 }
 
-void client::process_osd_map(std::shared_ptr<msg::Response> response) {
+void monitor_client::process_osd_map(std::shared_ptr<msg::Response> response) {
     auto& osd_map_response = response->get_cluster_map_response().gom_response();
 
     if (osd_map_response.errorcode() != msg::OsdMapErrorCode::ok) {
@@ -606,7 +608,7 @@ void client::process_osd_map(std::shared_ptr<msg::Response> response) {
 
 }
 
-void client::process_clustermap_response(std::shared_ptr<msg::Response> response) {
+void monitor_client::process_clustermap_response(std::shared_ptr<msg::Response> response) {
     // PG creation needs the OSD address map. Apply the OSD map first;
     // otherwise the first response after pool creation can record the new PG
     // version before create_pg() has a chance to resolve its OSD members.
@@ -628,7 +630,7 @@ void client::process_clustermap_response(std::shared_ptr<msg::Response> response
     }
 }
 
-bool client::submit_request(
+bool monitor_client::submit_request(
   const msg::Request& req,
   cached_request_class request_class,
   request_context* request_ctx,
@@ -652,7 +654,7 @@ bool client::submit_request(
           completion->result = result;
           completion->response = std::move(response);
           auto* raw_completion = completion.release();
-          if (::spdk_thread_send_msg(_current_thread, client::do_rpc_completion, raw_completion) != 0) {
+          if (::spdk_thread_send_msg(_current_thread, monitor_client::do_rpc_completion, raw_completion) != 0) {
               delete raw_completion;
           }
       });
@@ -670,7 +672,7 @@ bool client::submit_request(
     return true;
 }
 
-void client::do_rpc_completion(void* arg) {
+void monitor_client::do_rpc_completion(void* arg) {
     auto completion = std::unique_ptr<rpc_completion>{static_cast<rpc_completion*>(arg)};
     if (completion->owner->is_terminate()) {
         return;
@@ -678,7 +680,7 @@ void client::do_rpc_completion(void* arg) {
     completion->owner->handle_rpc_completion(std::move(completion));
 }
 
-void client::handle_rpc_completion(std::unique_ptr<rpc_completion> completion) {
+void monitor_client::handle_rpc_completion(std::unique_ptr<rpc_completion> completion) {
     if (completion->result != 0 || not completion->response) {
         if (_request_counter > 0) {
             --_request_counter;
@@ -708,7 +710,7 @@ void client::handle_rpc_completion(std::unique_ptr<rpc_completion> completion) {
     _response_queue.push_back(std::move(completion->response));
 }
 
-void client::process_response(std::shared_ptr<msg::Response> response) {
+void monitor_client::process_response(std::shared_ptr<msg::Response> response) {
     auto response_case = response->union_case();
     SPDK_DEBUGLOG(mon, "Got response type %d\n", response_case);
 
@@ -830,7 +832,7 @@ void client::process_response(std::shared_ptr<msg::Response> response) {
     }
 }
 
-bool client::handle_response() {
+bool monitor_client::handle_response() {
     if(is_terminate())
         return false;   
     
@@ -851,7 +853,7 @@ bool client::handle_response() {
     return true;
 }
 
-void client::enqueue_request(client::request_context* ctx) {
+void monitor_client::enqueue_request(monitor_client::request_context* ctx) {
     if (::spdk_env_get_current_core() == _current_core) {
         _requests.push_back(std::unique_ptr<request_context>{ctx});
         return;
@@ -860,21 +862,21 @@ void client::enqueue_request(client::request_context* ctx) {
     ::spdk_thread_send_msg(_current_thread, monitor::do_emplace_request, ctx);
 }
 
-void client::consume_general_request() {
+void monitor_client::consume_general_request() {
     auto& head_req = _requests.front();
     if (not submit_request(*head_req->req, cached_request_class::general, head_req.get())) {
-        _cached = client::cached_request_class::general;
+        _cached = monitor_client::cached_request_class::general;
         if (_log_time_check.check_and_update()) {
             SPDK_ERRLOG("ERROR: Monitor RPC queue rejected a general request\n");
         }
     } else {
-        _cached = client::cached_request_class::none;
+        _cached = monitor_client::cached_request_class::none;
         _on_flight_requests.push_back(std::move(head_req));
         _requests.pop_front();
     }
 }
 
-void client::consume_internal_request() {
+void monitor_client::consume_internal_request() {
     auto request = std::move(_internal_requests.front());
     _internal_requests.pop_front();
     auto retry_request = std::shared_ptr<msg::Request>{request.release()};
@@ -885,24 +887,24 @@ void client::consume_internal_request() {
           retry_request)) {
         _internal_requests.emplace_front(
           std::make_unique<msg::Request>(*retry_request));
-        _cached = client::cached_request_class::internal;
+        _cached = monitor_client::cached_request_class::internal;
         if (_log_time_check.check_and_update()) {
             SPDK_ERRLOG("ERROR: Monitor RPC queue rejected an internal request\n");
         }
     } else {
         SPDK_DEBUGLOG(mon, "Consumed 1 internal request\n");
-        _cached = client::cached_request_class::none;
+        _cached = monitor_client::cached_request_class::none;
     }
 }
 
-bool client::consume_request() {
+bool monitor_client::consume_request() {
     if(is_terminate())
         return false;        
 
     bool ret{false};
 
     switch (_cached) {
-    case client::cached_request_class::none: {
+    case monitor_client::cached_request_class::none: {
         if (not _requests.empty()) {
             consume_general_request();
             ret = true;
@@ -915,11 +917,11 @@ bool client::consume_request() {
 
         break;
     }
-    case client::cached_request_class::general:
+    case monitor_client::cached_request_class::general:
         consume_general_request();
         ret = true;
         break;
-    case client::cached_request_class::internal:
+    case monitor_client::cached_request_class::internal:
         consume_internal_request();
         ret = true;
         break;
@@ -930,11 +932,11 @@ bool client::consume_request() {
     return ret;
 }
 
-pg::osd_info_t* client::get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id) {
+pg::osd_info_t* monitor_client::get_pg_first_available_osd_info(int32_t pool_id, int32_t pg_id) {
     return get_pg_available_osd_info(pool_id, pg_id, -1);
 }
 
-pg::osd_info_t* client::get_pg_available_osd_info(
+pg::osd_info_t* monitor_client::get_pg_available_osd_info(
   int32_t pool_id,
   int32_t pg_id,
   int32_t excluded_osd_id) {
@@ -968,7 +970,7 @@ pg::osd_info_t* client::get_pg_available_osd_info(
     return nullptr;
 }
 
-int client::get_pg_num(int32_t pool_id) {
+int monitor_client::get_pg_num(int32_t pool_id) {
     auto it = _pg_map.pool_pg_map.find(pool_id);
     if (it == _pg_map.pool_pg_map.end()) {
         SPDK_DEBUGLOG(mon, "_pg_map.pool_pg_map.size() is %lu\n", _pg_map.pool_pg_map.size());
@@ -979,7 +981,7 @@ int client::get_pg_num(int32_t pool_id) {
     return it->second.size();
 }
 
-pg::osd_info_t* client::get_osd_info(const int32_t node_id) {
+pg::osd_info_t* monitor_client::get_osd_info(const int32_t node_id) {
     auto it = _osd_map.data.find(node_id);
     if (it == _osd_map.data.end()) {
         return nullptr;
@@ -988,7 +990,7 @@ pg::osd_info_t* client::get_osd_info(const int32_t node_id) {
     return it->second.get();
 }
 
-void client::send_leader_be_elected_notify_request(
+void monitor_client::send_leader_be_elected_notify_request(
   int32_t leader_id,
   uint64_t pool_id,
   uint64_t pg_id,
@@ -1014,12 +1016,12 @@ void client::send_leader_be_elected_notify_request(
         }
     };
 
-    auto* req_ctx = new client::request_context{
+    auto* req_ctx = new monitor_client::request_context{
       this, std::move(req), std::monostate{}, std::move(leader_cb)};
     enqueue_request(req_ctx);
 }
 
-void client::send_pg_member_change_finished_notify(
+void monitor_client::send_pg_member_change_finished_notify(
   int result,
   uint64_t pool_id,
   uint64_t pg_id,
@@ -1044,7 +1046,7 @@ void client::send_pg_member_change_finished_notify(
         };
     }
 
-    auto* req_ctx = new client::request_context{
+    auto* req_ctx = new monitor_client::request_context{
       this, std::move(req), std::monostate{}, std::move(mem_cb)};
     enqueue_request(req_ctx);
 }

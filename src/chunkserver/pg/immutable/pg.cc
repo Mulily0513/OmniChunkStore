@@ -2,7 +2,7 @@
 #include "pg/types.h"
 #include "pg.h"
 #include "localstore/core/blob_manager.h"
-#include "status.h"
+#include "error.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
 #include "observability/tracing.h"
@@ -53,7 +53,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
 
 int pg::status() const {
     if (_frozen) return -EAGAIN;
-    return _node == primary() ? 0 : err::RAFT_ERR_NOT_LEADER;
+    return _node == primary() ? 0 : err::PG_NOT_LEADER;
 }
 
 bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
@@ -72,13 +72,10 @@ std::string pg::digest(std::string_view data) {
 }
 
 int pg::record(const std::string& name, osd::immutable_record* out) const {
-    auto it = _objects.table.find(name);
-    if (it == _objects.table.end()) return -ENOENT;
-    const void* value = nullptr;
-    size_t length = 0;
-    if (spdk_blob_get_xattr_value(it->second.origin.blob, "immutable_record", &value, &length))
-        return -EAGAIN; // Incomplete creation, never expose as a complete Chunk.
-    if (length > 4096 || !out->ParseFromArray(value, length) ||
+    std::string_view value;
+    int rc = _objects.get_xattr(name, "immutable_record", value);
+    if (rc) return rc == -ENODATA ? -EAGAIN : rc;
+    if (value.size() > 4096 || !out->ParseFromArray(value.data(), value.size()) ||
         !osd::immutable_record_State_IsValid(out->state()) ||
         out->epoch() != _config.epoch() || out->size() > object_store::blob_size ||
         (out->state() != osd::immutable_record::DELETED && out->sha256().size() != 32))
@@ -87,18 +84,9 @@ int pg::record(const std::string& name, osd::immutable_record* out) const {
 }
 
 void pg::persist(const std::string& name, osd::immutable_record value, completion done) {
-    auto it = _objects.table.find(name);
-    if (it == _objects.table.end()) { done(-ENOENT); return; }
     auto encoded = value.SerializeAsString();
-    int rc = spdk_blob_set_xattr(it->second.origin.blob, "immutable_record",
-                                  encoded.data(), encoded.size());
-    if (rc) { done(rc); return; }
-    auto* callback = new completion(measured(record_operation(value.state()), "record_sync",
-                                            std::move(done), value.size()));
-    spdk_blob_sync_md(it->second.origin.blob, [](void* arg, int rc) {
-        std::unique_ptr<completion> callback(static_cast<completion*>(arg));
-        (*callback)(rc);
-    }, callback);
+    _objects.set_xattr(name, "immutable_record", encoded,
+        measured(record_operation(value.state()), "record_sync", std::move(done), value.size()));
 }
 
 void pg::prepare(const osd::immutable_replica_request& request, completion done) {
@@ -156,22 +144,10 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
 void pg::reclaim(const std::string& name, completion done) {
     // Keep the durable tombstone and ID, but release its payload clusters.
     // A crash before resize simply leaves reclaimable space; never resurrects data.
-    auto* blob = _objects.table.at(name).origin.blob;
-    if (spdk_blob_get_num_clusters(blob) == 0) { done(0); return; }
-    auto* callback = new completion([self = shared_from_this(), name,
-                                    done = std::move(done)](int rc) mutable {
+    _objects.release_payload(name, [self = shared_from_this(), done = std::move(done)](int rc) mutable {
         if (rc) { done(rc); return; }
-        auto* synced = new completion([self, done = std::move(done)](int rc) mutable {
-            if (rc) { done(rc); return; }
-            storage_flush(self->_shard, std::move(done));
-        });
-        spdk_blob_sync_md(self->_objects.table.at(name).origin.blob, [](void* arg, int rc) {
-            std::unique_ptr<completion> cb(static_cast<completion*>(arg)); (*cb)(rc);
-        }, synced);
+        storage_flush(self->_shard, std::move(done));
     });
-    spdk_blob_resize(blob, 0, [](void* arg, int rc) {
-        std::unique_ptr<completion> cb(static_cast<completion*>(arg)); (*cb)(rc);
-    }, callback);
 }
 
 void pg::replica(const osd::immutable_replica_request* request, completion done) {
@@ -367,14 +343,16 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
     int rc = status();
     if (rc) return rc;
     if (!limit) return -EINVAL;
-    for (const auto& [name, object] : _objects.table) {
-        if (!name.starts_with(prefix) || name <= marker) continue;
+    rc = _objects.visit_names([&](const std::string& name) {
+        if (!name.starts_with(prefix) || name <= marker) return 0;
         uint32_t size = 0;
-        rc = stat(name, &size);
-        if (rc == -ENOENT) continue;
-        if (rc) return rc; // Never silently hide an unresolved create.
+        const auto result = stat(name, &size);
+        if (result == -ENOENT) return 0;
+        if (result) return result;
         entries->push_back({name, size});
-    }
+        return 0;
+    });
+    if (rc) return rc;
     std::sort(entries->begin(), entries->end(), [](const auto& a, const auto& b) {
         return a.object_name < b.object_name;
     });

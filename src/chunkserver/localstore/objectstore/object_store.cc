@@ -382,7 +382,6 @@ void object_store::snap_delete(std::string object_name, std::string snap_name, o
   for (; begin != end ; ++begin) {
     if (begin->snap_name == snap_name) {
       del_blobid = begin->snap_blob.blobid;
-      object.snap_list.erase(begin);
       break;
     }
   }
@@ -414,6 +413,12 @@ void object_store::snap_delete_complete(void *arg, int objerrno) {
     return ;
   }
 
+  auto object = ctx->hashtable->find(ctx->object_name);
+  if (object != ctx->hashtable->end()) {
+    object->second.snap_list.remove_if([ctx](const auto& snap) {
+        return snap.snap_blob.blobid == ctx->blob_id;
+    });
+  }
   SPDK_DEBUGLOG(object_store, "object_name:%s snap_name:%s deleted.\n", ctx->object_name.c_str(), ctx->snap_name.c_str());
   ctx->cb_fn(ctx->arg, 0);
   delete ctx;
@@ -849,6 +854,10 @@ void object_store::blob_readwrite(object_store* mgr,
     uint32_t sockid = spdk_env_get_socket_id(lcore);
     ctx->pin_buf = (char *)spdk_malloc(pin_buf_length, lba_size, NULL,
                                        sockid, SPDK_MALLOC_DMA);
+    if (!ctx->pin_buf) {
+      rw_done(ctx, -ENOMEM);
+      return;
+    }
     ctx->blocklen = lba_size;
     SPDK_DEBUGLOG(object_store,
       "object_store submit staged %s object %s offset %lu len %lu lba %lu num_lba %lu core %u\n",
@@ -972,7 +981,7 @@ static void created_blob_close_done(void* arg, int close_errno) {
   spdk_bs_delete_blob(ctx->bs, ctx->blobid, created_blob_delete_done, ctx);
 }
 
-static void cleanup_created_blob(blob_rw_ctx* ctx, int original_error) {
+void object_store::cleanup_created_blob(blob_rw_ctx* ctx, int original_error) {
   ctx->original_error = original_error;
   if (ctx->pin_buf) {
     spdk_free(ctx->pin_buf);
@@ -992,7 +1001,7 @@ static void cleanup_created_blob(blob_rw_ctx* ctx, int original_error) {
   spdk_blob_close(ctx->blob, created_blob_close_done, ctx);
 }
 
-static void sync_object_size_done(void *arg, int objerrno) {
+void object_store::sync_object_size_done(void *arg, int objerrno) {
   auto* ctx = static_cast<blob_rw_ctx*>(arg);
   if (!objerrno && ctx->mgr != nullptr) {
     auto it = ctx->mgr->table.find(ctx->object_name);
@@ -1081,8 +1090,7 @@ void object_store::read_done(void *arg, int objerrno) {
       cleanup_created_blob(ctx, objerrno);
       return;
     }
-    ctx->cb_fn(ctx->arg, objerrno);
-    delete ctx;
+    complete_blob_rw(ctx, objerrno);
 		return;
 	}
 
@@ -1133,8 +1141,15 @@ void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
   if (objerrno) {
     SPDK_ERRLOG("name:%s blobid:%" PRIu64 " open failed:%s\n",
         ctx->object_name.c_str(), ctx->blobid, spdk_strerror(objerrno));
-    ctx->cb_fn(ctx->arg, objerrno);
-    delete ctx;
+    struct failed_open {
+      std::unique_ptr<blob_create_ctx> create;
+      int error;
+    };
+    spdk_bs_delete_blob(ctx->mgr->bs, ctx->blobid, [](void* arg, int rc) {
+      std::unique_ptr<failed_open> failed(static_cast<failed_open*>(arg));
+      if (rc) SPDK_ERRLOG("failed to reclaim unopened blob: %d\n", rc);
+      failed->create->cb_fn(failed->create->arg, failed->error);
+    }, new failed_open{std::unique_ptr<blob_create_ctx>(ctx), objerrno});
   	return;
   }
   SPDK_DEBUGLOG(object_store, "name:%s blobid:%" PRIu64 " opened in core %u\n",
@@ -1158,7 +1173,7 @@ void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
 /**
  * stop()停止运行，close掉所有blob
  *
- * TODO(sunyifang):目前stop()会close所有对象origin blob，并delete所有snapshot。有待调整。
+ * Snapshot handles are closed on creation; preserve their persistent blobs.
  */
 void object_store::stop(object_rw_complete cb_fn, void* arg) {
   struct blob_stop_ctx* ctx = new blob_stop_ctx();
@@ -1191,13 +1206,9 @@ void object_store::close_done(void *arg, int objerrno) {
 	}
 
   auto& object = ctx->it->second;
-  // if there is snapshot
-  if (!object.snap_list.empty()) {
-      auto del_snap = object.snap_list.front();
-      // SPDK_NOTICELOG("object_name:%s snap_name:%s delete.\n", ctx->it->first.c_str(), del_snap.snap_name.c_str());
-      object.snap_list.pop_front();
-      spdk_bs_delete_blob(ctx->bs, del_snap.snap_blob.blobid, close_done, ctx);
-      return;
+  if (auto* recovery = std::exchange(object.recover.blob, nullptr)) {
+    spdk_blob_close(recovery, close_done, ctx);
+    return;
   }
 
   ++ctx->it;
@@ -1263,10 +1274,12 @@ static void delete_blob_done(void *arg, int objerrno){
   if(ctx->blobs.empty()){
     SPDK_INFOLOG(object_store, "delete blobs done.\n");
     ctx->cb_fn(ctx->arg, 0);
+    delete ctx;
     return;
   }
-  auto &nblob = ctx->blobs.front();
-  spdk_blob_close(nblob.fblob.blob, close_blob_done, ctx);
+  auto& next = ctx->blobs.front().fblob;
+  if (next.blob) spdk_blob_close(next.blob, close_blob_done, ctx);
+  else spdk_bs_delete_blob(ctx->bs, next.blobid, delete_blob_done, ctx);
 }
 
 void object_store::destroy(object_rw_complete cb_fn, void* arg){
@@ -1297,6 +1310,51 @@ void object_store::destroy(object_rw_complete cb_fn, void* arg){
   ctx->cb_fn = cb_fn;
   ctx->arg = arg;
 
+  if (ctx->blobs.empty()) {
+    ctx->cb_fn(ctx->arg, 0);
+    delete ctx;
+    return;
+  }
   auto &fblob = ctx->blobs.front();
-  spdk_blob_close(fblob.fblob.blob, close_blob_done, ctx);
+  if (fblob.fblob.blob) spdk_blob_close(fblob.fblob.blob, close_blob_done, ctx);
+  else spdk_bs_delete_blob(ctx->bs, fblob.fblob.blobid, delete_blob_done, ctx);
+}
+
+int object_store::get_xattr(const std::string& name, const char* key, std::string_view& out) const {
+    const auto it = table.find(name);
+    if (it == table.end()) return -ENOENT;
+    const void* value = nullptr;
+    size_t length = 0;
+    if (spdk_blob_get_xattr_value(it->second.origin.blob, key, &value, &length)) return -ENODATA;
+    out = {static_cast<const char*>(value), length};
+    return 0;
+}
+
+namespace {
+void complete_object_metadata(void* arg, int rc) {
+    std::unique_ptr<std::function<void(int)>> done(static_cast<std::function<void(int)>*>(arg));
+    (*done)(rc);
+}
+}
+
+void object_store::set_xattr(const std::string& name, const char* key, std::string_view value,
+                             std::function<void(int)> done) {
+    const auto it = table.find(name);
+    if (it == table.end()) { done(-ENOENT); return; }
+    auto* blob = it->second.origin.blob;
+    const auto rc = spdk_blob_set_xattr(blob, key, value.data(), value.size());
+    if (rc) { done(rc); return; }
+    spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
+}
+
+void object_store::release_payload(const std::string& name, std::function<void(int)> done) {
+    const auto it = table.find(name);
+    if (it == table.end()) { done(-ENOENT); return; }
+    auto* blob = it->second.origin.blob;
+    if (!spdk_blob_get_num_clusters(blob)) { done(0); return; }
+    spdk_blob_resize(blob, 0, complete_object_metadata,
+        new std::function<void(int)>([blob, done = std::move(done)](int rc) mutable {
+            if (rc) { done(rc); return; }
+            spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
+        }));
 }

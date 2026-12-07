@@ -9,13 +9,13 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/types.h"
-#include "mon_client.h"
+#include "service/controlplane.h"
 #include "pg/manager.h"
-#include "status.h"
+#include "error.h"
 
 #include <set>
 
-void monitor_client::load_pgs() {
+void controlplane::load_pgs() {
     SPDK_INFOLOG(osd, "load pgs\n");
     std::map<uint64_t, std::vector<pg::pg_info_type>> pools;
     if (_pm) {
@@ -34,7 +34,7 @@ void monitor_client::load_pgs() {
 /*
    sharded_ports  <shard_id, <core_id, rpc_port>>>
 */
-void monitor_client::emplace_osd_boot_request(
+void controlplane::emplace_osd_boot_request(
   const int osd_id,
   const std::string& osd_addr,
   const std::map<uint32_t, pg::core_shard_map>& sharded_ports,
@@ -62,12 +62,12 @@ void monitor_client::emplace_osd_boot_request(
     ::gethostname(hostname, sizeof(hostname));
     boot_req->set_host(hostname);
 
-    auto* req_ctx = new client::request_context{
+    auto* req_ctx = new request_context{
       this, std::move(req), std::monostate{}, std::move(cb)};
     enqueue_request(req_ctx);
 }
 
-void monitor_client::send_data_statistics_request(
+void controlplane::send_data_statistics_request(
   std::map<std::string, observability::cluster_io> &ios) {
     auto req = std::make_unique<msg::Request>();
     auto data_req = req->mutable_data_statistics_request();
@@ -89,12 +89,12 @@ void monitor_client::send_data_statistics_request(
         }
     };
 
-    auto* req_ctx = new client::request_context{
+    auto* req_ctx = new request_context{
       this, std::move(req), std::monostate{}, std::move(cb)};
     enqueue_request(req_ctx);
 }
 
-bool monitor_client::is_terminate() noexcept {
+bool controlplane::is_terminate() noexcept {
     if(_is_terminate)
         return true;
     if(_pm && _pm->is_terminated())
@@ -102,12 +102,12 @@ bool monitor_client::is_terminate() noexcept {
     return false;
 }
 
-void monitor_client::connect_osd(pg::osd_info_t &osd_info) {
+void controlplane::connect_osd(pg::osd_info_t &osd_info) {
     for (auto it = osd_info.sharded_ports.begin(); it != osd_info.sharded_ports.end(); ++it) {
         auto shard_id = it->first;
         auto core_port = it->second;
 
-         SPDK_INFOLOG(osd, 
+         SPDK_INFOLOG(osd,
           "Starting connect to osd %s:%d, shard %d, core %d\n",
           osd_info.address.c_str(), core_port.port, shard_id, core_port.core_id);
 
@@ -126,26 +126,26 @@ void monitor_client::connect_osd(pg::osd_info_t &osd_info) {
               }
           }
         );
-    }    
+    }
 }
 
-void monitor_client::remove_osd_connect(int node_id, utils::complete_fun&& conn_cb) {
+void controlplane::remove_osd_connect(int node_id, utils::complete_fun&& conn_cb) {
     _pm->remove_peer_connection(node_id, std::move(conn_cb));
 }
 
-void monitor_client::remove_pg(monitor::client::pg_map::pool_id_type pool_id, 
-                monitor::client::pg_map::pg_id_type pg_id, 
-                monitor::client::pg_map::version_type pool_version){
+void controlplane::remove_pg(monitor::monitor_client::pg_map::pool_id_type pool_id,
+                monitor::monitor_client::pg_map::pg_id_type pg_id,
+                monitor::monitor_client::pg_map::version_type pool_version){
     auto ctx = new monitor::delete_pg_context{.cli = this, .pool_id = pool_id, .pg_id = pg_id, .pool_version = pool_version};
-    
+
     _pg_map.set_pool_update(pool_id, pg_id, pool_version, 1);
     SPDK_DEBUGLOG(osd, "remove pg %d.%d\n", pool_id, pg_id);
     _pm->delete_partition(pool_id, pg_id, monitor::delete_pg_done, ctx);
 }
 
-void monitor_client::delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &pgs, 
+void controlplane::delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &pgs,
             uint64_t pool_id,
-            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &pg_infos) {
+            std::unordered_map<monitor::monitor_client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &pg_infos) {
     auto info_it = pgs.find(pool_id);
     if (info_it == pgs.end()){
         return;
@@ -182,12 +182,12 @@ void monitor_client::delete_pg_from_osd(const google::protobuf::Map<google::prot
          * 移除（可能是osd out，monitor把它从pg中移除，但osd本地pg信息还未清除）,需要删除此osd上的pg信息。
          */
         remove_pg(pool_id, pgid, pool_version);
-    }    
+    }
 }
 
-void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id, 
+void controlplane::create_pg(monitor::monitor_client::pg_map::pool_id_type pool_id,
               std::string& pool_name,
-              monitor::client::pg_map::version_type pool_version,
+              monitor::monitor_client::pg_map::version_type pool_version,
               const msg::PGInfo &info) {
     int current_osdid = _pm->get_current_node_id();
     bool in_pg = false;
@@ -239,13 +239,13 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
             send_leader_be_elected_notify_request(_pm->get_current_node_id(), pool_id, pg_id,
                                                   std::vector<int32_t>(osds.begin(), osds.end()), {});
         }
-    };  
+    };
 
     std::vector<pg::osd_info_t> osds{};
     for (auto osd_id : info.osdid()) {
         if(_osd_map.data.find(osd_id) == _osd_map.data.end()){
             SPDK_WARNLOG("not find osd %d in osdmap\n", osd_id);
-            new_pg_done(nullptr, -err::E_NODEV);
+            new_pg_done(nullptr, -ENODEV);
             return;
         }
         osds.push_back(*(_osd_map.data.at(osd_id)));
@@ -256,8 +256,8 @@ void monitor_client::create_pg(monitor::client::pg_map::pool_id_type pool_id,
 
 class change_membership_complete : public utils::context {
 public:
-    friend monitor::client;
-    change_membership_complete(uint64_t pool_id, uint64_t pg_id, int64_t version, std::vector<int32_t> osds, monitor::client* cli)
+    friend monitor::monitor_client;
+    change_membership_complete(uint64_t pool_id, uint64_t pg_id, int64_t version, std::vector<int32_t> osds, monitor::monitor_client* cli)
     : _pool_id(pool_id)
     , _pg_id(pg_id)
     , _version(version)
@@ -284,13 +284,13 @@ private:
     uint64_t _pg_id;
     int64_t _version;
     std::vector<int32_t> _osds;
-    monitor::client* _client;
+    monitor::monitor_client* _client;
 };
 
-void monitor_client::change_pg_membership(const msg::PGInfo &info, 
-                        monitor::client::pg_map::pool_id_type pool_id,
-                        monitor::client::pg_map::version_type pool_version,
-                        monitor::client::pg_map::pg_id_type pgid) {
+void controlplane::change_pg_membership(const msg::PGInfo &info,
+                        monitor::monitor_client::pg_map::pool_id_type pool_id,
+                        monitor::monitor_client::pg_map::version_type pool_version,
+                        monitor::monitor_client::pg_map::pg_id_type pgid) {
     std::vector<int32_t> new_osds;
     std::string osd_str;
     std::vector<pg::osd_info_t> new_osd_infos;
@@ -306,21 +306,21 @@ void monitor_client::change_pg_membership(const msg::PGInfo &info,
             pool_id,  pgid, info.version(), osd_str.data());
     auto complete = new change_membership_complete(pool_id, pgid, info.version(), new_osds, this);
     _pg_map.set_pool_update(pool_id, pgid, pool_version, 1);
-    _pm->change_pg_membership(pool_id, pgid, new_osd_infos, complete);    
+    _pm->change_pg_membership(pool_id, pgid, new_osd_infos, complete);
 }
 
 // info: PG info received from monitor
-void monitor_client::check_and_active_pg(monitor::client::pg_map::pool_id_type pool_id, 
-                                    monitor::client::pg_map::pg_id_type pg_id, 
-                                    monitor::client::pg_map::version_type pool_version, 
+void controlplane::check_and_active_pg(monitor::monitor_client::pg_map::pool_id_type pool_id,
+                                    monitor::monitor_client::pg_map::pg_id_type pg_id,
+                                    monitor::monitor_client::pg_map::version_type pool_version,
                                     const msg::PGInfo &info) {
     auto& pit = _pg_map.pool_pg_map[pool_id][pg_id];
     if(pit->active)
         return;
 
     // This happens when the OSD just restarted; PG versions in _pg_map are all 0, need to activate PG
-    
-    
+
+
     bool pg_is_remap = (info.state() & PgRemapped) != 0;
     auto active_pg_done = [this, pool_id, pool_version, pg_id = info.pgid(), pg_version = info.version(), pg_is_remap]
       (void *arg, int perrno){
@@ -341,7 +341,7 @@ void monitor_client::check_and_active_pg(monitor::client::pg_map::pool_id_type p
     if(!pg_is_remap){
         _pg_map.set_pool_update(pool_id, info.pgid(), pool_version, 1);
     }
-    
+
     std::vector<pg::osd_info_t> osds;
     std::set<int32_t> member_ids;
     for (const auto osd_id : info.osdid()) {
@@ -381,11 +381,11 @@ void monitor_client::check_and_active_pg(monitor::client::pg_map::pool_id_type p
       nullptr);
 }
 
-/*  
+/*
  * 检查当前osd是否在从monitor收到的pg的osd成员列表中
  *   info： 从monitor收到的pg的信息
  */
-bool monitor_client::in_monitor_list(const msg::PGInfo &info){
+bool controlplane::in_monitor_list(const msg::PGInfo &info){
     bool contain_in_monitor = false;
 
     auto current_osdid = _pm->get_current_node_id();
@@ -399,7 +399,7 @@ bool monitor_client::in_monitor_list(const msg::PGInfo &info){
     return contain_in_monitor;
 }
 
-std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::client> client) {
+std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::monitor_client> client) {
     auto handlers = std::make_shared<pg_event_handlers>();
     handlers->leader_elected = [client](pg_leader_elected event) {
         if (auto monitor = client.lock()) {
@@ -415,9 +415,9 @@ std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<mo
         }
         monitor->send_pg_member_change_finished_notify(event.result, event.pool_id, event.pg_id,
             std::move(event.members),
-            [ack = std::move(ack)](monitor::client::response_status status,
-                                   monitor::client::request_context*) {
-                if (ack) ack(status == monitor::client::response_status::ok);
+            [ack = std::move(ack)](monitor::monitor_client::response_status status,
+                                   monitor::monitor_client::request_context*) {
+                if (ack) ack(status == monitor::monitor_client::response_status::ok);
             });
     };
     return handlers;

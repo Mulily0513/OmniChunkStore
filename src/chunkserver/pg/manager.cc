@@ -11,6 +11,12 @@
 
 #include "pg/types.h"
 #include "pg/manager.h"
+#include "pg/mutable/pg.h"
+#include "pg/immutable/pg.h"
+#include "observability/metrics.h"
+
+#include <chrono>
+#include <type_traits>
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include "localstore/core/blob_manager.h"
@@ -211,7 +217,7 @@ int pg_manager::osd_state_is_not_active(){
         return err::OSD_DOWN;
     default:
         SPDK_WARNLOG("unknown osd state.\n");
-        return err::RAFT_ERR_UNKNOWN;
+        return err::PG_OPERATION_FAILED;
     }
     return  0;
 }
@@ -315,7 +321,7 @@ struct partition_op_ctx{
     int op;
 };
 
-static void partition_op_done(void* arg){
+void pg_manager::partition_op_done(void* arg){
     partition_op_ctx* ctx = (partition_op_ctx *)arg;
     SPDK_INFOLOG(osd, "partition_op_done, ctx->perrno %d pg %lu.%lu shard_id %u op %d\n", ctx->perrno,
             ctx->pool_id, ctx->pg_id, ctx->shard_id, ctx->op);
@@ -512,8 +518,8 @@ int pg_manager::active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&&
     }
 
     if(!get_pg_shard(pool_id, pg_id, shard_id)){
-        cb_fn(arg, err::RAFT_ERR_NOT_FOUND_PG);
-        return err::RAFT_ERR_NOT_FOUND_PG;
+        cb_fn(arg, err::PG_NOT_FOUND);
+        return err::PG_NOT_FOUND;
     }
 
     auto cur_thread = spdk_get_thread();
@@ -547,8 +553,8 @@ int pg_manager::refresh_pg_peer_endpoints(
   pm_complete&& cb_fn,
   void *arg) {
     if (shard_id >= _shard_cores.size()) {
-        cb_fn(arg, err::E_INVAL);
-        return err::E_INVAL;
+        cb_fn(arg, -EINVAL);
+        return -EINVAL;
     }
 
     return _shard.invoke_on(
@@ -577,8 +583,8 @@ int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vect
     if(!get_pg_shard(pool_id, pg_id, shard_id)){
         SPDK_INFOLOG(osd, "not found pg %lu.%lu\n", pool_id, pg_id);
         if(complete)
-            complete->complete(err::RAFT_ERR_NOT_FOUND_PG);
-        return err::RAFT_ERR_NOT_FOUND_PG;
+            complete->complete(err::PG_NOT_FOUND);
+        return err::PG_NOT_FOUND;
     }
 
     return _shard.invoke_on(
@@ -604,16 +610,428 @@ int pg_manager::change_pg_membership(uint64_t pool_id, uint64_t pg_id, std::vect
 
 }
 
-void register_pg_blob_recovery(blob_scan_handlers& handlers, std::vector<pg_blob_index>& indexes) {
-    blob_scan_handler partition_handler{true, [&indexes](uint32_t shard, spdk_blob* blob) {
+blob_scan_handlers pg_recovery::scan_handlers(uint32_t shards) {
+    _partitions = std::vector<partition_index>(shards);
+    _objects = std::vector<localstore::object_blob_index>(shards);
+    blob_scan_handlers handlers;
+    localstore::register_object_blob_recovery(handlers, _objects);
+    blob_scan_handler partition_handler{true, [this](uint32_t shard, spdk_blob* blob) {
         auto attrs = log_xattr::parse_xattr(blob);
         if (!attrs || attrs->shard_id != shard) {
             SPDK_ERRLOG("invalid PG metadata for blob %lu in shard %u\n", spdk_blob_get_id(blob), shard);
             return -EINVAL;
         }
-        indexes[shard].insert_or_assign(std::move(attrs->pg), blob);
+        _partitions[shard].insert_or_assign(std::move(attrs->pg), blob);
         return 0;
     }};
     handlers.emplace(blob_type::log, partition_handler);
     handlers.emplace(blob_type::immutable_pg, std::move(partition_handler));
+    return handlers;
+}
+
+template<typename request_type, typename reply_type>
+void pg_manager::dispatch(const request_type* request, reply_type* response, google::protobuf::Closure* done,
+                         google::protobuf::RpcController* controller){
+    const char* operation = "control";
+    if constexpr (std::is_same_v<request_type, osd::write_request>) {
+        operation = "write";
+    } else if constexpr (std::is_same_v<request_type, osd::read_request>) {
+        operation = "read";
+    } else if constexpr (std::is_same_v<request_type, osd::delete_request>) {
+        operation = "delete";
+    }
+    const auto dispatch_started = std::chrono::steady_clock::now();
+    const auto observe_dispatch = [operation, dispatch_started](int result) {
+        const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+          std::chrono::steady_clock::now() - dispatch_started).count();
+        observability::observe_stage(operation, "rpc_dispatch", elapsed_us, result);
+    };
+    // Admission/queue intervals end BEFORE the handler runs. rpc_dispatch
+    // also includes synchronous work in the handler, so it is not queue time.
+    const auto observe_admission = [operation, request](const char* stage,
+        std::chrono::steady_clock::time_point started, int result) {
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+        observability::observe_stage(operation, stage, us, result);
+        if constexpr (std::is_same_v<request_type, osd::read_request>) {
+            observability::observe_object_stage(operation, stage, request->length(), us, result);
+        }
+    };
+
+    auto pool_id = request->pool_id();
+    auto pg_id = request->pg_id();
+    uint32_t shard_id;
+
+    const bool found = get_pg_shard(pool_id, pg_id, shard_id);
+    observe_admission("pg_lookup", dispatch_started, found ? 0 : err::PG_NOT_FOUND);
+    if(!found){
+        SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+        response->set_state(err::PG_NOT_FOUND);
+        observe_dispatch(err::PG_NOT_FOUND);
+        done->Run();
+        return;
+    }
+
+    const auto queued_at = std::chrono::steady_clock::now();
+    auto dispatch_rc = _shard.invoke_on(
+      shard_id,
+      [this, request, response, done, shard_id, observe_dispatch, observe_admission, queued_at, controller](){
+        observe_admission("rpc_queue_wait", queued_at, 0);
+        auto pg = get_mutable_pg(shard_id, request->pool_id(), request->pg_id());
+        if (auto immutable = get_immutable_pg(shard_id, request->pool_id(), request->pg_id())) {
+            if constexpr (std::is_same_v<request_type, osd::put_request>) {
+                immutable->put(request, response, done);
+            } else if constexpr (std::is_same_v<request_type, osd::read_request>) {
+                immutable->read(request, response, done, controller);
+            } else if constexpr (std::is_same_v<request_type, osd::delete_request>) {
+                immutable->remove(request, response, done);
+            } else {
+                response->set_state(-ENOTSUP); done->Run();
+            }
+            observe_dispatch(0);
+            return;
+        }
+        if(!pg){
+            SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+            response->set_state(err::PG_NOT_FOUND);
+            observe_dispatch(err::PG_NOT_FOUND);
+            done->Run();
+            return;
+        }
+        auto err_num = pg.request_status();
+        if(err_num != err::E_SUCCESS){
+            SPDK_WARNLOG("hand osd request for pg %lu.%lu in node %d failed: %s\n",
+                               request->pool_id(), request->pg_id(), get_current_node_id(), err::string_status(err_num));
+            response->set_state(err_num);
+            observe_dispatch(err_num);
+            done->Run();
+            return;
+        }
+
+        if(!pg.has_state_machine()){
+            SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+            response->set_state(err::PG_NOT_FOUND);
+            observe_dispatch(err::PG_NOT_FOUND);
+            done->Run();
+            return;
+        }
+        if constexpr (std::is_same_v<request_type, osd::put_request>) {
+            response->set_state(-ENOTSUP); done->Run();
+        } else {
+            pg.process(request, response, done);
+        }
+        observe_dispatch(0);
+      });
+    if (dispatch_rc != 0) {
+        SPDK_ERRLOG("failed to dispatch OSD request for pg %lu.%lu to shard %u: rc=%d\n",
+                    request->pool_id(), request->pg_id(), shard_id, dispatch_rc);
+        response->set_state(err::OSD_DOWN);
+        observe_dispatch(dispatch_rc);
+        done->Run();
+    }
+}
+
+void pg_manager::process(const osd::write_request* request, osd::write_reply* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::process(const osd::put_request* request, osd::write_reply* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::process(const osd::read_request* request, osd::read_reply* response,
+                         google::protobuf::Closure* done,
+                         google::protobuf::RpcController* controller) {
+    dispatch(request, response, done, controller);
+}
+
+void pg_manager::process(const osd::delete_request* request, osd::delete_reply* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::process(const osd::add_node_request* request, osd::add_node_response* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::process(const osd::remove_node_request* request, osd::remove_node_response* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::process(const osd::change_nodes_request* request, osd::change_nodes_response* response,
+                         google::protobuf::Closure* done) {
+    dispatch(request, response, done);
+}
+
+void pg_manager::stat(const uint64_t pool_id,
+                               const uint64_t pg_id,
+                               const std::string& object_name,
+                               stat_complete done) {
+    uint32_t shard_id{};
+    if (!get_pg_shard(pool_id, pg_id, shard_id)) {
+        done(err::PG_NOT_FOUND, 0);
+        return;
+    }
+
+    auto done_holder = std::make_shared<stat_complete>(std::move(done));
+    auto dispatch_rc = _shard.invoke_on(
+      shard_id,
+      [this, pool_id, pg_id, object_name, done_holder, shard_id]() mutable {
+        auto& done = *done_holder;
+        if (auto immutable = get_immutable_pg(shard_id, pool_id, pg_id)) {
+            uint32_t size = 0;
+            int rc = immutable->stat(object_name, &size);
+            done(rc, size);
+            return;
+        }
+        auto pg = get_mutable_pg(shard_id, pool_id, pg_id);
+        if (!pg) {
+            done(err::PG_NOT_FOUND, 0);
+            return;
+        }
+        auto state = pg.request_status();
+        if (state != err::E_SUCCESS) {
+            done(state, 0);
+            return;
+        }
+
+        uint32_t size{};
+        state = pg.stat(object_name, &size);
+        if (state != err::E_SUCCESS) {
+            done(state, 0);
+            return;
+        }
+        done(err::E_SUCCESS, size);
+      });
+    if (dispatch_rc != 0) {
+        SPDK_ERRLOG("failed to dispatch stat for pg %lu.%lu to shard %u: rc=%d\n",
+                    pool_id, pg_id, shard_id, dispatch_rc);
+        (*done_holder)(err::OSD_DOWN, 0);
+    }
+}
+
+void pg_manager::list(const uint64_t pool_id,
+                               const uint64_t pg_id,
+                               const std::string& prefix,
+                               const std::string& marker,
+                               const uint32_t limit,
+                               list_complete done) {
+    uint32_t shard_id{};
+    if (!get_pg_shard(pool_id, pg_id, shard_id)) {
+        done(err::PG_NOT_FOUND, {}, false);
+        return;
+    }
+
+    auto done_holder = std::make_shared<list_complete>(std::move(done));
+    auto dispatch_rc = _shard.invoke_on(
+      shard_id,
+      [this, pool_id, pg_id, prefix, marker, limit,
+       done_holder, shard_id]() mutable {
+        auto& done = *done_holder;
+        SPDK_DEBUGLOG(osd, "process_list dispatched pool=%lu pg=%lu shard=%u\n", pool_id, pg_id, shard_id);
+        if (auto immutable = get_immutable_pg(shard_id, pool_id, pg_id)) {
+            bool more = false;
+            std::vector<list_entry> entries;
+            int rc = immutable->list(prefix, marker, limit, &entries, &more);
+            done(rc, std::move(entries), more);
+            return;
+        }
+        auto pg = get_mutable_pg(shard_id, pool_id, pg_id);
+        if (!pg) {
+            done(err::PG_NOT_FOUND, {}, false);
+            return;
+        }
+        auto state = pg.request_status();
+        if (state != err::E_SUCCESS) {
+            done(state, {}, false);
+            return;
+        }
+
+        bool has_more = false;
+        std::vector<list_entry> objects;
+        state = pg.list(prefix, marker, limit, &objects, &has_more);
+        if (state != err::E_SUCCESS) {
+            done(state, {}, false);
+            return;
+        }
+        SPDK_DEBUGLOG(osd,
+          "process_list complete pool=%lu pg=%lu shard=%u entries=%zu has_more=%d\n",
+          pool_id,
+          pg_id,
+          shard_id,
+          objects.size(),
+          has_more ? 1 : 0);
+        done(err::E_SUCCESS, std::move(objects), has_more);
+      });
+    if (dispatch_rc != 0) {
+        SPDK_ERRLOG("failed to dispatch list for pg %lu.%lu to shard %u: rc=%d\n",
+                    pool_id, pg_id, shard_id, dispatch_rc);
+        (*done_holder)(err::OSD_DOWN, {}, false);
+    }
+}
+
+void pg_manager::process(const osd::immutable_replica_request* request,
+                         osd::write_reply* response, google::protobuf::Closure* done) {
+    uint32_t shard = 0;
+    if (!get_pg_shard(request->pool_id(), request->pg_id(), shard)) {
+        response->set_state(-EAGAIN); done->Run(); return;
+    }
+    int rc = _shard.invoke_on(shard, [this, request, response, done, shard]() {
+        auto instance = get_immutable_pg(shard, request->pool_id(), request->pg_id());
+        if (!instance) { response->set_state(-ENOTSUP); done->Run(); return; }
+        instance->replica(request, [instance, response, done](int rc) {
+            response->set_state(rc); done->Run();
+        });
+    });
+    if (rc) { response->set_state(rc); done->Run(); }
+}
+
+namespace {
+
+class ring_write_done : public google::protobuf::Closure {
+public:
+    ring_write_done(std::unique_ptr<osd::write_request> request, google::protobuf::Closure* done)
+      : _request(std::move(request))
+      , _done(done) {}
+
+    void Run() override {
+        _done->Run();
+        delete this;
+    }
+
+private:
+    std::unique_ptr<osd::write_request> _request{};
+    google::protobuf::Closure* _done{nullptr};
+};
+
+} // namespace
+
+void pg_manager::process(
+  std::unique_ptr<osd::write_request> request,
+  osd::write_reply* response,
+  google::protobuf::Closure* done) {
+    auto pool_id = request->pool_id();
+    auto pg_id = request->pg_id();
+    uint32_t shard_id;
+
+    if(!get_pg_shard(pool_id, pg_id, shard_id)){
+        SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+        response->set_state(err::PG_NOT_FOUND);
+        done->Run();
+        return;
+    }
+
+    const auto dispatch_rc = _shard.invoke_on(
+      shard_id,
+      [this, request = std::move(request), response, done, shard_id]() mutable {
+        auto pg = get_mutable_pg(shard_id, request->pool_id(), request->pg_id());
+        if(!pg){
+            SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+            response->set_state(err::PG_NOT_FOUND);
+            done->Run();
+            return;
+        }
+        auto err_num = pg.request_status();
+        if(err_num != err::E_SUCCESS){
+            SPDK_WARNLOG("hand osd request for pg %lu.%lu in node %d failed: %s\n",
+                               request->pool_id(), request->pg_id(), get_current_node_id(), err::string_status(err_num));
+            response->set_state(err_num);
+            done->Run();
+            return;
+        }
+
+        if(!pg.has_state_machine()){
+            SPDK_WARNLOG("not find pg %lu.%lu\n", request->pool_id(), request->pg_id());
+            response->set_state(err::PG_NOT_FOUND);
+            done->Run();
+            return;
+        }
+        auto* request_ptr = request.get();
+        auto* ring_done = new ring_write_done(std::move(request), done);
+        pg.process(request_ptr, response, ring_done);
+      });
+    if (dispatch_rc != 0) {
+        response->set_state(err::OSD_DOWN);
+        done->Run();
+    }
+}
+
+
+bool pg_manager::contains(uint64_t pool_id, uint64_t pg_id) {
+    uint32_t shard{};
+    return get_pg_shard(pool_id, pg_id, shard);
+}
+
+pg_manager::leader_location pg_manager::locate_leader(uint64_t pool_id, uint64_t pg_id) {
+    uint32_t shard{};
+    if (!get_pg_shard(pool_id, pg_id, shard)) return {err::PG_NOT_FOUND};
+    if (auto instance = get_immutable_pg(shard, pool_id, pg_id)) {
+        auto state = instance->status();
+        if (state == err::PG_NOT_LEADER) state = 0;
+        return {state, instance->primary(), shard, true};
+    }
+    if (auto instance = get_mutable_pg(shard, pool_id, pg_id)) {
+        return {0, instance.leader_id(), shard};
+    }
+    return {err::PG_NOT_FOUND};
+}
+
+struct pg_manager::recovery_shard {
+    pg_manager* manager;
+    uint32_t shard;
+    pg_recovery::partition_index partitions;
+    localstore::object_blob_index objects;
+    utils::context* done;
+
+    static void next(void* arg, int result) {
+        std::unique_ptr<recovery_shard> state(static_cast<recovery_shard*>(arg));
+        if (result != 0 || state->partitions.empty()) {
+            state->done->complete(result);
+            return;
+        }
+
+        auto entry = state->partitions.extract(state->partitions.begin());
+        const auto& name = entry.key();
+        const auto dot = name.find('.');
+        uint64_t pool_id, pg_id;
+        try {
+            if (dot == std::string::npos) {
+                state->done->complete(-EINVAL);
+                return;
+            }
+            pool_id = std::stoull(name.substr(0, dot));
+            pg_id = std::stoull(name.substr(dot + 1));
+        } catch (const std::logic_error&) {
+            state->done->complete(-EINVAL);
+            return;
+        }
+
+        auto objects = state->objects.extract(name);
+        auto* next_state = state.release();
+        next_state->manager->load_partition(next_state->shard, pool_id, pg_id, entry.mapped(),
+          objects.empty() ? object_store::container{} : std::move(objects.mapped()), next, next_state);
+    }
+};
+
+void pg_manager::recover(pg_recovery& recovery, utils::complete_fun done) {
+    const auto count = _shard.count();
+    if (!count) {
+        done(nullptr, 0);
+        return;
+    }
+
+    auto* origin = new utils::switch_core_context{std::move(done), nullptr, spdk_get_thread(), 0};
+    auto* complete = new utils::multi_complete(count, count, utils::switch_core_func, origin);
+    for (uint32_t shard = 0; shard < count; ++shard) {
+        auto state = std::make_unique<recovery_shard>(recovery_shard{
+          this, shard, std::move(recovery._partitions[shard]), std::move(recovery._objects[shard]), complete});
+        auto rc = _shard.invoke_on(shard, [state = std::move(state)]() mutable {
+            recovery_shard::next(state.release(), 0);
+        });
+        if (rc != 0) complete->complete(rc);
+    }
 }

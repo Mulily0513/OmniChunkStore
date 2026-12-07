@@ -1,3 +1,4 @@
+#include <algorithm>
 /* Copyright (c) 2023-2024 ChinaUnicom
  * omnistore is licensed under Mulan PSL v2.
  * You can use this software according to the terms and conditions of the Mulan PSL v2.
@@ -422,6 +423,14 @@ static void
 bs_init(void *arg, int bserrno) {
     struct bm_context *ctx = (struct bm_context *)arg;
 
+    if (bserrno) {
+        g_bs_mgr->set_device(ctx->shard_id, nullptr);
+        ctx->cb_fn(ctx->args, bserrno);
+        spdk_free(ctx->uuid_buf);
+        delete ctx;
+        return;
+    }
+
     //spdk_bs_load失败后，bs会释放，bs->dev也会释放，需要重新生成bs_dev
     struct spdk_bs_opts opts = {};
     spdk_bs_opts_init(&opts, sizeof(opts));
@@ -444,6 +453,57 @@ bs_init(void *arg, int bserrno) {
     SPDK_INFOLOG(blob_log, "blobstore init in shard %u ...\n", ctx->shard_id);
     g_bs_mgr->set_device(ctx->shard_id, bs_dev);
     spdk_bs_init(bs_dev, &opts, bs_init_complete, ctx);
+}
+
+static void fail_blobstore_init(bm_context* ctx, int rc) {
+    g_bs_mgr->set_device(ctx->shard_id, nullptr);
+    ctx->cb_fn(ctx->args, rc);
+    spdk_free(ctx->uuid_buf);
+    delete ctx;
+}
+
+static void probe_empty_blobstore(bm_context* ctx) {
+    constexpr size_t bytes = 4096;
+    struct probe {
+        bm_context* init;
+        spdk_bdev_desc* desc = nullptr;
+        spdk_io_channel* channel = nullptr;
+        void* data = nullptr;
+    };
+    auto* pending = new probe{ctx};
+    auto finish = [](probe* pending, int rc) {
+        auto* ctx = pending->init;
+        if (pending->data) spdk_free(pending->data);
+        if (pending->channel) spdk_put_io_channel(pending->channel);
+        if (pending->desc) spdk_bdev_close(pending->desc);
+        delete pending;
+        if (rc) fail_blobstore_init(ctx, rc);
+        else bs_init(ctx, 0);
+    };
+    auto rc = spdk_bdev_open_ext(ctx->bdev_name.c_str(), false,
+        [](spdk_bdev_event_type, spdk_bdev*, void*) {}, nullptr, &pending->desc);
+    if (rc) { finish(pending, rc); return; }
+    pending->channel = spdk_bdev_get_io_channel(pending->desc);
+    pending->data = spdk_malloc(bytes, bytes, nullptr, SPDK_ENV_SOCKET_ID_ANY, SPDK_MALLOC_DMA);
+    if (!pending->channel || !pending->data) { finish(pending, -ENOMEM); return; }
+    // A bad signature and a damaged superblock can both return EILSEQ.
+    // Only an all-zero superblock permits automatic initialization.
+    rc = spdk_bdev_read(pending->desc, pending->channel, pending->data,
+        ctx->bs_start_offset, bytes, [](spdk_bdev_io* io, bool success, void* arg) {
+            auto* pending = static_cast<probe*>(arg);
+            auto* ctx = pending->init;
+            auto* data = static_cast<const unsigned char*>(pending->data);
+            const bool empty = success && std::all_of(data, data + bytes,
+                [](unsigned char b) { return b == 0; });
+            spdk_bdev_free_io(io);
+            spdk_free(pending->data);
+            spdk_put_io_channel(pending->channel);
+            spdk_bdev_close(pending->desc);
+            delete pending;
+            if (empty) bs_init(ctx, 0);
+            else fail_blobstore_init(ctx, success ? -EILSEQ : -EIO);
+        }, pending);
+    if (rc) finish(pending, rc);
 }
 
 static void
@@ -471,7 +531,8 @@ bs_read_complete(void *args, struct spdk_blob_store *bs, int bserrno)
     }
   }
 
-  bs_init(ctx, 0);
+  if (bserrno == -EILSEQ) probe_empty_blobstore(ctx);
+  else fail_blobstore_init(ctx, bserrno);
 }
 
 static void
@@ -558,7 +619,8 @@ static void
 load_done(void *args, int bserrno) {
   struct bm_context *ctx = (struct bm_context *)args;
 
-  if (bserrno) {
+  // The preallocation cache is optional when reopening a full device.
+  if (bserrno && bserrno != -ENOSPC) {
     SPDK_ERRLOG("blob_manager load_done in shard %u failed %s\n", ctx->shard_id, spdk_strerror(bserrno));
     ctx->cb_fn(ctx->args, bserrno);
     delete ctx;

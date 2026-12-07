@@ -63,7 +63,7 @@ int pg_group_t::active_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id){
     auto raft = get_pg(shard_id, pool_id, pg_id);
     if (!raft) {
         SPDK_WARNLOG("cannot activate missing pg %lu.%lu on shard %u\n", pool_id, pg_id, shard_id);
-        return err::RAFT_ERR_NOT_FOUND_PG;
+        return err::PG_NOT_FOUND;
     }
     raft->active_raft();
     return 0;
@@ -76,7 +76,7 @@ int pg_group_t::refresh_pg_peer_endpoints(
   const std::vector<pg::osd_info_t>& osds) {
     auto raft = get_pg(shard_id, pool_id, pg_id);
     if (!raft) {
-        return err::RAFT_ERR_NOT_FOUND_PG;
+        return err::PG_NOT_FOUND;
     }
     raft->refresh_node_endpoints(osds, shard_id);
     return err::E_SUCCESS;
@@ -111,7 +111,7 @@ void pg_group_t::change_pg_membership(uint32_t shard_id, uint64_t pool_id, uint6
     if(!raft){
         SPDK_WARNLOG("not found pg %lu.%lu\n", pool_id, pg_id);
         if(complete)
-            complete->complete(err::RAFT_ERR_NOT_FOUND_PG);
+            complete->complete(err::PG_NOT_FOUND);
         return;
     }
     if(!raft->raft_is_leader()){

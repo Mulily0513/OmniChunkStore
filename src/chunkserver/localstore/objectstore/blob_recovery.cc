@@ -4,8 +4,8 @@
 namespace localstore {
 namespace {
 template<class Attributes, class Restore>
-blob_scan_handler object_handler(std::vector<object_blob_index>& indexes, Restore restore) {
-    return {true, [&indexes, restore](uint32_t shard, spdk_blob* blob) {
+blob_scan_handler object_handler(std::vector<object_blob_index>& indexes, Restore restore, bool retain = true) {
+    return {retain, [&indexes, restore, retain](uint32_t shard, spdk_blob* blob) {
         auto attrs = Attributes::parse_xattr(blob);
         if (!attrs || attrs->shard_id != shard) {
             SPDK_ERRLOG("invalid object metadata for blob %lu in shard %u\n",
@@ -13,7 +13,7 @@ blob_scan_handler object_handler(std::vector<object_blob_index>& indexes, Restor
             return -EINVAL;
         }
         auto& object = indexes[shard][attrs->pg][attrs->obj_name];
-        restore(object, *attrs, omnistore_blob{blob, spdk_blob_get_id(blob)});
+        restore(object, *attrs, omnistore_blob{retain ? blob : nullptr, spdk_blob_get_id(blob)});
         return 0;
     }};
 }
@@ -32,7 +32,7 @@ void register_object_blob_recovery(blob_scan_handlers& handlers,
             snapshot.snap_blob = blob;
             snapshot.snap_name = std::move(attrs.snap_name);
             object.snap_list.push_back(std::move(snapshot));
-        }));
+        }, false));
     handlers.emplace(blob_type::object_recover, object_handler<object_recover_xattr>(indexes,
         [](auto& object, const auto&, omnistore_blob blob) {
             object.recover = blob;
@@ -43,9 +43,6 @@ void take_recovered_objects(uint32_t shard, const object_store::container& objec
     for (const auto& [name, object] : objects) {
         take_recovered_blob(shard, object.origin.blob);
         take_recovered_blob(shard, object.recover.blob);
-        for (const auto& snapshot : object.snap_list) {
-            take_recovered_blob(shard, snapshot.snap_blob.blob);
-        }
     }
 }
 }

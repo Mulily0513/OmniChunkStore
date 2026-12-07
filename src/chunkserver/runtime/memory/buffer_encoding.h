@@ -46,13 +46,13 @@ inline bool GetString(spdk_buffer& sbuf, std::string& out) {
     if (sbuf.remain() < sizeof(uint64_t)) { return false; }
 
     uint64_t str_size = decode_fixed64(sbuf.get_append());
-    if (sbuf.remain() < sizeof(uint64_t) + str_size) { return false; }
+    if (str_size > sbuf.remain() - sizeof(uint64_t)) { return false; }
 
     sbuf.inc(sizeof(uint64_t));
 
     out = std::string(sbuf.get_append(), str_size);
     sbuf.inc(str_size);
-    return true;;
+    return true;
 }
 
 inline bool GetOptString(spdk_buffer& sbuf, std::optional<std::string>& out) {

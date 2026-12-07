@@ -11,22 +11,22 @@
 #pragma once
 
 #include "pg/types.h"
-#include "osd/controlplane/client.h"
+#include "service/monitor_client.h"
 #include "pg/events.h"
 #include "observability/data_statistics.h"
 
 class pg_manager;
 
-class monitor_client : public monitor::client {
+class controlplane : public monitor::monitor_client {
 public:
-    monitor_client(
-      const std::vector<monitor::client::endpoint>& endpoints,
+    controlplane(
+      const std::vector<monitor::monitor_client::endpoint>& endpoints,
       std::shared_ptr<pg_manager> pm,
       int osd_id,
       const size_t max_fail,
       const bool auto_reconnect,
       const std::chrono::system_clock::duration dur)
-    : monitor::client(endpoints, std::nullopt, osd_id, max_fail, auto_reconnect, dur)
+    : monitor::monitor_client(endpoints, std::nullopt, osd_id, max_fail, auto_reconnect, dur)
     , _pm(pm) {}
 
     void emplace_osd_boot_request(
@@ -53,30 +53,30 @@ public:
     void connect_osd(pg::osd_info_t &) override;
     void remove_osd_connect(int , utils::complete_fun&& ) override;
 
-    void delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &, 
+    void delete_pg_from_osd(const google::protobuf::Map<google::protobuf::int32, msg::PGInfos> &,
             uint64_t,
-            std::unordered_map<monitor::client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) override;
+            std::unordered_map<monitor::monitor_client::pg_map::pg_id_type, std::unique_ptr<pg::pg_info_type>> &) override;
 
-    void create_pg(monitor::client::pg_map::pool_id_type pool_id, 
+    void create_pg(monitor::monitor_client::pg_map::pool_id_type pool_id,
                   std::string& pool_name,
-                  monitor::client::pg_map::version_type pool_version,
+                  monitor::monitor_client::pg_map::version_type pool_version,
                   const msg::PGInfo &info) override;
 
-    void remove_pg(monitor::client::pg_map::pool_id_type pool_id, 
-                  monitor::client::pg_map::pg_id_type pg_id, 
-                  monitor::client::pg_map::version_type pool_version) override; 
+    void remove_pg(monitor::monitor_client::pg_map::pool_id_type pool_id,
+                  monitor::monitor_client::pg_map::pg_id_type pg_id,
+                  monitor::monitor_client::pg_map::version_type pool_version) override;
 
-    void change_pg_membership(const msg::PGInfo &, 
-                    monitor::client::pg_map::pool_id_type,
-                    monitor::client::pg_map::version_type,
-                    monitor::client::pg_map::pg_id_type) override; 
+    void change_pg_membership(const msg::PGInfo &,
+                    monitor::monitor_client::pg_map::pool_id_type,
+                    monitor::monitor_client::pg_map::version_type,
+                    monitor::monitor_client::pg_map::pg_id_type) override;
 
-    void check_and_active_pg(monitor::client::pg_map::pool_id_type pool_id, monitor::client::pg_map::pg_id_type pg_id, 
-                              monitor::client::pg_map::version_type pool_version, const msg::PGInfo &info) override;
-    
+    void check_and_active_pg(monitor::monitor_client::pg_map::pool_id_type pool_id, monitor::monitor_client::pg_map::pg_id_type pg_id,
+                              monitor::monitor_client::pg_map::version_type pool_version, const msg::PGInfo &info) override;
+
     bool in_monitor_list(const msg::PGInfo &info) override;
 private:
     std::shared_ptr<pg_manager> _pm;
 };
 
-std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::client> client);
+std::shared_ptr<const pg_event_handlers> make_pg_event_handlers(std::weak_ptr<monitor::monitor_client> client);

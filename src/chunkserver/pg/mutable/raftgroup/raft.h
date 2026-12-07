@@ -474,7 +474,7 @@ public:
      * @return
      *  0 on success;
      *  -1 on error;
-     *  RAFT_ERR_NOT_LEADER server is not the leader */
+     *  PG_NOT_LEADER server is not the leader */
     int raft_process_appendentries_reply(msg_appendentries_response_t* r, bool is_heartbeat = false);
 
     /** Become follower. This may be used to give up leadership. It does not change
@@ -494,7 +494,7 @@ public:
      * @param[in] ety The entry message
      * @return
      *  0 on success;
-     *  RAFT_ERR_NOT_LEADER server is not the leader;
+     *  PG_NOT_LEADER server is not the leader;
      *  RAFT_ERR_NOMEM memory allocation failure
      */
     int raft_write_entry(std::shared_ptr<raft_entry_t> ety, utils::context *complete);

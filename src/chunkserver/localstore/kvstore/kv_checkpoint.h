@@ -31,14 +31,13 @@ struct checkpoint_ctx {
   kv_checkpoint* kv_ckpt;
   struct spdk_blob_store *bs;
   omnistore_blob blob;
-  blob_type type;
-  uint32_t shard_id;
-  kv_checkpoint_xattr xattr;
-  bool need_delete;
+  kv_checkpoint_new_xattr xattr;
 
   iovecs iovs;
 
   checkpoint_op_complete cb_fn;
+  uint32_t shard_id = 0;
+  int io_error = 0;
   void* arg;
 };
 
@@ -58,7 +57,8 @@ public:
   kv_checkpoint(uint32_t shard_id) : _bs(global_blobstore(shard_id)), _channel(global_io_channel(shard_id)) {}
 
 public:
-  void set_checkpoint_blobid(spdk_blob_id checkpoint_blob_id, spdk_blob_id new_checkpoint_blob_id){
+  void set_checkpoint_blobid(spdk_blob_id checkpoint_blob_id, spdk_blob_id new_checkpoint_blob_id, spdk_blob_id retired) {
+    _retired_blob = retired;
     if(checkpoint_blob_id){
       _ckpt_blob.blobid = checkpoint_blob_id;
     }
@@ -180,62 +180,48 @@ public:
    * 4. 如果有老的 checkpoint blob，则删除掉
    */
   void finish_checkpoint(uint32_t shard_id, checkpoint_op_complete cb_fn, void* arg) {
-      if (_new_blob.blobid == 0) {
-          SPDK_ERRLOG("kv checkpoint finish on null blobid.\n");
+      if (!_new_blob.blob || _retired_blob) {
           cb_fn(arg, -EINVAL);
           return;
       }
-
-      struct checkpoint_ctx* ctx = new checkpoint_ctx();
+      auto* ctx = new checkpoint_ctx{};
       ctx->kv_ckpt = this;
       ctx->bs = _bs;
+      ctx->blob = _ckpt_blob;
       ctx->cb_fn = std::move(cb_fn);
       ctx->arg = arg;
-
-      // 如果有老的checkpoint，则finish后需要删除掉
-      ctx->need_delete = _ckpt_blob.blobid != 0 ? true : false;
-      ctx->blob = _ckpt_blob; // 先把老的 checkpoint blob 保存在ctx中
-      _ckpt_blob = std::exchange(_new_blob, {}); // 然后把 new_blob 赋值给 checkpoint blob
-
-      // uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
-      kv_checkpoint_xattr xattr{.shard_id = shard_id};
-      xattr.blob_set_xattr(_ckpt_blob.blob);
-
-      spdk_blob_sync_md(_ckpt_blob.blob, sync_md_done, ctx);
-      return;
+      storage_flush(shard_id, [ctx, shard_id](int rc) {
+          auto* blob = ctx->kv_ckpt->_new_blob.blob;
+          const auto type = blob_type::kv_checkpoint;
+          if (!rc) rc = spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
+          if (rc) { blob_delete_complete(ctx, rc); return; }
+          ctx->shard_id = shard_id;
+          spdk_blob_sync_md(blob, sync_md_done, ctx);
+      });
   }
 
-  static void sync_md_done(void *arg, int rberrno){
-      struct checkpoint_ctx *ctx = (struct checkpoint_ctx *)arg;
-
-      if (rberrno) {
-          SPDK_ERRLOG("checkpoint new blob_id:0x%lx sync_md failed:%s!\n", ctx->kv_ckpt->_ckpt_blob.blobid, spdk_strerror(rberrno));
-          ctx->cb_fn(ctx->arg, rberrno);
-          delete ctx;
-          return;
-      }
-
-      spdk_blob_close(ctx->kv_ckpt->_ckpt_blob.blob, new_blob_close_complete, ctx);
+  static void sync_md_done(void* arg, int rc) {
+      auto* ctx = static_cast<checkpoint_ctx*>(arg);
+      if (rc) { blob_delete_complete(ctx, rc); return; }
+      storage_flush(ctx->shard_id, [ctx](int rc) {
+          if (rc) { blob_delete_complete(ctx, rc); return; }
+          spdk_blob_close(ctx->kv_ckpt->_new_blob.blob, new_blob_close_complete, ctx);
+      });
   }
 
-  static void new_blob_close_complete(void *arg, int rberrno) {
-      struct checkpoint_ctx *ctx = (struct checkpoint_ctx *)arg;
-
-      if (rberrno) {
-          SPDK_ERRLOG("checkpoint new blob_id:0x%lx close failed:%s\n", ctx->blob.blobid, spdk_strerror(rberrno));
-          ctx->cb_fn(ctx->arg, rberrno);
-          delete ctx;
-          return;
-      }
-
-      ctx->kv_ckpt->_ckpt_blob.blob = nullptr;
-
-      if (ctx->need_delete) {
-          // 如果需要删除，就把老的checkpoint blob删除掉
-          spdk_bs_delete_blob(ctx->bs, ctx->blob.blobid, blob_delete_complete, ctx);
-          return;
-      }
-      blob_delete_complete(ctx, 0);
+  static void new_blob_close_complete(void* arg, int rc) {
+      auto* ctx = static_cast<checkpoint_ctx*>(arg);
+      if (rc) { blob_delete_complete(ctx, rc); return; }
+      auto& checkpoint = *ctx->kv_ckpt;
+      checkpoint._new_blob.blob = nullptr;
+      checkpoint._ckpt_blob = std::exchange(checkpoint._new_blob, {});
+      checkpoint._retired_blob = ctx->blob.blobid;
+      if (!checkpoint._retired_blob) { blob_delete_complete(ctx, 0); return; }
+      spdk_bs_delete_blob(ctx->bs, checkpoint._retired_blob, [](void* arg, int rc) {
+          auto* ctx = static_cast<checkpoint_ctx*>(arg);
+          if (!rc) ctx->kv_ckpt->_retired_blob = 0;
+          blob_delete_complete(ctx, rc);
+      }, ctx);
   }
 
   static void blob_delete_complete(void *arg, int rberrno) {
@@ -326,6 +312,7 @@ public:
     }
 
     struct checkpoint_ctx *ctx = new checkpoint_ctx();
+    ctx->kv_ckpt = this;
     ctx->blob = _ckpt_blob;
     ctx->iovs = std::move(iov);
     ctx->cb_fn = std::move(cb_fn);
@@ -338,25 +325,14 @@ public:
   }
 
   // 读完直接顺便关闭
-  static void ckpt_blob_read_complete(void *arg, int rberrno) {
-      struct checkpoint_ctx *ctx = (struct checkpoint_ctx *)arg;
-
-      if (rberrno) {
-          SPDK_ERRLOG("checkpoint old blob_id:0x%lx read failed:%s\n", ctx->blob.blobid, spdk_strerror(rberrno));
-      }
-
-      spdk_blob_close(ctx->blob.blob, ckpt_blob_close_complete, ctx);
-  }
-
-  static void ckpt_blob_close_complete(void *arg, int rberrno) {
-      struct checkpoint_ctx *ctx = (struct checkpoint_ctx *)arg;
-
-      if (rberrno) {
-          SPDK_ERRLOG("checkpoint old blob_id:0x%lx close failed:%s\n", ctx->blob.blobid, spdk_strerror(rberrno));
-      }
-
-      ctx->cb_fn(ctx->arg, rberrno);
-      delete ctx;
+  static void ckpt_blob_read_complete(void* arg, int rc) {
+      auto* ctx = static_cast<checkpoint_ctx*>(arg);
+      ctx->io_error = rc;
+      spdk_blob_close(ctx->blob.blob, [](void* arg, int close_rc) {
+          std::unique_ptr<checkpoint_ctx> ctx(static_cast<checkpoint_ctx*>(arg));
+          if (!close_rc) ctx->kv_ckpt->_ckpt_blob.blob = nullptr;
+          ctx->cb_fn(ctx->arg, ctx->io_error ? ctx->io_error : close_rc);
+      }, ctx);
   }
 
   // 只有_ckpt_blob打开的情况下才能调用
@@ -372,23 +348,25 @@ public:
    * 关闭 _ckpt_blob.
    */
   void stop(checkpoint_op_complete cb_fn, void* arg) {
-      if (_new_blob.blobid != 0) {
-          SPDK_ERRLOG("kv_checkpoint stop while saving checkpoint, new blob id:%p.\n", (void*)_new_blob.blobid);
-      }
+      close_handle(_new_blob, [this, done = std::move(cb_fn), arg](void*, int first) mutable {
+          close_handle(_ckpt_blob, [done = std::move(done), arg, first](void*, int rc) {
+              done(arg, first ? first : rc);
+          }, nullptr);
+      }, nullptr);
+  }
 
-      // no checkpoint now
-      if (_ckpt_blob.blobid == 0) {
-          cb_fn(arg, 0);
-          return;
-      }
-
-      struct checkpoint_ctx* ctx = new checkpoint_ctx();
-      ctx->bs = _bs;
-      ctx->blob = _ckpt_blob;
-      ctx->cb_fn = std::move(cb_fn);
-      ctx->arg = arg;
-
-      spdk_bs_delete_blob(ctx->bs, ctx->blob.blobid, blob_delete_complete, ctx);
+  static void close_handle(omnistore_blob& blob, checkpoint_op_complete done, void* arg) {
+      if (!blob.blob) { done(arg, 0); return; }
+      struct closing {
+          omnistore_blob& blob;
+          checkpoint_op_complete done;
+          void* arg;
+      };
+      spdk_blob_close(blob.blob, [](void* arg, int rc) {
+          std::unique_ptr<closing> ctx(static_cast<closing*>(arg));
+          if (!rc) ctx->blob.blob = nullptr;
+          ctx->done(ctx->arg, rc);
+      }, new closing{blob, std::move(done), arg});
   }
 
   static void delete_new_blob_complete(void *arg, int rc) {
@@ -413,15 +391,19 @@ public:
       return;
     }
 
-    struct checkpoint_ctx* ctx = new checkpoint_ctx();
-    ctx->kv_ckpt = this;
-    ctx->cb_fn = std::move(cb_fn);
-    ctx->arg = arg;
-    spdk_bs_delete_blob(_bs, _new_blob.blobid, delete_new_blob_complete, ctx);
+    close_handle(_new_blob, [this, done = std::move(cb_fn), arg](void*, int rc) mutable {
+        if (rc) { done(arg, rc); return; }
+        auto* ctx = new checkpoint_ctx{};
+        ctx->kv_ckpt = this;
+        ctx->cb_fn = std::move(done);
+        ctx->arg = arg;
+        spdk_bs_delete_blob(_bs, _new_blob.blobid, delete_new_blob_complete, ctx);
+    }, nullptr);
   }
 private:
     struct spdk_blob_store *_bs;
     struct spdk_io_channel *_channel;
     omnistore_blob _ckpt_blob; // 真正的checkpoint所在的blob
+    spdk_blob_id _retired_blob = 0;
     omnistore_blob _new_blob;  // 新申请的，准备写的blob
 };

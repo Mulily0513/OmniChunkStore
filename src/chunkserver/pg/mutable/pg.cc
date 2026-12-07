@@ -12,23 +12,22 @@
 #include "pg/manager.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
-#include "status.h"
+#include "error.h"
 mutable_pg::mutable_pg(pg_manager* manager, std::shared_ptr<raft_server_t> raft,
                        std::shared_ptr<chunk_state_machine> machine)
   : _manager(manager), _raft(std::move(raft)), _machine(std::move(machine)) {}
 int mutable_pg::request_status() const {
-    if (!_raft->raft_is_leader()) return err::RAFT_ERR_NOT_LEADER;
+    if (!_raft->raft_is_leader()) return err::PG_NOT_LEADER;
     return raft_state_to_errno(_raft->raft_get_op_state());
 }
 int mutable_pg::leader_id() const { return _raft->raft_get_current_leader(); }
-int mutable_pg::identity_for_diagnostics() const { return static_cast<int>(_raft->raft_get_identity()); }
 int mutable_pg::stat(const std::string& object_name, uint32_t* size) {
-    if (!_machine || !_machine->linearization()) return err::RAFT_ERR_NOT_LEADER;
+    if (!_machine || !_machine->linearization()) return err::PG_NOT_LEADER;
     return _machine->stat_obj(object_name, size) ? err::E_SUCCESS : -ENOENT;
 }
 int mutable_pg::list(const std::string& prefix, const std::string& marker, uint32_t limit,
                      std::vector<object_store::object_info>* entries, bool* has_more) {
-    if (!_machine || !_machine->linearization()) return err::RAFT_ERR_NOT_LEADER;
+    if (!_machine || !_machine->linearization()) return err::PG_NOT_LEADER;
     *entries = _machine->list_obj(prefix, marker, limit, has_more);
     return err::E_SUCCESS;
 }
@@ -89,7 +88,7 @@ void mutable_pg::process(
     auto raft = _machine->get_raft();
     uint32_t shard_id{};
     if (!_manager->get_pg_shard(request->pool_id(), request->pg_id(), shard_id)) {
-        response->set_state(err::RAFT_ERR_NOT_FOUND_PG);
+        response->set_state(err::PG_NOT_FOUND);
         done->Run();
         return;
     }
@@ -135,7 +134,7 @@ void mutable_pg::process(
     }
 
     if(!found){
-        response->set_state(err::RAFT_ERR_NO_FOUND_NODE);
+        response->set_state(err::PG_NODE_NOT_FOUND);
         done->Run();
         return;
     }

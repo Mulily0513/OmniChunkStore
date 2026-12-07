@@ -211,7 +211,21 @@ public:
   
   using iterator = container::iterator;
   std::string pg;
+  // Metadata views are borrowed until the next mutation on this shard.
+  int get_xattr(const std::string&, const char*, std::string_view&) const;
+  void set_xattr(const std::string&, const char*, std::string_view, std::function<void(int)>);
+  void release_payload(const std::string&, std::function<void(int)>);
+  int visit_names(const std::function<int(const std::string&)>& visit) const {
+      for (const auto& entry : table) {
+          if (int rc = visit(entry.first)) return rc;
+      }
+      return 0;
+  }
+private:
   container table;
+  static void cleanup_created_blob(struct blob_rw_ctx*, int);
+  static void sync_object_size_done(void*, int);
+public:
   struct spdk_blob_store *bs;       // 我们不掌握blob_store的生命周期
   struct spdk_io_channel *channel;  // 所以不用担心这两个指针的free
                             //object_store是管理所有块的类

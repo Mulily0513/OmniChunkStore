@@ -9,6 +9,7 @@ struct kv_recovery {
     spdk_blob_id wal = 0;
     spdk_blob_id checkpoint = 0;
     spdk_blob_id new_checkpoint = 0;
+    spdk_blob_id retired_checkpoint = 0;
 };
 
 void register_kv_blob_recovery(blob_scan_handlers& handlers,

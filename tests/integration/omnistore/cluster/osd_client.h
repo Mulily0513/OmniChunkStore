@@ -21,7 +21,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "transport/rpc/rpc_controller.h"
-#include "status.h"
+#include "error.h"
 #include <google/protobuf/stubs/callback.h>
 
 #include <boost/property_tree/ptree.hpp>
@@ -86,7 +86,7 @@ public:
 
     void process_response(){
         if (ctrlr.Failed()) {
-            response.set_state(err::RAFT_ERR_NO_CONNECTED);
+            response.set_state(err::PEER_NOT_CONNECTED);
             SPDK_ERRLOG("change membership in the pg %lu.%lu rpc failed: %s\n",
               _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
         } else {
@@ -121,7 +121,7 @@ public:
 
     void process_response(){
         if (ctrlr.Failed()) {
-            response.set_state(err::RAFT_ERR_NO_CONNECTED);
+            response.set_state(err::PEER_NOT_CONNECTED);
             SPDK_ERRLOG("create pg %lu.%lu rpc failed: %s\n",
               _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
         } else {
@@ -156,7 +156,7 @@ public:
     void process_response(){
         int32_t state = response.state();
         if (ctrlr.Failed()) {
-            state = err::RAFT_ERR_NO_CONNECTED;
+            state = err::PEER_NOT_CONNECTED;
             SPDK_ERRLOG("write object for pg %lu.%lu rpc failed: %s\n",
               _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
         } else {
@@ -191,7 +191,7 @@ public:
         int32_t state = response.state();
         std::string data = response.data();
         if (ctrlr.Failed()) {
-            state = err::RAFT_ERR_NO_CONNECTED;
+            state = err::PEER_NOT_CONNECTED;
             SPDK_ERRLOG("read object for pg %lu.%lu rpc failed: %s\n",
               _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
             data.clear();
@@ -251,7 +251,7 @@ public:
                             _internal_stubs[shard_id][node_id] =
                                 std::make_shared<osd::internal_rpc_service_osd_Stub>(conn);
                         }
-                        complete->complete(ok ? err::E_SUCCESS : err::RAFT_ERR_UNKNOWN);
+                        complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
                     }
                   );
               });
@@ -268,7 +268,7 @@ public:
         auto done = google::protobuf::NewCallback(source, &get_leader_source::process_response);
         auto stub = _get_internal_stub(shard_id, target_node_id);
         if(!stub){
-            return  err::RAFT_ERR_NO_CONNECTED;
+            return  err::PEER_NOT_CONNECTED;
         }
         stub->process_get_leader(&source->ctrlr, request, &source->response, done);
         return err::E_SUCCESS;
@@ -289,7 +289,7 @@ public:
                 &change_membership_source<osd::add_node_request, osd::add_node_response>::process_response);
         auto stub = _get_internal_stub(shard_id, _leader_id);
         if(!stub){
-            return  err::RAFT_ERR_NO_CONNECTED;
+            return  err::PEER_NOT_CONNECTED;
         }
         stub->process_add_node(&source->ctrlr, request, &source->response, done);
         return err::E_SUCCESS;
@@ -310,7 +310,7 @@ public:
                 &change_membership_source<osd::remove_node_request, osd::remove_node_response>::process_response);
         auto stub = _get_internal_stub(shard_id, _leader_id);
         if(!stub){
-            return  err::RAFT_ERR_NO_CONNECTED;
+            return  err::PEER_NOT_CONNECTED;
         }
         stub->process_remove_node(&source->ctrlr, request, &source->response, done);
         return err::E_SUCCESS;
@@ -331,7 +331,7 @@ public:
                 &change_membership_source<osd::change_nodes_request, osd::change_nodes_response>::process_response);
         auto stub = _get_internal_stub(shard_id, _leader_id);
         if(!stub){
-            return  err::RAFT_ERR_NO_CONNECTED;
+            return  err::PEER_NOT_CONNECTED;
         }
         stub->process_change_nodes(&source->ctrlr, request, &source->response, done);
         return err::E_SUCCESS;
@@ -348,7 +348,7 @@ public:
         auto done = google::protobuf::NewCallback(source, &create_pg_source::process_response);
         auto stub = _get_internal_stub(shard_id, target_node_id);
         if(!stub){
-            return  err::RAFT_ERR_NO_CONNECTED;
+            return  err::PEER_NOT_CONNECTED;
         }
 
         stub->process_create_pg(&source->ctrlr, request, &source->response, done);
@@ -371,7 +371,7 @@ public:
         auto stub = _get_stub(shard_id, _leader_id);
         if(!stub){
             delete source;
-            return err::RAFT_ERR_NO_CONNECTED;
+            return err::PEER_NOT_CONNECTED;
         }
 
         stub->process_write(&source->ctrlr, request, &source->response, done);
@@ -394,7 +394,7 @@ public:
         auto stub = _get_stub(shard_id, _leader_id);
         if(!stub){
             delete source;
-            return err::RAFT_ERR_NO_CONNECTED;
+            return err::PEER_NOT_CONNECTED;
         }
 
         stub->process_read(&source->ctrlr, request, &source->response, done);
