@@ -28,8 +28,8 @@ struct flush_complete : public utils::context{
     , buffer(_buffer) {}
 
     void finish(int res) override {
-        buffer->set_in_progress(false);
         comp->complete(res);
+        buffer->set_in_progress(false);
     }
 };
 
@@ -46,7 +46,7 @@ void append_entries_buffer::start(){
     _timer = SPDK_POLLER_REGISTER(&append_entries_buffer::buffer_flush, this, TIMER_APPEND_ENTRIER_BUFFER_USEC);
 }
 
-void append_entries_buffer::stop(){
+void append_entries_buffer::stop(std::function<void()> done) {
     spdk_poller_unregister(&_timer);
     while(!_request.empty()){
        auto item = _request.front();
@@ -57,6 +57,8 @@ void append_entries_buffer::stop(){
        response->set_node_id(_raft->raft_get_nodeid());
        comp->complete(err::PG_SHUTDOWN);
     }
+    if (_in_progress) _drained = std::move(done);
+    else done();
 }
 
 void append_entries_buffer::do_flush(){

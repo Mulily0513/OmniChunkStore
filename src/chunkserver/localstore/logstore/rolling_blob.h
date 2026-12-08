@@ -546,7 +546,12 @@ public:
     }
 public:
     void close(rblob_op_complete cb_fn, void* arg) {
-      struct rblob_close_ctx *ctx = new rblob_close_ctx(cb_fn, arg);
+      if (!blob) return cb_fn(arg, 0);
+      auto* ctx = new rblob_close_ctx(
+        [this, cb_fn = std::move(cb_fn)](void* arg, int rc) {
+            if (!rc) blob = nullptr;
+            cb_fn(arg, rc);
+        }, arg);
 
       SPDK_DEBUGLOG(blob_log, "close rolling blob in core %u\n", core_sharded::get_core_sharded().this_shard_id());
       spdk_blob_close(blob, close_done, ctx);

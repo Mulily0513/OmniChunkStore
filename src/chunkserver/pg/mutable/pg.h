@@ -20,7 +20,7 @@ class connect_cache;
 class raft_server_t;
 class chunk_state_machine;
 
-// A policy handle to an existing Mutable PG, with no per-request allocation.
+// One Mutable PG instance, owned by its Shard registry.
 class mutable_pg {
 public:
     mutable_pg(uint32_t shard, std::shared_ptr<connect_cache>, std::shared_ptr<raft_server_t>,

@@ -239,8 +239,10 @@ void log_store::truncate(uint64_t end, uint32_t shard, rblob_op_complete done, v
 
 void log_store::close(rblob_op_complete cb, void* arg) {
     _blob->close([this, cb = std::move(cb)](void* arg, int rc) {
-        _blob->stop();
-        _closed = true;
+        if (!rc && !_closed) {
+            _blob->stop();
+            _closed = true;
+        }
         cb(arg, rc);
     }, arg);
 }

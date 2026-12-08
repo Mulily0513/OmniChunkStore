@@ -116,6 +116,12 @@ void mutable_pg::process(
             return;
         }
 
+        const auto state = raft_state_to_errno(raft->raft_get_op_state());
+        if (state || !raft->raft_is_leader()) {
+            response->set_state(state ? state : err::PG_NOT_LEADER);
+            done->Run();
+            return;
+        }
         std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
         new_nodes.push_back(request->node().node_id());
         auto *complete = new membership_complete<osd::add_node_response>(response, done, std::move(new_nodes));

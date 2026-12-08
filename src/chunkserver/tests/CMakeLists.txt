@@ -4,6 +4,11 @@ find_package(OpenSSL REQUIRED)
 add_executable(test_pg_boundary test_pg_boundary.cc pg_boundary_peer.cc)
 target_link_libraries(test_pg_boundary PRIVATE pg)
 
+add_executable(test_object_destroy test_object_destroy.cc)
+target_link_libraries(test_object_destroy PRIVATE localstore)
+target_link_options(test_object_destroy PRIVATE
+  LINKER:--wrap=spdk_blob_close LINKER:--wrap=spdk_bs_delete_blob)
+
 add_executable(test_immutable test_immutable.cc)
 target_link_libraries(test_immutable PRIVATE immutable_pg)
 

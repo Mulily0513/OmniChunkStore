@@ -269,10 +269,13 @@ public:
         _store.stop(cb_fn, arg);
     }
 
-    void destroy_objects(object_complete cb_fn, void *arg);
+    void destroy_objects(object_complete cb_fn, void* arg);
+    void finish_read();
 private:
     lock_manager<op_type_excl_lock<object_operation>>   _object_rw_lock;
     uint32_t  _sockid;
+    size_t _reads_in_progress{};
+    std::function<void()> _reads_drained;
     utils::time_check _slow_request_log_time_check{std::chrono::seconds{1}};
     uint64_t _slow_request_log_count{0};
     uint64_t _slow_request_log_suppressed{0};

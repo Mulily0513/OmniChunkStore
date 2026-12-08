@@ -161,8 +161,8 @@ static void switch_core_func(void *arg, int rerrno){
   switch_core_context *ctx = static_cast<switch_core_context *>(arg);
   auto cur_thread = spdk_get_thread();
   ctx->serror = rerrno;
-  if(cur_thread != ctx->thread){
-    spdk_thread_send_msg(ctx->thread, _switch_core_func, ctx);
+  if(ctx->thread && cur_thread != ctx->thread){
+    if (spdk_thread_send_msg(ctx->thread, _switch_core_func, ctx) != 0) _switch_core_func(ctx);
   }else{
     _switch_core_func(ctx);
   }

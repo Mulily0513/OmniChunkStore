@@ -1176,6 +1176,13 @@ void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
  * Snapshot handles are closed on creation; preserve their persistent blobs.
  */
 void object_store::stop(object_rw_complete cb_fn, void* arg) {
+  for (auto& blob : _pending_destroy) {
+    if (!blob.blob) continue;
+    object entry{};
+    entry.origin = blob;
+    table.emplace(std::to_string(blob.blobid), std::move(entry));
+    blob.blob = nullptr;
+  }
   struct blob_stop_ctx* ctx = new blob_stop_ctx();
 
   if (table.empty()) {
@@ -1224,100 +1231,46 @@ void object_store::close_done(void *arg, int objerrno) {
   spdk_blob_close(ctx->it->second.origin.blob, close_done, ctx);
 }
 
-struct blob_info {
-  omnistore_blob     fblob;
-  std::string object_name;
+struct object_store::destroy_context {
+  object_store* owner;
+  object_rw_complete done;
+  void* arg;
+
+  void finish(int rc) {
+    std::unique_ptr<destroy_context> self(this);
+    done(arg, rc);
+  }
 };
 
-struct blob_delete_ctx {
-  object_store::container table;
-  std::list<blob_info>      blobs;
-  spdk_blob_store*        bs;
-  object_rw_complete      cb_fn;
-  void*                   arg;
-};
-
-static void delete_blob_done(void *arg, int objerrno);
-
-static void close_blob_done(void *arg, int objerrno){
-  blob_delete_ctx* ctx = (blob_delete_ctx*)arg;
-  auto fblob = ctx->blobs.front();
-
-  if (objerrno) {
-    SPDK_ERRLOG("object_name:%s close blob %lu failed:%s\n",
-        fblob.object_name.c_str(), fblob.fblob.blobid, spdk_strerror(objerrno));
-    ctx->cb_fn(ctx->arg, objerrno);
-    delete ctx;
-		return;
-	}
-
-  SPDK_INFOLOG(object_store, "object_name:%s close blob %lu done\n",
-          fblob.object_name.c_str(), fblob.fblob.blobid);
-  spdk_bs_delete_blob(ctx->bs, fblob.fblob.blobid, delete_blob_done, ctx);
+void object_store::destroy_next(destroy_context* ctx) {
+  auto& pending = ctx->owner->_pending_destroy;
+  if (pending.empty()) return ctx->finish(0);
+  auto& item = pending.front();
+  if (item.blob) {
+    spdk_blob_close(item.blob, [](void* arg, int rc) {
+      auto* ctx = static_cast<destroy_context*>(arg);
+      if (rc) return ctx->finish(rc);
+      ctx->owner->_pending_destroy.front().blob = nullptr;
+      destroy_next(ctx);
+    }, ctx);
+    return;
+  }
+  spdk_bs_delete_blob(ctx->owner->bs, item.blobid, [](void* arg, int rc) {
+    auto* ctx = static_cast<destroy_context*>(arg);
+    if (rc && rc != -ENOENT) return ctx->finish(rc);
+    ctx->owner->_pending_destroy.pop_front();
+    destroy_next(ctx);
+  }, ctx);
 }
 
-static void delete_blob_done(void *arg, int objerrno){
-  blob_delete_ctx* ctx = (blob_delete_ctx*)arg;
-  auto &fblob = ctx->blobs.front();
-  if (objerrno) {
-    SPDK_ERRLOG("object_name:%s delete blob %lu failed:%s\n",
-        fblob.object_name.c_str(), fblob.fblob.blobid, spdk_strerror(objerrno));
-    ctx->cb_fn(ctx->arg, objerrno);
-    delete ctx;
-		return;
-	}
-
-  SPDK_INFOLOG(object_store, "object_name:%s delete blob %lu done\n",
-          fblob.object_name.c_str(), fblob.fblob.blobid);
-  ctx->blobs.pop_front();
-
-  if(ctx->blobs.empty()){
-    SPDK_INFOLOG(object_store, "delete blobs done.\n");
-    ctx->cb_fn(ctx->arg, 0);
-    delete ctx;
-    return;
+void object_store::destroy(object_rw_complete cb_fn, void* arg) {
+  for (const auto& [_, entry] : table) {
+    if (entry.origin.blob) _pending_destroy.push_back(entry.origin);
+    if (entry.recover.blob) _pending_destroy.push_back(entry.recover);
+    for (const auto& snap : entry.snap_list) _pending_destroy.push_back(snap.snap_blob);
   }
-  auto& next = ctx->blobs.front().fblob;
-  if (next.blob) spdk_blob_close(next.blob, close_blob_done, ctx);
-  else spdk_bs_delete_blob(ctx->bs, next.blobid, delete_blob_done, ctx);
-}
-
-void object_store::destroy(object_rw_complete cb_fn, void* arg){
-  if (table.empty()) {
-    cb_fn(arg, 0);
-    return;
-  }
-  struct blob_delete_ctx* ctx = new blob_delete_ctx();
-
-  ctx->table = std::exchange(table, {});
-  for (auto& pr : ctx->table){
-    if(pr.second.origin.blob){
-      blob_info iblob{.fblob = std::move(pr.second.origin), .object_name = pr.first};
-      ctx->blobs.emplace_back(std::move(iblob));
-    }
-    if(pr.second.recover.blob){
-      blob_info iblob{.fblob = std::move(pr.second.recover), .object_name = pr.first};
-      ctx->blobs.emplace_back(std::move(iblob));
-    }
-    while(!pr.second.snap_list.empty()){
-      auto snap = pr.second.snap_list.front();
-      pr.second.snap_list.pop_front();
-      blob_info iblob{.fblob = std::move(snap.snap_blob), .object_name = pr.first};
-      ctx->blobs.emplace_back(std::move(iblob));
-    }
-  }
-  ctx->bs = bs;
-  ctx->cb_fn = cb_fn;
-  ctx->arg = arg;
-
-  if (ctx->blobs.empty()) {
-    ctx->cb_fn(ctx->arg, 0);
-    delete ctx;
-    return;
-  }
-  auto &fblob = ctx->blobs.front();
-  if (fblob.fblob.blob) spdk_blob_close(fblob.fblob.blob, close_blob_done, ctx);
-  else spdk_bs_delete_blob(ctx->bs, fblob.fblob.blobid, delete_blob_done, ctx);
+  table.clear();
+  destroy_next(new destroy_context{this, std::move(cb_fn), arg});
 }
 
 int object_store::get_xattr(const std::string& name, const char* key, std::string_view& out) const {

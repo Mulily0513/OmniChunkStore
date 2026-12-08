@@ -121,9 +121,10 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
       0);
     SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, disk_append [%ld, %ld] size:%lu.\n",
             _raft->raft_get_pool_id(), _raft->raft_get_pg_id(), start_idx, end_idx, log_entries.size());
+    ++_inflight_appends;
     _log->append(
         log_entries,
-        [log_entries, start_idx, end_idx, pool_id = _raft->raft_get_pool_id(), pg_id = _raft->raft_get_pg_id()](void *arg, int rberrno) mutable
+        [this, log_entries, start_idx, end_idx, pool_id = _raft->raft_get_pool_id(), pg_id = _raft->raft_get_pg_id()](void *arg, int rberrno) mutable
         {
             SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, after disk_append [%ld, %ld]\n", pool_id, pg_id, start_idx, end_idx);
             utils::context *ctx = (utils::context *)arg;
@@ -132,6 +133,10 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
                 free_buffer_list(entry.data);
             }
             ctx->complete(rberrno);
+            if (--_inflight_appends == 0 && _appends_drained) {
+                auto done = std::exchange(_appends_drained, {});
+                done();
+            }
         },
         complete);
 }

@@ -44,9 +44,13 @@ public:
 
     void do_flush();
 
-    void stop();
+    void stop(std::function<void()>);
     void set_in_progress(bool is_in_progress){
         _in_progress = is_in_progress;
+        if (!is_in_progress && _drained) {
+            auto done = std::exchange(_drained, {});
+            done();
+        }
     }
 
     size_t queue_depth() const noexcept {
@@ -55,6 +59,7 @@ public:
 private:
     raft_server_t* _raft;
     std::queue<item_type> _request;
-    struct spdk_poller * _timer;
+    struct spdk_poller* _timer{};
+    std::function<void()> _drained;
     bool _in_progress;
 };

@@ -326,6 +326,7 @@ void chunk_state_machine::write_and_wait(
 }
 
 struct read_obj_ctx{
+    chunk_state_machine* machine;
     char* buf;
     utils::context *complete;
     osd::read_reply* response;
@@ -342,8 +343,10 @@ void read_obj_done(void *arg, int obj_errno){
         ctx->response->set_data(ctx->buf, ctx->size);
     }
     ctx->complete->complete(obj_errno);
+    auto* machine = ctx->machine;
     spdk_free(ctx->buf);
     delete ctx;
+    machine->finish_read();
 }
 
 void chunk_state_machine::read_and_wait(
@@ -367,6 +370,10 @@ void chunk_state_machine::read_and_wait(
     auto read_func = [this, request, response, read_complete](){
         //Whether to need to wait until first commit applied in the new term？ todo
 
+        if (auto rc = raft_state_to_errno(get_raft()->raft_get_op_state()); rc) {
+            read_complete->complete(rc);
+            return;
+        }
         if(!linearization()){
             SPDK_DEBUGLOG(osd, "!linearization\n");
             read_complete->complete(err::PG_NOT_LEADER);
@@ -411,8 +418,10 @@ void chunk_state_machine::read_and_wait(
         // exactly request->length into this buffer.  Zeroing this response
         // buffer first only adds a full-size memset to every read.
         char* buf = (char*)spdk_malloc(len, 0x1000, NULL, _sockid, SPDK_MALLOC_DMA);
-        read_obj_ctx * ctx = new read_obj_ctx{
-          buf, read_complete, response, length, std::chrono::steady_clock::now()};
+        if (!buf && length) return read_complete->complete(-ENOMEM);
+        read_obj_ctx* ctx = new read_obj_ctx{
+          this, buf, read_complete, response, length, std::chrono::steady_clock::now()};
+        ++_reads_in_progress;
 
         _store.read(request->object_name(), request->offset(), buf, length, read_obj_done, ctx);
     };
@@ -451,6 +460,16 @@ void chunk_state_machine::delete_and_wait(
     _object_rw_lock.lock(request->object_name(), object_operation::DELETE, complete);
 }
 
-void chunk_state_machine::destroy_objects(object_complete cb_fn, void *arg){
-    _store.destroy(std::move(cb_fn), arg);
+void chunk_state_machine::destroy_objects(object_complete cb_fn, void* arg) {
+    if (!_reads_in_progress) return _store.destroy(std::move(cb_fn), arg);
+    _reads_drained = [this, cb_fn = std::move(cb_fn), arg]() mutable {
+        _store.destroy(std::move(cb_fn), arg);
+    };
+}
+
+void chunk_state_machine::finish_read() {
+    if (--_reads_in_progress == 0 && _reads_drained) {
+        auto done = std::exchange(_reads_drained, {});
+        done();
+    }
 }

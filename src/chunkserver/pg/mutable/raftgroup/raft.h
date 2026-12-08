@@ -638,11 +638,6 @@ public:
         _machine->start();
     }
 
-    void stop_timed_task(){
-        _machine->stop();
-        _append_entries_buffer.stop();
-    }
-
     void append_entries_to_buffer(const msg_appendentries_t* request,
                 msg_appendentries_response_t* response,
                 utils::context* complete){
@@ -1020,7 +1015,7 @@ private:
 
     kvstore *_kv;
 
-    struct spdk_poller * _raft_timer;
+    struct spdk_poller* _raft_timer{};
     raft_op_state _op_state;
 
     raft_index_t _last_index_before_become_leader;
@@ -1037,7 +1032,7 @@ private:
     std::queue<task_info> _tasks;
 
     std::shared_ptr<const pg_event_handlers> _events;
-    struct spdk_poller *_task_timer;
+    struct spdk_poller* _task_timer{};
 
     uint64_t  _disk_io_num;
     uint64_t  _merger_tow_num;

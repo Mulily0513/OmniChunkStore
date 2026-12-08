@@ -1714,15 +1714,16 @@ void raft_server_t::stop(raft_complete cb_fn, void* arg){
     SPDK_INFOLOG(pg_group, "stop pg %lu.%lu\n", _pool_id, _pg_id);
     spdk_poller_unregister(&_raft_timer);
     spdk_poller_unregister(&_task_timer);
-    stop_timed_task();
-    /*
-       上面停了状态机停，正在处理entry的就不能给客户端响应了，因此需要结束正在处理的，给客户端响应。
-       todo:  如果这时，某个entry已经commit，但还没有apply，但是因raft停止给客户端返回的时失败结果。raft重新启动后，会重新apply
-       这个entry，对客户端来说，这个entry对应的对象修改没有成功，但对raft来说却修改成功了，这个如何解决？
-    */
-    stop_processing_entrys(err::PG_SHUTDOWN);
-    stop_flush(err::PG_SHUTDOWN);
-    _log->stop(std::move(cb_fn), arg);
+    auto* drained = new utils::multi_complete(2, 1,
+      [this, done = std::move(cb_fn)](void* arg, int) mutable {
+          _log->drain_appends([this, done = std::move(done), arg]() mutable {
+              stop_processing_entrys(err::PG_SHUTDOWN);
+              stop_flush(err::PG_SHUTDOWN);
+              _log->stop(std::move(done), arg);
+          });
+      }, arg);
+    _machine->drain_apply([drained] { drained->complete(0); });
+    _append_entries_buffer.stop([drained] { drained->complete(0); });
 }
 
 //清理raft

@@ -23,6 +23,7 @@
 #include "runtime/utils.h"
 #include <functional>
 #include <optional>
+#include <mutex>
 #include <map>
 #include <memory>
 #include <string>
@@ -103,12 +104,18 @@ private:
                   google::protobuf::RpcController* = nullptr);
     template<typename Request, typename Reply>
     void dispatch_peer(const Request*, Reply*, google::protobuf::Closure*);
-    bool get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_id);
-    std::shared_ptr<mutable_pg> get_mutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
-    std::shared_ptr<immutable::pg> get_immutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
+    struct routed_shard {
+        uint32_t shard{};
+        uint64_t generation{};
+        operator uint32_t() const noexcept { return shard; }
+    };
+    bool get_pg_shard(uint64_t pool, uint64_t pg, routed_shard& result);
+    uint64_t generation(uint64_t pool, uint64_t pg) const;
+    std::shared_ptr<mutable_pg> get_mutable_pg(routed_shard shard_id, uint64_t pool_id, uint64_t pg_id);
+    std::shared_ptr<immutable::pg> get_immutable_pg(routed_shard shard_id, uint64_t pool_id, uint64_t pg_id);
     int add_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, int64_t revision_id);
     int remove_pg_shard(uint64_t pool_id, uint64_t pg_id);
-    int reserve_pg_shard(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision);
+    int reserve_pg_shard(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision, bool& existing);
     struct route;
     bool publish_route(uint64_t pool, uint64_t pg, const std::function<bool(route&)>&);
 
@@ -120,8 +127,8 @@ private:
                         object_store::container objects, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
                         int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
-    void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
-    void active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
+    void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg, bool& irreversible);
+    void active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_id, pm_complete cb_fn, void *arg);
 
     void stop_instances(uint64_t shard_id, utils::complete_fun fun, void* arg);
     int osd_state_is_not_active();
@@ -129,8 +136,9 @@ private:
     struct registry_entry {
         instance pg;
         bool deleting{};
+        uint64_t generation{};
     };
-    instance* find_pg(uint32_t shard, uint64_t pool, uint64_t pg);
+    instance* find_pg(routed_shard shard, uint64_t pool, uint64_t pg);
     std::unique_ptr<mutable_runtime> _mutable;
     std::shared_ptr<connect_cache> _connections;
     using pg_key = std::pair<uint64_t, uint64_t>;
@@ -140,14 +148,26 @@ private:
         std::optional<shard_revision> location;
         bool creating{};
         bool deleting{};
+        bool quarantined{};
+        uint64_t generation{};
     };
     using route_bucket = std::map<pg_key, route>;
     // Readers pin one bucket snapshot and never touch a mutating std::map.
     static constexpr size_t route_buckets = 64;
     static size_t bucket_index(uint64_t pool, uint64_t pg) { return (pool * 31 + pg) % route_buckets; }
     std::array<std::shared_ptr<const route_bucket>, route_buckets> _routes{};
+    std::atomic<uint64_t> _next_generation{1};
     core_sharded& _shard;
     std::vector<uint32_t> _shard_cores;
     std::atomic<osd_state> _state{osd_state::OSD_STARTING};
+    bool begin_lifecycle();
+    void finish_lifecycle();
+    void stop_shards(utils::complete_fun done, void* arg);
+    void complete_stop(int rc);
+    // Cold lifecycle operations only. Data and peer routing never take this mutex.
+    std::mutex _lifecycle_mutex;
+    size_t _lifecycle_operations{};
+    std::optional<int> _stop_result;
+    std::vector<std::function<void(int)>> _stop_waiters;
     std::shared_ptr<const pg_event_handlers> _events;
 };

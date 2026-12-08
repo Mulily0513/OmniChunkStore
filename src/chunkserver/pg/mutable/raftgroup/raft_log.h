@@ -237,6 +237,11 @@ public:
         set_trim_index(idx);
     }
 
+    void drain_appends(std::function<void()> done) {
+        if (_inflight_appends) _appends_drained = std::move(done);
+        else done();
+    }
+
     void stop(log_op_complete cb_fn, void* arg){
         if(_log){
             _log->stop(std::move(cb_fn), arg);
@@ -301,6 +306,8 @@ private:
 
     // raft_entry_t* entries;
     entry_cache  _entries;
+    size_t _inflight_appends{};
+    std::function<void()> _appends_drained;
 
     raft_server_t* _raft;
     

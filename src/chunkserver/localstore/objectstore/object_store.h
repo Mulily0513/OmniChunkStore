@@ -10,6 +10,7 @@
  */
 
 #pragma once
+#include <deque>
 
 #include "localstore/objectstore/object_types.h"
 #include "runtime/time_check.h"
@@ -222,6 +223,10 @@ public:
       return 0;
   }
 private:
+  // A failed bulk deletion retains only the unfinished IDs and open handles.
+  std::deque<omnistore_blob> _pending_destroy;
+  struct destroy_context;
+  static void destroy_next(destroy_context*);
   container table;
   static void cleanup_created_blob(struct blob_rw_ctx*, int);
   static void sync_object_size_done(void*, int);

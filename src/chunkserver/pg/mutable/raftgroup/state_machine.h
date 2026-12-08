@@ -54,6 +54,12 @@ public:
         }
     }
 
+    void drain_apply(std::function<void()> done) {
+        stop();
+        if (_apply_in_progress) _apply_drained = std::move(done);
+        else done();
+    }
+
     /**
      * @return index of last applied entry */
     raft_index_t get_last_applied_idx()
@@ -79,6 +85,10 @@ public:
 
     void set_apply_in_progress(bool apply_in_progress){
         _apply_in_progress = apply_in_progress;
+        if (!apply_in_progress && _apply_drained) {
+            auto done = std::exchange(_apply_drained, {});
+            done();
+        }
     }
 
     bool linearization();
@@ -104,7 +114,8 @@ private:
     /* idx of highest log entry applied to state machine */
     raft_index_t _last_applied_idx;
     bool _apply_in_progress;
-    struct spdk_poller * _timer;
+    struct spdk_poller* _timer{};
+    std::function<void()> _apply_drained;
 
     uint64_t _last_save_time = 0;
     raft_index_t _last_save_index = 0;

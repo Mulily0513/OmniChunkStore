@@ -41,10 +41,22 @@ void pg_group_t::load_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_i
     auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), events);
 
     raft->raft_set_timer();
-    _pg_add(shard_id, raft, pool_id, pg_id);
-
-    raft->load(get_current_node_id(), std::move(cb_fn), arg,
-      _raft_heartbeat_period_time_msec, _raft_lease_time_msec, _raft_election_timeout_msec);
+    raft->load(get_current_node_id(),
+      [this, raft, shard_id, pool_id, pg_id, cb_fn = std::move(cb_fn)](void* arg, int rc) mutable {
+        if (!rc) {
+            _pg_add(shard_id, raft, pool_id, pg_id);
+            return cb_fn(arg, 0);
+        }
+        // Preserve the log on disk and close its handle before reporting a failed load.
+        raft->stop([this, raft, shard_id, pool_id, pg_id, rc, cb_fn = std::move(cb_fn)](void* arg, int close_rc) {
+            if (close_rc) {
+                SPDK_ERRLOG("Failed to close the log of PG %lu.%lu after recovery error: %d\n",
+                            pool_id, pg_id, close_rc);
+                _pg_add(shard_id, raft, pool_id, pg_id);
+            }
+            cb_fn(arg, rc);
+        }, arg);
+      }, arg, _raft_heartbeat_period_time_msec, _raft_lease_time_msec, _raft_election_timeout_msec);
 }
 
 void pg_group_t::delete_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, pg_complete cb_fn, void *arg){
@@ -52,27 +64,24 @@ void pg_group_t::delete_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, 
     _pg_remove(shard_id, pool_id, pg_id, std::move(cb_fn), arg);
 }
 
-void pg_group_t::start_shard_manager(utils::complete_fun fun, void *arg)
+void pg_group_t::start(utils::complete_fun fun, void *arg)
 {
-    uint32_t i = 0;
     auto shard_num = _shard_mg.size();
+    if (!shard_num) return fun(arg, 0);
     utils::multi_complete *complete = new utils::multi_complete(shard_num, core_sharded::get_core_sharded().count(), fun, arg);
 
-    for (i = 0; i < shard_num; i++)
+    for (uint32_t i = 0; i < shard_num; i++)
     {
         SPDK_INFOLOG(pg_group, "starting shard manager on shard %d\n", i);
-        _shard.invoke_on(
+        const auto rc = _shard.invoke_on(
             i,
             [this, shard_id = i, complete](){
                 SPDK_INFOLOG(pg_group, "started shard manager on shard %d\n", shard_id);
                 _shard_mg[shard_id].start();
                 complete->complete(0);
             });
+        if (rc) complete->complete(rc);
     }
-}
-
-void pg_group_t::start(utils::complete_fun fun, void *arg){
-    start_shard_manager(fun, arg);
 }
 
 static int heartbeat_task(void *arg){

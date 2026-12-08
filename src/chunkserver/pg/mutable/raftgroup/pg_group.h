@@ -133,33 +133,9 @@ public:
 
     void start(utils::complete_fun fun, void *arg);
 
-    void stop(utils::complete_fun fun, void *arg){
-        stop_shard_manager(std::move(fun), arg);
-    }
-
     void stop(uint64_t shard_id, utils::complete_fun fun, void *arg){
         _shard_mg[shard_id].stop(std::move(fun), arg);
     }
-
-    void start_shard_manager(utils::complete_fun fun, void *arg);
-
-    void stop_shard_manager(utils::complete_fun fun, void *arg)
-    {
-        uint32_t i = 0;
-        auto shard_num = _shard_mg.size();
-        utils::multi_complete *complete = new utils::multi_complete(shard_num, _shard_cores.size(), std::move(fun), arg);
-
-        for (i = 0; i < shard_num; i++)
-        {
-            _shard.invoke_on(
-                i,
-                [this, shard_id = i, complete]()
-                {
-                    _shard_mg[shard_id].stop(utils::complete_done, complete);
-                });
-        }
-    }
-
 
 private:
     int _pg_add(uint32_t shard_id, std::shared_ptr<raft_server_t> raft, uint64_t pool_id, uint64_t pg_id)
@@ -179,7 +155,7 @@ private:
         }
 
         raft->raft_destroy(
-          [this, name, shard_id, cb_fn = std::move(cb_fn)](void* arg, int rberrno){
+          [this, raft, name, shard_id, cb_fn = std::move(cb_fn)](void* arg, int rberrno){
             if(rberrno == 0){
                 _shard_mg[shard_id].delete_pg(name);
             }
