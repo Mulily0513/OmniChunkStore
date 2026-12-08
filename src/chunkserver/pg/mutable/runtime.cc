@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+#include "pg/mutable/runtime.h"
+
+#include "localstore/core/blob_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
+#include "pg/blob_recovery.h"
+#include "pg/mutable/chunk_state_machine.h"
+#include "pg/mutable/raftgroup/disk_log.h"
+#include "pg/mutable/raftgroup/pg_group.h"
+
+mutable_runtime::mutable_runtime(int node, std::shared_ptr<connect_cache> connections,
+                                 int heartbeat, int lease, int election)
+  : _group(std::make_unique<pg_group_t>(node, connections,
+      heartbeat ? heartbeat : DEFAULT_HEARTBEAT_TIMER_PERIOD_MSEC,
+      lease ? lease : DEFAULT_LEASE_MAINTENANCE_GRACE,
+      election ? election : DEFAULT_ELECTION_TIMER_PERIOD_MSEC))
+  , _connections(std::move(connections)) {}
+
+mutable_runtime::~mutable_runtime() = default;
+
+void mutable_runtime::start(utils::complete_fun done, void* arg) { _group->start(std::move(done), arg); }
+void mutable_runtime::stop(uint32_t shard, utils::complete_fun done, void* arg) {
+    _group->stop(shard, std::move(done), arg);
+}
+void mutable_runtime::create(uint32_t shard, uint64_t pool, uint64_t id, std::vector<pg::osd_info_t> peers,
+                             std::shared_ptr<const pg_event_handlers> events, created done) {
+    struct creation {
+        mutable_runtime* owner;
+        uint32_t shard;
+        uint64_t pool;
+        uint64_t id;
+        std::vector<pg::osd_info_t> peers;
+        std::shared_ptr<const pg_event_handlers> events;
+        created done;
+    };
+    auto* pending = new creation{this, shard, pool, id, std::move(peers), std::move(events), std::move(done)};
+    make_disk_log(global_blobstore(shard), global_io_channel(shard), pg_id_to_name(pool, id),
+      [](void* arg, disk_log* log, int rc) {
+        std::unique_ptr<creation> op(static_cast<creation*>(arg));
+        if (rc) return op->done(rc, {});
+        auto machine = std::make_shared<chunk_state_machine>();
+        machine->set_pg(pg_id_to_name(op->pool, op->id));
+        auto& group = *op->owner->_group;
+        group.create_pg(machine, op->shard, op->pool, op->id, std::move(op->peers), log, op->events);
+        op->done(0, std::make_shared<mutable_pg>(op->shard, op->owner->_connections,
+                  group.get_pg(op->shard, op->pool, op->id), std::move(machine)));
+      }, pending, shard);
+}
+
+void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,
+                              object_store::container objects, std::shared_ptr<const pg_event_handlers> events,
+                              created done) {
+    take_recovered_blob(shard, blob);
+    auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
+    auto machine = std::make_shared<chunk_state_machine>();
+    _group->load_pg(machine, shard, pool, id, log,
+      [this, shard, pool, id, machine, objects = std::move(objects), done = std::move(done)](void*, int rc) mutable {
+        if (rc) return done(rc, {});
+        machine->set_pg(pg_id_to_name(pool, id));
+        localstore::take_recovered_objects(shard, objects);
+        machine->load_object(std::move(objects));
+        done(0, std::make_shared<mutable_pg>(shard, _connections, _group->get_pg(shard, pool, id), machine));
+      }, nullptr, std::move(events));
+}
+
+void mutable_runtime::erase(uint32_t shard, uint64_t pool, uint64_t id, std::shared_ptr<mutable_pg> instance,
+                            utils::complete_fun done, void* arg) {
+    _group->delete_pg(shard, pool, id,
+      [instance = std::move(instance), done = std::move(done)](void* arg, int rc) mutable {
+          if (rc || !instance) return done(arg, rc);
+          instance->destroy(std::move(done), arg);
+      }, arg);
+}

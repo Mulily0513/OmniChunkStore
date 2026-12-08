@@ -26,15 +26,9 @@ class shard_manager
 public:
     friend class pg_group_t;
 
-    struct node_heartbeat
-    {
-        node_heartbeat(
-            raft_node_id_t t,
-            heartbeat_request *req)
-            : target(t), request(req) {}
-
-        raft_node_id_t target;
-        heartbeat_request *request;
+    struct node_heartbeat {
+        std::unique_ptr<heartbeat_request> request;
+        std::vector<std::weak_ptr<raft_server_t>> targets;
     };
 
     shard_manager(uint32_t shard_id, pg_group_t *group)
@@ -67,7 +61,7 @@ public:
     }
 
     void dispatch_heartbeats();
-    std::vector<node_heartbeat> get_heartbeat_requests();
+    std::map<raft_node_id_t, node_heartbeat> get_heartbeat_requests();
 
 private:
     uint32_t _shard_id; // cpu shard id
@@ -120,13 +114,6 @@ public:
                 disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<const pg_event_handlers> events);
 
     void delete_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, pg_complete cb_fn, void *arg);
-    int active_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
-
-    int refresh_pg_peer_endpoints(
-      uint32_t shard_id,
-      uint64_t pool_id,
-      uint64_t pg_id,
-      const std::vector<pg::osd_info_t>& osds);
 
     std::shared_ptr<raft_server_t> get_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id)
     {
@@ -173,8 +160,6 @@ public:
         }
     }
 
-    void change_pg_membership(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, std::vector<raft_node_info>&& new_osds, utils::context* complete);
-    void load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>> &pools);
 
 private:
     int _pg_add(uint32_t shard_id, std::shared_ptr<raft_server_t> raft, uint64_t pool_id, uint64_t pg_id)

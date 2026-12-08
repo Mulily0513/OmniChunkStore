@@ -1630,7 +1630,7 @@ int raft_server_t::raft_send_heartbeat(std::shared_ptr<raft_node> node)
           ae->prev_log_term());
 
 
-    _client.send_appendentries(this, node->raft_node_get_id(), ae);
+    if (_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS) delete ae;
     return 0;
 }
 
@@ -1685,6 +1685,7 @@ int raft_server_t::raft_send_appendentries(std::shared_ptr<raft_node> node, raft
       0);
 
     if(_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS){
+        delete ae;
         node->raft_set_suppress_heartbeats(false);
     }
     return 0;
@@ -2623,6 +2624,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
             *entry_ptr = std::move(entry);
         }
         if(_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS){
+            delete ae;
             node->raft_set_suppress_heartbeats(false);
         }
     };
@@ -2640,6 +2642,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
             *entry_ptr = *entry;
         }
         if(_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS){
+            delete ae;
             node->raft_set_suppress_heartbeats(false);
         }
         return;

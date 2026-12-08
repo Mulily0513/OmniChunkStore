@@ -16,7 +16,7 @@ service/
 - MonitorClient 只负责编排 gRPC 请求、连接、故障切换和完成分发。阻塞的 gRPC 工作在独立线程执行，RPC 对象与原请求的回调一起完成或取消。UUID 和 Boot 按稳定的身份重试，成员变更状态回报在 RPC 结果不确定时将失败反馈给 PG。
 - DataPlane 保留原 Protobuf 服务适配，数据 IO 直接交给 PG Manager，PG 管理 RPC 交给 ControlPlane。Leader 查询由 PG Manager 在对应 Shard 读取，地址解析读取不可变 OSD 视图。WriteRing 的 Registry 归 Transport，按保护域和实际连接校验租约。
 
-PG、LocalStore、Transport 及 Runtime 均向下提供能力。PG 通过已有事件回调与 ControlPlane 交换状态。OSD 停机时先关闭新的 ClusterMap 应用及 RPC 接入，排空已分发请求，再注销 WriteRing 并等待控制面操作完成。MonitorClient 结束后依次关闭 PG、连接和本地存储。
+DataPlane 同时接入客户端和 Peer OSD 的 RPC，PG Manager 按 Shard 分发。PG、LocalStore、Transport 及 Runtime 均向下提供能力。PG 通过已有事件回调与 ControlPlane 交换状态。OSD 停机时先关闭新的 ClusterMap 应用及 RPC 接入，排空已分发请求，再注销 WriteRing 并等待控制面操作完成。MonitorClient 结束后依次关闭 PG、连接和本地存储。
 
 ## OSD 资源与生命周期
 

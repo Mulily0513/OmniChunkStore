@@ -14,11 +14,15 @@
 #include "localstore/objectstore/object_store.h"
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
-#include <set>
+#include <array>
+#include <atomic>
+#include <variant>
+#include "transport/generated/raft_msg.pb.h"
 #include <boost/property_tree/ptree_fwd.hpp>
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
 #include <functional>
+#include <optional>
 #include <map>
 #include <memory>
 #include <string>
@@ -26,12 +30,8 @@
 class connect_cache;
 class pg_recovery;
 class mutable_pg;
-class raft_server_t;
-class chunk_state_machine;
+class mutable_runtime;
 namespace immutable { class pg; }
-class pg_group_t;
-struct disk_log;
-template<class> class raft_service;
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager : public std::enable_shared_from_this<pg_manager> {
 public:
@@ -61,13 +61,10 @@ public:
       pm_complete&& cb_fn,
       void *arg);
 
-    std::unique_ptr<google::protobuf::Service> make_replication_service();
+
     void load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>>& pools);
     int change_pg_membership(uint64_t pool_id, uint64_t pg_id,
                              std::vector<pg::osd_info_t> new_osds, utils::context* complete);
-    int get_current_node_id() { return _node_id; }
-    void set_osd_state(osd_state state) { _state = state; }
-    bool is_terminated() { return _is_terminated; }
     using stat_complete = std::function<void(int, uint32_t)>;
     using list_entry = object_store::object_info;
     using list_complete = std::function<void(int, std::vector<list_entry>, bool)>;
@@ -94,25 +91,31 @@ public:
     void process(const osd::add_node_request*, osd::add_node_response*, google::protobuf::Closure*);
     void process(const osd::remove_node_request*, osd::remove_node_response*, google::protobuf::Closure*);
     void process(const osd::change_nodes_request*, osd::change_nodes_response*, google::protobuf::Closure*);
+    void process(const msg_appendentries_t*, msg_appendentries_response_t*, google::protobuf::Closure*);
+    void process(const msg_requestvote_t*, msg_requestvote_response_t*, google::protobuf::Closure*);
+    void process(const snapshot_check_request*, snapshot_check_response*, google::protobuf::Closure*);
+    void process(const installsnapshot_request*, installsnapshot_response*, google::protobuf::Closure*);
+    void process(const timeout_now_request*, timeout_now_response*, google::protobuf::Closure*);
+    void process(const heartbeat_request*, heartbeat_response*, google::protobuf::Closure*);
 private:
-    template<class> friend class raft_service;
-    friend class mutable_pg;
     template<typename Request, typename Reply>
     void dispatch(const Request*, Reply*, google::protobuf::Closure*,
                   google::protobuf::RpcController* = nullptr);
+    template<typename Request, typename Reply>
+    void dispatch_peer(const Request*, Reply*, google::protobuf::Closure*);
     bool get_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t &shard_id);
-    mutable_pg get_mutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
+    std::shared_ptr<mutable_pg> get_mutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
     std::shared_ptr<immutable::pg> get_immutable_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
-    core_sharded& get_shard() { return _shard; }
     int add_pg_shard(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, int64_t revision_id);
     int remove_pg_shard(uint64_t pool_id, uint64_t pg_id);
+    int reserve_pg_shard(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision);
+    struct route;
+    bool publish_route(uint64_t pool, uint64_t pg, const std::function<bool(route&)>&);
 
     struct recovery_shard;
     int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         object_store::container objects, pm_complete&& func, void *arg);
-    struct mutable_state;
     static void partition_op_done(void* arg);
-    static void make_log_done(void* arg, disk_log* dlog, int result);
     void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         object_store::container objects, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
@@ -120,23 +123,31 @@ private:
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
     void active_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg);
 
-    void stop_stm(uint64_t shard_id, utils::complete_fun fun, void* arg);
+    void stop_instances(uint64_t shard_id, utils::complete_fun fun, void* arg);
     int osd_state_is_not_active();
-    pg_group_t& get_pg_group();
-    std::shared_ptr<raft_server_t> get_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
-    std::shared_ptr<chunk_state_machine> get_state_machine(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id);
-    void add_state_machine(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id,
-                     std::shared_ptr<chunk_state_machine> machine);
-    void remove_state_machine(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id);
-    std::unique_ptr<mutable_state> _mutable;
+    using instance = std::variant<std::monostate, std::shared_ptr<mutable_pg>, std::shared_ptr<immutable::pg>>;
+    struct registry_entry {
+        instance pg;
+        bool deleting{};
+    };
+    instance* find_pg(uint32_t shard, uint64_t pool, uint64_t pg);
+    std::unique_ptr<mutable_runtime> _mutable;
     std::shared_ptr<connect_cache> _connections;
-    std::vector<std::map<std::string, std::shared_ptr<immutable::pg>>> _immutable;
-    std::vector<std::set<std::string>> _immutable_creating;
+    using pg_key = std::pair<uint64_t, uint64_t>;
+    std::vector<std::map<pg_key, registry_entry>> _instances;
     int _node_id;
-    std::map<std::string, shard_revision> _shard_table;
+    struct route {
+        std::optional<shard_revision> location;
+        bool creating{};
+        bool deleting{};
+    };
+    using route_bucket = std::map<pg_key, route>;
+    // Readers pin one bucket snapshot and never touch a mutating std::map.
+    static constexpr size_t route_buckets = 64;
+    static size_t bucket_index(uint64_t pool, uint64_t pg) { return (pool * 31 + pg) % route_buckets; }
+    std::array<std::shared_ptr<const route_bucket>, route_buckets> _routes{};
     core_sharded& _shard;
     std::vector<uint32_t> _shard_cores;
-    osd_state _state{osd_state::OSD_STARTING};
+    std::atomic<osd_state> _state{osd_state::OSD_STARTING};
     std::shared_ptr<const pg_event_handlers> _events;
-    bool _is_terminated{false};
 };

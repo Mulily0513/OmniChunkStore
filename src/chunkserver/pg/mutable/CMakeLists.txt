@@ -4,6 +4,7 @@ compile_library(
   NAME mutable_pg
   SRCS
     pg.cc
+    runtime.cc
     chunk_state_machine.cc
   DEPS
     raftgroup

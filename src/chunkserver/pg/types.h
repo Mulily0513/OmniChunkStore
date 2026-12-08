@@ -9,10 +9,18 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
+#include <cstdio>
 #include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
+
+inline std::string pg_id_to_name(uint64_t pool_id, uint64_t pg_id){
+    char name[128];
+
+    snprintf(name, sizeof(name), "%lu.%lu", pool_id, pg_id);
+    return name;
+}
 
 struct shard_revision {
     uint32_t _shard;

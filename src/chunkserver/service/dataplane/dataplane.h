@@ -15,16 +15,48 @@
 #include "transport/rpc/server.h"
 #include "pg/manager.h"
 
+#include <array>
 #include <memory>
 #include <string>
 class controlplane;
 
 class dataplane : public osd::rpc_service_osd,
-                    public osd::internal_rpc_service_osd
+                    public osd::internal_rpc_service_osd,
+                    public rpc_service_raft
 {
 public:
     dataplane(pg_manager* pm, const std::shared_ptr<controlplane>&, msg::rpc_server&);
 
+
+    std::array<google::protobuf::Service*, 3> services() noexcept {
+        return {static_cast<rpc_service_raft*>(this), static_cast<osd::rpc_service_osd*>(this),
+                static_cast<osd::internal_rpc_service_osd*>(this)};
+    }
+
+    void append_entries(google::protobuf::RpcController*, const msg_appendentries_t* request,
+              msg_appendentries_response_t* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
+    void vote(google::protobuf::RpcController*, const msg_requestvote_t* request,
+              msg_requestvote_response_t* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
+    void snapshot_check(google::protobuf::RpcController*, const snapshot_check_request* request,
+              snapshot_check_response* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
+    void install_snapshot(google::protobuf::RpcController*, const installsnapshot_request* request,
+              installsnapshot_response* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
+    void timeout_now(google::protobuf::RpcController*, const timeout_now_request* request,
+              timeout_now_response* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
+    void heartbeat(google::protobuf::RpcController*, const heartbeat_request* request,
+              heartbeat_response* response, google::protobuf::Closure* done) override {
+        _pm->process(request, response, done);
+    }
 
     void process_write(google::protobuf::RpcController *controller,
                        const osd::write_request *request,

@@ -69,14 +69,13 @@ enum class raft_op_state {
 
 int raft_state_to_errno(raft_op_state state);
 
-std::string pg_id_to_name(uint64_t pool_id, uint64_t pg_id);
 
 using raft_complete = std::function<void (void *, int)>;
 
 
 class raft_server_t;
 
-class raft_server_t{
+class raft_server_t : public std::enable_shared_from_this<raft_server_t> {
 public:
     raft_server_t(raft_client_protocol& client, disk_log* log, std::shared_ptr<state_machine> sm_ptr,
                     uint64_t pool_id, uint64_t pg_id, kvstore *, std::shared_ptr<const pg_event_handlers>);

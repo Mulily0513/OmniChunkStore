@@ -21,13 +21,6 @@
 
 SPDK_LOG_REGISTER_COMPONENT(pg_group)
 
-std::string pg_id_to_name(uint64_t pool_id, uint64_t pg_id){
-    char name[128];
-
-    snprintf(name, sizeof(name), "%lu.%lu", pool_id, pg_id);
-    return name;
-}
-
 int pg_group_t::create_pg(std::shared_ptr<state_machine> sm_ptr,  uint32_t shard_id, uint64_t pool_id,
             uint64_t pg_id, std::vector<pg::osd_info_t>&& osds, disk_log* log,
             std::shared_ptr<const pg_event_handlers> events){
@@ -59,29 +52,6 @@ void pg_group_t::delete_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, 
     _pg_remove(shard_id, pool_id, pg_id, std::move(cb_fn), arg);
 }
 
-int pg_group_t::active_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id){
-    auto raft = get_pg(shard_id, pool_id, pg_id);
-    if (!raft) {
-        SPDK_WARNLOG("cannot activate missing pg %lu.%lu on shard %u\n", pool_id, pg_id, shard_id);
-        return err::PG_NOT_FOUND;
-    }
-    raft->active_raft();
-    return 0;
-}
-
-int pg_group_t::refresh_pg_peer_endpoints(
-  uint32_t shard_id,
-  uint64_t pool_id,
-  uint64_t pg_id,
-  const std::vector<pg::osd_info_t>& osds) {
-    auto raft = get_pg(shard_id, pool_id, pg_id);
-    if (!raft) {
-        return err::PG_NOT_FOUND;
-    }
-    raft->refresh_node_endpoints(osds, shard_id);
-    return err::E_SUCCESS;
-}
-
 void pg_group_t::start_shard_manager(utils::complete_fun fun, void *arg)
 {
     uint32_t i = 0;
@@ -104,60 +74,6 @@ void pg_group_t::start_shard_manager(utils::complete_fun fun, void *arg)
 void pg_group_t::start(utils::complete_fun fun, void *arg){
     start_shard_manager(fun, arg);
 }
-
-void pg_group_t::change_pg_membership(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, std::vector<raft_node_info>&& new_osds, utils::context* complete){
-    auto name = pg_id_to_name(pool_id, pg_id);
-    auto raft = _shard_mg[shard_id].get_pg(name);
-    if(!raft){
-        SPDK_WARNLOG("not found pg %lu.%lu\n", pool_id, pg_id);
-        if(complete)
-            complete->complete(err::PG_NOT_FOUND);
-        return;
-    }
-    if(!raft->raft_is_leader()){
-        SPDK_INFOLOG(pg_group, "not leader of pg %lu.%lu\n", pool_id, pg_id);
-        if(complete)
-            complete->complete(0);
-        return;
-    }
-
-    std::map<raft_node_id_t, int> smp;
-    int add_count = 0;
-    int remove_count = 0;
-    raft_node_info add_node;
-    raft_node_info remove_node;
-
-    for(auto& osd : new_osds){
-        smp[osd.node_id()] = 1;
-        auto it = raft->get_nodes_stat().get_node(osd.node_id());
-        if(!it){
-            add_count++;
-            add_node = osd;
-            SPDK_INFOLOG(pg_group, "add node %d to pg %lu.%lu\n", add_node.node_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id());
-        }
-    }
-
-    for(auto &node_stat : raft->get_nodes_stat()){
-        if(smp.find(node_stat.first) == smp.end()){
-            remove_node = node_stat.second->raft_get_node_info();
-            remove_count++;
-            SPDK_INFOLOG(pg_group, "remove node %d from pg %lu.%lu\n", remove_node.node_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id());
-        }
-    }
-
-    SPDK_INFOLOG(pg_group, "add_count %d remove_count %d\n", add_count, remove_count);
-    if(add_count + remove_count >= 2){
-        raft->change_raft_membership(std::move(new_osds), complete);
-    }else if(add_count == 1){
-        raft->add_raft_membership(add_node, complete);
-    }else if(remove_count == 1){
-        raft->remove_raft_membership(remove_node, complete);
-    }else{
-        if(complete)
-            complete->complete(0);
-    }
-}
-
 
 static int heartbeat_task(void *arg){
     shard_manager* manager = (shard_manager *)arg;
@@ -182,10 +98,8 @@ void shard_manager::stop(utils::complete_fun fun, void *arg)
     }
 }
 
-std::vector<shard_manager::node_heartbeat> shard_manager::get_heartbeat_requests(){
-    std::map<
-      raft_node_id_t,
-      std::unique_ptr<heartbeat_request>> pending_beats;
+std::map<raft_node_id_t, shard_manager::node_heartbeat> shard_manager::get_heartbeat_requests() {
+    std::map<raft_node_id_t, node_heartbeat> pending_beats;
 
     raft_time_t now = utils::get_time();
     for(auto& p : _pgs){
@@ -224,10 +138,10 @@ std::vector<shard_manager::node_heartbeat> shard_manager::get_heartbeat_requests
                 return;
             }
 
-            auto [it, inserted] = pending_beats.try_emplace(
-              node->raft_node_get_id(),
-              std::make_unique<heartbeat_request>());
-            auto meta_ptr = it->second->add_heartbeats();
+            auto& batch = pending_beats[node->raft_node_get_id()];
+            if (!batch.request) batch.request = std::make_unique<heartbeat_request>();
+            batch.targets.emplace_back(raft);
+            auto* meta_ptr = batch.request->add_heartbeats();
             meta_ptr->set_node_id(raft->raft_get_nodeid());
             meta_ptr->set_target_node_id(node->raft_node_get_id());
             meta_ptr->set_pool_id(raft->raft_get_pool_id());
@@ -241,37 +155,12 @@ std::vector<shard_manager::node_heartbeat> shard_manager::get_heartbeat_requests
         raft->for_each_node(create_heartbeat_request);
     }
 
-    std::vector<shard_manager::node_heartbeat> reqs;
-    for (auto& p : pending_beats) {
-        shard_manager::node_heartbeat req(p.first, p.second.release());
-        reqs.push_back(std::move(req));
-    }
-    return reqs;
+    return pending_beats;
 }
 
-void shard_manager::dispatch_heartbeats(){
-    auto reqs = get_heartbeat_requests();
-    for(auto &req : reqs){
-        _group->get_raft_client_proto().send_heartbeat(req.target, req.request, _group);
-    }
-}
-
-
-void pg_group_t::load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>> &pools){
-    for(auto &sm : _shard_mg){
-        for(auto &[_, pg] : sm._pgs){
-            auto pool_id = pg->raft_get_pool_id();
-            auto pg_id = pg->raft_get_pg_id();
-            auto node_ids = pg->get_nodes_stat().get_node_ids();
-            pg::pg_info_type info{
-              .pg_id = pg_id,
-              .version = 0,
-              .active = false,
-              .osds = std::move(node_ids)};
-
-            SPDK_INFOLOG(pg_group, "pool %lu pg %lu osd size %ld\n", pool_id, pg_id, info.osds.size());
-            auto [it, res] = pools.try_emplace(pool_id);
-            it->second.emplace_back(std::move(info));
-        }
+void shard_manager::dispatch_heartbeats() {
+    auto requests = get_heartbeat_requests();
+    for (auto& [node, batch] : requests) {
+        _group->get_raft_client_proto().send_heartbeat(node, std::move(batch.request), std::move(batch.targets));
     }
 }

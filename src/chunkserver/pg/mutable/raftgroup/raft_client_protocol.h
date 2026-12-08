@@ -25,6 +25,7 @@
 
 class raft_server_t;
 class raft_client_protocol;
+bool raft_can_receive_reply(raft_server_t&);
 
 void process_appendentries_response(raft_server_t *raft, msg_appendentries_response_t* response,
         msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id);
@@ -53,12 +54,12 @@ requires msg_type_valid<request_type, response_type>
 class common_msg_source{
 public:
     common_msg_source(request_type* request,
-            raft_server_t *raft,
+            std::weak_ptr<raft_server_t> raft,
             int32_t target_node_id,
             uint32_t shard_id,
             raft_client_protocol* rcp)
     : _request(request)
-    , _raft(raft)
+    , _raft(std::move(raft))
     , _target_node_id(target_node_id)
     , _shard_id(shard_id)
     , _rcp(rcp)
@@ -70,25 +71,25 @@ public:
             delete _request;
     }
 
-    void process_msg_response(msg_appendentries_response_t* response, msg::rpc_controller *clr){
-        process_appendentries_response(_raft, response, clr, _target_node_id, _rcp, _shard_id);
+    void process_msg_response(raft_server_t* raft, msg_appendentries_response_t* response, msg::rpc_controller *clr){
+        process_appendentries_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
-    void process_msg_response(msg_requestvote_response_t* response, msg::rpc_controller *clr){
-        process_requestvote_response(_raft, response, clr, _target_node_id, _rcp, _shard_id);
+    void process_msg_response(raft_server_t* raft, msg_requestvote_response_t* response, msg::rpc_controller *clr){
+        process_requestvote_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
-    void process_msg_response(timeout_now_response* response, msg::rpc_controller *clr){
-        process_timeout_now_response(_raft, response, clr, _target_node_id, _rcp, _shard_id);
+    void process_msg_response(raft_server_t* raft, timeout_now_response* response, msg::rpc_controller *clr){
+        process_timeout_now_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
-    void process_msg_response(snapshot_check_response* response, msg::rpc_controller *clr){
-        process_snapshot_check_response(_raft, response, clr, _target_node_id, _rcp, _shard_id);
+    void process_msg_response(raft_server_t* raft, snapshot_check_response* response, msg::rpc_controller *clr){
+        process_snapshot_check_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
-    void process_msg_response(installsnapshot_response* response, msg::rpc_controller *clr){
-        process_installsnapshot_response(_raft, response, clr, _target_node_id, _rcp, _shard_id);
+    void process_msg_response(raft_server_t* raft, installsnapshot_response* response, msg::rpc_controller *clr){
+        process_installsnapshot_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
 
     void process_response(){
         auto& core_shard = core_sharded::get_core_sharded();
-        core_shard.invoke_on(
+        const auto dispatch_rc = core_shard.invoke_on(
           _shard_id,
           [this](){
             const auto result = ctrlr.Failed() ? err::PEER_NOT_CONNECTED : err::E_SUCCESS;
@@ -101,10 +102,13 @@ public:
                     std::chrono::steady_clock::now() - _started_at).count(),
                   result);
             }
-            process_msg_response(&response, &ctrlr);
+            if (auto raft = _raft.lock(); raft && raft_can_receive_reply(*raft)) {
+                process_msg_response(raft.get(), &response, &ctrlr);
+            }
             delete this;
           }
         );
+        if (dispatch_rc) delete this;
     }
 
     msg::rpc_controller ctrlr;
@@ -126,7 +130,7 @@ private:
     }
 
     request_type* _request;
-    raft_server_t *_raft;
+    std::weak_ptr<raft_server_t> _raft;
     int32_t _target_node_id;
     uint32_t _shard_id;
     raft_client_protocol* _rcp;
@@ -137,10 +141,10 @@ private:
 class pg_group_t;
 class heartbeat_source{
 public:
-    heartbeat_source(heartbeat_request* request, pg_group_t* group, uint32_t shard_id,
+    heartbeat_source(heartbeat_request* request, std::vector<std::weak_ptr<raft_server_t>> targets, uint32_t shard_id,
             int32_t target_node_id, raft_client_protocol* rcp)
     : _request(request)
-    , _group(group)
+    , _targets(std::move(targets))
     , _shard_id(shard_id)
     , _target_node_id(target_node_id)
     , _rcp(rcp){}
@@ -156,7 +160,7 @@ public:
     heartbeat_response response;
 private:
     heartbeat_request* _request;
-    pg_group_t *_group;
+    std::vector<std::weak_ptr<raft_server_t>> _targets;
     uint32_t _shard_id;
     int32_t _target_node_id;
     raft_client_protocol* _rcp;
@@ -232,7 +236,8 @@ public:
       int64_t revision_id,
       std::function<void(int)> cb);
     int send_vote(raft_server_t *raft, int32_t target_node_id, msg_requestvote_t *request);
-    int send_heartbeat(int32_t target_node_id, heartbeat_request* request, pg_group_t* group);
+    int send_heartbeat(int32_t target_node_id, std::unique_ptr<heartbeat_request> request,
+                       std::vector<std::weak_ptr<raft_server_t>> targets);
     int send_timeout_now(raft_server_t *raft, int32_t target_node_id, timeout_now_request* request);
     int send_snapshot_check(raft_server_t *raft, int32_t target_node_id, snapshot_check_request *request);
     int send_install_snapshot(raft_server_t *raft, int32_t target_node_id, installsnapshot_request *request);

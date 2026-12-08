@@ -9,14 +9,33 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/mutable/pg.h"
-#include "pg/manager.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "error.h"
 #include "transport/rpc/connect_cache.h"
-mutable_pg::mutable_pg(pg_manager* manager, std::shared_ptr<raft_server_t> raft,
-                       std::shared_ptr<chunk_state_machine> machine)
-  : _manager(manager), _raft(std::move(raft)), _machine(std::move(machine)) {}
+mutable_pg::mutable_pg(uint32_t shard, std::shared_ptr<connect_cache> connections,
+                       std::shared_ptr<raft_server_t> raft, std::shared_ptr<chunk_state_machine> machine)
+  : _shard(shard), _connections(std::move(connections)), _raft(std::move(raft)), _machine(std::move(machine)) {}
+
+void mutable_pg::activate() { _raft->active_raft(); }
+void mutable_pg::stop(std::function<void(int)> done) {
+    _machine->stop([done = std::move(done)](void*, int rc) { done(rc); }, nullptr);
+}
+void mutable_pg::destroy(utils::complete_fun done, void* arg) {
+    _machine->destroy_objects([this, done = std::move(done)](void* arg, int rc) mutable {
+        if (rc) return done(arg, rc);
+        _machine->stop(std::move(done), arg);
+    }, arg);
+}
+int mutable_pg::peer_status() const { return raft_state_to_errno(_raft->raft_get_op_state()); }
+pg::pg_info_type mutable_pg::recovery_info() const {
+    return {.pg_id = _raft->raft_get_pg_id(), .active = false, .osds = _raft->get_nodes_stat().get_node_ids()};
+}
+
+void mutable_pg::refresh_endpoints(const std::vector<pg::osd_info_t>& peers) {
+    _raft->refresh_node_endpoints(peers, _shard);
+}
+
 int mutable_pg::request_status() const {
     if (!_raft->raft_is_leader()) return err::PG_NOT_LEADER;
     return raft_state_to_errno(_raft->raft_get_op_state());
@@ -87,13 +106,6 @@ void mutable_pg::process(
         osd::add_node_response* response,
         google::protobuf::Closure* done){
     auto raft = _machine->get_raft();
-    uint32_t shard_id{};
-    if (!_manager->get_pg_shard(request->pool_id(), request->pg_id(), shard_id)) {
-        response->set_state(err::PG_NOT_FOUND);
-        done->Run();
-        return;
-    }
-
     // A node removed from a PG no longer has a cached Raft connection.  The
     // add path must restore that connection before the new node can be
     // caught up and receive the configuration entry.
@@ -110,8 +122,8 @@ void mutable_pg::process(
         raft->add_raft_membership(request->node(), complete);
     };
 
-    _manager->_connections->update_endpoint(
-      shard_id,
+    _connections->update_endpoint(
+      _shard,
       request->node().node_id(),
       request->node().addr(),
       request->node().port(),
@@ -158,4 +170,117 @@ void mutable_pg::process(
 
     auto *complete = new membership_complete<osd::change_nodes_response>(response, done, std::move(new_nodes));
     raft->change_raft_membership(std::move(nodes), complete);
+}
+
+void mutable_pg::change_membership(const std::vector<pg::osd_info_t>& peers, utils::context* complete) {
+    std::vector<raft_node_info> new_osds;
+    for (const auto& peer : peers) {
+        const auto endpoint = peer.sharded_ports.find(_shard);
+        if (endpoint == peer.sharded_ports.end()) {
+            if (complete) complete->complete(-ENODEV);
+            return;
+        }
+        auto& node = new_osds.emplace_back();
+        node.set_node_id(peer.node_id);
+        node.set_addr(peer.address);
+        node.set_port(endpoint->second.port);
+    }
+    auto& raft = _raft;
+    if(!raft->raft_is_leader()){
+        SPDK_INFOLOG(pg_group, "not leader of pg %lu.%lu\n", raft->raft_get_pool_id(), raft->raft_get_pg_id());
+        if(complete)
+            complete->complete(0);
+        return;
+    }
+
+    std::map<raft_node_id_t, int> smp;
+    int add_count = 0;
+    int remove_count = 0;
+    raft_node_info add_node;
+    raft_node_info remove_node;
+
+    for(auto& osd : new_osds){
+        smp[osd.node_id()] = 1;
+        auto it = raft->get_nodes_stat().get_node(osd.node_id());
+        if(!it){
+            add_count++;
+            add_node = osd;
+            SPDK_INFOLOG(pg_group, "add node %d to pg %lu.%lu\n", add_node.node_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id());
+        }
+    }
+
+    for(auto &node_stat : raft->get_nodes_stat()){
+        if(smp.find(node_stat.first) == smp.end()){
+            remove_node = node_stat.second->raft_get_node_info();
+            remove_count++;
+            SPDK_INFOLOG(pg_group, "remove node %d from pg %lu.%lu\n", remove_node.node_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id());
+        }
+    }
+
+    SPDK_INFOLOG(pg_group, "add_count %d remove_count %d\n", add_count, remove_count);
+    if(add_count + remove_count >= 2){
+        raft->change_raft_membership(std::move(new_osds), complete);
+    }else if(add_count == 1){
+        raft->add_raft_membership(add_node, complete);
+    }else if(remove_count == 1){
+        raft->remove_raft_membership(remove_node, complete);
+    }else{
+        if(complete)
+            complete->complete(0);
+    }
+}
+
+namespace {
+struct snapshot_done final : utils::context {
+    explicit snapshot_done(google::protobuf::Closure* done) : done(done) {}
+    google::protobuf::Closure* done;
+    void finish(int) override { done->Run(); }
+};
+}
+
+void mutable_pg::handle(const msg_appendentries_t* request, msg_appendentries_response_t* response,
+                        google::protobuf::Closure* done) {
+    struct completion final : utils::context {
+        explicit completion(google::protobuf::Closure* done) : done(done) {}
+        google::protobuf::Closure* done;
+        void finish(int) override { done->Run(); }
+    };
+    _raft->append_entries_to_buffer(request, response, new completion(done));
+}
+
+void mutable_pg::handle(const msg_requestvote_t* request, msg_requestvote_response_t* response,
+                        google::protobuf::Closure* done) {
+    _raft->raft_recv_requestvote(request->node_id(), request, response);
+    done->Run();
+}
+
+void mutable_pg::handle(const snapshot_check_request* request, snapshot_check_response* response,
+                        google::protobuf::Closure* done) {
+    _raft->raft_recv_snapshot_check(request->node_id(), request, response, new snapshot_done(done));
+}
+
+void mutable_pg::handle(const installsnapshot_request* request, installsnapshot_response* response,
+                        google::protobuf::Closure* done) {
+    _raft->raft_recv_installsnapshot(request->node_id(), request, response, new snapshot_done(done));
+}
+
+void mutable_pg::handle(const timeout_now_request*, timeout_now_response* response,
+                        google::protobuf::Closure* done) {
+    _raft->raft_set_current_term(_raft->raft_get_current_term() + 1);
+    _raft->raft_election_start();
+    response->set_node_id(_raft->raft_get_nodeid());
+    response->set_success(0);
+    done->Run();
+}
+
+void mutable_pg::handle_heartbeat(const heartbeat_metadata& meta, msg_appendentries_t& request,
+                                  msg_appendentries_response_t* response, utils::context* done) {
+    request.set_node_id(meta.node_id());
+    request.set_pool_id(meta.pool_id());
+    request.set_pg_id(meta.pg_id());
+    request.set_term(meta.term());
+    request.set_prev_log_idx(meta.prev_log_idx());
+    request.set_prev_log_term(meta.prev_log_term());
+    request.set_leader_commit(meta.leader_commit());
+    _raft->append_entries_to_buffer(&request, response, done);
 }

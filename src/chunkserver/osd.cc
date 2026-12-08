@@ -83,7 +83,6 @@ private:
     std::shared_ptr<connect_cache> _connections;
     std::shared_ptr<controlplane> _monitor;
     std::shared_ptr<pg_manager> _pg;
-    std::unique_ptr<google::protobuf::Service> _replication;
     std::unique_ptr<dataplane> _service;
     msg::rpc_server _listeners;
     std::shared_ptr<observability::Metrics> _metrics;
@@ -294,19 +293,15 @@ void osd_app::start_services() {
         return fail("start required Metrics listener", -EADDRINUSE);
     }
 
-    _replication = _pg->make_replication_service();
     const auto count = core_sharded::get_core_sharded().count();
     _listeners.resize(count);
     _service = std::make_unique<dataplane>(_pg.get(), _monitor, _listeners);
     _samplers.resize(count);
     _startup_io = true;
     on_shards([this](uint32_t shard, auto done) {
-        std::array<google::protobuf::Service*, 3> services{
-            _replication.get(), static_cast<osd::rpc_service_osd*>(_service.get()),
-            static_cast<osd::internal_rpc_service_osd*>(_service.get())};
         if (_metrics) _samplers[shard] = observability::start_spdk_sampler(shard == 0);
         try {
-            _listeners.start_shard(shard, _config.directory, _config.settings, services);
+            _listeners.start_shard(shard, _config.directory, _config.settings, _service->services());
         } catch (const std::exception& error) {
             SPDK_ERRLOG("Cannot start RPC on shard %u: %s\n", shard, error.what());
             done(-EIO);
