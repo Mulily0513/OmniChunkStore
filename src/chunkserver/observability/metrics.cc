@@ -3,6 +3,8 @@
  */
 #include "metrics.h"
 #include "metric_handles.h"
+#include <boost/property_tree/ptree.hpp>
+#include <spdk/log.h>
 
 #include <atomic>
 #include <algorithm>
@@ -25,6 +27,38 @@
 #include <spdk/thread.h>
 
 namespace observability {
+
+std::unique_ptr<Metrics> Metrics::start(const boost::property_tree::ptree& settings, const char* bdev) {
+    try {
+        const auto port = settings.get<uint16_t>("metrics_port", 0);
+        if (!port) return nullptr;
+        const auto address = settings.get<std::string>("metrics_address", "0.0.0.0");
+        auto metrics = std::make_unique<Metrics>(address + ":" + std::to_string(port));
+        set_global(metrics.get());
+        set_spdk_bdev_name(bdev);
+        return metrics;
+    } catch (const std::exception& error) {
+        SPDK_WARNLOG("Cannot start metrics: %s\n", error.what());
+        return nullptr;
+    }
+}
+
+void Metrics::stop() noexcept {
+    set_global(nullptr);
+    set_spdk_bdev_name(nullptr);
+}
+
+spdk_poller* start_spdk_sampler(bool sample_bdev) {
+    return SPDK_POLLER_REGISTER([](void* arg) {
+        observe_spdk(arg != nullptr);
+        return static_cast<int>(SPDK_POLLER_IDLE);
+    }, sample_bdev ? reinterpret_cast<void*>(1) : nullptr, 500'000);
+}
+
+void stop_spdk_sampler(spdk_poller*& poller) {
+    spdk_poller_unregister(&poller);
+}
+
 
 struct Metrics::Impl {
     explicit Impl(const std::string& bind_address)

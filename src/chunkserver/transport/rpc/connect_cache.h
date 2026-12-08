@@ -13,8 +13,6 @@
 
 #include <map>
 #include <chrono>
-#include <pthread.h>
-#include <type_traits>
 #include <vector>
 #include <cstdint>
 #include <memory>
@@ -22,15 +20,14 @@
 
 #include <boost/property_tree/ptree.hpp>
 
-#include "transport/rdma/client.h"
-#include "transport/tcp/client.h"
+#include "transport/rpc/rpc_client.h"
 #include "runtime/core_sharded.h"
+#include "runtime/utils.h"
 #include "observability/metrics.h"
 
 class connect_cache {
 public:
     using connect_ptr = std::shared_ptr<msg::rpc_connection>;
-    using transport_client_ptr = std::shared_ptr<msg::rdma::client>;
 
     connect_cache(core_sharded& runtime, boost::property_tree::ptree& conf);
 
@@ -45,10 +42,17 @@ public:
       uint16_t port,
       Callback&& on_connect) {
         if (shard_id < 0 || static_cast<size_t>(shard_id) >= _shard_count) {
+            on_connect(false, nullptr);
             return;
         }
 
-        if (contains(static_cast<uint32_t>(shard_id), node_id)) {
+        const auto current = _cache[shard_id].find(node_id);
+        if (current != _cache[shard_id].end()) {
+            auto channel = current->second.channel;
+            if (current->second.address == addr && current->second.port == port && !channel->is_terminated()) {
+                on_connect(true, channel.get());
+                return;
+            }
             observability::observe_transport_event(transport_name(), "reconnect");
         }
 
@@ -58,17 +62,21 @@ public:
                              node_id,
                              address = addr, port,
                              callback = std::move(callback)]
-          (bool is_ok, connect_ptr conn, std::shared_ptr<msg::rdma::client::connection> rdma_conn,
-           std::shared_ptr<msg::tcp::client::connection> tcp_conn) mutable {
-              cached_connection cached{std::move(conn), std::move(rdma_conn), std::move(tcp_conn), address, port};
+          (bool is_ok, connect_ptr conn) mutable {
+              cached_connection cached{std::move(conn), address, port};
               if (is_ok) {
                   _cache[shard_id][node_id] = cached;
               }
-              invoke_connect_callback(callback, is_ok, cached);
+              callback(is_ok, cached.channel.get());
           };
 
         emplace_connection(shard_id, std::move(addr), port, std::move(on_connected));
     }
+
+    // Submit an advertised endpoint from outside its owner shard.
+    void update_endpoint(uint32_t shard, int key, std::string address, uint16_t port,
+                         std::function<void(bool)> done);
+    void forget_endpoint(int key);
 
     bool contains(uint32_t shard_id, int node_id) {
         if (shard_id >= _shard_count) {
@@ -98,13 +106,12 @@ public:
                 observability::observe_transport_event(transport_name(), "reconnect");
                 emplace_connection(shard_id, address, port,
                   [this, shard_id, node_id, previous, address, port]
-                  (bool ok, connect_ptr channel, std::shared_ptr<msg::rdma::client::connection> rdma,
-                   std::shared_ptr<msg::tcp::client::connection> tcp) {
+                  (bool ok, connect_ptr channel) {
                       auto current = _cache[shard_id].find(node_id);
                       if (current == _cache[shard_id].end() || current->second.channel != previous) return;
                       current->second.reconnecting = false;
                       if (ok) current->second = cached_connection{
-                          std::move(channel), std::move(rdma), std::move(tcp), address, port};
+                          std::move(channel), address, port};
                   });
             }
             observability::observe_transport_pool_lookup(transport_name(), false);
@@ -128,121 +135,34 @@ public:
 
         auto cached = iter->second;
         auto callback = std::forward<Callback>(on_removed);
-        remove_connection(
-          shard_id,
-          cached,
-          [this, node_id, shard_id, callback = std::move(callback)](bool is_ok) mutable {
+        _clients[shard_id]->remove_connection(
+          cached.channel,
+          [this, node_id, shard_id, channel = cached.channel, callback = std::move(callback)](bool is_ok) mutable {
               if (!is_ok) {
                   callback(false);
                   return;
               }
-              _cache[shard_id].erase(node_id);
+              auto current = _cache[shard_id].find(node_id);
+              if (current != _cache[shard_id].end() && current->second.channel == channel) {
+                  _cache[shard_id].erase(current);
+              }
               observability::observe_transport_event(transport_name(), "close");
               callback(true);
           });
     }
 
 private:
-    enum class transport_mode {
-        rdma,
-        tcp
-    };
-
     struct cached_connection {
-        connect_ptr channel{};
-        std::shared_ptr<msg::rdma::client::connection> rdma{};
-        std::shared_ptr<msg::tcp::client::connection> tcp{};
+        connect_ptr channel;
         std::string address;
-        uint16_t port{0};
+        uint16_t port;
         bool reconnecting{false};
     };
 
-    using connection_callback = std::function<void(
-      bool,
-      connect_ptr,
-      std::shared_ptr<msg::rdma::client::connection>,
-      std::shared_ptr<msg::tcp::client::connection>)>;
+    const char* transport_name() const noexcept { return _clients.front()->transport_name(); }
 
-    const char* transport_name() const noexcept {
-        return _transport_mode == transport_mode::tcp ? "tcp" : "rdma";
-    }
-
-    static transport_mode parse_transport_mode(boost::property_tree::ptree& conf) {
-        const auto value = conf.get<std::string>(
-          "transport",
-          conf.get<std::string>("transport_mode", "rdma"));
-        if (value == "tcp") {
-            return transport_mode::tcp;
-        }
-        return transport_mode::rdma;
-    }
-
-    template<typename Callback>
-    static void invoke_connect_callback(
-      Callback& callback,
-      bool is_ok,
-      const cached_connection& cached) {
-        if constexpr (std::is_invocable_v<Callback&, bool, connect_ptr>) {
-            callback(is_ok, cached.channel);
-        } else if constexpr (std::is_invocable_v<Callback&, bool, msg::rpc_connection*>) {
-            callback(is_ok, cached.channel.get());
-        } else if constexpr (std::is_invocable_v<Callback&, bool, msg::rdma::client::connection*>) {
-            callback(is_ok, cached.rdma.get());
-        } else if constexpr (std::is_invocable_v<Callback&, bool, msg::tcp::client::connection*>) {
-            callback(is_ok, cached.tcp.get());
-        }
-    }
-
-
-    void emplace_connection(
-      uint32_t shard_id,
-      std::string addr,
-      uint16_t port,
-      connection_callback callback) {
-        const auto started = std::chrono::steady_clock::now();
-        auto wrapped_callback = [this, started, callback = std::move(callback)]
-          (bool is_ok,
-           connect_ptr conn,
-           std::shared_ptr<msg::rdma::client::connection> rdma_conn,
-           std::shared_ptr<msg::tcp::client::connection> tcp_conn) mutable {
-              const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - started).count();
-              observability::observe_transport_connect(
-                transport_name(), static_cast<uint64_t>(elapsed), is_ok);
-              callback(is_ok, std::move(conn), std::move(rdma_conn), std::move(tcp_conn));
-          };
-        if (_transport_mode == transport_mode::tcp) {
-            _tcp_transports[shard_id]->emplace_connection(
-              std::move(addr),
-              port,
-              [wrapped_callback = std::move(wrapped_callback)]
-              (bool is_ok, std::shared_ptr<msg::tcp::client::connection> conn) mutable {
-                  auto tcp_conn = std::move(conn);
-                  wrapped_callback(is_ok, tcp_conn, nullptr, tcp_conn);
-              });
-            return;
-        }
-
-        _rdma_transports[shard_id]->emplace_connection(
-          std::move(addr),
-          port,
-          [wrapped_callback = std::move(wrapped_callback)]
-          (bool is_ok, std::shared_ptr<msg::rdma::client::connection> conn) mutable {
-              auto rdma_conn = std::move(conn);
-              wrapped_callback(is_ok, rdma_conn, rdma_conn, nullptr);
-          });
-    }
-
-    void remove_connection(
-      uint32_t shard_id,
-      const cached_connection& cached,
-      std::function<void(bool)> callback) {
-        if (_transport_mode == transport_mode::tcp) {
-            _tcp_transports[shard_id]->remove_connection(cached.tcp, std::move(callback));
-            return;
-        }
-        _rdma_transports[shard_id]->remove_connection(cached.rdma, std::move(callback));
-    }
+    void emplace_connection(uint32_t shard, std::string address, uint16_t port,
+                            msg::rpc_client::connection_callback callback);
 
     struct stop_context {
         std::function<void()> cb_fn;
@@ -277,15 +197,7 @@ public:
                     shard_id,
                     cached_conn_num);
                   _cache[shard_id].clear();
-                  if (_transport_mode == transport_mode::tcp) {
-                      _tcp_transports[shard_id]->stop([complete]() {
-                          complete->complete(0);
-                      });
-                  } else {
-                      _rdma_transports[shard_id]->stop([complete]() {
-                          complete->complete(0);
-                      });
-                  }
+                  _clients[shard_id]->stop([complete] { complete->complete(0); });
               });
             if (rc) complete->complete(rc);
         }
@@ -300,10 +212,7 @@ private:
         }
     }
 
-    pthread_mutex_t _mutex;
-    transport_mode _transport_mode;
-    std::vector<std::shared_ptr<msg::rdma::client>> _rdma_transports;
-    std::vector<std::shared_ptr<msg::tcp::client>> _tcp_transports;
+    std::vector<std::unique_ptr<msg::rpc_client>> _clients;
     core_sharded& _runtime;
     uint32_t _shard_count;
     std::vector<std::map<int, cached_connection>> _cache;

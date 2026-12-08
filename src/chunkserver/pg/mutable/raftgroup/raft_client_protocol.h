@@ -167,17 +167,7 @@ public:
     raft_client_protocol(std::shared_ptr<connect_cache> conn_cache)
     : _cache(conn_cache)
     , _shard_cores(core_sharded::get_shard_cores())
-    , _shard(core_sharded::get_core_sharded()) {
-        uint32_t i = 0;
-        auto shard_num = _shard_cores.size();
-        for(i = 0; i < shard_num; i++){
-            _stubs.push_back(std::map<int, std::shared_ptr<rpc_service_raft_Stub>>());
-        }
-    }
-
-    auto connect_factor() noexcept {
-        return _shard_cores.size();
-    }
+    , _shard(core_sharded::get_core_sharded()) {}
 
     void create_connect(
       int node_id,
@@ -197,7 +187,7 @@ public:
               node_id, address.c_str(), port, _shard_cores[shard_id], shard_id);
             _cache->create_connect(
               shard_id, node_id, address, port,
-              [this, shard_id, node_id, address, port, ctx] (bool is_ok, msg::rpc_connection* conn) {
+              [this, shard_id, node_id, address, port, ctx] (bool is_ok, msg::rpc_connection*) {
                   if (not is_ok) {
                       SPDK_ERRLOG(
                         "create connect to node %d (address %s, port %d) in core %u failed\n",
@@ -206,69 +196,9 @@ public:
                     utils::switch_core_func(ctx, err::PG_OPERATION_FAILED);
                     return;
                   }
-                  auto &stub = _stubs[shard_id];
-                  stub[node_id] = std::make_shared<rpc_service_raft_Stub>(conn);
                   utils::switch_core_func(ctx, err::E_SUCCESS);
               });
         });
-    }
-
-    void create_connect(int node_id, std::string address, int port, utils::complete_fun&& conn_cb) {
-        auto shard_num = _shard_cores.size();
-
-        auto ctx = new utils::switch_core_context{.cb_fn = std::move(conn_cb), .arg = nullptr, .thread = spdk_get_thread(), .serror = 0};
-        utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
-        uint32_t shard_id = 0;
-
-        for (shard_id = 0; shard_id < shard_num; shard_id++)
-        {
-            _shard.invoke_on(
-              shard_id,
-              [this, node_id, address, port, shard_id, complete]()
-              {
-                SPDK_INFOLOG(
-                  pg_group,
-                  "create connect to node %d (address %s, port %d) in core %u\n",
-                  node_id, address.c_str(), port, _shard_cores[shard_id]);
-
-                _cache->create_connect(
-                  shard_id, node_id, address, port,
-                  [this, shard_id, node_id, complete](bool ok, msg::rpc_connection* conn) {
-                      if (ok) _stubs[shard_id][node_id] = std::make_shared<rpc_service_raft_Stub>(conn);
-                      complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
-                  }
-                );
-              });
-        }
-    }
-
-    void remove_connect(int node_id, utils::complete_fun&& conn_cb){
-        auto shard_num = _shard_cores.size();
-        auto ctx = new utils::switch_core_context{.cb_fn = std::move(conn_cb), .arg = nullptr, .thread = spdk_get_thread(), .serror = 0};
-        utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
-        uint32_t shard_id = 0;
-
-        for (shard_id = 0; shard_id < shard_num; shard_id++)
-        {
-            if(!_get_stub(shard_id, node_id)){
-                complete->complete(err::E_SUCCESS);
-                continue;
-            }
-            _shard.invoke_on(
-              shard_id,
-              [this, node_id, shard_id, complete]()
-              {
-                SPDK_INFOLOG(pg_group, "remove connect to node %d\n", node_id);
-
-                _cache->remove_connect(
-                  shard_id, node_id,
-                  [this, shard_id, node_id, complete](bool ok) {
-                      if (ok) _stubs[shard_id].erase(node_id);
-                      complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
-                  }
-                );
-              });
-        }
     }
 
     void remove_connect(uint32_t shard_id, int node_id, utils::complete_fun&& conn_cb) {
@@ -287,8 +217,7 @@ public:
 
             _cache->remove_connect(
               shard_id, node_id,
-              [this, shard_id, node_id, complete](bool ok) {
-                  if (ok) _stubs[shard_id].erase(node_id);
+              [complete](bool ok) {
                   complete->complete(ok ? err::E_SUCCESS : err::PG_OPERATION_FAILED);
                   }
             );
@@ -322,16 +251,7 @@ private:
         return shard_id;
     }
 
-    std::shared_ptr<rpc_service_raft_Stub> _get_stub(uint32_t shard_id, int32_t  node_id) {
-        auto &stubs = _stubs[shard_id];
-        if(stubs.find(node_id) == stubs.end())
-            return nullptr;
-        return stubs[node_id];
-    }
-
     std::shared_ptr<connect_cache> _cache;
     std::vector<uint32_t> _shard_cores;
-    //每个cpu核上有一个map
-    std::vector<std::map<int, std::shared_ptr<rpc_service_raft_Stub>>> _stubs;
     core_sharded &_shard;
 };

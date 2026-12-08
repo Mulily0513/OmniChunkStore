@@ -15,7 +15,7 @@
 #include "transport/rdma/socket.h"
 #include "transport/rdma/transport_data.h"
 #include "transport/rdma/work_request_id.h"
-#include "transport/rpc/rpc_controller.h"
+#include "transport/rdma/controller.h"
 #include "runtime/simple_poller.h"
 #include "runtime/utils.h"
 
@@ -178,7 +178,7 @@ public:
         }
     };
 
-    static std::shared_ptr<options> make_options(boost::property_tree::ptree& conf) {
+    static std::shared_ptr<options> make_options(const boost::property_tree::ptree& conf) {
         auto opts = std::make_shared<options>();
         conf_or_server(conf, opts, listen_backlog);
         conf_or_server(conf, opts, poll_cq_batch_size);
@@ -506,7 +506,8 @@ private:
         if (s != status::success) {
             task->response_data->serialize_data(reply_status.get());
         } else {
-            task->response_data->serialize_data(reply_status.get(), reply_meta_size, task->response_body.get());
+            task->response_data->serialize_data(reply_status.get(), reply_meta_size, task->response_body.get(),
+                                                task->rpc_ctrlr->attached_response_bytes());
         }
 
         return send_metadata_request(task->conn.get(), task->response_data.get());;
@@ -522,6 +523,9 @@ private:
         }
 
         auto response_size = reply_meta_size + task->response_body->ByteSizeLong();
+        if (const auto* bytes = task->rpc_ctrlr->attached_response_bytes()) {
+            response_size += bytes->encoded_size();
+        }
         SPDK_DEBUGLOG(msg, "task id is %d, status is success\n", task->id);
         task->response_data = std::make_unique<transport_data>(
           task->id, response_size, _meta_pool, _data_pool);
@@ -628,6 +632,7 @@ private:
           service_it->second->data->GetResponsePrototype(method).New()};
         task->rpc_ctrlr = std::make_unique<rpc_controller>();
         task->rpc_ctrlr->attach_pd(task->conn->sock->pd());
+        task->rpc_ctrlr->attach_connection(task->conn);
         task->rpc_ctrlr->attach_peer_address(task->conn->sock->peer_address());
         if (not is_parsed) {
             SPDK_ERRLOG("ERROR: Unserialize request body failed\n");
@@ -690,9 +695,6 @@ private:
     }
 
     int handle_rdma_read_task() {
-        if (_is_terminated) {
-            return SPDK_POLLER_IDLE;
-        }
 
         if (_read_task_list.empty()) {
             return SPDK_POLLER_IDLE;
@@ -718,9 +720,6 @@ private:
     }
 
     int handle_rpc_task() {
-        if (_is_terminated) {
-            return SPDK_POLLER_IDLE;
-        }
 
         if (_task_list.empty()) {
             return SPDK_POLLER_IDLE;
@@ -764,9 +763,6 @@ private:
     }
 
     bool handle_cqe_poll() {
-        if (_is_terminated) {
-            return false;
-        }
 
         if (_cqe_conn_list.empty()) {
             return false;
@@ -890,11 +886,22 @@ private:
     }
 
     int handle_stop_timeout() {
-        if (not is_all_tasks_done()) {
-            if (_stop_ctx->timeout_at <= std::chrono::system_clock::now()) {
-                return SPDK_POLLER_IDLE;
-            }
+        // Dispatched tasks own request buffers until the service callback.
+        // A transport drain deadline can discard queued work, never those buffers.
+        if (!_on_fligh_tasks.empty() ||
+            (!is_all_tasks_done() && std::chrono::system_clock::now() < _stop_ctx->timeout_at)) {
+            return SPDK_POLLER_IDLE;
         }
+
+        for (auto& [id, connection] : _connections) connection->sock->close();
+        _cqe_conn_list.clear();
+        _task_list.clear();
+        _read_task_list.clear();
+        _reply_task_list.clear();
+        _connections.clear();
+        _cqe_dispatch_map.clear();
+        _cm_records.clear();
+        _listener.reset();
 
         _ib_cm_event_poller.unregister_poller();
         _cq_poller.unregister_poller();
@@ -907,6 +914,7 @@ private:
 
         _meta_pool->free();
         _data_pool->free();
+        _stop_finished = true;
 
         if (_stop_ctx->on_stop_cb) {
             try {
@@ -1000,7 +1008,14 @@ public:
     }
 
     void handle_stop(std::unique_ptr<stop_context> ctx) {
-        _stop_ctx = std::move(ctx);
+        if (_is_terminated) {
+            if (ctx && ctx->on_stop_cb) {
+                if (_stop_finished) (*ctx->on_stop_cb)();
+                else _stop_ctx->on_stop_cb = std::move(ctx->on_stop_cb);
+            }
+            return;
+        }
+        _stop_ctx = ctx ? std::move(ctx) : std::make_unique<stop_context>();
         _stop_ctx->timeout_at = std::chrono::system_clock::now() + _opts->shutdown_timeout;
         _is_terminated = true;
         SPDK_NOTICELOG("Start stop the rpc server\n");
@@ -1172,12 +1187,13 @@ public:
     }
 
     void stop(std::optional<std::function<void()>>&& cb = std::nullopt) {
-        if (_is_terminated) {
+        auto ctx = std::make_unique<stop_context>(stop_context{this, std::move(cb)});
+        if (::spdk_get_thread() == _thread) {
+            handle_stop(std::move(ctx));
             return;
         }
-
-        stop_context* ctx = new stop_context{this, std::move(cb)};
-        auto rc = ::spdk_thread_send_msg(_thread, on_stop, ctx);
+        auto rc = ::spdk_thread_send_msg(_thread, on_stop, ctx.get());
+        if (rc == 0) ctx.release();
         if (rc != 0) {
             SPDK_ERRLOG("ERROR: Send msg to thread error, %s\n", ::spdk_strerror(rc));
             throw std::runtime_error{"stop rpc server failed"};
@@ -1274,6 +1290,7 @@ private:
 
     ::spdk_thread* _thread{nullptr};
     bool _is_terminated{false};
+    bool _stop_finished{false};
     std::shared_ptr<options> _opts{nullptr};
     std::shared_ptr<device> _dev{nullptr};
     std::unique_ptr<protection_domain> _pd{nullptr};

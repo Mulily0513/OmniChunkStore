@@ -71,6 +71,55 @@ void test_failure_reentry(bool pending, bool use_executor = false) {
     connection->stop();
     if (!pending) ::close(sockets[1]);
 }
+void test_external_payload() {
+    int sockets[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+    const int send_buffer = 4096;
+    require(::setsockopt(sockets[0], SOL_SOCKET, SO_SNDBUF, &send_buffer, sizeof(send_buffer)) == 0,
+            "set send buffer failed");
+    auto connection = std::make_shared<msg::tcp::client::connection>(
+      sockets[0], "external payload", msg::tcp::execution{});
+    connection->start();
+
+    auto storage = std::make_shared<const std::string>(256 * 1024, 'x');
+    msg::rpc_controller controller;
+    osd::write_request request;
+    request.set_object_name("external");
+    osd::write_reply response;
+    require(controller.attach_request_bytes(request, osd::write_request::kDataFieldNumber,
+              std::shared_ptr<const char>(storage, storage->data()), storage->size()),
+            "could not attach external payload");
+
+    struct completion final : google::protobuf::Closure {
+        std::promise<void> done;
+        void Run() override { done.set_value(); }
+    } completion;
+    auto completed = completion.done.get_future();
+    osd::rpc_service_osd_Stub stub(connection.get());
+    stub.process_write(&controller, &request, &response, &completion);
+    storage.reset();
+
+    msg::tcp::rpc_frame_header header;
+    uint64_t id{};
+    uint32_t service_size{}, method_size{}, body_size{};
+    require(msg::tcp::read_full(sockets[1], &header, sizeof(header)) &&
+            msg::tcp::decode_header(header, nullptr, &id, &service_size, &method_size, &body_size, nullptr),
+            "invalid external payload frame header");
+    std::string frame(service_size + method_size + body_size, '\0');
+    require(msg::tcp::read_full(sockets[1], frame.data(), frame.size()), "truncated external payload");
+    osd::write_request decoded;
+    require(decoded.ParseFromArray(frame.data() + service_size + method_size, body_size) &&
+            decoded.object_name() == "external" &&
+            decoded.data() == std::string(256 * 1024, 'x'), "external payload changed on the wire");
+    require(request.data().empty(), "external payload was copied into the request");
+
+    const auto reply = msg::tcp::make_header(msg::tcp::rpc_flag_response, id, 0, 0, 0);
+    require(msg::tcp::write_full(sockets[1], &reply, sizeof(reply)), "reply failed");
+    require(completed.wait_for(std::chrono::seconds(3)) == std::future_status::ready &&
+            !controller.Failed(), "external request did not complete");
+    connection->stop();
+    ::close(sockets[1]);
+}
 } // namespace
 
 // Only the metrics hooks are stubbed; connection, locks, generated
@@ -82,9 +131,10 @@ void observe_stage(const char*, const char*, uint64_t, int) noexcept {}
 int main() {
     // Bound a regression to a failure rather than hanging the whole unit suite.
     ::alarm(15);
+    test_external_payload();
     test_failure_reentry(false);
     test_failure_reentry(true, true);
     for (unsigned i = 0; i < 100; ++i) test_failure_reentry(true);
     ::alarm(0);
-    std::puts("TCP client stopped/pending failure callback reentry regression passed");
+    std::puts("TCP client external payload and failure callback reentry regressions passed");
 }

@@ -79,12 +79,13 @@ void heartbeat_source::process_response(){
             for(int i = 0; i < beat_num; i++){
                 const heartbeat_metadata& meta = _request->heartbeats(i);
                 auto raft = _group->get_pg(_shard_id, meta.pool_id(), meta.pg_id());
-                auto node = raft->raft_get_node(_target_node_id);
+                auto node = raft ? raft->raft_get_node(_target_node_id) : nullptr;
                 if(node){
                     node->raft_set_suppress_heartbeats(false);
                 }
             }
             _rcp->remove_connect(_shard_id, _target_node_id, [](void *, int ){});
+            delete this;
             return;
         }
         
@@ -169,13 +170,14 @@ int raft_client_protocol::send_appendentries(raft_server_t *raft, int32_t target
             target_node_id, shard_id, this);
     auto done = google::protobuf::NewCallback(source, 
             &common_msg_source<msg_appendentries_t, msg_appendentries_response_t>::process_response);
-    auto stub = _get_stub(shard_id, target_node_id);
-    if(!stub){
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if(!connection){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
         return err::PEER_NOT_CONNECTED;
     }
-    stub->append_entries(&source->ctrlr, request, &source->response, done);
+    rpc_service_raft_Stub stub(connection.get());
+    stub.append_entries(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 
@@ -212,14 +214,15 @@ int raft_client_protocol::send_vote(raft_server_t *raft, int32_t target_node_id,
                                                                                        target_node_id, shard_id, this);
     auto done = google::protobuf::NewCallback(source,
                                               &common_msg_source<msg_requestvote_t, msg_requestvote_response_t>::process_response);
-    auto stub = _get_stub(shard_id, target_node_id);
-    if (!stub)
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if (!connection)
     {
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
         return  err::PEER_NOT_CONNECTED;
     }
-    stub->vote(&source->ctrlr, request, &source->response, done);
+    rpc_service_raft_Stub stub(connection.get());
+    stub.vote(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 
@@ -231,8 +234,8 @@ int raft_client_protocol::send_heartbeat(int32_t target_node_id, heartbeat_reque
     // necessarily send another placement update afterwards. Re-establish the
     // connection from the persisted Raft membership so the leader's next
     // heartbeat can bring the restarted follower up to date again.
-    auto stub = _get_stub(shard_id, target_node_id);
-    if(!stub){
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if(!connection){
         std::shared_ptr<raft_server_t> raft;
         if(request != nullptr && request->heartbeats_size() > 0){
             const auto& meta = request->heartbeats(0);
@@ -272,8 +275,10 @@ int raft_client_protocol::send_heartbeat(int32_t target_node_id, heartbeat_reque
 
     heartbeat_source * source = new heartbeat_source(request, group, shard_id, target_node_id, this);
     SPDK_INFOLOG(pg_group, "heartbeat msg contains %d raft groups, to osd %d\n", request->heartbeats_size(), target_node_id);
+    source->ctrlr.set_priority();
     auto done = google::protobuf::NewCallback(source, &heartbeat_source::process_response);
-    stub->heartbeat(&source->ctrlr, request, &source->response, done);
+    rpc_service_raft_Stub stub(connection.get());
+    stub.heartbeat(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 
@@ -283,13 +288,14 @@ int raft_client_protocol::send_timeout_now(raft_server_t *raft, int32_t target_n
             target_node_id, shard_id, this);
     auto done = google::protobuf::NewCallback(source, 
             &common_msg_source<timeout_now_request, timeout_now_response>::process_response);
-    auto stub = _get_stub(shard_id, target_node_id);
-    if(!stub){
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if(!connection){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
         return err::PEER_NOT_CONNECTED;
     }
-    stub->timeout_now(&source->ctrlr, request, &source->response, done);
+    rpc_service_raft_Stub stub(connection.get());
+    stub.timeout_now(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 
@@ -300,14 +306,15 @@ int raft_client_protocol::send_snapshot_check(raft_server_t *raft, int32_t targe
                                                                                          target_node_id, shard_id, this);
     auto done = google::protobuf::NewCallback(source,
                                               &common_msg_source<snapshot_check_request, snapshot_check_response>::process_response);
-    auto stub = _get_stub(shard_id, target_node_id);
-    if (!stub)
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if (!connection)
     {
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
         return  err::PEER_NOT_CONNECTED;
     }
-    stub->snapshot_check(&source->ctrlr, request, &source->response, done);       
+    rpc_service_raft_Stub stub(connection.get());
+    stub.snapshot_check(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 
@@ -317,12 +324,13 @@ int raft_client_protocol::send_install_snapshot(raft_server_t *raft, int32_t tar
             target_node_id, shard_id, this);
     auto done = google::protobuf::NewCallback(source, 
             &common_msg_source<installsnapshot_request, installsnapshot_response>::process_response);
-    auto stub = _get_stub(shard_id, target_node_id);
-    if(!stub){
+    auto connection = _cache->get_connect(shard_id, target_node_id);
+    if(!connection){
         SPDK_INFOLOG(pg_group, "pg %lu.%lu in node %d not connect to node %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), raft->raft_get_nodeid(), target_node_id);
         return  err::PEER_NOT_CONNECTED;
     }
-    stub->install_snapshot(&source->ctrlr, request, &source->response, done);
+    rpc_service_raft_Stub stub(connection.get());
+    stub.install_snapshot(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }

@@ -13,6 +13,13 @@
 #include "kv_recovery.h"
 #include "runtime/utils.h"
 
+static void fail_open(kvstore* store, make_kvs_complete done, void* arg, int error) {
+    store->stop([store, done = std::move(done), arg, error](void*, int) {
+        delete store;
+        done(arg, nullptr, error);
+    }, nullptr);
+}
+
 static void finish_open(std::unique_ptr<kvstore> store, const make_kvs_complete& done, void* arg) {
     store->start();
     done(arg, store.release(), 0);
@@ -29,7 +36,9 @@ void make_kvstore(spdk_blob_store* bs, spdk_io_channel* channel, make_kvs_comple
     localstore::log_store::create(bs, channel, 4_MB, opts,
         [attrs, shard, done = std::move(done), arg](std::unique_ptr<localstore::log_store> log, int rc) {
             if (rc) { done(arg, nullptr, rc); return; }
-            finish_open(std::make_unique<kvstore>(std::move(log), shard), done, arg);
+            auto store = std::make_unique<kvstore>(std::move(log), shard);
+            if (!store->buffers_ready()) return fail_open(store.release(), done, arg, -ENOMEM);
+            finish_open(std::move(store), done, arg);
         });
 }
 
@@ -50,15 +59,13 @@ void load_kvstore(spdk_blob_id id, spdk_blob_id checkpoint, spdk_blob_id pending
                 }
                 auto* store = new kvstore(std::unique_ptr<localstore::log_store>(opened), shard);
                 store->set_checkpoint_blobid(checkpoint, pending, retired);
+                if (!store->buffers_ready()) return fail_open(store, std::move(done), arg, -ENOMEM);
                 store->replay([store, done = std::move(done), arg](void*, int rc) mutable {
                     if (!rc) {
                         finish_open(std::unique_ptr<kvstore>(store), done, arg);
                         return;
                     }
-                    store->stop([store, done = std::move(done), arg, rc](void*, int) {
-                        delete store;
-                        done(arg, nullptr, rc);
-                    }, nullptr);
+                    fail_open(store, std::move(done), arg, rc);
                 }, nullptr);
             }, nullptr);
         });

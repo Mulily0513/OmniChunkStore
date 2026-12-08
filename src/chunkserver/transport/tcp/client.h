@@ -6,6 +6,8 @@
 #include "transport/rpc/rpc_channel.h"
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
+#include "transport/tcp/protobuf_frame.h"
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 #include "transport/tcp/execution.h"
 #include "observability/metrics.h"
 
@@ -132,7 +134,8 @@ public:
             const auto serialize_started_at = std::chrono::steady_clock::now();
             const auto service_name = method->service()->full_name();
             const auto method_name = method->name();
-            const auto body_size = request->ByteSizeLong();
+            auto bytes = msg::rpc_controller::take_request_bytes(controller);
+            const auto body_size = request->ByteSizeLong() + (bytes ? bytes->encoded_size() : 0);
             if (service_name.size() > rpc_max_service_len ||
                 method_name.size() > rpc_max_method_len ||
                 body_size > rpc_max_body_len) {
@@ -144,7 +147,8 @@ public:
               0, request_id, static_cast<uint32_t>(service_name.size()),
               static_cast<uint32_t>(method_name.size()), static_cast<uint32_t>(body_size));
             std::string frame;
-            frame.reserve(sizeof(header) + service_name.size() + method_name.size() + body_size);
+            frame.reserve(sizeof(header) + service_name.size() + method_name.size() + body_size -
+                          (bytes ? bytes->size : 0));
             frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
             frame.append(service_name);
             frame.append(method_name);
@@ -155,6 +159,11 @@ public:
                 controller->SetFailed("serialize request failed");
                 done->Run();
                 return;
+            }
+            if (bytes) {
+                google::protobuf::io::StringOutputStream stream(&frame);
+                google::protobuf::io::CodedOutputStream output(&stream);
+                bytes->write_prefix(output);
             }
             observability::observe_stage(
               "tcp_rpc", "request_serialize",
@@ -193,7 +202,7 @@ public:
                     }
                 } else {
                     _write_queue.push_back(queued_request{
-                      std::move(frame), std::chrono::steady_clock::now()});
+                      std::move(frame), std::chrono::steady_clock::now(), std::move(bytes)});
                     queued = true;
                 }
             }
@@ -220,6 +229,14 @@ public:
         struct queued_request {
             std::string frame{};
             std::chrono::steady_clock::time_point queued_at{};
+            std::unique_ptr<msg::response_bytes> bytes;
+
+            bool write(int fd) {
+                if (!bytes) return write_full(fd, frame.data(), frame.size());
+                return detail::write_buffers(
+                  {{frame.data(), frame.size()}, {const_cast<char*>(bytes->data.get()), bytes->size}}, 2,
+                  [fd](const msghdr& message) { return ::sendmsg(fd, &message, MSG_NOSIGNAL); });
+            }
         };
 
         void read_responses() noexcept {
@@ -313,8 +330,7 @@ public:
                     std::chrono::steady_clock::now() - request.queued_at).count(),
                   0);
                 const auto write_started_at = std::chrono::steady_clock::now();
-                const bool write_ok = write_full(
-                  _fd, request.frame.data(), request.frame.size());
+                const bool write_ok = request.write(_fd);
                 observability::observe_stage(
                   "tcp_rpc", "request_send",
                   std::chrono::duration_cast<std::chrono::microseconds>(

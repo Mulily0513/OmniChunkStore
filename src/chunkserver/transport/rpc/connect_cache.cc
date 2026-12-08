@@ -1,36 +1,48 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "transport/rpc/connect_cache.h"
-#include "runtime/spdk_executor.h"
 
-connect_cache::connect_cache(core_sharded& shards, boost::property_tree::ptree& conf)
-  : _mutex(PTHREAD_MUTEX_INITIALIZER)
-  , _transport_mode(parse_transport_mode(conf))
-  , _runtime(shards)
-  , _shard_count(shards.count()) {
-    _rdma_transports.resize(_shard_count);
-    _tcp_transports.resize(_shard_count);
-    _cache.resize(_shard_count);
+connect_cache::connect_cache(core_sharded& shards, boost::property_tree::ptree& settings)
+  : _runtime(shards)
+  , _shard_count(shards.count())
+  , _cache(_shard_count) {
+    _clients.reserve(_shard_count);
+    for (uint32_t shard = 0; shard < _shard_count; ++shard) {
+        _clients.push_back(std::make_unique<msg::rpc_client>(
+          "connect_cache" + std::to_string(shard), shards.thread_for_shard(shard), settings,
+          spdk_env_get_socket_id(shards.shard_cores()[shard])));
+    }
+    for (auto& client : _clients) client->start();
+}
 
-    if (_transport_mode == transport_mode::rdma) {
-        auto opts = msg::rdma::client::make_options(conf);
-        for (uint32_t shard = 0; shard < _shard_count; ++shard) {
-            auto* thread = shards.thread_for_shard(shard);
-            const auto socket = spdk_env_get_socket_id(shards.shard_cores()[shard]);
-            auto client = std::make_shared<msg::rdma::client>(
-                "connect_cache" + std::to_string(shard), thread, opts, socket);
-            _rdma_transports[shard] = std::move(client);
-        }
-        for (const auto& client : _rdma_transports) client->start();
-    } else {
-        auto opts = msg::tcp::client::make_options(conf);
-        for (uint32_t shard = 0; shard < _shard_count; ++shard) {
-            msg::tcp::execution executor{
-                runtime::spdk_executor{shards.thread_for_shard(shard)}, runtime::prepare_blocking_worker
-            };
-            auto client = std::make_shared<msg::tcp::client>(
-                "connect_cache" + std::to_string(shard), opts, std::move(executor));
-            client->start();
-            _tcp_transports[shard] = std::move(client);
-        }
+void connect_cache::emplace_connection(uint32_t shard, std::string address, uint16_t port,
+                                        msg::rpc_client::connection_callback callback) {
+    const auto started = std::chrono::steady_clock::now();
+    _clients[shard]->emplace_connection(std::move(address), port,
+      [this, started, callback = std::move(callback)](bool ok, connect_ptr channel) {
+          const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - started).count();
+          observability::observe_transport_connect(transport_name(), static_cast<uint64_t>(elapsed), ok);
+          callback(ok, std::move(channel));
+      });
+}
+
+void connect_cache::update_endpoint(uint32_t shard, int key, std::string address, uint16_t port,
+                                    std::function<void(bool)> done) {
+    if (shard >= _shard_count) {
+        done(false);
+        return;
+    }
+    const auto rc = _runtime.invoke_on(shard, [this, shard, key, address = std::move(address), port, done] {
+        create_connect(shard, key, address, port, [done](bool ok, msg::rpc_connection*) { done(ok); });
+    });
+    if (rc) done(false);
+}
+
+void connect_cache::forget_endpoint(int key) {
+    for (uint32_t shard = 0; shard < _shard_count; ++shard) {
+        const auto rc = _runtime.invoke_on(shard, [this, shard, key] {
+            remove_connect(shard, key, [](bool) {});
+        });
+        if (rc) SPDK_ERRLOG("Cannot remove endpoint %d on shard %u: %d\n", key, shard, rc);
     }
 }

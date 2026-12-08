@@ -1,7 +1,7 @@
 // Copyright (c) 2026 OmniStore contributors.
 // OmniStore is licensed under Mulan PSL v2.
 
-#include "service/monitor_client.h"
+#include "service/controlplane/monitor_client.h"
 
 #include <grpcpp/server_builder.h>
 
@@ -14,8 +14,12 @@ namespace {
 class MonitorService final : public msg::MonitorService::Service {
 public:
     std::atomic<bool> fail_next{false};
+    std::atomic<bool> hold{false};
+    std::atomic<bool> entered{false};
 
     grpc::Status Handle(grpc::ServerContext*, const msg::Request*, msg::Response*) override {
+        entered.store(true);
+        while (hold.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         if (fail_next.exchange(false)) {
             return {grpc::StatusCode::UNAVAILABLE, "injected transport failure"};
         }
@@ -85,7 +89,44 @@ int main() {
         }
         require(recovered, "cached channel did not recover after Monitor returned");
     }
-    server->Shutdown();
+    {
+        grpc::ServerBuilder live;
+        int live_port{};
+        live.AddListeningPort("127.0.0.1:0", grpc::InsecureServerCredentials(), &live_port);
+        MonitorService alternate;
+        live.RegisterService(&alternate);
+        auto secondary = live.BuildAndStart();
+        require(secondary && live_port > 0, "failed to start alternate Monitor");
+        server->Shutdown();
+        server->Wait();
+
+        monitor::monitor_client::cluster client({
+          {"127.0.0.1", static_cast<uint16_t>(port)},
+          {"127.0.0.1", static_cast<uint16_t>(live_port)}}, 1, std::chrono::seconds(1));
+        require(invoke(client) == 0 && alternate.entered.load(), "did not fail over to the second endpoint");
+
+        alternate.entered.store(false);
+        alternate.hold.store(true);
+        auto active = std::make_shared<std::promise<int>>();
+        auto queued = std::make_shared<std::promise<int>>();
+        auto active_result = active->get_future();
+        auto queued_result = queued->get_future();
+        require(client.call_async({}, [active](int rc, auto) { active->set_value(rc); }),
+                "failed to submit active RPC");
+        for (int i = 0; i < 1000 && !alternate.entered.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(alternate.entered.load(), "active RPC never reached Monitor");
+        require(client.call_async({}, [queued](int rc, auto) { queued->set_value(rc); }),
+                "failed to queue RPC for cancellation");
+        client.request_stop();
+        alternate.hold.store(false);
+        require(active_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+                active_result.get() == 0, "worker lost completion for active RPC");
+        require(queued_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+                queued_result.get() == -ESHUTDOWN, "worker did not complete cancelled RPC");
+        secondary->Shutdown();
+    }
     std::puts("Monitor reconnect regression passed");
     return 0;
 }

@@ -17,6 +17,7 @@
 #include "transport/rdma/work_request_id.h"
 #include "transport/rdma/socket.h"
 #include "transport/rdma/transport_data.h"
+#include "transport/rpc/rpc_controller.h"
 #include "transport/rdma/types.h"
 #include "transport/rpc/rpc_channel.h"
 #include "runtime/duration_map.h"
@@ -35,6 +36,7 @@
 
 #include <boost/property_tree/ptree.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <csignal>
 #include <functional>
@@ -101,7 +103,7 @@ public:
         }
     };
 
-    static std::shared_ptr<options> make_options(boost::property_tree::ptree& conf) {
+    static std::shared_ptr<options> make_options(const boost::property_tree::ptree& conf) {
         auto opts = std::make_shared<options>();
         conf_or_client(conf, opts, poll_cq_batch_size);
         conf_or_client(conf, opts, metadata_memory_pool_capacity);
@@ -164,6 +166,8 @@ public:
             google::protobuf::Message* response{nullptr};
             google::protobuf::Closure* closure{nullptr};
             std::unique_ptr<char[]> meta{nullptr};
+            std::unique_ptr<response_bytes> bytes;
+            size_t body_size{};
             std::unique_ptr<transport_data> request_data{nullptr};
             std::unique_ptr<transport_data> reply_data{nullptr};
             std::chrono::system_clock::time_point start_at{std::chrono::system_clock::now()};
@@ -189,8 +193,12 @@ public:
     private:
 
         struct enqueue_request_context {
-            std::unique_ptr<rpc_request> req{nullptr};
-            connection* this_conn{nullptr};
+            std::shared_ptr<connection> channel;
+            const google::protobuf::MethodDescriptor* method;
+            google::protobuf::RpcController* controller;
+            const google::protobuf::Message* request;
+            google::protobuf::Message* response;
+            google::protobuf::Closure* done;
         };
 
         struct external_send_context {
@@ -223,7 +231,8 @@ public:
           , _busy_list{busy_list}
           , _busy_priority_list{busy_priority_list}
           , _master{master}
-          , _poller{_master->get_thread()}
+          , _owner{master->get_thread()}
+          , _poller{_owner}
           , _sock_id{sock_id} {}
 
         connection(const connection&) = delete;
@@ -239,9 +248,8 @@ public:
     public:
 
         static void on_enqueue_request(void* arg) {
-            auto* ctx = reinterpret_cast<enqueue_request_context*>(arg);
-            ctx->this_conn->enqueue_request(std::move(ctx->req));
-            ::spdk_free(ctx);
+            std::unique_ptr<enqueue_request_context> ctx(static_cast<enqueue_request_context*>(arg));
+            ctx->channel->CallMethod(ctx->method, ctx->controller, ctx->request, ctx->response, ctx->done);
         }
 
     private:
@@ -330,6 +338,10 @@ public:
 
         int process_request_once(std::unique_ptr<rpc_request>& req) {
             if (_state != state::running) { return -ENOLINK; }
+            if (is_timeout(req.get())) {
+                fail_after_disconnect(*req, "timeout");
+                return -EAGAIN;
+            }
 
             if (not req->request_data->is_ready()) {
                 SPDK_DEBUGLOG(
@@ -356,7 +368,7 @@ public:
             req->request_data->serialize_data(
               req->meta.get(),
               request_meta_size,
-              req->request);
+              req->request, req->bytes.get());
             auto* req_ptr = req.get();
 
             SPDK_INFOLOG(
@@ -380,23 +392,24 @@ public:
                 SPDK_ERRLOG(
                   "ERROR: Post send work request error '%s'\n",
                   err->err.message().c_str());
-                _ctrl_ops.push_back(std::make_unique<control_operation>(state::shutdown));
-                return err->err.value();
+                fail_after_disconnect(*req, err->err.message());
+                return -EAGAIN;
             }
 
             _unresponsed_requests.emplace(req_ptr->request_key, std::move(req));
             return 0;
         }
 
-        bool is_priority_request(const google::protobuf::MethodDescriptor* m) {
-            return m->name() == "heartbeat";
+        bool is_priority_request(const google::protobuf::RpcController* controller) {
+            const auto* rpc = dynamic_cast<const msg::rpc_controller*>(controller);
+            return rpc && rpc->priority();
         }
 
         void enqueue_request(std::unique_ptr<rpc_request> req, bool priority_req) {
             OMNISTORE_DUR_MAP_EMPLACE_END(_enqueue_dur_map, req->request_key);
             req->request_data = std::make_unique<transport_data>(
               req->request_key,
-              req->request->ByteSizeLong() + request_meta_size,
+              req->body_size + request_meta_size,
               _meta_pool, _data_pool);
             if (priority_req) {
                 if (_priority_onflight_requests.empty()) {
@@ -411,6 +424,30 @@ public:
 
         bool is_timeout(rpc_request* req) noexcept {
             return req->start_at + _opts->rpc_timeout < std::chrono::system_clock::now();
+        }
+
+        void fail_after_disconnect(rpc_request& request, const std::string& reason) {
+            request.ctrlr->SetFailed(reason);
+            if (_state == state::running && _ctrl_ops.empty()) {
+                _ctrl_ops.push_back(std::make_unique<control_operation>(state::shutdown));
+            }
+        }
+
+        void check_response_timeout() {
+            if (_state != state::running || (_unresponsed_requests.empty() && _send_read_requests.empty())) return;
+            const auto now = std::chrono::system_clock::now();
+            if (now < _next_timeout_check) return;
+            _next_timeout_check = now + std::chrono::milliseconds(10);
+            const auto oldest = now - _opts->rpc_timeout;
+            for (const auto& [_, request] : _unresponsed_requests) {
+                if (request->start_at < oldest) {
+                    fail_after_disconnect(*request, "timeout");
+                    return;
+                }
+            }
+            if (!_send_read_requests.empty() && _send_read_requests.front()->start_at < oldest) {
+                fail_after_disconnect(*_send_read_requests.front(), "timeout");
+            }
         }
 
     public:
@@ -462,7 +499,7 @@ public:
                 if (not _busy_priority_list->empty()) {
                     auto it = _busy_priority_list->begin();
                     if (it->expired()) {
-                        SPDK_NOTICELOG("Got the heartbeat rpc task on closed connection\n");
+                        SPDK_NOTICELOG("Got a priority RPC task on closed connection\n");
                         _busy_priority_list->pop_front();
                     } else {
                         is_busy = it->lock()->process_priority_rpc_request(it);
@@ -480,6 +517,8 @@ public:
                 }
             }
 
+            check_response_timeout();
+            if (!_ctrl_ops.empty()) return SPDK_POLLER_BUSY;
             is_busy |= process_send_read_wr();
             is_busy |= process_read_complete();
             is_busy |= handle_cqe();
@@ -504,7 +543,7 @@ public:
         }
 
         void enqueue_request(std::unique_ptr<rpc_request> req) {
-            auto is_pri_req = is_priority_request(req->method);
+            auto is_pri_req = is_priority_request(req->ctrlr);
             enqueue_request(std::move(req), is_pri_req);
         }
 
@@ -514,6 +553,23 @@ public:
           const google::protobuf::Message* request,
           google::protobuf::Message* response,
           google::protobuf::Closure* c) override {
+            if (_resources_freed.load(std::memory_order_acquire)) {
+                ctrlr->SetFailed("connection terminated");
+                c->Run();
+                return;
+            }
+            if (_owner != spdk_get_thread()) {
+                auto ctx = std::make_unique<enqueue_request_context>(enqueue_request_context{
+                  shared_from_this(), m, ctrlr, request, response, c});
+                const auto rc = spdk_thread_send_msg(_owner, on_enqueue_request, ctx.get());
+                if (!rc) {
+                    ctx.release();
+                } else {
+                    ctrlr->SetFailed("dispatch to RPC thread failed");
+                    c->Run();
+                }
+                return;
+            }
             if (_state != state::running) {
                 set_failed_msg(ctrlr);
                 c->Run();
@@ -540,13 +596,20 @@ public:
                 return;
             }
 
+            auto bytes = msg::rpc_controller::take_request_bytes(ctrlr);
+            const auto body_size = request->ByteSizeLong() + (bytes ? bytes->encoded_size() : 0);
+            if (body_size > INT_MAX - request_meta_size) {
+                ctrlr->SetFailed("rpc request is too large");
+                c->Run();
+                return;
+            }
             auto req_key = _unresponsed_request_key_gen++;
             OMNISTORE_DUR_MAP_EMPLACE_START(_enqueue_dur_map, req_key);
             auto meta_holder = std::make_unique<char[]>(request_meta_size);
             auto meta = make_request_meta(
               service_name,
               method_name,
-              static_cast<request_meta::data_size_type>(request->ByteSizeLong()));
+              static_cast<request_meta::data_size_type>(body_size));
             store_request_meta(meta_holder.get(), meta);
 
             SPDK_DEBUGLOG(
@@ -556,7 +619,7 @@ public:
               meta.method_name_size, meta.method_name);
 
             auto req = std::make_unique<rpc_request>(
-              req_key, m, ctrlr, request, response, c, std::move(meta_holder));
+              req_key, m, ctrlr, request, response, c, std::move(meta_holder), std::move(bytes), body_size);
 
             SPDK_DEBUGLOG(
               msg,
@@ -571,23 +634,11 @@ public:
               meta.method_name,
               req->request_key);
 
-            auto cur_thread = spdk_get_thread();
-            if(_master->get_thread() != cur_thread){
-                SPDK_DEBUGLOG(msg, "current thread %lu, thread %lu\n", spdk_thread_get_id(cur_thread), spdk_thread_get_id(_master->get_thread()));
-                auto* ctx = (enqueue_request_context*)::spdk_zmalloc(
-                  sizeof(enqueue_request_context),
-                  0, nullptr, SPDK_ENV_LCORE_ID_ANY,
-                  SPDK_MALLOC_DMA);
-                ctx->req = std::move(req);
-                ctx->this_conn = this;
-                ::spdk_thread_send_msg(_master->get_thread(), on_enqueue_request, ctx);
-            } else {
-                enqueue_request(std::move(req));
-            }
+            enqueue_request(std::move(req));
         }
 
         bool process_rpc_request(std::list<std::weak_ptr<connection>>::iterator busy_it) {
-            if (_onflight_requests.empty()) {
+            if (_state != state::running || _onflight_requests.empty()) {
                 return false;
             }
 
@@ -630,13 +681,13 @@ public:
         }
 
         bool process_priority_rpc_request(std::list<std::weak_ptr<connection>>::iterator busy_it) {
-            if (_priority_onflight_requests.empty()) {
+            if (_state != state::running || _priority_onflight_requests.empty()) {
                 return false;
             }
 
             SPDK_DEBUGLOG(
               msg,
-              "process %ld rpc call heartbeat()\n",
+              "process %ld priority RPC calls\n",
               _priority_onflight_requests.size());
 
             int rc{0};
@@ -759,8 +810,8 @@ public:
                 SPDK_ERRLOG(
                   "Timeout occurred on rpc request of request key %d\n",
                   stack_ptr->request_key);
-                stack_ptr->ctrlr->SetFailed("timeout");
-                goto read_done;
+                fail_after_disconnect(*stack_ptr, "timeout");
+                return true;
             }
 
             if (not stack_ptr->reply_data->is_rdma_read_complete()) {
@@ -781,7 +832,6 @@ public:
                 stack_ptr->ctrlr->SetFailed("unserialize error");
             }
 
-read_done:
             _free_server_list.push_back(stack_ptr->request_key);
             --_onflight_rpc_task_size;
             stack_ptr->closure->Run();
@@ -845,12 +895,8 @@ read_done:
                     SPDK_ERRLOG(
                       "Timeout occurred on rpc request of request key %d\n",
                       req_it->second->request_key);
-                    req_it->second->ctrlr->SetFailed("timeout");
-                    _free_server_list.push_back(req_it->second->request_key);
-                    --_onflight_rpc_task_size;
-                    SPDK_DEBUGLOG(msg, "_onflight_rpc_task_size: %ld\n", _onflight_rpc_task_size);
-                    _unresponsed_requests.erase(req_it);
-                    break;
+                    fail_after_disconnect(*req_it->second, "timeout");
+                    return true;
                 }
 
                 req_it->second->request_data.reset(nullptr);
@@ -954,6 +1000,8 @@ read_done:
                       string_status(reply_m));
                     req_it->second->ctrlr->SetFailed(
                       OMNISTORE_FMT_1("rpc call failed with reply status %1%", string_status(reply_m)));
+                    --_onflight_rpc_task_size;
+                    req_it->second->closure->Run();
                     _free_server_list.push_back(req_it->second->request_key);
                     _unresponsed_requests.erase(req_it);
                     break;
@@ -1047,46 +1095,42 @@ read_done:
         }
 
         void free_resources() {
-            if (_resources_freed) {
-                return;
-            }
-            _resources_freed = true;
+            if (_resources_freed.exchange(true, std::memory_order_acq_rel)) return;
             _poller.unregister_poller();
             SPDK_INFOLOG(msg, "The poller of the connection has been unregistered\n");
 
+            // Destroy the QP before returning registered blocks or running callbacks.
+            if (_sock) _sock->close();
+
             for (auto& task : _onflight_requests) {
-                set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
                 task->closure->Run();
             }
             _onflight_requests.clear();
 
             for (auto& task : _priority_onflight_requests) {
-                set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
                 task->closure->Run();
             }
             _priority_onflight_requests.clear();
 
             for (auto& task : _wait_read_requests) {
-                set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
                 task->closure->Run();
             }
             _wait_read_requests.clear();
 
             for (auto& task : _send_read_requests) {
-                set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
                 task->closure->Run();
             }
             _send_read_requests.clear();
 
             for (auto& task_pair : _unresponsed_requests) {
-                set_failed_msg(task_pair.second->ctrlr);
+                if (!task_pair.second->ctrlr->Failed()) set_failed_msg(task_pair.second->ctrlr);
                 task_pair.second->closure->Run();
             }
             _unresponsed_requests.clear();
-
-            if (_sock) {
-                _sock->close();
-            }
 
             if (_recv_ctx and _recv_pool) {
                 _recv_pool->put_bulk(std::move(_recv_ctx), _opts->per_post_recv_num);
@@ -1219,6 +1263,7 @@ read_done:
         std::shared_ptr<std::list<std::weak_ptr<connection>>> _busy_list{};
         std::shared_ptr<std::list<std::weak_ptr<connection>>> _busy_priority_list{};
         std::shared_ptr<client> _master{};
+        spdk_thread* const _owner;
         utils::simple_poller _poller{};
 
         bool _should_signal{false};
@@ -1227,7 +1272,8 @@ read_done:
         int _sock_id{SPDK_ENV_SOCKET_ID_ANY};
         std::chrono::system_clock::time_point _shutdown_timeout{};
         std::unordered_map<uint64_t, external_send_context> _external_send_ctx{};
-        bool _resources_freed{false};
+        std::atomic_bool _resources_freed{false};
+        std::chrono::system_clock::time_point _next_timeout_check{};
 
         OMNISTORE_DUR_MAP_CREATE(rpc_request::key_type, _enqueue_dur_map, "enqueue_request");
         OMNISTORE_DUR_MAP_CREATE(rpc_request::key_type, _proc_rpc_map, "process_rpc_request");
@@ -1803,15 +1849,24 @@ public:
     void emplace_connection(
       std::string addr, uint16_t port,
       std::function<void(bool, std::shared_ptr<connection>)> cb) {
-        auto* ctx = new emplace_connection_context{
-          this, addr, port, std::move(cb)};
-        ::spdk_thread_send_msg(_thread, on_emplace_connection, ctx);
+        auto ctx = std::make_unique<emplace_connection_context>(
+          emplace_connection_context{this, std::move(addr), port, std::move(cb)});
+        if (spdk_thread_send_msg(_thread, on_emplace_connection, ctx.get()) == 0) {
+            ctx.release();
+        } else {
+            ctx->cb(false, nullptr);
+        }
     }
 
     void remove_connection(std::shared_ptr<msg::rdma::client::connection> conn,
       std::function<void(bool)> cb){
-        auto* ctx = new remove_connection_context{std::move(cb), conn};
-        ::spdk_thread_send_msg(_thread, on_remove_connection, ctx);
+        auto ctx = std::make_unique<remove_connection_context>(
+          remove_connection_context{std::move(cb), std::move(conn)});
+        if (spdk_thread_send_msg(_thread, on_remove_connection, ctx.get()) == 0) {
+            ctx.release();
+        } else {
+            ctx->cb(false);
+        }
     }
 
     ::spdk_thread* get_thread() noexcept {

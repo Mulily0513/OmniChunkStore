@@ -9,6 +9,8 @@ target_link_libraries(test_immutable PRIVATE immutable_pg)
 
 add_executable(test_monitor_reconnect test_monitor_reconnect.cc)
 target_link_libraries(test_monitor_reconnect PRIVATE omnistore_monitor_client)
+add_executable(test_controlplane_view test_controlplane_view.cc)
+target_link_libraries(test_controlplane_view PRIVATE service)
 
 add_executable(test_flush_batcher test_flush_batcher.cc)
 target_include_directories(test_flush_batcher PRIVATE ${COMMON_INCLUDE_DIRS})

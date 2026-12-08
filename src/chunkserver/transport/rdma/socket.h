@@ -34,10 +34,13 @@ namespace rdma {
 class bindException : public std::exception {
 public:
 
-    bindException() noexcept = default;
+    explicit bindException(int error) noexcept : _error(error) {}
+    int code() const noexcept { return _error; }
     const char* what() const throw() override {
         return "bind addr and port failed";
     }
+private:
+    int _error;
 };
 
 class socket {
@@ -82,25 +85,31 @@ public:
             SPDK_ERRLOG(
               "ERROR(%s): Attempting to get information of address: %s:%d\n",
               std::strerror(errno), _ep.addr.c_str(), _ep.port);
+            if (_res) ::rdma_freeaddrinfo(_res);
+            throw std::runtime_error{"resolve RDMA endpoint failed"};
         }
 
         ret = ::rdma_create_id(channel, &_id, nullptr, ::RDMA_PS_TCP);
-        assert(_id->channel == channel);
         if (ret) {
+            ::rdma_freeaddrinfo(_res);
             SPDK_ERRLOG("ERROR: Create rdma cm id failed\n");
             throw std::runtime_error{"create rdma cm id failed"};
         }
+        assert(_id->channel == channel);
         _id->context = this;
         _id->pd = _pd;
 
         if (_ep.passive) {
             ret = ::rdma_bind_addr(_id, _res->ai_src_addr);
             if (ret) [[unlikely]] {
+                const int error = errno;
                 SPDK_ERRLOG(
                   "ERROR: rdma_bind_addr() failed to bind on %s, error: %s\n",
                   host(_res->ai_src_addr).c_str(), std::strerror(errno));
 
-                throw bindException();
+                ::rdma_destroy_id(_id);
+                ::rdma_freeaddrinfo(_res);
+                throw bindException(error);
             }
 
             SPDK_INFOLOG(
@@ -123,6 +132,8 @@ public:
               host(_res->ai_dst_addr).c_str(),
               std::strerror(errno));
 
+            ::rdma_destroy_id(_id);
+            ::rdma_freeaddrinfo(_res);
             throw std::runtime_error{"resolve address failed"};
         }
 

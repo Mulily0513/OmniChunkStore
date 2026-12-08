@@ -1,8 +1,30 @@
-# ChunkServer 服务与启动
+# ChunkServer 控制面与数据面
 
-`../osd.cc` 负责启动、组装和关闭。这里的 `osd_service` 负责 RPC 参数及响应适配，`monitor_client` 负责 Monitor 通信、连接和集群视图，`controlplane` 负责 OSD 注册、状态上报和 PG 生命周期协调。
+```text
+service/
+├── controlplane/
+│   ├── controlplane.h / controlplane.cc
+│   └── monitor_client.h / monitor_client.cc
+├── dataplane/
+│   └── dataplane.h / dataplane.cc
+├── CMakeLists.txt
+└── README.md
+```
 
-OSD Service 与 ControlPlane 通过 `pg/manager.h` 调用 PG。PG Manager 负责请求路由和分发，PG 内部实现 Mutable、Immutable 和 Raft。PG 通过事件回调通知 ControlPlane，ControlPlane 将 Monitor 的成员变更确认传回 PG。应用层错误码在 `error.h`，内部复制协议专用值在 Raft 模块内。
+- OSD 负责依赖组装、启动及有序关闭。
+- ControlPlane 负责 UUID 注册、启动上报、ClusterMap 和本地 PG 协调。ClusterMap 和每个 Pool 的处理进度由控制面 SPDK 线程独占。Pool 版本在同批 PG 操作全部成功后推进。失败时保留已应用版本，由下一轮拉取重新协调。
+- MonitorClient 只负责编排 gRPC 请求、连接、故障切换和完成分发。阻塞的 gRPC 工作在独立线程执行，RPC 对象与原请求的回调一起完成或取消。UUID 和 Boot 按稳定的身份重试，成员变更状态回报在 RPC 结果不确定时将失败反馈给 PG。
+- DataPlane 保留原 Protobuf 服务适配，数据 IO 直接交给 PG Manager，PG 管理 RPC 交给 ControlPlane。Leader 查询由 PG Manager 在对应 Shard 读取，地址解析读取不可变 OSD 视图。WriteRing 的 Registry 归 Transport，按保护域和实际连接校验租约。
+
+PG、LocalStore、Transport 及 Runtime 均向下提供能力。PG 通过已有事件回调与 ControlPlane 交换状态。OSD 停机时先关闭新的 ClusterMap 应用及 RPC 接入，排空已分发请求，再注销 WriteRing 并等待控制面操作完成。MonitorClient 结束后依次关闭 PG、连接和本地存储。
+
+## OSD 资源与生命周期
+
+一个 OSD 进程管理一个主数据设备。每个 OSD 数据核心对应一个 Shard，一个 Shard 承载多个 PG。PG 在其所属 Shard 上执行，遵循 Shared-Nothing 线程模型。
+
+启动时依次初始化 Runtime、加载 LocalStore 与持久化 UUID、向 Monitor 注册并取得 OSD ID、启动并恢复 PG、启动各 Shard 的 RPC 服务、上报 OSD 就绪。mkfs 初始化同一个主设备，写入 Shard 布局后退出。
+
+关闭时停止各 Shard 的 RPC 接入并等待已分发的请求完成，然后停止观测上报、Monitor Client、PG 和连接缓存。LocalStore 关闭后退出 Shard 与 SPDK Runtime。
 
 ## OSD 存储配置
 

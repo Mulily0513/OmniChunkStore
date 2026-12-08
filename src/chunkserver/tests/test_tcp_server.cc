@@ -111,7 +111,7 @@ void complete_external(pending_read value, const std::string& data, bool failed 
     auto owner = std::shared_ptr<const std::string>(new std::string(data), [](const std::string* p) {
         ++buffers_released; delete p;
     });
-    auto* controller = dynamic_cast<msg::tcp::rpc_controller*>(value.controller);
+    auto* controller = dynamic_cast<msg::rpc_controller*>(value.controller);
     require(controller && controller->attach_response_bytes(*value.response,
         osd::read_reply::kDataFieldNumber,
         std::shared_ptr<const char>(owner, owner->data()), owner->size()), "external handoff failed");
@@ -264,10 +264,12 @@ int main() {
     ::shutdown(fd, SHUT_RDWR);
     ::close(fd);
     server.stop();
+    require(!server.drained(), "server reported drain while a service callback was pending");
     ::close(slow_fd);
     // Completion after disconnect/stop must release both messages without
     // accessing the service worker, a dead socket or a destroyed controller.
     complete_external(late, large);
+    require(server.drained(), "server did not drain after the last service callback");
     require(buffers_released.load() == 7, "external buffers leaked or released twice on completion/stop/error");
     std::puts("TCP response ownership/wire/error/disconnect regression passed");
 }

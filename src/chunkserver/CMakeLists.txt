@@ -14,6 +14,7 @@ find_package(absl REQUIRED)
 add_subdirectory(runtime)
 add_subdirectory(config)
 add_subdirectory(observability)
+include(${PROJECT_SOURCE_DIR}/proto/chunkserver.cmake)
 add_subdirectory(transport)
 add_subdirectory(localstore)
 add_subdirectory(pg)
@@ -48,7 +49,7 @@ set_target_properties(omnistore-chunkserver PROPERTIES
   OUTPUT_NAME "chunkserver"
 )
 
-target_link_libraries(omnistore-chunkserver PRIVATE omnistore_chunkserver_service)
+target_link_libraries(omnistore-chunkserver PRIVATE omnistore_chunkserver_service chunkserver_config localstore numa)
 
 install(TARGETS omnistore-chunkserver DESTINATION bin PERMISSIONS OWNER_EXECUTE OWNER_WRITE OWNER_READ
                     GROUP_EXECUTE GROUP_READ WORLD_READ WORLD_EXECUTE)
@@ -61,11 +62,3 @@ target_include_directories (omnistore_chunkserver_service
 target_include_directories(omnistore-chunkserver
   PRIVATE
     ${COMMON_INCLUDE_DIRS})
-
-# GCC 11 emits a false-positive maybe-uninitialized diagnostic for the
-# std::optional returned by get_rpc_port() in osd.cc at -O3. Keep -Werror for
-# the rest of the target while allowing this compiler-version-specific warning.
-if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND
-    CMAKE_CXX_COMPILER_VERSION VERSION_LESS 12)
-  target_compile_options(omnistore_chunkserver_service PRIVATE -Wno-error=maybe-uninitialized)
-endif()

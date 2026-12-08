@@ -977,12 +977,10 @@ blobstore_fini(bm_complete cb_fn, void* args){
   utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
 
   for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(
-      shard_id,
-      [complete, shard_id](){
+    const auto rc = shard.invoke_on(shard_id, [complete, shard_id] {
         _blobstore_fini(complete, shard_id);
-      }
-    );
+    });
+    if (rc) complete->complete(rc);
   }
 }
 /*************** End of blobstore_fini ****************/

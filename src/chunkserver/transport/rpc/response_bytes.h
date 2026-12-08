@@ -2,6 +2,7 @@
 #pragma once
 
 #include <google/protobuf/message.h>
+#include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/wire_format_lite.h>
 #include <memory>
 
@@ -12,6 +13,17 @@ struct response_bytes {
     int field_number;
     std::shared_ptr<const char> data;
     size_t size;
+
+    void write_prefix(google::protobuf::io::CodedOutputStream& output) const {
+        using wire = google::protobuf::internal::WireFormatLite;
+        wire::WriteTag(field_number, wire::WIRETYPE_LENGTH_DELIMITED, &output);
+        output.WriteVarint32(static_cast<uint32_t>(size));
+    }
+
+    void write_to(google::protobuf::io::CodedOutputStream& output) const {
+        write_prefix(output);
+        output.WriteRawMaybeAliased(data.get(), static_cast<int>(size));
+    }
 
     size_t encoded_size() const {
         using wire = google::protobuf::internal::WireFormatLite;

@@ -45,7 +45,7 @@ public:
         uint16_t port{0};
         int listen_backlog{1024};
 
-        static std::shared_ptr<options> make_options(boost::property_tree::ptree& conf) {
+        static std::shared_ptr<options> make_options(const boost::property_tree::ptree& conf) {
             auto result = std::make_shared<options>();
             if (auto value = conf.get_child_optional("msg_tcp_bind_address")) {
                 result->bind_address = value->get_value<std::string>();
@@ -130,12 +130,15 @@ public:
     }
 
     void stop(std::function<void()> callback = {}) noexcept {
-        bool expected = true;
-        if (_running.compare_exchange_strong(expected, false)) {
-            if (_listen_fd >= 0) {
-                ::shutdown(_listen_fd, SHUT_RDWR);
-                ::close(_listen_fd);
-                _listen_fd = -1;
+        const auto was_running = _running.exchange(false);
+        if (_listen_fd >= 0) {
+            ::shutdown(_listen_fd, SHUT_RDWR);
+            ::close(_listen_fd);
+        }
+        if (was_running) {
+
+            if (_accept_thread.joinable() && std::this_thread::get_id() != _accept_thread.get_id()) {
+                _accept_thread.join();
             }
 
             std::vector<std::shared_ptr<connection_state>> connections;
@@ -144,11 +147,8 @@ public:
                 connections = _connections;
             }
             for (auto& connection : connections) {
+                _draining.emplace_back(connection);
                 connection->stop();
-            }
-
-            if (_accept_thread.joinable() && std::this_thread::get_id() != _accept_thread.get_id()) {
-                _accept_thread.join();
             }
 
             std::vector<std::thread> threads;
@@ -163,9 +163,17 @@ public:
                 }
             }
         }
+        _listen_fd = -1;
         if (callback) {
             callback();
         }
+    }
+
+    bool drained() const noexcept {
+        for (const auto& connection : _draining) {
+            if (!connection.expired()) return false;
+        }
+        return true;
     }
 
     uint16_t listen_port() const noexcept { return _port; }
@@ -288,7 +296,7 @@ private:
           const uint64_t request_id,
           std::unique_ptr<::google::protobuf::Message> request,
           std::unique_ptr<::google::protobuf::Message> response,
-          std::shared_ptr<msg::tcp::rpc_controller> controller)
+          std::shared_ptr<msg::rpc_controller> controller)
           : _connection(std::move(connection))
           , _request_id(request_id)
           , _request(std::move(request))
@@ -343,7 +351,7 @@ private:
         uint64_t _request_id{0};
         std::unique_ptr<::google::protobuf::Message> _request{};
         std::unique_ptr<::google::protobuf::Message> _response{};
-        std::shared_ptr<msg::tcp::rpc_controller> _controller{};
+        std::shared_ptr<msg::rpc_controller> _controller{};
     };
 
     void accept_connections() noexcept {
@@ -452,7 +460,7 @@ private:
                 continue;
             }
 
-            auto controller = std::make_shared<msg::tcp::rpc_controller>();
+            auto controller = std::make_shared<msg::rpc_controller>();
             char peer_address[INET_ADDRSTRLEN]{};
             sockaddr_in peer{};
             socklen_t peer_len = sizeof(peer);
@@ -499,6 +507,7 @@ private:
     mutable std::mutex _services_mutex{};
     std::vector<::google::protobuf::Service*> _services{};
     std::mutex _connections_mutex{};
+    std::vector<std::weak_ptr<connection_state>> _draining;
     std::vector<std::shared_ptr<connection_state>> _connections{};
     std::vector<std::thread> _connection_threads{};
 };

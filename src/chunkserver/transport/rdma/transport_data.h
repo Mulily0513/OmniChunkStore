@@ -12,8 +12,10 @@
 
 #include "transport/rdma/memory_pool.h"
 #include "transport/rdma/types.h"
+#include "transport/rpc/response_bytes.h"
 
 #include <google/protobuf/message.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
 #include <spdk/log.h>
 
@@ -209,10 +211,6 @@ public:
         return true;
     }
 
-    [[gnu::always_inline]] char* serialized_buf() noexcept {
-        return _serialized_buf.get();
-    }
-
     [[gnu::always_inline]] size_t serilaized_size() noexcept {
         return _transport_size;
     }
@@ -280,7 +278,8 @@ public:
         }
     }
 
-    void serialize_data(void* meta_src, const size_t meta_size, const google::protobuf::Message* request) {
+    void serialize_data(void* meta_src, const size_t meta_size, const google::protobuf::Message* request,
+                        const response_bytes* bytes = nullptr) {
         std::ptrdiff_t off{0};
         if (meta_src) {
             off = meta_size;
@@ -293,33 +292,24 @@ public:
             if (meta_src) {
                 std::memcpy(content, meta_src, meta_size);
             }
-            request->SerializeToArray(content + off, ser_size);
+            if (bytes) {
+                ser_size += bytes->encoded_size();
+                google::protobuf::io::ArrayOutputStream stream(content + off, ser_size);
+                encode(stream, *request, bytes);
+            } else {
+                request->SerializeToArray(content + off, ser_size);
+            }
             data->io_length = static_cast<uint32_t>(ser_size);
             SPDK_DEBUGLOG(msg, "serialized size is %lu + %d\n", meta_size, data->io_length);
 
             return;
         }
 
-        _serialized_buf = std::make_unique<char[]>(_serialized_size);
-        if (meta_src) {
-            std::memcpy(_serialized_buf.get(), meta_src, meta_size);
-        }
-        request->SerializeToArray(_serialized_buf.get() + off, ser_size);
-
-        fill_rdma_read_tag(&_complete_tag);
-        std::ptrdiff_t cpy_off{_rdma_read_tag_length};
-        size_t cpy_len{std::min(_data_chunk_size - cpy_off, _serialized_size)};
-        size_t copied{0};
-        for (decltype(_data_count) i{0}; i < _data_count; ++i) {
-            std::memcpy(
-              reinterpret_cast<char*>(_datas[i]->mr->addr) + cpy_off,
-              _serialized_buf.get() + copied,
-              cpy_len);
-
-            copied += cpy_len;
-            cpy_off = 0;
-            cpy_len = std::min(_data_chunk_size - cpy_off, _serialized_size - copied);
-        }
+        if (meta_src) write_payload_prefix(meta_src, meta_size);
+        registered_output stream(*this, _rdma_read_tag_length + meta_size);
+        const bool serialized = encode(stream, *request, bytes);
+        assert(serialized);
+        if (serialized) fill_rdma_read_tag(&_complete_tag);
     }
 
     void serialize_data(reply_meta* meta) {
@@ -331,36 +321,12 @@ public:
     }
 
     bool unserialize_data(google::protobuf::Message* m, const std::ptrdiff_t start_off = 0) {
+        if (start_off < 0 || static_cast<size_t>(start_off) > _serialized_size) return false;
         if (_data_count == 1) {
-            return m->ParseFromArray(
-              _data_head + start_off,
-              _serialized_size - start_off);
+            return m->ParseFromArray(_data_head + start_off, _serialized_size - start_off);
         }
-
-        _serialized_buf = std::make_unique<char[]>(_serialized_size);
-        auto cpy_off = start_off + _rdma_read_tag_length;
-
-        size_t copied{0};
-        size_t cpy_len{_data_chunk_size - cpy_off};
-        for (size_t i{0}; i < _data_count - 1; ++i) {
-            std::memcpy(
-              _serialized_buf.get() + copied,
-              reinterpret_cast<char*>(_datas[i]->mr->addr) + cpy_off,
-              cpy_len);
-
-            copied += cpy_len;
-            cpy_off = 0;
-            cpy_len = std::min(_data_chunk_size - cpy_off, _serialized_size - start_off - copied);
-        }
-
-        // handle last chunk
-        auto last_cpy_length = _serialized_size - copied;
-        std::memcpy(
-          _serialized_buf.get() + copied,
-          _datas[_data_count - 1]->mr->addr,
-          last_cpy_length);
-
-        return m->ParseFromArray(_serialized_buf.get(), _serialized_size - start_off);
+        registered_input stream(*this, _rdma_read_tag_length + start_off);
+        return m->ParseFromZeroCopyStream(&stream);
     }
 
     bool mark_bad_read(::ibv_send_wr* bad) noexcept {
@@ -452,6 +418,89 @@ public:
     }
 
 private:
+
+    static bool encode(google::protobuf::io::ZeroCopyOutputStream& stream,
+                       const google::protobuf::Message& message, const response_bytes* bytes) {
+        if (!bytes) return message.SerializeToZeroCopyStream(&stream);
+        google::protobuf::io::CodedOutputStream output(&stream);
+        if (!message.SerializeToCodedStream(&output)) return false;
+        bytes->write_to(output);
+        return !output.HadError();
+    }
+
+    class registered_cursor {
+    public:
+        registered_cursor(transport_data& owner, size_t start)
+          : _owner(owner), _start(start), _position(start) {}
+
+        bool next(void** data, int* size) {
+            const size_t end = _rdma_read_tag_length + _owner._serialized_size;
+            if (_position >= end) return false;
+            const auto chunk = _position / _owner._data_chunk_size;
+            const auto offset = _position % _owner._data_chunk_size;
+            const auto available = std::min(end - _position, _owner._data_chunk_size - offset);
+            *data = static_cast<char*>(_owner._datas[chunk]->mr->addr) + offset;
+            *size = static_cast<int>(available);
+            _position += available;
+            return true;
+        }
+
+        void back_up(int size) { _position -= size; }
+        bool skip(int size) {
+            const size_t end = _rdma_read_tag_length + _owner._serialized_size;
+            const auto count = std::min(static_cast<size_t>(size), end - _position);
+            _position += count;
+            return count == static_cast<size_t>(size);
+        }
+        int64_t count() const { return _position - _start; }
+
+    private:
+        transport_data& _owner;
+        size_t _start;
+        size_t _position;
+    };
+
+    class registered_output final : public google::protobuf::io::ZeroCopyOutputStream {
+    public:
+        registered_output(transport_data& owner, size_t start) : _cursor(owner, start) {}
+        bool Next(void** data, int* size) override { return _cursor.next(data, size); }
+        void BackUp(int size) override { _cursor.back_up(size); }
+        int64_t ByteCount() const override { return _cursor.count(); }
+
+    private:
+        registered_cursor _cursor;
+    };
+
+    class registered_input final : public google::protobuf::io::ZeroCopyInputStream {
+    public:
+        registered_input(transport_data& owner, size_t start) : _cursor(owner, start) {}
+        bool Next(const void** data, int* size) override {
+            void* buffer{};
+            if (!_cursor.next(&buffer, size)) return false;
+            *data = buffer;
+            return true;
+        }
+        void BackUp(int size) override { _cursor.back_up(size); }
+        bool Skip(int size) override { return _cursor.skip(size); }
+        int64_t ByteCount() const override { return _cursor.count(); }
+
+    private:
+        registered_cursor _cursor;
+    };
+
+    void write_payload_prefix(const void* source, size_t size) {
+        registered_cursor cursor(*this, _rdma_read_tag_length);
+        const auto* bytes = static_cast<const char*>(source);
+        while (size) {
+            void* destination{};
+            int capacity{};
+            if (!cursor.next(&destination, &capacity)) return;
+            const auto copied = std::min(size, static_cast<size_t>(capacity));
+            std::memcpy(destination, bytes, copied);
+            size -= copied;
+            bytes += copied;
+        }
+    }
 
     bool mark_bad_post(::ibv_send_wr* bad, size_t& offset_marker, ::ibv_send_wr* wrs, const size_t wrs_length) noexcept {
         if (wrs_length == 1) {
@@ -733,7 +782,6 @@ private:
     std::vector<memory_pool<::ibv_send_wr>::net_context*> _metas;
     std::vector<memory_pool<::ibv_send_wr>::net_context*> _datas;
 
-    std::unique_ptr<char[]> _serialized_buf{nullptr};
     std::unique_ptr<remote_info[]> _rm_infos{nullptr};
     uint32_t _last_rm_info_index{0};
     bool _is_metadata_complete{false};

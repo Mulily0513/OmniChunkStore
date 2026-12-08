@@ -35,9 +35,10 @@ void on_storage_shards(Work work, storage_op_complete done, void* arg) {
     };
     auto* complete = new utils::multi_complete(count, count, utils::switch_core_func, ctx);
     for (uint32_t id = 0; id < count; ++id) {
-        shards.invoke_on(id, [work, id, complete] {
+        const auto rc = shards.invoke_on(id, [work, id, complete] {
             work(id, [](void* arg, int rc) { static_cast<utils::context*>(arg)->complete(rc); }, complete);
         });
+        if (rc) complete->complete(rc);
     }
 }
 

@@ -13,6 +13,7 @@
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "error.h"
+#include "transport/rpc/connect_cache.h"
 mutable_pg::mutable_pg(pg_manager* manager, std::shared_ptr<raft_server_t> raft,
                        std::shared_ptr<chunk_state_machine> machine)
   : _manager(manager), _raft(std::move(raft)), _machine(std::move(machine)) {}
@@ -96,9 +97,9 @@ void mutable_pg::process(
     // A node removed from a PG no longer has a cached Raft connection.  The
     // add path must restore that connection before the new node can be
     // caught up and receive the configuration entry.
-    auto add_membership = [raft, request, response, done](void *, int result) {
-        if (result != err::E_SUCCESS) {
-            response->set_state(result);
+    auto add_membership = [raft, request, response, done](bool connected) {
+        if (!connected) {
+            response->set_state(err::PG_OPERATION_FAILED);
             done->Run();
             return;
         }
@@ -109,9 +110,9 @@ void mutable_pg::process(
         raft->add_raft_membership(request->node(), complete);
     };
 
-    _manager->create_peer_connection(
-      request->node().node_id(),
+    _manager->_connections->update_endpoint(
       shard_id,
+      request->node().node_id(),
       request->node().addr(),
       request->node().port(),
       std::move(add_membership));

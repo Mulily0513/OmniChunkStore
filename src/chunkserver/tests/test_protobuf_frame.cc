@@ -96,7 +96,7 @@ void test_external_bytes(size_t size) {
     message->GetReflection()->MutableUnknownFields(message.get())->AddVarint(100, 123456789);
     osd::read_reply expected = *message;
     expected.set_data(storage.get() + 37, size);
-    msg::tcp::rpc_controller controller;
+    msg::rpc_controller controller;
     require(!controller.attach_response_bytes(*message, osd::read_reply::kStateFieldNumber,
         std::shared_ptr<const char>(storage, storage.get() + 37), size), "non-bytes field accepted");
     require(!controller.attach_response_bytes(*message, 500,

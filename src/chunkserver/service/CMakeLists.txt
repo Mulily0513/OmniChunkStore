@@ -6,7 +6,7 @@ compile_library(
   SRCS
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.pb.cc
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.grpc.pb.cc
-    monitor_client.cc
+    controlplane/monitor_client.cc
   DEPS
     runtime
     spdk::spdk
@@ -18,6 +18,6 @@ add_dependencies(omnistore_monitor_client omnistore_protocol_cpp)
 
 compile_library(
   NAME service
-  SRCS controlplane.cc osd_service.cc
+  SRCS controlplane/controlplane.cc dataplane/dataplane.cc
   DEPS monitor_client pg transport omnistore_chunkserver_observability
 )

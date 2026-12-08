@@ -15,6 +15,7 @@
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include <set>
+#include <boost/property_tree/ptree_fwd.hpp>
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
 #include <functional>
@@ -34,6 +35,12 @@ template<class> class raft_service;
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager : public std::enable_shared_from_this<pg_manager> {
 public:
+    struct timing {
+        int heartbeat{};
+        int lease{};
+        int election{};
+    };
+    static timing read_timing(const boost::property_tree::ptree&);
     pg_manager(int node_id, std::shared_ptr<connect_cache> connections,
                int heartbeat_msec = 0, int lease_msec = 0, int election_msec = 0);
     ~pg_manager();
@@ -55,9 +62,6 @@ public:
       void *arg);
 
     std::unique_ptr<google::protobuf::Service> make_replication_service();
-    void create_peer_connection(int node_id, uint32_t shard_id,
-                                const std::string& address, int port, utils::complete_fun complete);
-    void remove_peer_connection(int node_id, utils::complete_fun complete);
     void load_pgs_map(std::map<uint64_t, std::vector<pg::pg_info_type>>& pools);
     int change_pg_membership(uint64_t pool_id, uint64_t pg_id,
                              std::vector<pg::osd_info_t> new_osds, utils::context* complete);
@@ -77,7 +81,8 @@ public:
         uint32_t shard{};
         bool retry_missing_address{};
     };
-    leader_location locate_leader(uint64_t pool_id, uint64_t pg_id);
+    void locate_leader(uint64_t pool_id, uint64_t pg_id,
+                       std::function<void(leader_location)> done);
     bool contains(uint64_t pool_id, uint64_t pg_id);
     void process(const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*);
     void process(std::unique_ptr<osd::write_request>, osd::write_reply*, google::protobuf::Closure*);

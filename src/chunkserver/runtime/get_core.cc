@@ -21,6 +21,10 @@
 #include <string>
 #include <cstdlib>
 #include <unistd.h>
+#include <sched.h>
+#include <charconv>
+#include <algorithm>
+#include <sstream>
 
 #include "get_core.h"
 
@@ -86,49 +90,59 @@ static std::vector<int> get_all_cores() {
     return std::move(cores);
 }
 
-static std::vector<int> get_free_core(int num){
+static bool claim_core(int core) {
+    const auto path = core_lock_path(core);
+    const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (fd < 0) return false;
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &lock) != 0) {
+        close(fd);
+        return false;
+    }
+    g_core_locks[core] = fd;
+    return true;
+}
+
+static std::optional<std::vector<int>> claim_node_cores(const char* list, uint64_t count) {
+    cpu_set_t affinity;
+    if (sched_getaffinity(0, sizeof(affinity), &affinity) != 0) return std::nullopt;
     std::vector<int> cores;
-    auto all_cores = get_all_cores();
-    int c = 0;
-    int core_fd;
-
-	struct flock core_lock = {
-		.l_type = F_WRLCK,
-		.l_whence = SEEK_SET,
-		.l_start = 0,
-		.l_len = 0,
-	};
-
-    auto lock_dir = core_lock_dir();
-    if (::mkdir(lock_dir.c_str(), S_IRWXU | S_IRWXG | S_IROTH | S_IXOTH) != 0 && errno != EEXIST) {
-        std::cerr << "could not create " << lock_dir << " : " << strerror(errno) << std::endl;
-        return cores;
-    }
-
-    for(auto &core : all_cores) {
-        if(c >= num)
-            break;
-        auto core_name = core_lock_path(core);
-        core_fd = open(core_name.c_str(), O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
-        if (core_fd == -1){
-            std::cerr << "could not open " << core_name << " : " << strerror(errno) << std::endl;
-            return cores;
+    std::istringstream stream(list);
+    for (std::string token; std::getline(stream, token, ','); ) {
+        int core{};
+        const auto [end, ec] = std::from_chars(token.data(), token.data() + token.size(), core);
+        if (ec != std::errc{} || end != token.data() + token.size() ||
+            core < 0 || core >= MAX_CPU_CORES || !CPU_ISSET(core, &affinity) ||
+            (g_numa_node >= 0 && numa_node_of_cpu(core) != g_numa_node) ||
+            std::find(cores.begin(), cores.end(), core) != cores.end() || !claim_core(core)) {
+            return std::nullopt;
         }
-
-        if (fcntl(core_fd, F_SETLK, &core_lock) != 0) {
-            close(core_fd);
-            continue;
-        }
-        g_core_locks[core] = core_fd;
         cores.push_back(core);
-        c++;
     }
-    return std::move(cores);
+    if (cores.size() != count) return std::nullopt;
+    return cores;
+}
+
+static std::vector<int> get_free_core(int num) {
+    std::vector<int> cores;
+    for (const auto core : get_all_cores()) {
+        if (static_cast<int>(cores.size()) >= num) break;
+        if (claim_core(core)) cores.push_back(core);
+    }
+    return cores;
 }
 
 std::optional<std::string> get_core_mask(uint64_t num) {
     std::vector<int> cores;
-    if (auto first_core = configured_core(); first_core.has_value()) {
+    const auto dir = core_lock_dir();
+    if (::mkdir(dir.c_str(), 0755) != 0 && errno != EEXIST) return std::nullopt;
+    if (const char* selected = std::getenv("OMNISTORE_NODE_CORES")) {
+        auto claimed = claim_node_cores(selected, num);
+        if (!claimed) return std::nullopt;
+        cores = std::move(*claimed);
+    } else if (auto first_core = configured_core(); first_core.has_value()) {
         cores.reserve(num);
         for (uint64_t i = 0; i < num; ++i) {
             cores.push_back(first_core.value() + static_cast<int>(i));

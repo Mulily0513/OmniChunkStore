@@ -94,6 +94,8 @@ public:
         }
     }
 
+    bool buffers_ready() { return write_buf.get_buf() && read_buf.get_buf(); }
+
     void start() {
         _worker_poller = SPDK_POLLER_REGISTER(worker_poll, this, 100000); // 10ms写一次
         SPDK_INFOLOG(kvlog, "start kvstore in shard %u, thread  %lu\n",

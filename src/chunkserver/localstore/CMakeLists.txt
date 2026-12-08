@@ -5,6 +5,7 @@ compile_library(
     objectstore/blob_recovery.cc
     logstore/log_store.cc
     storage_manager.cc
+    device_config.cc
     core/blob_manager.cc
     kvstore/kv_store.cc
     kvstore/kv_checkpoint.cc
@@ -12,6 +13,7 @@ compile_library(
 
   DEPS
   spdk::spdk
+  chunkserver_config
   absl::flat_hash_map
   omnistore_runtime
   omnistore_chunkserver_observability

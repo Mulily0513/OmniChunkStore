@@ -101,12 +101,7 @@ public:
             google::protobuf::io::CodedOutputStream output(&_output);
             output.EnableAliasing(true);
             ok = _message->SerializeToCodedStream(&output);
-            if (ok && _bytes) {
-                using wire = google::protobuf::internal::WireFormatLite;
-                wire::WriteTag(_bytes->field_number, wire::WIRETYPE_LENGTH_DELIMITED, &output);
-                output.WriteVarint32(static_cast<uint32_t>(_bytes->size));
-                output.WriteRawMaybeAliased(_bytes->data.get(), static_cast<int>(_bytes->size));
-            }
+            if (ok && _bytes) _bytes->write_to(output);
             ok = ok && !output.HadError();
         } // CodedOutputStream backs up its unused output tail here.
         return ok && static_cast<uint64_t>(_output.ByteCount()) == expected_size;

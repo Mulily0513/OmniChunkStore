@@ -39,7 +39,7 @@ public:
       : addr{host}
       , port{port} {}
 
-    endpoint(boost::property_tree::ptree& conf) {
+    endpoint(const boost::property_tree::ptree& conf) {
         ep_conf_or(resolve_timeout_us);
         ep_conf_or(poll_cm_event_timeout_us);
         ep_conf_or(max_send_wr);

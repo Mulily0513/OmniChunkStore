@@ -4,4 +4,4 @@
 
 #pragma once
 
-int run_chunkserver(int argc, char* argv[]);
+int run_osd(int argc, char* argv[], int ready_fd = -1);

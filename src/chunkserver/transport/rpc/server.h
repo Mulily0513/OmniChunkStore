@@ -1,49 +1,51 @@
-/* Copyright (c) 2023-2024 ChinaUnicom
- * omnistore is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
+// SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
-#include <google/protobuf/service.h>
 
-#include "runtime/core_sharded.h"
-#include "transport/rdma/server.h"
+#include <boost/property_tree/ptree_fwd.hpp>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <vector>
 
-class rpc_server{
+namespace google::protobuf { class Service; class RpcController; class MessageLite; }
+
+namespace msg {
+namespace tcp { class server; }
+namespace rdma { class server; class write_ring_registry; }
+
+class rpc_server {
 public:
-    using transport_server_ptr = std::shared_ptr<msg::rdma::server>;
+    rpc_server();
+    ~rpc_server();
 
-    rpc_server(const rpc_server&) = delete;
-
-    rpc_server(const core_sharded::core_id_type core_no, std::shared_ptr<msg::rdma::server::options> srv_opts) {
-        auto* thread = core_sharded::get_core_sharded().thread_for_core(core_no);
-        if (!thread) throw std::invalid_argument{"RPC server core has no runtime shard"};
-        _transport = std::make_shared<msg::rdma::server>(
-          thread, std::move(srv_opts), ::spdk_env_get_socket_id(core_no));
-    }
-
-    rpc_server& operator=(const rpc_server&) = delete;
-
-    ~rpc_server() noexcept = default;
-
-public:
-
-    void start(uint16_t port) {
-        _transport->create_listener(port);
-        _transport->start();
-    }
-    void register_service(google::protobuf::Service* service){
-        _transport->add_service(service);
-    }
-
-    void stop(auto&&... args) noexcept { _transport->stop(std::forward<decltype(args)>(args)...); }
+    bool configure(const boost::property_tree::ptree& settings);
+    void resize(uint32_t shards);
+    void start_shard(uint32_t shard, const std::string& state_dir,
+                     const boost::property_tree::ptree& settings,
+                     std::span<google::protobuf::Service* const> services);
+    void stop_shard(uint32_t shard, std::function<void()> done);
+    struct remote_slot {
+        uint64_t address;
+        uint32_t key;
+        uint32_t capacity;
+    };
+    int acquire_write_ring(google::protobuf::RpcController*, uint32_t count, uint32_t size,
+                           uint64_t lease_us, uint64_t& id, std::vector<remote_slot>&);
+    int parse_write_ring(google::protobuf::RpcController*, uint64_t id, uint32_t slot,
+                         uint32_t size, google::protobuf::MessageLite&);
+    void stop_write_rings();
+    uint32_t count() const;
+    uint16_t port(uint32_t shard) const;
+    const std::string& address() const { return _address; }
+    std::string describe(const boost::property_tree::ptree& settings) const;
 
 private:
-
-    transport_server_ptr _transport{nullptr};
+    bool _tcp{};
+    std::string _address;
+    std::vector<std::unique_ptr<tcp::server>> _tcp_servers;
+    std::vector<std::unique_ptr<rdma::server>> _rdma_servers;
+    std::unique_ptr<rdma::write_ring_registry> _write_rings;
 };
+}

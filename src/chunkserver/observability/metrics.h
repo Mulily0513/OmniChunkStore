@@ -6,8 +6,15 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <boost/property_tree/ptree_fwd.hpp>
+
+struct spdk_poller;
 
 namespace observability {
+
+spdk_poller* start_spdk_sampler(bool sample_bdev);
+void stop_spdk_sampler(spdk_poller*& poller);
+
 
 // Bounded diagnostic labels, not Chunk IDs or exact payload lengths.
 constexpr const char* object_size_class(uint64_t bytes) noexcept {
@@ -20,6 +27,9 @@ constexpr const char* object_size_class(uint64_t bytes) noexcept {
 
 class Metrics {
 public:
+    static std::unique_ptr<Metrics> start(const boost::property_tree::ptree&, const char* bdev);
+    void stop() noexcept;
+
     explicit Metrics(const std::string& bind_address);
     ~Metrics();
 

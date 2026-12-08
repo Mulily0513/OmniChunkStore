@@ -11,13 +11,12 @@
 #pragma once
 
 #include <string>
+#include <memory>
 #include <climits>
-#include <utility>
 #include "transport/rpc/response_bytes.h"
+#include <utility>
 
 #include <google/protobuf/service.h>
-
-struct ibv_pd;
 
 namespace msg {
 
@@ -29,6 +28,9 @@ public:
         _failed = false;
         _error_reason.clear();
         _peer_address.clear();
+        _request_bytes.reset();
+        _response_bytes.reset();
+        _priority = false;
     }
 
     bool Failed() const override { return _failed; }
@@ -54,86 +56,45 @@ public:
         return _peer_address;
     }
 
-    // Unsupported transports keep using the generated message's owned string.
-    virtual bool attach_response_bytes(const google::protobuf::Message&, int,
-        std::shared_ptr<const char>, size_t) { return false; }
+    bool attach_response_bytes(const google::protobuf::Message& message, int number,
+                               std::shared_ptr<const char> data, size_t size) {
+        return attach_bytes(_response_bytes, message, number, std::move(data), size);
+    }
+
+    bool attach_request_bytes(const google::protobuf::Message& message, int number,
+                              std::shared_ptr<const char> data, size_t size) {
+        return attach_bytes(_request_bytes, message, number, std::move(data), size);
+    }
+
+    static std::unique_ptr<response_bytes> take_request_bytes(google::protobuf::RpcController* controller) {
+        auto* rpc = dynamic_cast<rpc_controller*>(controller);
+        return rpc ? std::move(rpc->_request_bytes) : nullptr;
+    }
+
+    void set_priority() noexcept { _priority = true; }
+    bool priority() const noexcept { return _priority; }
+
+    const response_bytes* attached_response_bytes() const noexcept { return _response_bytes.get(); }
+    std::unique_ptr<response_bytes> take_response_bytes() noexcept { return std::move(_response_bytes); }
 
 private:
+    static bool attach_bytes(std::unique_ptr<response_bytes>& bytes, const google::protobuf::Message& message,
+                             int number, std::shared_ptr<const char> data, size_t size) {
+        const auto* field = message.GetDescriptor()->FindFieldByNumber(number);
+        if (bytes || !data || size == 0 || size > INT_MAX || !field ||
+            field->type() != google::protobuf::FieldDescriptor::TYPE_BYTES ||
+            field->is_repeated() || field->containing_oneof() || field->is_extension() ||
+            message.GetReflection()->HasField(message, field)) return false;
+        bytes = std::make_unique<response_bytes>(response_bytes{number, std::move(data), size});
+        return true;
+    }
+
+    std::unique_ptr<response_bytes> _request_bytes;
+    bool _priority{};
+    std::unique_ptr<response_bytes> _response_bytes;
     bool _failed{false};
     std::string _error_reason{};
     std::string _peer_address{};
 };
 
-namespace rdma {
-
-class rpc_controller : public msg::rpc_controller {
-
-public:
-
-    rpc_controller() = default;
-
-public:
-
-    virtual void Reset() override {
-        msg::rpc_controller::Reset();
-        _pd = nullptr;
-    }
-
-    bool is_peer_terminating() noexcept {
-        return Failed() && ErrorText() == "terminating";
-    }
-
-    void attach_pd(::ibv_pd* pd) noexcept {
-        _pd = pd;
-    }
-
-    ::ibv_pd* pd() const noexcept {
-        return _pd;
-    }
-
-    void attach_peer_address(std::string peer_address) {
-        msg::rpc_controller::attach_peer_address(std::move(peer_address));
-    }
-
-    const std::string& peer_address() const noexcept {
-        return msg::rpc_controller::peer_address();
-    }
-
-private:
-    ::ibv_pd* _pd{nullptr};
-};
-
-} // namespace rdma
-
-namespace tcp {
-
-class rpc_controller : public msg::rpc_controller {
-public:
-    rpc_controller() = default;
-
-    void Reset() override {
-        msg::rpc_controller::Reset();
-        _response_bytes.reset();
-    }
-
-    bool attach_response_bytes(const google::protobuf::Message& message, int number,
-        std::shared_ptr<const char> data, size_t size) override {
-        const auto* field = message.GetDescriptor()->FindFieldByNumber(number);
-        if (_response_bytes || !data || size == 0 || size > INT_MAX || !field ||
-            field->type() != google::protobuf::FieldDescriptor::TYPE_BYTES ||
-            field->is_repeated() || field->containing_oneof() || field->is_extension() ||
-            message.GetReflection()->HasField(message, field)) return false;
-        _response_bytes = std::make_unique<response_bytes>(response_bytes{number, std::move(data), size});
-        return true;
-    }
-
-    std::unique_ptr<response_bytes> take_response_bytes() {
-        return std::move(_response_bytes);
-    }
-
-private:
-    std::unique_ptr<response_bytes> _response_bytes;
-};
-
-} // namespace tcp
 } // namespace msg

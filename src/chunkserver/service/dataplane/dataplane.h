@@ -12,28 +12,19 @@
 
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
-#include "transport/rdma/write_ring.h"
+#include "transport/rpc/server.h"
 #include "pg/manager.h"
 
 #include <memory>
 #include <string>
-namespace monitor { class monitor_client; }
+class controlplane;
 
-class osd_service : public osd::rpc_service_osd,
+class dataplane : public osd::rpc_service_osd,
                     public osd::internal_rpc_service_osd
 {
 public:
-    struct leader_endpoint {
-        int state{0};
-        int32_t leader_id{-1};
-        std::string leader_addr{};
-        int32_t leader_port{0};
-    };
+    dataplane(pg_manager* pm, const std::shared_ptr<controlplane>&, msg::rpc_server&);
 
-    osd_service(pg_manager* pm, std::shared_ptr<monitor::monitor_client> mon_cli)
-        : _pm(pm), _monitor_client(std::move(mon_cli)) {}
-
-    void stop() noexcept { _write_rings.stop(); }
 
     void process_write(google::protobuf::RpcController *controller,
                        const osd::write_request *request,
@@ -85,8 +76,7 @@ public:
                            const osd::bench_request *request,
                            osd::bench_response *response,
                            google::protobuf::Closure *done) override;
-    leader_endpoint resolve_pg_leader(uint64_t pool_id,
-                                      uint64_t pg_id) const;
+
     void process_get_leader(google::protobuf::RpcController *controller,
                             const osd::pg_leader_request *request,
                             osd::pg_leader_response *response,
@@ -100,23 +90,17 @@ public:
     void process_add_node(google::protobuf::RpcController* controller,
                          const osd::add_node_request* request,
                          osd::add_node_response* response,
-                         google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+                         google::protobuf::Closure* done) override;
 
     void process_remove_node(google::protobuf::RpcController* controller,
                          const osd::remove_node_request* request,
                          osd::remove_node_response* response,
-                         google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+                         google::protobuf::Closure* done) override;
 
     void process_change_nodes(google::protobuf::RpcController* controller,
                          const osd::change_nodes_request* request,
                          osd::change_nodes_response* response,
-                         google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+                         google::protobuf::Closure* done) override;
 
     void process_acquire_write_ring(google::protobuf::RpcController* controller,
                          const osd::acquire_write_ring_request* request,
@@ -130,6 +114,8 @@ public:
 
 private:
     pg_manager* _pm;
-    std::shared_ptr<monitor::monitor_client> _monitor_client;
-    msg::rdma::write_ring_registry _write_rings;
+    std::shared_ptr<controlplane> _controlplane;
+    msg::rpc_server& _server;
+    template<class Reply>
+    void reply_leader(uint64_t pool, uint64_t pg, Reply*, google::protobuf::Closure*);
 };

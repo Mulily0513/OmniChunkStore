@@ -1,0 +1,42 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+#include "transport/rpc/rpc_client.h"
+
+#include "runtime/spdk_executor.h"
+#include "transport/rdma/client.h"
+#include "transport/tcp/client.h"
+
+namespace msg {
+rpc_client::rpc_client(std::string name, spdk_thread* thread,
+                       boost::property_tree::ptree& settings, int socket) {
+    if (settings.get<std::string>("transport", settings.get<std::string>("transport_mode", "rdma")) == "tcp") {
+        tcp::execution executor{runtime::spdk_executor{thread}, runtime::prepare_blocking_worker};
+        _tcp = std::make_shared<tcp::client>(
+          std::move(name), tcp::client::make_options(settings), std::move(executor));
+    } else {
+        _rdma = std::make_shared<rdma::client>(
+          std::move(name), thread, rdma::client::make_options(settings), socket);
+    }
+}
+
+rpc_client::~rpc_client() = default;
+
+void rpc_client::start() {
+    if (_tcp) _tcp->start();
+    else _rdma->start();
+}
+
+void rpc_client::stop(std::optional<std::function<void()>> done) noexcept {
+    if (_tcp) _tcp->stop(std::move(done));
+    else _rdma->stop(std::move(done));
+}
+
+void rpc_client::emplace_connection(std::string address, uint16_t port, connection_callback done) {
+    if (_tcp) _tcp->emplace_connection(std::move(address), port, std::move(done));
+    else _rdma->emplace_connection(std::move(address), port, std::move(done));
+}
+
+void rpc_client::remove_connection(connection_ptr channel, std::function<void(bool)> done) {
+    if (_tcp) _tcp->remove_connection(std::static_pointer_cast<tcp::client::connection>(channel), std::move(done));
+    else _rdma->remove_connection(std::static_pointer_cast<rdma::client::connection>(channel), std::move(done));
+}
+}

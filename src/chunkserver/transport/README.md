@@ -1,22 +1,45 @@
-# Transport and RPC
-
-该目录集中放置 ChunkServer 数据面通信实现：
+# Transport 与 RPC
 
 ```text
 transport/
-├── tcp/        # TCP RPC client/server 和消息分帧
-├── rdma/       # RDMA client/server 和内存传输
-├── rpc/        # TCP/RDMA 共用的 RPC 抽象
-    ├── monitor/ # Monitor 公共控制面协议
-    ├── public/  # 对外共享的数据面协议
-    └── internal/ # ChunkServer 内部协议
+├── rpc/   # Client、Server、Channel、Controller、连接缓存、外部 Buffer
+├── tcp/   # TCP 连接、收发与分帧
+└── rdma/  # RDMA 连接、注册内存、队列及兼容 WriteRing
 ```
 
-控制面、数据面和内部协议的源文件统一放在仓库根目录的 `proto/`。CMake 调用 `proto/generate.sh` 将 C++ 绑定生成到构建目录的 `generated/transport/generated/`。
+OSD 组装每个 Shard 的 Client 和 Server，并注册 Protobuf Service。ControlPlane 将集群发布的 Endpoint 交给连接缓存。Raft 和 Immutable PG 从所属 Shard 获取 RPC Channel，并通过生成的 Stub 发请求。业务协议定义和构建目标位于 `proto/`。
 
-运行时公共头文件位于同级的 `../runtime/`，TCP、RDMA 和 RPC
-实现直接按本目录的模块组织；外部上层通过 Go SDK 或协议接口访问，
-不与 ChunkServer 内部实现混用。
+## 公共 RPC 接口
+
+- `msg::rpc_client` 根据配置选择后端，提供统一的连接、关闭及完成回调。
+- `connect_cache::get_connect(shard, key)` 返回当前可用 Channel，缓存对已终止连接发起重连。
+- `msg::rpc_server::start_shard()` 注册 Protobuf Service，关闭时先排空已分发的调用。
+- `msg::rpc_controller` 提供失败状态、可选优先级和外部 Buffer。
+
+```cpp
+auto channel = connections.get_connect(shard, endpoint_key);
+if (!channel) return peer_unavailable;
+auto& controller = operation.controller;
+if (!controller.attach_request_bytes(operation.request, field_number, payload, length)) {
+    return invalid_payload;
+}
+GeneratedService_Stub stub(channel.get());
+stub.SomeMethod(&controller, &operation.request, &operation.response, operation.done);
+```
+
+请求和响应可各附加一个空的、单值 Protobuf bytes 字段。Buffer 由 `shared_ptr<const char>` 保有，字段按原有编号和编码上网。如果附加失败，调用方可回退到原字段赋值。请求、响应、Controller 和 Closure 由调用方保留至 RPC 完成。
+
+| 路径 | 实现 |
+|---|---|
+| TCP 小请求 | Protobuf 直接编码到最终帧。 |
+| TCP 外部请求 Buffer | `sendmsg` 发送帧前缀和共享 Buffer，处理部分发送。 |
+| TCP 响应 | 原生 Protobuf 编码器生成分段输出并保留可直接引用的不可变 bytes。 |
+| RDMA 小消息 | 元数据和消息能放入一个元数据池元素时使用 SEND/RECV，阈值由元素容量、协议头和编码大小决定。 |
+| RDMA 大消息 | SEND 交换注册块描述符，对端执行 RDMA READ。Protobuf 跨注册块编码和解析，去掉整条消息的中间拼接 Buffer。 |
+
+TCP 队列持有外部 Buffer，直到发送完成或队列丢弃。RDMA 请求和响应由任务保有。发生在途超时或必须关闭连接时，先销毁 QP，再回收注册块与完成失败回调。WriteRing 保留现有线上格式，DataPlane 适配协议，Transport 管理 MR、Slot 和 Lease。Lease 绑定实际连接与保护域，新连接不能提交旧连接的 Slot，过期或断开的队列由 Poller 回收。
+
+网络搬运、RPC 完成和业务持久化分别完成。连接重建不自动重放执行状态未知的 RPC。未来评估 Mooncake Transfer Engine 时，替换边界是 RPC 内部的注册 Buffer 搬运、能力协商与完成通知，业务 Stub 和 Handler 继续使用当前接口。
 
 RDMA RPC 的配置示例和参数说明如下。
 

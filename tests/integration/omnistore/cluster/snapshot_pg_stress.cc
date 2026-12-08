@@ -27,11 +27,17 @@ static std::string g_payload{};
 static uint32_t g_op_type = SNAP_WRITE;
 static uint32_t g_write_count = 64;
 static uint32_t g_done_count = 0;
+static std::unique_ptr<osd_client> g_client;
+static bool g_stopping = false;
 
 static void stop_app(int rc)
 {
-    core_sharded::stop_all();
-    spdk_app_stop(rc);
+    if (g_stopping) return;
+    g_stopping = true;
+    g_client->stop([rc] {
+        core_sharded::stop_all();
+        spdk_app_stop(rc);
+    });
 }
 
 static void usage()
@@ -46,6 +52,7 @@ static void usage()
     printf("   OMNISTORE_PG_OBJECT            target object name, default snapshot_pg_obj\n");
     printf("   OMNISTORE_PG_WRITES            number of writes in write mode, default 64\n");
     printf("   OMNISTORE_PG_IO_SIZE           payload size in bytes, default 4096\n");
+    printf("   OMNISTORE_PG_EXTERNAL_BYTES   use a separate request payload buffer when set\n");
     printf("   OMNISTORE_PG_MODE              write or read, default write\n");
 }
 
@@ -131,7 +138,7 @@ static void issue_next_write(osd_client* cli, server_t* server)
       g_payload,
       [cli, server](int state) {
           on_write_finished(cli, server, state);
-      });
+      }, std::getenv("OMNISTORE_PG_EXTERNAL_BYTES") != nullptr);
     if (rc != err::E_SUCCESS) {
         SPDK_ERRLOG("write_object submit failed: %s(%d)\n", err::string_status(rc), rc);
         stop_app(EIO);
@@ -144,7 +151,8 @@ static void snapshot_pg_stress(void* arg1)
 
     SPDK_NOTICELOG("snapshot_pg_stress start, cpu count : %u\n", spdk_env_get_core_count());
     core_sharded::construct(core_sharded::system::begin(), spdk_env_get_core_count(), "snapshot_pg_stress");
-    auto* cli = new osd_client(server);
+    g_client = std::make_unique<osd_client>(server);
+    auto* cli = g_client.get();
     auto connect_done = [cli, server](void*, int res) {
         if (res != err::E_SUCCESS) {
             SPDK_ERRLOG("connect failed: %s(%d)\n", err::string_status(res), res);
@@ -240,5 +248,8 @@ int main(int argc, char* argv[])
     }
 
     boost::property_tree::read_json(std::string(g_json_conf), server.pt);
-    return spdk_app_start(&opts, snapshot_pg_stress, &server);
+    rc = spdk_app_start(&opts, snapshot_pg_stress, &server);
+    g_client.reset();
+    spdk_app_fini();
+    return rc;
 }
