@@ -11,6 +11,7 @@
 #include <array>
 #include <cassert>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -52,36 +53,73 @@ private:
     size_t _aliased_bytes{0};
 };
 
-// sendmsg can stop inside any vector or be interrupted. Keep progress across
-// both conditions, and cap each submission at the platform's IOV_MAX.
+enum class send_result { done, progress, retry, blocked, failed };
+
+inline constexpr size_t poll_send_budget = 256 * 1024;
+
+// Advance at most one sendmsg. The caller retains the buffers and cursor
+// across EAGAIN and supplies another poll budget when the socket is writable.
 template<typename Send>
-bool write_buffers(std::vector<iovec> buffers, size_t max_iov, Send send) {
-    if (max_iov == 0) return false;
-    size_t first = 0;
-    while (first < buffers.size()) {
-        while (first < buffers.size() && buffers[first].iov_len == 0) ++first;
-        if (first == buffers.size()) break;
-        msghdr message{};
-        message.msg_iov = buffers.data() + first;
-        message.msg_iovlen = std::min(max_iov, buffers.size() - first);
-        const auto written = send(message);
-        if (written < 0) {
-            if (errno == EINTR) continue;
-            return false;
-        }
-        if (written == 0) return false;
-        auto remaining = static_cast<size_t>(written);
-        while (first < buffers.size() && remaining >= buffers[first].iov_len) {
-            remaining -= buffers[first].iov_len;
-            ++first;
-        }
-        if (remaining != 0) {
-            if (first == buffers.size()) return false;
-            buffers[first].iov_base = static_cast<char*>(buffers[first].iov_base) + remaining;
-            buffers[first].iov_len -= remaining;
+send_result send_buffers(std::vector<iovec>& buffers, size_t& first, size_t max_iov, Send send,
+                         size_t byte_budget = std::numeric_limits<size_t>::max()) {
+    if (max_iov == 0 || byte_budget == 0) return send_result::failed;
+    while (first < buffers.size() && buffers[first].iov_len == 0) ++first;
+    if (first == buffers.size()) return send_result::done;
+
+    msghdr message{};
+    message.msg_iov = buffers.data() + first;
+    message.msg_iovlen = std::min(max_iov, buffers.size() - first);
+    // Limit aliased buffers as well as the small Protobuf segments. Restore
+    // the final iovec before advancing the cursor, including after EAGAIN.
+    iovec* capped = nullptr;
+    size_t original_length = 0;
+    if (byte_budget != std::numeric_limits<size_t>::max()) {
+        for (size_t i = 0; i < message.msg_iovlen; ++i) {
+            auto& entry = message.msg_iov[i];
+            if (entry.iov_len >= byte_budget) {
+                capped = &entry;
+                original_length = entry.iov_len;
+                entry.iov_len = byte_budget;
+                message.msg_iovlen = i + 1;
+                break;
+            }
+            byte_budget -= entry.iov_len;
         }
     }
-    return true;
+    const auto written = send(message);
+    if (capped) capped->iov_len = original_length;
+    if (written < 0) {
+        if (errno == EINTR) return send_result::retry;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) return send_result::blocked;
+        return send_result::failed;
+    }
+    if (written == 0) return send_result::failed;
+
+    auto remaining = static_cast<size_t>(written);
+    while (first < buffers.size() && remaining >= buffers[first].iov_len) {
+        remaining -= buffers[first].iov_len;
+        ++first;
+    }
+    if (remaining != 0) {
+        if (first == buffers.size()) return send_result::failed;
+        buffers[first].iov_base = static_cast<char*>(buffers[first].iov_base) + remaining;
+        buffers[first].iov_len -= remaining;
+    }
+    return first == buffers.size() ? send_result::done : send_result::progress;
+}
+
+template<typename Send>
+bool write_buffers(std::vector<iovec> buffers, size_t max_iov, Send send) {
+    size_t first = 0;
+    for (;;) {
+        switch (send_buffers(buffers, first, max_iov, send)) {
+        case send_result::done: return true;
+        case send_result::progress:
+        case send_result::retry: break;
+        case send_result::blocked:
+        case send_result::failed: return false;
+        }
+    }
 }
 } // namespace detail
 
@@ -107,11 +145,15 @@ public:
         return ok && static_cast<uint64_t>(_output.ByteCount()) == expected_size;
     }
 
-    bool write(int fd) const {
+    std::vector<iovec> buffers() const {
         std::vector<iovec> buffers{{const_cast<rpc_frame_header*>(&_header), sizeof(_header)}};
         buffers.insert(buffers.end(), _output.buffers().begin(), _output.buffers().end());
+        return buffers;
+    }
+
+    bool write(int fd) const {
         static const auto max_iov = static_cast<size_t>(std::max<long>(1, ::sysconf(_SC_IOV_MAX)));
-        return detail::write_buffers(std::move(buffers), max_iov, [fd](const msghdr& message) {
+        return detail::write_buffers(buffers(), max_iov, [fd](const msghdr& message) {
             return ::sendmsg(fd, &message, MSG_NOSIGNAL);
         });
     }

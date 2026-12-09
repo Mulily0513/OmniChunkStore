@@ -72,9 +72,8 @@ public:
         _hints.ai_port_space = RDMA_PS_TCP;
         _hints.ai_qp_type = ::IBV_QPT_RC;
 
-        if (_ep.passive) {
-            _hints.ai_flags = RAI_PASSIVE;
-        }
+        _hints.ai_flags = RAI_NUMERICHOST;
+        if (_ep.passive) _hints.ai_flags |= RAI_PASSIVE;
 
         int ret = rdma_getaddrinfo(
           _ep.addr.c_str(),

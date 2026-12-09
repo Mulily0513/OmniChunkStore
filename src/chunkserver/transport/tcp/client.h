@@ -3,12 +3,12 @@
  */
 #pragma once
 
+#include "transport/address_lookup.h"
 #include "transport/rpc/rpc_channel.h"
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
 #include "transport/tcp/protobuf_frame.h"
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
-#include "transport/tcp/execution.h"
 #include "observability/metrics.h"
 
 #include <google/protobuf/message.h>
@@ -17,7 +17,6 @@
 
 #include <arpa/inet.h>
 #include <cerrno>
-#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -29,15 +28,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <list>
 #include <memory>
-#include <mutex>
 #include <optional>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,14 +56,12 @@ public:
         return result;
     }
 
-    class connection final
-      : public std::enable_shared_from_this<connection>
-      , public msg::rpc_connection {
+    // Submission, polling and shutdown run on the owning Shard thread.
+    class connection final : public msg::rpc_connection {
     public:
-        connection(const int fd, std::string peer_address, execution executor = {})
+        connection(const int fd, std::string peer_address)
           : _fd(fd)
-          , _peer_address(std::move(peer_address))
-          , _execution(std::move(executor)) {}
+          , _peer_address(std::move(peer_address)) {}
 
         connection(const connection&) = delete;
         connection& operator=(const connection&) = delete;
@@ -76,23 +70,13 @@ public:
             stop();
         }
 
-        void start() {
-            _writer = std::thread([this] {
-                if (_execution.prepare_worker) _execution.prepare_worker();
-                write_requests();
-            });
-            _reader = std::thread([this] {
-                if (_execution.prepare_worker) _execution.prepare_worker();
-                read_responses();
-            });
-        }
+        bool is_running() const noexcept { return _fd >= 0; }
+        bool is_terminated() const noexcept override { return !is_running(); }
 
-    bool is_running() const noexcept {
-        return _running.load(std::memory_order_acquire);
-    }
-
-        bool is_terminated() const noexcept override {
-            return !is_running();
+        bool poll() {
+            if (!is_running()) return false;
+            const bool sent = poll_send();
+            return (is_running() && poll_receive()) || sent;
         }
 
         const std::string& peer_address() const noexcept {
@@ -100,17 +84,17 @@ public:
         }
 
         void stop() noexcept {
-            _running.store(false, std::memory_order_release);
-            _write_cv.notify_all();
-            close_socket();
-            fail_pending("connection terminated");
-
-            if (_reader.joinable() && std::this_thread::get_id() != _reader.get_id()) {
-                _reader.join();
-            }
-            if (_writer.joinable() && std::this_thread::get_id() != _writer.get_id()) {
-                _writer.join();
-            }
+            if (!is_running()) return;
+            const auto fd = std::exchange(_fd, -1);
+            ::shutdown(fd, SHUT_RDWR);
+            ::close(fd);
+            _send_vectors.clear();
+            _write_queue.clear();
+            _body = {};
+            decltype(_pending) pending;
+            pending.swap(_pending);
+            for (const auto& [_, call] : pending)
+                complete_call(call, 1, {}, "connection terminated");
         }
 
         void CallMethod(
@@ -131,7 +115,7 @@ public:
 
             pending_call call{controller, response, done};
             call.submitted_at = std::chrono::steady_clock::now();
-            const auto request_id = _next_request_id.fetch_add(1, std::memory_order_relaxed);
+            const auto request_id = _next_request_id++;
             const auto serialize_started_at = std::chrono::steady_clock::now();
             const auto service_name = method->service()->full_name();
             const auto method_name = method->name();
@@ -171,52 +155,14 @@ public:
               std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - serialize_started_at).count(), 0);
 
-            bool terminated;
-            {
-                std::lock_guard<std::mutex> lk(_pending_mutex);
-                terminated = !_running.load(std::memory_order_acquire);
-                if (!terminated) {
-                    _pending.emplace(request_id, call);
-                }
-            }
-            // A failure callback may synchronously remove this connection and
-            // call stop()/fail_pending(). Never invoke caller code while holding
-            // either transport mutex (Raft heartbeat failures do exactly this).
-            if (terminated) {
+            if (!is_running()) {
                 controller->SetFailed("connection terminated");
                 done->Run();
                 return;
             }
 
-            pending_call failed{};
-            bool queued = false;
-            {
-                std::lock_guard<std::mutex> lk(_write_mutex);
-                if (!_running.load(std::memory_order_acquire)) {
-                    {
-                        std::lock_guard<std::mutex> pending_lk(_pending_mutex);
-                        auto it = _pending.find(request_id);
-                        if (it != _pending.end()) {
-                            failed = it->second;
-                            _pending.erase(it);
-                        }
-                    }
-                } else {
-                    _write_queue.push_back(queued_request{
-                      std::move(frame), std::chrono::steady_clock::now(), std::move(bytes)});
-                    queued = true;
-                }
-            }
-            if (!queued) {
-                // fail_pending() may already own completion; only the thread
-                // that removed this request from _pending may finish it here.
-                if (failed.done) {
-                    failed.controller->SetFailed("connection terminated");
-                    failed.done->Run();
-                }
-                return;
-            }
-            _write_cv.notify_one();
+            _pending.emplace(request_id, call);
+            _write_queue.push_back({std::move(frame), std::chrono::steady_clock::now(), std::move(bytes)});
         }
 
     private:
@@ -232,152 +178,77 @@ public:
             std::chrono::steady_clock::time_point queued_at{};
             std::unique_ptr<msg::response_bytes> bytes;
 
-            bool write(int fd) {
-                if (!bytes) return write_full(fd, frame.data(), frame.size());
-                return detail::write_buffers(
-                  {{frame.data(), frame.size()}, {const_cast<char*>(bytes->data.get()), bytes->size}}, 2,
-                  [fd](const msghdr& message) { return ::sendmsg(fd, &message, MSG_NOSIGNAL); });
-            }
         };
 
-        void read_responses() noexcept {
-            while (_running.load(std::memory_order_acquire)) {
-                rpc_frame_header header{};
-                if (!read_full(_fd, &header, sizeof(header))) {
-                    break;
-                }
-                const auto response_frame_read_started_at = std::chrono::steady_clock::now();
+        bool poll_send() {
+            if (_write_queue.empty()) return false;
+            auto& request = _write_queue.front();
+            if (_send_vectors.empty()) {
+                _send_vectors.push_back({request.frame.data(), request.frame.size()});
+                if (request.bytes)
+                    _send_vectors.push_back({const_cast<char*>(request.bytes->data.get()), request.bytes->size});
+                _first_vector = 0;
+                _send_started = std::chrono::steady_clock::now();
+                observability::observe_stage("tcp_rpc", "request_queue_wait",
+                  std::chrono::duration_cast<std::chrono::microseconds>(_send_started - request.queued_at).count(), 0);
+            }
+            const auto result = detail::send_buffers(_send_vectors, _first_vector, 2,
+              [this](const msghdr& msg) { return ::sendmsg(_fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT); }, detail::poll_send_budget);
+            if (result == detail::send_result::done || result == detail::send_result::failed) {
+                observability::observe_stage("tcp_rpc", "request_send",
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - _send_started).count(),
+                  result == detail::send_result::failed);
+                _send_vectors.clear();
+                _write_queue.pop_front();
+                if (result == detail::send_result::failed) stop();
+            }
+            return result != detail::send_result::blocked;
+        }
 
+        bool poll_receive() {
+            const auto size = _reading_body ? _body.size() : sizeof(_header);
+            auto* data = _reading_body ? _body.data() : reinterpret_cast<char*>(&_header);
+            auto received = ::recv(_fd, data + _received, std::min(size - _received, size_t{64 * 1024}), MSG_DONTWAIT);
+            if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return false;
+            if (received <= 0) {
+                stop();
+                return true;
+            }
+            _received += static_cast<size_t>(received);
+            if (_received != size) return true;
+            if (!_reading_body) {
                 uint16_t flags{};
-                uint64_t request_id{};
-                uint32_t service_len{};
-                uint32_t method_len{};
-                uint32_t body_len{};
-                uint32_t status{};
-                if (!decode_header(
-                      header,
-                      &flags,
-                      &request_id,
-                      &service_len,
-                      &method_len,
-                      &body_len,
-                      &status) ||
-                    (flags & rpc_flag_response) == 0 ||
-                    service_len != 0 || method_len != 0) {
-                    break;
+                uint32_t service_len{}, method_len{}, body_len{};
+                if (!decode_header(_header, &flags, &_response_id, &service_len, &method_len, &body_len, &_status) ||
+                    (flags & rpc_flag_response) == 0 || service_len != 0 || method_len != 0) {
+                    stop();
+                    return true;
                 }
-
-                std::string body(body_len, '\0');
-                if (body_len > 0 && !read_full(_fd, body.data(), body.size())) {
-                    break;
-                }
-
-                pending_call call{};
-                {
-                    std::lock_guard<std::mutex> lk(_pending_mutex);
-                    auto it = _pending.find(request_id);
-                    if (it == _pending.end()) {
-                        continue;
-                    }
-                    call = it->second;
-                    _pending.erase(it);
-                }
-
-                const auto response_read_result = status == 0 ? 0 : 1;
-                observability::observe_stage(
-                  "tcp_rpc", "response_frame_read",
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - response_frame_read_started_at).count(),
-                  response_read_result);
-                observability::observe_stage(
-                  "tcp_rpc", "round_trip",
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - call.submitted_at).count(),
-                  response_read_result);
-
-                dispatch_completion(
-                  std::move(call),
-                  status,
-                  body,
-                  status != 0 ? "remote rpc failed" : "parse rpc response failed");
-            }
-
-            bool expected = true;
-            _running.compare_exchange_strong(expected, false);
-            _write_cv.notify_all();
-            fail_pending("connection closed");
-            close_socket();
-        }
-
-        void write_requests() noexcept {
-            while (true) {
-                queued_request request;
-                {
-                    std::unique_lock<std::mutex> lk(_write_mutex);
-                    _write_cv.wait(lk, [this] {
-                        return !_running.load(std::memory_order_acquire) || !_write_queue.empty();
-                    });
-                    if (!_running.load(std::memory_order_acquire)) {
-                        _write_queue.clear();
-                        return;
-                    }
-                    request = std::move(_write_queue.front());
-                    _write_queue.pop_front();
-                }
-
-                observability::observe_stage(
-                  "tcp_rpc", "request_queue_wait",
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - request.queued_at).count(),
-                  0);
-                const auto write_started_at = std::chrono::steady_clock::now();
-                const bool write_ok = request.write(_fd);
-                observability::observe_stage(
-                  "tcp_rpc", "request_send",
-                  std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - write_started_at).count(),
-                  write_ok ? 0 : 1);
-                if (!write_ok) {
-                    _running.store(false, std::memory_order_release);
-                    _write_cv.notify_all();
-                    fail_pending("send rpc request failed");
-                    close_socket();
-                    return;
+                _response_started = std::chrono::steady_clock::now();
+                if (body_len != 0) {
+                    _body.resize(body_len);
+                    _received = 0;
+                    _reading_body = true;
+                    return true;
                 }
             }
-        }
 
-        void close_socket() noexcept {
-            bool expected = false;
-            if (!_socket_closed.compare_exchange_strong(expected, true)) {
-                return;
-            }
-            ::shutdown(_fd, SHUT_RDWR);
-            ::close(_fd);
-        }
-
-        struct completion_context {
-            std::shared_ptr<connection> owner{};
-            pending_call call{};
-            uint32_t status{0};
-            std::string body{};
-            std::string error{};
-            std::chrono::steady_clock::time_point enqueued_at{};
-        };
-
-        static void run_completion(void* arg) noexcept {
-            auto context = std::unique_ptr<completion_context>{
-              static_cast<completion_context*>(arg)};
-            observability::observe_stage(
-              "tcp_rpc", "callback_wait",
-              std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - context->enqueued_at).count(),
-              context->status == 0 ? 0 : 1);
-            context->owner->complete_call(
-              std::move(context->call),
-              context->status,
-              std::move(context->body),
-              context->error.c_str());
+            _received = 0;
+            _reading_body = false;
+            auto body = std::exchange(_body, {});
+            const auto iter = _pending.find(_response_id);
+            if (iter == _pending.end()) return true;
+            const auto call = iter->second;
+            _pending.erase(iter);
+            const auto now = std::chrono::steady_clock::now();
+            observability::observe_stage("tcp_rpc", "response_frame_read",
+              std::chrono::duration_cast<std::chrono::microseconds>(now - _response_started).count(), _status != 0);
+            observability::observe_stage("tcp_rpc", "round_trip",
+              std::chrono::duration_cast<std::chrono::microseconds>(now - call.submitted_at).count(), _status != 0);
+            complete_call(call, _status, std::move(body),
+                          _status != 0 ? "remote rpc failed" : "parse rpc response failed");
+            return true;
         }
 
         void complete_call(
@@ -402,68 +273,28 @@ public:
             call.done->Run();
         }
 
-        void dispatch_completion(
-          pending_call call,
-          const uint32_t status,
-          std::string body,
-          const char* error) noexcept {
-            if (!_execution.post_completion) {
-                complete_call(std::move(call), status, std::move(body), error);
-                return;
-            }
-
-            auto context = std::make_unique<completion_context>();
-            context->owner = shared_from_this();
-            context->call = std::move(call);
-            context->status = status;
-            context->body = std::move(body);
-            context->error = error;
-            context->enqueued_at = std::chrono::steady_clock::now();
-            auto* raw_context = context.release();
-            if (_execution.post_completion(run_completion, raw_context) != 0) {
-                // A rejected dispatch cannot safely fall back to the reader
-                // thread: the callback's request state belongs to the executor.
-                std::unique_ptr<completion_context> abandoned{raw_context};
-                std::fprintf(stderr, "drop RPC completion for %s: executor unavailable\n",
-                             _peer_address.c_str());
-            }
-        }
-
-        void fail_pending(const char* reason) noexcept {
-            std::vector<pending_call> pending;
-            {
-                std::lock_guard<std::mutex> lk(_pending_mutex);
-                for (const auto& [_, call] : _pending) {
-                    pending.push_back(call);
-                }
-                _pending.clear();
-            }
-            for (auto& call : pending) {
-                dispatch_completion(std::move(call), 1, {}, reason);
-            }
-        }
-
         int _fd{-1};
-        std::string _peer_address{};
-        execution _execution;
-        std::atomic<bool> _running{true};
-        std::atomic<bool> _socket_closed{false};
-        std::atomic<uint64_t> _next_request_id{1};
-        std::mutex _write_mutex{};
-        std::condition_variable _write_cv{};
-        std::deque<queued_request> _write_queue{};
-        std::mutex _pending_mutex{};
-        std::unordered_map<uint64_t, pending_call> _pending{};
-        std::thread _writer{};
-        std::thread _reader{};
+        std::string _peer_address;
+        uint64_t _next_request_id{1};
+        std::deque<queued_request> _write_queue;
+        std::unordered_map<uint64_t, pending_call> _pending;
+        std::vector<iovec> _send_vectors;
+        size_t _first_vector{};
+        std::chrono::steady_clock::time_point _send_started{};
+        rpc_frame_header _header{};
+        std::string _body;
+        size_t _received{};
+        bool _reading_body{};
+        uint64_t _response_id{};
+        uint32_t _status{};
+        std::chrono::steady_clock::time_point _response_started{};
     };
 
     using connection_callback = std::function<void(bool, std::shared_ptr<connection>)>;
 
-    client(std::string name, std::shared_ptr<options> opts, execution executor = {})
+    client(std::string name, std::shared_ptr<options> opts)
       : _name(std::move(name))
-      , _opts(std::move(opts))
-      , _execution(std::move(executor)) {}
+      , _opts(std::move(opts)) {}
 
     client(const client&) = delete;
     client& operator=(const client&) = delete;
@@ -487,11 +318,8 @@ public:
         _started.store(false, std::memory_order_release);
         decltype(_connecting) connecting;
         connecting.swap(_connecting);
-        std::vector<std::shared_ptr<connection>> connections;
-        {
-            std::lock_guard<std::mutex> lk(_connections_mutex);
-            connections.swap(_connections);
-        }
+        decltype(_connections) connections;
+        connections.swap(_connections);
         for (auto& connection : connections) {
             connection->stop();
         }
@@ -514,17 +342,21 @@ public:
             return;
         }
 
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* result = nullptr;
-        const auto port_string = std::to_string(port);
-        if (::getaddrinfo(address.c_str(), port_string.c_str(), &hints, &result) != 0) {
-            callback(false, nullptr);
+        auto attempt = std::make_unique<connect_attempt>(std::move(address), port, std::move(callback));
+        auto& lookup = *attempt->lookup;
+        addrinfo numeric_hints = lookup.hints;
+        numeric_hints.ai_flags |= AI_NUMERICHOST;
+        if (::getaddrinfo(lookup.host.c_str(), lookup.service.c_str(), &numeric_hints, &lookup.request.ar_result) != 0) {
+            if (!address_lookup::start_async(attempt->lookup)) {
+                attempt->callback(false, nullptr);
+                return;
+            }
+            attempt->deadline = connect_deadline();
+            _connecting.push_back(std::move(attempt));
             return;
         }
 
-        auto attempt = std::make_unique<connect_attempt>(result, std::move(address), std::move(callback));
+        attempt->next = lookup.request.ar_result;
         if (start_next_address(*attempt) == dial_status::pending) {
             _connecting.push_back(std::move(attempt));
             return;
@@ -533,8 +365,36 @@ public:
     }
 
     bool poll_connections() {
-        for (auto iter = _connecting.begin(); iter != _connecting.end(); ++iter) {
+        bool busy = poll_connecting();
+        const auto count = std::min(size_t{64}, _connections.size());
+        for (size_t i = 0; i < count && !_connections.empty(); ++i) {
+            auto connection = _connections.front();
+            _connections.splice(_connections.end(), _connections, _connections.begin());
+            busy |= connection->poll();
+            if (!connection->is_running()) _connections.remove(connection);
+        }
+        return busy;
+    }
+
+private:
+    bool poll_connecting() {
+        const auto count = std::min(size_t{64}, _connecting.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto iter = _connecting.begin();
+            _connecting.splice(_connecting.end(), _connecting, iter);
             auto& attempt = **iter;
+            if (attempt.fd < 0) {
+                if (attempt.lookup->ready.load(std::memory_order_acquire)) {
+                    attempt.next = attempt.lookup->request.ar_result;
+                    if (start_next_address(attempt) == dial_status::pending) continue;
+                } else if (std::chrono::steady_clock::now() < attempt.deadline) {
+                    continue;
+                }
+                auto completed = std::move(*iter);
+                _connecting.erase(iter);
+                finish_connection(std::move(completed));
+                return true;
+            }
             pollfd descriptor{attempt.fd, POLLOUT, 0};
             const auto ready = ::poll(&descriptor, 1, 0);
             if ((ready == 0 || (ready < 0 && errno == EINTR)) &&
@@ -544,7 +404,7 @@ public:
             socklen_t error_size = sizeof(error);
             if (!(ready > 0 && (descriptor.revents & POLLOUT) &&
                   ::getsockopt(attempt.fd, SOL_SOCKET, SO_ERROR, &error, &error_size) == 0 &&
-                  error == 0 && make_blocking(attempt.fd))) {
+                  error == 0)) {
                 ::close(std::exchange(attempt.fd, -1));
                 if (start_next_address(attempt) == dial_status::pending) continue;
             }
@@ -557,6 +417,7 @@ public:
         return false;
     }
 
+public:
     void remove_connection(
       std::shared_ptr<connection> connection_ptr,
       std::function<void(bool)> callback) {
@@ -564,13 +425,8 @@ public:
             callback(false);
             return;
         }
+        _connections.remove(connection_ptr);
         connection_ptr->stop();
-        {
-            std::lock_guard<std::mutex> lk(_connections_mutex);
-            _connections.erase(
-              std::remove(_connections.begin(), _connections.end(), connection_ptr),
-              _connections.end());
-        }
         callback(true);
     }
 
@@ -578,24 +434,24 @@ private:
     enum class dial_status { pending, finished };
 
     struct connect_attempt {
-        connect_attempt(addrinfo* result, std::string peer, connection_callback done)
-          : addresses(result, ::freeaddrinfo), next(result), address(std::move(peer)), callback(std::move(done)) {}
+        connect_attempt(std::string peer, uint16_t port, connection_callback done)
+          : lookup(std::make_shared<address_lookup>(std::move(peer), port)), callback(std::move(done)) {}
 
         ~connect_attempt() {
             if (fd >= 0) ::close(fd);
         }
 
-        std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> addresses;
-        addrinfo* next;
-        std::string address;
+        std::shared_ptr<address_lookup> lookup;
+        addrinfo* next{};
         connection_callback callback;
         std::chrono::steady_clock::time_point deadline{};
         int fd{-1};
     };
 
-    static bool make_blocking(int fd) {
-        const auto flags = ::fcntl(fd, F_GETFL, 0);
-        return flags >= 0 && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
+    std::chrono::steady_clock::time_point connect_deadline() const {
+        const auto minimum = std::chrono::milliseconds{1};
+        return std::chrono::steady_clock::now() +
+          (_opts ? std::max(minimum, _opts->connect_timeout) : minimum);
     }
 
     dial_status start_next_address(connect_attempt& attempt) const {
@@ -610,12 +466,10 @@ private:
             const auto result = ::connect(fd, entry->ai_addr, entry->ai_addrlen);
             if (result != 0 && errno == EINPROGRESS) {
                 attempt.fd = fd;
-                const auto minimum = std::chrono::milliseconds{1};
-                attempt.deadline = std::chrono::steady_clock::now() +
-                  (_opts ? std::max(minimum, _opts->connect_timeout) : minimum);
+                attempt.deadline = connect_deadline();
                 return dial_status::pending;
             }
-            if (result == 0 && make_blocking(fd)) {
+            if (result == 0) {
                 attempt.fd = fd;
                 break;
             }
@@ -630,23 +484,17 @@ private:
             return;
         }
 
-        auto channel = std::make_shared<connection>(attempt->fd, std::move(attempt->address), _execution);
+        auto channel = std::make_shared<connection>(attempt->fd, attempt->lookup->host);
         attempt->fd = -1;
-        channel->start();
-        {
-            std::lock_guard<std::mutex> lk(_connections_mutex);
-            _connections.push_back(channel);
-        }
+        _connections.push_back(channel);
         attempt->callback(true, std::move(channel));
     }
 
     std::string _name{};
     std::shared_ptr<options> _opts{};
-    execution _execution;
     std::atomic<bool> _started{false};
     std::list<std::unique_ptr<connect_attempt>> _connecting{};
-    std::mutex _connections_mutex{};
-    std::vector<std::shared_ptr<connection>> _connections{};
+    std::list<std::shared_ptr<connection>> _connections{};
 };
 
 } // namespace msg::tcp

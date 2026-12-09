@@ -9,5 +9,6 @@ compile_library(
     protobuf
     ibverbs
     rdmacm
+    anl
     omnistore_chunkserver_observability
 )

@@ -6,7 +6,6 @@
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
 #include "transport/tcp/protobuf_frame.h"
-#include "transport/tcp/execution.h"
 #include "observability/metrics.h"
 
 #include <google/protobuf/descriptor.h>
@@ -18,21 +17,20 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <pthread.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -57,8 +55,8 @@ public:
         }
     };
 
-    explicit server(std::shared_ptr<options> opts, worker_setup prepare_worker = nullptr)
-      : _opts(std::move(opts)), _prepare_worker(prepare_worker) {}
+    explicit server(std::shared_ptr<options> opts)
+      : _opts(std::move(opts)) {}
 
     server(const server&) = delete;
     server& operator=(const server&) = delete;
@@ -113,56 +111,86 @@ public:
         }
     }
 
-    void start() {
-        if (_listen_fd < 0) {
-            throw std::runtime_error{"TCP listener has not been created"};
+    void start_polled() {
+        const int flags = ::fcntl(_listen_fd, F_GETFL);
+        if (flags < 0 || ::fcntl(_listen_fd, F_SETFL, flags | O_NONBLOCK) < 0)
+            throw std::runtime_error{"failed to configure nonblocking TCP listener"};
+        _running = true;
+    }
+
+    bool poll() {
+        if (!_running) return false;
+        bool busy = false;
+        for (size_t i = 0; i < 16 && _listen_fd >= 0; ++i) {
+            const int fd = ::accept4(_listen_fd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) break;
+            int one = 1;
+            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            _connections.push_back(std::make_shared<connection_state>(fd));
+            busy = true;
         }
-        bool expected = false;
-        if (!_running.compare_exchange_strong(expected, true)) {
-            return;
+
+        const bool closing = static_cast<bool>(_on_drained);
+        const bool deadline_reached = closing && std::chrono::steady_clock::now() >= _drain_deadline;
+        const auto count = std::min(size_t{64}, _connections.size());
+        for (size_t i = 0; i < count && !_connections.empty(); ++i) {
+            if (_poll_index >= _connections.size()) _poll_index = 0;
+            auto conn = _connections[_poll_index];
+            if (conn->running.load(std::memory_order_acquire)) {
+                // Count requests until their responses leave the socket, so a
+                // slow peer cannot grow the response queue indefinitely.
+                if (!closing && conn->pending < max_pending_requests) {
+                    const auto state = conn->reader.receive(conn->fd);
+                    if (state == request_reader::result::ready) {
+                        ++conn->pending;
+                        dispatch(conn, conn->reader);
+                        conn->reader = {};
+                    } else if (state == request_reader::result::closed) {
+                        conn->stop();
+                    }
+                    busy |= state != request_reader::result::blocked;
+                }
+                if (!deadline_reached) busy |= conn->poll_write();
+                if (closing && (deadline_reached || conn->pending == 0)) {
+                    conn->stop();
+                    busy = true;
+                }
+            }
+            if (!conn->running.load(std::memory_order_acquire)) {
+                conn->stop();
+                _draining.emplace_back(conn);
+                _connections[_poll_index] = std::move(_connections.back());
+                _connections.pop_back();
+            } else {
+                ++_poll_index;
+            }
         }
-        _accept_thread = std::thread([this] {
-            // Connection workers inherit the accept worker's affinity.
-            if (_prepare_worker) _prepare_worker();
-            ::pthread_setname_np(::pthread_self(), "omni_tcp_accept");
-            accept_connections();
-        });
+        std::erase_if(_draining, [](const auto& conn) { return conn.expired(); });
+        if (closing && _connections.empty() && drained()) {
+            _running = false;
+            auto done = std::exchange(_on_drained, {});
+            done();
+            return true;
+        }
+        return busy;
+    }
+
+    // Keep the owner poller alive to flush dispatched replies. The deadline
+    // bounds socket draining, but every service closure must still release.
+    void begin_drain(std::chrono::milliseconds timeout, std::function<void()> done) {
+        if (_listen_fd >= 0) ::close(std::exchange(_listen_fd, -1));
+        _drain_deadline = std::chrono::steady_clock::now() + timeout;
+        _on_drained = std::move(done);
     }
 
     void stop(std::function<void()> callback = {}) noexcept {
-        const auto was_running = _running.exchange(false);
-        if (_listen_fd >= 0) {
-            ::shutdown(_listen_fd, SHUT_RDWR);
-            ::close(_listen_fd);
+        _running = false;
+        if (_listen_fd >= 0) ::close(_listen_fd);
+        for (auto& connection : _connections) {
+            _draining.emplace_back(connection);
+            connection->stop();
         }
-        if (was_running) {
-
-            if (_accept_thread.joinable() && std::this_thread::get_id() != _accept_thread.get_id()) {
-                _accept_thread.join();
-            }
-
-            std::vector<std::shared_ptr<connection_state>> connections;
-            {
-                std::lock_guard<std::mutex> lk(_connections_mutex);
-                connections = _connections;
-            }
-            for (auto& connection : connections) {
-                _draining.emplace_back(connection);
-                connection->stop();
-            }
-
-            std::vector<std::thread> threads;
-            {
-                std::lock_guard<std::mutex> lk(_connections_mutex);
-                threads.swap(_connection_threads);
-                _connections.clear();
-            }
-            for (auto& thread : threads) {
-                if (thread.joinable() && std::this_thread::get_id() != thread.get_id()) {
-                    thread.join();
-                }
-            }
-        }
+        _connections.clear();
         _listen_fd = -1;
         if (callback) {
             callback();
@@ -179,6 +207,55 @@ public:
     uint16_t listen_port() const noexcept { return _port; }
 
 private:
+    static constexpr size_t max_pending_requests = 64;
+
+    struct request_reader {
+        enum class result { progress, blocked, ready, closed };
+
+        result receive(int fd) {
+            constexpr size_t receive_budget = 64 * 1024;
+            auto* data = _header_ready ? _payload.data() : reinterpret_cast<uint8_t*>(&_header);
+            const auto size = _header_ready ? _payload.size() - 1 : sizeof(_header);
+            const auto received = ::recv(fd, data + _offset, std::min(size - _offset, receive_budget), 0);
+            if (received < 0) {
+                if (errno == EINTR) return result::progress;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) return result::blocked;
+                return result::closed;
+            }
+            if (received == 0) return result::closed;
+            _offset += static_cast<size_t>(received);
+            if (_offset != size) return result::progress;
+            if (_header_ready) return result::ready;
+
+            uint16_t flags{};
+            uint32_t status{}, body_len{};
+            if (!decode_header(_header, &flags, &request_id, &_service_len, &_method_len, &body_len, &status)
+                || flags != 0 || status != 0)
+                return result::closed;
+            _payload.resize(static_cast<size_t>(_service_len) + _method_len + body_len + 1);
+            _header_ready = true;
+            _offset = 0;
+            return _payload.size() == 1 ? result::ready : result::progress;
+        }
+
+        std::string service() const {
+            return {reinterpret_cast<const char*>(_payload.data()), _service_len};
+        }
+        std::string method() const {
+            return {reinterpret_cast<const char*>(_payload.data() + _service_len), _method_len};
+        }
+        const uint8_t* body() const { return _payload.data() + _service_len + _method_len; }
+        int body_size() const { return static_cast<int>(_payload.size() - 1 - _service_len - _method_len); }
+
+        uint64_t request_id{};
+    private:
+        rpc_frame_header _header{};
+        bool _header_ready{};
+        size_t _offset{};
+        uint32_t _service_len{}, _method_len{};
+        std::vector<uint8_t> _payload;
+    };
+
     struct connection_state {
         explicit connection_state(const int value)
           : fd(value) {}
@@ -193,25 +270,16 @@ private:
             stop();
         }
 
-        void start() {
-            writer = std::thread([this] {
-                ::pthread_setname_np(::pthread_self(), "omni_tcp_tx");
-                write_responses();
-            });
-        }
-
         void stop() noexcept {
-            // Server shutdown and the socket reader may stop this connection
-            // together. std::thread::join is not safe for concurrent callers.
-            std::lock_guard<std::mutex> stop_lock(stop_mutex);
             running.store(false, std::memory_order_release);
-            write_cv.notify_all();
-            close_socket();
-            if (writer.joinable() && std::this_thread::get_id() != writer.get_id()) {
-                writer.join();
+            if (fd >= 0) {
+                ::shutdown(fd, SHUT_RDWR);
+                ::close(fd);
+                fd = -1;
             }
-            std::lock_guard<std::mutex> write_lock(write_mutex);
+            std::lock_guard lock(write_mutex);
             write_queue.clear();
+            sending.reset();
         }
 
         bool enqueue_response(std::string frame) noexcept {
@@ -225,68 +293,55 @@ private:
             }
             response.queued_at = std::chrono::steady_clock::now();
             write_queue.push_back(std::move(response));
-            write_cv.notify_one();
             return true;
         }
 
-    private:
-        void close_socket() noexcept {
-            bool expected = false;
-            if (!socket_closed.compare_exchange_strong(expected, true)) {
-                return;
-            }
-            ::shutdown(fd, SHUT_RDWR);
-            ::close(fd);
-        }
-
-        void write_responses() noexcept {
-            while (true) {
-                queued_response response;
-                {
-                    std::unique_lock<std::mutex> lk(write_mutex);
-                    write_cv.wait(lk, [this] {
-                        return !running.load(std::memory_order_acquire) || !write_queue.empty();
-                    });
-                    if (!running.load(std::memory_order_acquire)) {
-                        write_queue.clear();
-                        return;
-                    }
-                    response = std::move(write_queue.front());
-                    write_queue.pop_front();
-                }
-
+        bool poll_write() {
+            if (!running.load(std::memory_order_acquire)) return false;
+            if (!sending) {
+                std::lock_guard lock(write_mutex);
+                if (write_queue.empty()) return false;
+                sending.emplace(std::move(write_queue.front()));
+                write_queue.pop_front();
+                if (sending->segmented)
+                    vectors = sending->segmented->buffers();
+                else
+                    vectors = {{sending->frame.data(), sending->frame.size()}};
+                first_vector = 0;
+                write_started_at = std::chrono::steady_clock::now();
                 observability::observe_stage(
                   "tcp_rpc_server", "response_queue_wait",
                   std::chrono::duration_cast<std::chrono::microseconds>(
-                    std::chrono::steady_clock::now() - response.queued_at).count(),
-                  0);
-
-                const auto write_started_at = std::chrono::steady_clock::now();
-                const bool write_ok = response.segmented ? response.segmented->write(fd) :
-                    write_full(fd, response.frame.data(), response.frame.size());
+                    write_started_at - sending->queued_at).count(), 0);
+            }
+            const auto result = detail::send_buffers(vectors, first_vector, 64, [this](const msghdr& message) {
+                return ::sendmsg(fd, &message, MSG_NOSIGNAL);
+            }, detail::poll_send_budget);
+            if (result == detail::send_result::failed || result == detail::send_result::done) {
                 observability::observe_stage(
                   "tcp_rpc_server", "response_send",
                   std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - write_started_at).count(),
-                  write_ok ? 0 : 1);
-                if (!write_ok) {
-                    running.store(false, std::memory_order_release);
-                    write_cv.notify_all();
-                    close_socket();
-                    return;
-                }
+                  result == detail::send_result::failed ? 1 : 0);
+                --pending;
+                vectors.clear();
+                sending.reset();
             }
+            if (result == detail::send_result::failed) stop();
+            return result != detail::send_result::blocked;
         }
 
-    public:
+        request_reader reader;
+        std::optional<queued_response> sending;
+        std::vector<iovec> vectors;
+        size_t first_vector{};
+        size_t pending{};
+        std::chrono::steady_clock::time_point write_started_at{};
+
         int fd{-1};
         std::atomic<bool> running{true};
-        std::atomic<bool> socket_closed{false};
-        std::mutex stop_mutex{};
         std::mutex write_mutex{};
-        std::condition_variable write_cv{};
         std::deque<queued_response> write_queue{};
-        std::thread writer{};
     };
 
     class response_closure final : public ::google::protobuf::Closure {
@@ -354,36 +409,6 @@ private:
         std::shared_ptr<msg::rpc_controller> _controller{};
     };
 
-    void accept_connections() noexcept {
-        while (_running.load(std::memory_order_acquire)) {
-            sockaddr_in peer{};
-            socklen_t peer_len = sizeof(peer);
-            const auto fd = ::accept(
-              _listen_fd,
-              reinterpret_cast<sockaddr*>(&peer),
-              &peer_len);
-            if (fd < 0) {
-                if (_running.load(std::memory_order_acquire)) {
-                    continue;
-                }
-                break;
-            }
-
-            int one = 1;
-            ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            auto connection = std::make_shared<connection_state>(fd);
-            connection->start();
-            {
-                std::lock_guard<std::mutex> lk(_connections_mutex);
-                _connections.push_back(connection);
-                _connection_threads.emplace_back([this, connection] {
-                    ::pthread_setname_np(::pthread_self(), "omni_tcp_rx");
-                    serve_connection(connection);
-                });
-            }
-        }
-    }
-
     ::google::protobuf::Service* find_service(const std::string& name) const {
         std::lock_guard<std::mutex> lk(_services_mutex);
         for (auto* service : _services) {
@@ -395,98 +420,59 @@ private:
         return nullptr;
     }
 
-    void serve_connection(const std::shared_ptr<connection_state>& connection) noexcept {
-        while (_running.load(std::memory_order_acquire) &&
-               connection->running.load(std::memory_order_acquire)) {
-            rpc_frame_header header{};
-            if (!read_full(connection->fd, &header, sizeof(header))) {
-                break;
-            }
-            const auto request_frame_read_started_at = std::chrono::steady_clock::now();
+    void dispatch(const std::shared_ptr<connection_state>& connection, const request_reader& reader) {
+        const auto request_id = reader.request_id;
+        auto service_name = reader.service();
+        auto method_name = reader.method();
 
-            uint16_t flags{};
-            uint64_t request_id{};
-            uint32_t service_len{};
-            uint32_t method_len{};
-            uint32_t body_len{};
-            uint32_t status{};
-            if (!decode_header(
-                  header,
-                  &flags,
-                  &request_id,
-                  &service_len,
-                  &method_len,
-                  &body_len,
-                  &status) ||
-                flags != 0 || status != 0) {
-                break;
-            }
-
-            std::string service_name(service_len, '\0');
-            std::string method_name(method_len, '\0');
-            std::vector<uint8_t> body(body_len);
-            if ((service_len > 0 && !read_full(connection->fd, service_name.data(), service_len)) ||
-                (method_len > 0 && !read_full(connection->fd, method_name.data(), method_len)) ||
-                (body_len > 0 && !read_full(connection->fd, body.data(), body_len))) {
-                break;
-            }
-            observability::observe_stage(
-              "tcp_rpc_server", "request_frame_read",
-              std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - request_frame_read_started_at).count(),
-              0);
-
-            auto* service = find_service(service_name);
-            const auto* method = service ? service->GetDescriptor()->FindMethodByName(method_name) : nullptr;
-            if (!method) {
-                send_error(connection, request_id);
-                continue;
-            }
-
-            auto request = std::unique_ptr<::google::protobuf::Message>(
-              service->GetRequestPrototype(method).New());
-            auto response = std::unique_ptr<::google::protobuf::Message>(
-              service->GetResponsePrototype(method).New());
-            const auto parse_started_at = std::chrono::steady_clock::now();
-            const bool parsed = request->ParseFromArray(
-              body.data(), static_cast<int>(body.size()));
-            observability::observe_stage(
-              "tcp_rpc_server", "request_parse",
-              std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - parse_started_at).count(),
-              parsed ? 0 : 1);
-            if (!parsed) {
-                send_error(connection, request_id);
-                continue;
-            }
-
-            auto controller = std::make_shared<msg::rpc_controller>();
-            char peer_address[INET_ADDRSTRLEN]{};
-            sockaddr_in peer{};
-            socklen_t peer_len = sizeof(peer);
-            if (::getpeername(
-                  connection->fd,
-                  reinterpret_cast<sockaddr*>(&peer),
-                  &peer_len) == 0 &&
-                ::inet_ntop(AF_INET, &peer.sin_addr, peer_address, sizeof(peer_address))) {
-                controller->attach_peer_address(peer_address);
-            }
-
-            auto* done = new response_closure(
-              connection,
-              request_id,
-              std::move(request),
-              std::move(response),
-              controller);
-            service->CallMethod(
-              method,
-              controller.get(),
-              done->request(),
-              done->response(),
-              done);
+        auto* service = find_service(service_name);
+        const auto* method = service ? service->GetDescriptor()->FindMethodByName(method_name) : nullptr;
+        if (!method) {
+            send_error(connection, request_id);
+            return;
         }
 
-        connection->stop();
+        auto request = std::unique_ptr<::google::protobuf::Message>(
+          service->GetRequestPrototype(method).New());
+        auto response = std::unique_ptr<::google::protobuf::Message>(
+          service->GetResponsePrototype(method).New());
+        const auto parse_started_at = std::chrono::steady_clock::now();
+        const bool parsed = request->ParseFromArray(
+          reader.body(), reader.body_size());
+        observability::observe_stage(
+          "tcp_rpc_server", "request_parse",
+          std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - parse_started_at).count(),
+          parsed ? 0 : 1);
+        if (!parsed) {
+            send_error(connection, request_id);
+            return;
+        }
+
+        auto controller = std::make_shared<msg::rpc_controller>();
+        char peer_address[INET_ADDRSTRLEN]{};
+        sockaddr_in peer{};
+        socklen_t peer_len = sizeof(peer);
+        if (::getpeername(
+              connection->fd,
+              reinterpret_cast<sockaddr*>(&peer),
+              &peer_len) == 0 &&
+            ::inet_ntop(AF_INET, &peer.sin_addr, peer_address, sizeof(peer_address))) {
+            controller->attach_peer_address(peer_address);
+        }
+
+        auto* done = new response_closure(
+          connection,
+          request_id,
+          std::move(request),
+          std::move(response),
+          controller);
+        service->CallMethod(
+          method,
+          controller.get(),
+          done->request(),
+          done->response(),
+          done);
     }
 
     void send_error(const std::shared_ptr<connection_state>& connection, const uint64_t request_id) noexcept {
@@ -499,17 +485,16 @@ private:
     }
 
     std::shared_ptr<options> _opts{};
-    worker_setup _prepare_worker;
     int _listen_fd{-1};
     uint16_t _port{0};
-    std::atomic<bool> _running{false};
-    std::thread _accept_thread{};
+    bool _running{false};
+    std::function<void()> _on_drained;
+    std::chrono::steady_clock::time_point _drain_deadline{};
     mutable std::mutex _services_mutex{};
     std::vector<::google::protobuf::Service*> _services{};
-    std::mutex _connections_mutex{};
     std::vector<std::weak_ptr<connection_state>> _draining;
     std::vector<std::shared_ptr<connection_state>> _connections{};
-    std::vector<std::thread> _connection_threads{};
+    size_t _poll_index{};
 };
 
 } // namespace msg::tcp

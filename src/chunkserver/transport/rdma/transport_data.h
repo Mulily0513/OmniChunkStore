@@ -329,6 +329,10 @@ public:
         return m->ParseFromZeroCopyStream(&stream);
     }
 
+    bool has_partial_read() const noexcept {
+        return _data_start_offset != 0;
+    }
+
     bool mark_bad_read(::ibv_send_wr* bad) noexcept {
         return mark_bad_post(
           bad,

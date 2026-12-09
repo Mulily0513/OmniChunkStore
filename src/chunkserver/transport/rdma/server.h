@@ -50,14 +50,18 @@ private:
 
     struct rpc_task;
 
+    struct active_rpc {
+        rpc_task* receiving{};
+        std::unique_ptr<transport_data> sent_reply;
+    };
+
     struct connection_record {
         std::unique_ptr<socket> sock;
         work_request_id dispatch_id;
         std::unique_ptr<memory_pool<::ibv_recv_wr>> recv_pool{nullptr};
         std::unique_ptr<memory_pool<::ibv_recv_wr>::net_context*[]> recv_ctx{nullptr};
         std::unordered_map<work_request_id::value_type, memory_pool<::ibv_recv_wr>::net_context*> recv_ctx_map{};
-        std::unordered_map<transport_data::correlation_index_type, rpc_task*> rpc_tasks{};
-        std::list<std::unique_ptr<::ibv_wc>> cqe_list{};
+        std::unordered_map<transport_data::correlation_index_type, active_rpc> rpc_tasks{};
         bool should_signal{false};
         int32_t onflight_send_wr{0};
     };
@@ -76,8 +80,14 @@ private:
         std::unique_ptr<transport_data> response_data{nullptr};
         memory_pool<::ibv_recv_wr>::net_context* recv_ctx{nullptr};
         std::optional<status> reply_status{};
+        bool reply_serialized{};
         std::chrono::system_clock::time_point start_at{std::chrono::system_clock::now()};
         server* this_server{nullptr};
+    };
+
+    struct timed_out_read {
+        std::shared_ptr<connection_record> connection;
+        std::unique_ptr<transport_data> data;
     };
 
 public:
@@ -220,11 +230,7 @@ public:
     server(::spdk_thread* thread, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
       : _thread{thread}
       , _ib_cm_event_poller{_thread}
-      , _cq_poller{_thread}
-      , _cqe_poller{_thread}
-      , _task_poller{_thread}
-      , _task_read_poller{_thread}
-      , _task_reply_poller{_thread}
+      , _data_poller{_thread}
       , _stop_poller{_thread}
       , _opts{std::move(opts)}
       , _dev{std::make_shared<device>(process_ib_event)}
@@ -503,18 +509,19 @@ private:
     }
 
     auto send_reply(rpc_task* task) {
-        auto s = task->reply_status.value();
-        SPDK_DEBUGLOG(msg, "send reply with status %s\n", string_status(s));
-        auto reply_status = std::make_unique<reply_meta>(
-          static_cast<std::underlying_type_t<status>>(s));
-        if (s != status::success) {
-            task->response_data->serialize_data(reply_status.get());
-        } else {
-            task->response_data->serialize_data(reply_status.get(), reply_meta_size, task->response_body.get(),
-                                                task->rpc_ctrlr->attached_response_bytes());
+        if (!task->reply_serialized) {
+            const auto result = task->reply_status.value();
+            SPDK_DEBUGLOG(msg, "send reply with status %s\n", string_status(result));
+            reply_meta header{static_cast<std::underlying_type_t<status>>(result)};
+            if (result != status::success) {
+                task->response_data->serialize_data(&header);
+            } else {
+                task->response_data->serialize_data(&header, reply_meta_size, task->response_body.get(),
+                                                    task->rpc_ctrlr->attached_response_bytes());
+            }
+            task->reply_serialized = true;
         }
-
-        return send_metadata_request(task->conn.get(), task->response_data.get());;
+        return send_metadata_request(task->conn.get(), task->response_data.get());
     }
 
     void make_response_data(rpc_task* task, status s) {
@@ -699,6 +706,12 @@ private:
             return SPDK_POLLER_BUSY;
         }
         SPDK_INFOLOG(msg, "send reply of rpc task %d\n", task->id);
+        // Even after local SEND completion, a non-inline reply is still a
+        // remote READ source. Its registered buffers belong to the connection
+        // until the client releases them or disconnect destroys the QP.
+        auto& record = task->conn->rpc_tasks[task->id];
+        record.receiving = nullptr;
+        record.sent_reply = std::move(task->response_data);
         _reply_task_list.pop_front();
 
         return SPDK_POLLER_BUSY;
@@ -715,13 +728,18 @@ private:
             _read_task_list.pop_front();
             return SPDK_POLLER_BUSY;
         }
+        const bool read_complete = task->request_data->is_rdma_read_complete();
         if (is_timeout(task.get())) {
+            // The timeout response may be sent before the NIC has finished
+            // writing. Keep the registered destination out of the pool.
+            if (!read_complete)
+                _timed_out_reads.push_back({task->conn, std::move(task->request_data)});
             handle_timeout_task(std::move(task));
             _read_task_list.pop_front();
             return SPDK_POLLER_BUSY;
         }
 
-        if (not task->request_data->is_rdma_read_complete()) {
+        if (!read_complete) {
             return SPDK_POLLER_IDLE;
         }
 
@@ -745,7 +763,12 @@ private:
             return SPDK_POLLER_BUSY;
         }
         if (is_timeout(task.get())) {
-            handle_timeout_task(std::move(task));
+            // A partially submitted READ chain has no final completion tag.
+            // Destroy its QP before recycling the already posted destinations.
+            if (task->request_data->has_partial_read())
+                close_connection(task->conn.get());
+            else
+                handle_timeout_task(std::move(task));
             _task_list.pop_front();
             return SPDK_POLLER_BUSY;
         }
@@ -782,16 +805,7 @@ private:
         return SPDK_POLLER_BUSY;
     }
 
-    bool handle_cqe_poll() {
-
-        if (_cqe_conn_list.empty()) {
-            return false;
-        }
-
-        auto conn = std::move(_cqe_conn_list.front());
-        _cqe_conn_list.pop_front();
-        auto cqe = std::move(conn->cqe_list.front());
-        conn->cqe_list.pop_front();
+    bool handle_cqe(const std::shared_ptr<connection_record>& conn, const ::ibv_wc* cqe) {
         if (conn->sock->is_closed()) return true;
 
         switch (cqe->opcode) {
@@ -836,7 +850,9 @@ private:
                     SPDK_ERRLOG("ERROR: Post receive wr error, '%s'\n", rc->message().c_str());
                     close_connection(conn.get());
                 }
-                conn->rpc_tasks.erase(task_id);
+                auto record = conn->rpc_tasks.find(task_id);
+                if (record != conn->rpc_tasks.end() && record->second.sent_reply)
+                    conn->rpc_tasks.erase(record);
                 return true;
             }
 
@@ -867,7 +883,7 @@ private:
                       meta.method_name_size,
                       meta.method_name);
                     task->recv_ctx = recv_ctx;
-                    conn->rpc_tasks.emplace(task_id, task.get());
+                    conn->rpc_tasks.try_emplace(task_id);
                     dispatch_method(meta, std::move(task), true);
 
                     return true;
@@ -875,10 +891,10 @@ private:
 
                 SPDK_DEBUGLOG(msg, "created request_data for task id %d\n", task->id);
                 task->request_data = std::make_unique<transport_data>(_data_pool);
-                auto [it, _] = conn->rpc_tasks.emplace(task_id, task.get());
+                auto [it, _] = conn->rpc_tasks.emplace(task_id, active_rpc{task.get(), {}});
                 task_it = it;
                 _task_list.push_back(std::move(task));
-            } else if (task_it == conn->rpc_tasks.end()) {
+            } else if (task_it == conn->rpc_tasks.end() || !task_it->second.receiving) {
                 SPDK_NOTICELOG("rpc task with id %d has been set to timeout state, going to skip this transferred data\n", task_id);
                 auto rc = post_recv(conn.get(), recv_ctx);
                 if (rc) {
@@ -890,8 +906,9 @@ private:
             }
 
             SPDK_DEBUGLOG(msg, "handle rpc task with id %d, _task_list size is %lu\n", task_id, _task_list.size());
-            auto* task = task_it->second;
+            auto* task = task_it->second.receiving;
             task->request_data->from_net_context(recv_ctx);
+            if (task->request_data->is_metadata_complete()) task_it->second.receiving = nullptr;
 
             auto rc = post_recv(conn.get(), recv_ctx);
             if (rc) {
@@ -914,10 +931,13 @@ private:
             return SPDK_POLLER_IDLE;
         }
 
-        for (auto& [id, connection] : _connections) connection->sock->close();
-        _cqe_conn_list.clear();
+        for (auto& [id, connection] : _connections) {
+            connection->sock->close();
+            connection->rpc_tasks.clear();
+        }
         _task_list.clear();
         _read_task_list.clear();
+        _timed_out_reads.clear();
         _reply_task_list.clear();
         _connections.clear();
         _cqe_dispatch_map.clear();
@@ -925,11 +945,7 @@ private:
         _listener.reset();
 
         _ib_cm_event_poller.unregister_poller();
-        _cq_poller.unregister_poller();
-        _cqe_poller.unregister_poller();
-        _task_poller.unregister_poller();
-        _task_read_poller.unregister_poller();
-        _task_reply_poller.unregister_poller();
+        _data_poller.unregister_poller();
         _stop_poller.unregister_poller();
         SPDK_NOTICELOG("Pollers of rpc server have been unregistered\n");
 
@@ -981,28 +997,40 @@ public:
         return this_server->handle_ib_cm_event_poll();
     }
 
-    static int cq_poller(void* arg) {
-        auto* this_server = reinterpret_cast<server*>(arg);
-        return this_server->handle_cq_poll();
-    }
-
-    static int cqe_poller(void* arg) {
-        auto* this_server = reinterpret_cast<server*>(arg);
-        return this_server->handle_cqe_poll();
-    }
-
-    static int task_poller(void* arg) {
-        auto* this_server = reinterpret_cast<server*>(arg);
-        return this_server->handle_rpc_task();
-    }
-    static int task_read_poller(void* arg) {
-        auto* this_server = reinterpret_cast<server*>(arg);
-        return this_server->handle_rdma_read_task();
-    }
-
-    static int task_reply_poller(void* arg) {
-        auto* this_server = reinterpret_cast<server*>(arg);
-        return this_server->handle_rpc_reply();
+    static int data_poller(void* arg) {
+        auto* self = static_cast<server*>(arg);
+        bool busy = self->handle_cq_poll() == SPDK_POLLER_BUSY;
+        // Advance ready requests immediately after CQ dispatch, while retaining
+        // queues for incomplete metadata, RDMA READ, and send backpressure.
+        auto advance = [self, &busy](auto& queue, auto process_front) {
+            constexpr size_t task_budget = 8;
+            const auto count = std::min<size_t>(task_budget, queue.size());
+            for (size_t i = 0; i < count; ++i) {
+                if ((self->*process_front)() == SPDK_POLLER_BUSY) {
+                    busy = true;
+                } else {
+                    // Keep ownership and retry state intact. A request waiting
+                    // for metadata, RDMA READ, or send credits cannot block a peer.
+                    queue.splice(queue.end(), queue, queue.begin());
+                }
+            }
+        };
+        advance(self->_task_list, &server::handle_rpc_task);
+        advance(self->_read_task_list, &server::handle_rdma_read_task);
+        advance(self->_reply_task_list, &server::handle_rpc_reply);
+        auto& reads = self->_timed_out_reads;
+        constexpr size_t reap_budget = 8;
+        const auto count = std::min(reap_budget, reads.size());
+        for (size_t i = 0; i < count; ++i) {
+            const auto& read = reads.front();
+            if (read.connection->sock->is_closed() || read.data->is_rdma_read_complete()) {
+                reads.pop_front();
+                busy = true;
+            } else {
+                reads.splice(reads.end(), reads, reads.begin());
+            }
+        }
+        return busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
     }
 
     static int stop_timeout_poller(void* arg) {
@@ -1020,11 +1048,7 @@ public:
 
     void handle_start() {
         _ib_cm_event_poller.register_poller(ib_cm_event_poller, this, 0, "rpc_srv_ib_evt");
-        _cq_poller.register_poller(cq_poller, this, 0, "rpc_srv_cq");
-        _cqe_poller.register_poller(cqe_poller, this, 0, "rpc_srv_cqe");
-        _task_poller.register_poller(task_poller, this, 0, "rpc_srv_task");
-        _task_read_poller.register_poller(task_read_poller, this, 0, "rpc_srv_rdma_read");
-        _task_reply_poller.register_poller(task_reply_poller, this, 0, "rpc_srv_reply");
+        _data_poller.register_poller(data_poller, this, 0, "rpc_srv_data");
         SPDK_INFOLOG(msg, "Rpc server started\n");
     }
 
@@ -1148,9 +1172,7 @@ public:
                 continue;
             }
 
-            auto cqe_cpy = std::make_unique<::ibv_wc>(_wcs[i]);
-            conn->cqe_list.push_back(std::move(cqe_cpy));
-            _cqe_conn_list.push_back(conn);
+            handle_cqe(conn, cqe);
         }
 
         return SPDK_POLLER_BUSY;
@@ -1304,11 +1326,7 @@ private:
     std::shared_ptr<completion_queue> _cq{nullptr};
     std::unique_ptr<socket> _listener{nullptr};
     utils::simple_poller _ib_cm_event_poller{};
-    utils::simple_poller _cq_poller{};
-    utils::simple_poller _cqe_poller{};
-    utils::simple_poller _task_poller{};
-    utils::simple_poller _task_read_poller{};
-    utils::simple_poller _task_reply_poller{};
+    utils::simple_poller _data_poller{};
     utils::simple_poller _stop_poller{};
     std::unordered_map<::rdma_cm_id*, std::unique_ptr<socket>> _cm_records{};
     connection_id::serial_type _serial{0};
@@ -1324,9 +1342,9 @@ private:
     std::shared_ptr<memory_pool<::ibv_recv_wr>> _recv_pool{nullptr};
     std::list<std::unique_ptr<rpc_task>> _task_list{};
     std::list<std::unique_ptr<rpc_task>> _read_task_list{};
+    std::list<timed_out_read> _timed_out_reads;
     std::unordered_map<rpc_task::server_id_type, std::unique_ptr<rpc_task>> _on_fligh_tasks{};
     std::list<std::unique_ptr<rpc_task>> _reply_task_list{};
-    std::list<std::shared_ptr<connection_record>> _cqe_conn_list{};
 
     event_channel _channel{};
     rpc_task::server_id_type _task_id_gen{0};

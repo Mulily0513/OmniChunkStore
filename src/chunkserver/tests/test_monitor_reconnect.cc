@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <thread>
 
 namespace {
 class MonitorService final : public msg::MonitorService::Service {
@@ -36,6 +37,13 @@ void require(bool condition, const char* message) {
     }
 }
 
+void drain_until(monitor::monitor_client::cluster& client, std::future<int>& result) {
+    for (int i = 0; i < 5000 && result.wait_for(std::chrono::seconds(0)) != std::future_status::ready; ++i) {
+        client.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 int invoke(monitor::monitor_client::cluster& client) {
     auto completion = std::make_shared<std::promise<int>>();
     auto future = completion->get_future();
@@ -43,7 +51,8 @@ int invoke(monitor::monitor_client::cluster& client) {
       [completion](int result, std::shared_ptr<msg::Response>) {
           completion->set_value(result);
       }), "failed to enqueue Monitor request");
-    require(future.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+    drain_until(client, future);
+    require(future.wait_for(std::chrono::seconds(0)) == std::future_status::ready,
       "Monitor RPC worker deadlocked during reconnect");
     return future.get();
 }
@@ -114,6 +123,7 @@ int main() {
         require(client.call_async({}, [active](int rc, auto) { active->set_value(rc); }),
                 "failed to submit active RPC");
         for (int i = 0; i < 1000 && !alternate.entered.load(); ++i) {
+            client.poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         require(alternate.entered.load(), "active RPC never reached Monitor");
@@ -121,10 +131,35 @@ int main() {
                 "failed to queue RPC for cancellation");
         client.request_stop();
         alternate.hold.store(false);
+        drain_until(client, active_result);
+        drain_until(client, queued_result);
         require(active_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
                 active_result.get() == 0, "worker lost completion for active RPC");
         require(queued_result.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
                 queued_result.get() == -ESHUTDOWN, "worker did not complete cancelled RPC");
+        alternate.entered.store(false);
+        alternate.hold.store(true);
+        monitor::monitor_client::cluster cancelled_client(
+          {{"127.0.0.1", static_cast<uint16_t>(live_port)}}, 1, std::chrono::seconds(1));
+        unsigned completions = 0;
+        require(cancelled_client.call_async({}, [&](int rc, auto) {
+            require(rc != 0, "cancelled RPC reported success");
+            ++completions;
+        }), "failed to enqueue RPC for active cancellation");
+        const auto entered_until = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+        while (!alternate.entered.load() && std::chrono::steady_clock::now() < entered_until) {
+            cancelled_client.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        require(alternate.entered.load(), "held RPC never reached Monitor");
+        cancelled_client.request_stop(true);
+        const auto cancel_until = std::chrono::steady_clock::now() + std::chrono::milliseconds{500};
+        while (!cancelled_client.finished() && std::chrono::steady_clock::now() < cancel_until) {
+            cancelled_client.poll();
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        }
+        require(cancelled_client.finished() && completions == 1, "active cancellation did not drain CQ promptly");
+        alternate.hold.store(false);
         secondary->Shutdown();
     }
     std::puts("Monitor reconnect regression passed");

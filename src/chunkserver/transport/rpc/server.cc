@@ -2,7 +2,6 @@
 #include "transport/rpc/server.h"
 
 #include "config/config.h"
-#include "runtime/spdk_executor.h"
 #include "runtime/utils.h"
 #include "transport/rdma/client.h"
 #include "transport/rdma/server.h"
@@ -10,6 +9,7 @@
 #include "transport/tcp/server.h"
 
 #include <iostream>
+#include <netdb.h>
 #include <sstream>
 
 namespace msg {
@@ -25,8 +25,31 @@ bool rpc_server::configure(const boost::property_tree::ptree& settings) {
         if (!_address.empty()) return true;
         std::cerr << "osd_address must be set when transport is tcp\n";
     } else if (transport == "rdma") {
-        if (settings.count("rdma_device_name")) return true;
-        std::cerr << "rdma_device_name must be set when transport is rdma\n";
+        if (!settings.count("rdma_device_name")) {
+            std::cerr << "rdma_device_name must be set when transport is rdma\n";
+            return false;
+        }
+        _address = settings.get<std::string>("msg_server_bind_address", "");
+        if (_address.empty()) return true;
+
+        // configure() runs before spdk_app_start. Keep the advertised hostname
+        // while all Shards share a resolved numeric bind address.
+        rdma_addrinfo hints{};
+        hints.ai_flags = RAI_PASSIVE;
+        hints.ai_port_space = RDMA_PS_TCP;
+        hints.ai_qp_type = IBV_QPT_RC;
+        rdma_addrinfo* resolved = nullptr;
+        const int rc = rdma_getaddrinfo(_address.c_str(), "0", &hints, &resolved);
+        std::unique_ptr<rdma_addrinfo, decltype(&rdma_freeaddrinfo)> addresses(resolved, rdma_freeaddrinfo);
+        char numeric[NI_MAXHOST];
+        if (rc != 0 || !addresses || !addresses->ai_src_addr ||
+            ::getnameinfo(addresses->ai_src_addr, addresses->ai_src_len,
+                          numeric, sizeof(numeric), nullptr, 0, NI_NUMERICHOST) != 0) {
+            std::cerr << "Cannot resolve RDMA listen address " << _address << '\n';
+            return false;
+        }
+        _rdma_bind_address = numeric;
+        return true;
     } else {
         std::cerr << "transport must be 'rdma' or 'tcp'\n";
     }
@@ -36,6 +59,7 @@ bool rpc_server::configure(const boost::property_tree::ptree& settings) {
 void rpc_server::resize(uint32_t shards) {
     if (_tcp) {
         _tcp_servers.resize(shards);
+        _tcp_pollers.resize(shards);
     } else {
         _write_rings = std::make_unique<rdma::write_ring_registry>();
         _rdma_servers.resize(shards);
@@ -95,12 +119,20 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
         opts->bind_address = settings.get<std::string>(
           "tcp_bind_address", settings.get<std::string>("msg_tcp_bind_address", "0.0.0.0"));
         auto& server = _tcp_servers.at(shard);
-        server = std::make_unique<tcp::server>(opts, runtime::prepare_blocking_worker);
+        server = std::make_unique<tcp::server>(opts);
         server->create_listener(saved_port);
         for (auto* service : services) server->add_service(service);
-        server->start();
+        server->start_polled();
+        _tcp_pollers.at(shard) = SPDK_POLLER_REGISTER([](void* arg) {
+            return static_cast<int>(static_cast<tcp::server*>(arg)->poll() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE);
+        }, server.get(), 0);
+        if (!_tcp_pollers.at(shard)) {
+            server.reset();
+            throw std::runtime_error{"register TCP server poller failed"};
+        }
     } else {
         auto opts = rdma::server::make_options(settings);
+        opts->bind_address = _rdma_bind_address;
         auto& server = _rdma_servers.at(shard);
         server = std::make_unique<rdma::server>(
           spdk_get_thread(), opts, spdk_env_get_socket_id(spdk_env_get_current_core()));
@@ -120,7 +152,7 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
                 if (error.code() != EADDRINUSE || attempt == port_count - 1) throw;
             }
         }
-        if (shard == 0) _address = opts->bind_address;
+        if (shard == 0 && _address.empty()) _address = opts->bind_address;
     }
 
     const auto bound = port(shard);
@@ -132,23 +164,11 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
 
 void rpc_server::stop_shard(uint32_t shard, std::function<void()> done) {
     if (_tcp) {
-        if (auto& server = _tcp_servers.at(shard); server) {
-            server->stop();
-            if (server->drained()) return done();
-            struct drain {
-                tcp::server* server;
-                std::function<void()> done;
-                spdk_poller* poller{};
-            };
-            auto* pending = new drain{server.get(), std::move(done)};
-            pending->poller = SPDK_POLLER_REGISTER([](void* arg) {
-                auto* active = static_cast<drain*>(arg);
-                if (!active->server->drained()) return static_cast<int>(SPDK_POLLER_IDLE);
-                spdk_poller_unregister(&active->poller);
-                std::unique_ptr<drain> complete(active);
-                complete->done();
-                return static_cast<int>(SPDK_POLLER_BUSY);
-            }, pending, 1000);
+        if (auto& server = _tcp_servers.at(shard); server && _tcp_pollers.at(shard)) {
+            server->begin_drain(std::chrono::seconds{5}, [this, shard, done = std::move(done)] {
+                spdk_poller_unregister(&_tcp_pollers.at(shard));
+                done();
+            });
             return;
         }
     } else {

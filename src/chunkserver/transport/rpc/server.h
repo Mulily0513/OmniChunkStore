@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+struct spdk_poller;
+
 namespace google::protobuf { class Service; class RpcController; class MessageLite; }
 
 namespace msg {
@@ -44,7 +46,9 @@ public:
 private:
     bool _tcp{};
     std::string _address;
+    std::string _rdma_bind_address;
     std::vector<std::unique_ptr<tcp::server>> _tcp_servers;
+    std::vector<spdk_poller*> _tcp_pollers;
     std::vector<std::unique_ptr<rdma::server>> _rdma_servers;
     std::unique_ptr<rdma::write_ring_registry> _write_rings;
 };

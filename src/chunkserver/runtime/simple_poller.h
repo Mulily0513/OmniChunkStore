@@ -12,6 +12,7 @@
 
 #include <spdk/log.h>
 #include <spdk/thread.h>
+#include <cerrno>
 #include <functional>
 #include <optional>
 #include <string>
@@ -96,12 +97,21 @@ public:
         }
 
         auto* ctx = new unregister_context{this, std::move(cb)};
-        return ::spdk_thread_send_msg(_thread, simple_poller::handle_unregister, ctx);
+        const int rc = ::spdk_thread_send_msg(_thread, simple_poller::handle_unregister, ctx);
+        if (rc != 0) delete ctx;
+        return rc;
     }
 
     int register_poller(::spdk_poller_fn fn, void *arg, uint64_t period_microseconds, std::optional<std::string> name = std::nullopt) {
-        auto* ctx = new register_context{this, fn, arg, period_microseconds, name};
-        return ::spdk_thread_send_msg(_thread, simple_poller::handle_register, ctx);
+        if (_thread == ::spdk_get_thread()) {
+            _poller = name ? ::spdk_poller_register_named(fn, arg, period_microseconds, name->c_str())
+                           : SPDK_POLLER_REGISTER(fn, arg, period_microseconds);
+            return _poller ? 0 : -ENOMEM;
+        }
+        auto* ctx = new register_context{this, fn, arg, period_microseconds, std::move(name)};
+        const int rc = ::spdk_thread_send_msg(_thread, simple_poller::handle_register, ctx);
+        if (rc != 0) delete ctx;
+        return rc;
     }
 
     void set_thread(::spdk_thread* thread) noexcept {

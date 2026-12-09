@@ -85,6 +85,39 @@ void test_partial_writes() {
             "zero progress must fail");
 }
 
+void test_poll_send_budget() {
+    std::string prefix = "header";
+    std::string payload(41, 'p');
+    std::string suffix = "tail";
+    std::vector<iovec> vectors{{prefix.data(), prefix.size()}, {payload.data(), payload.size()},
+                               {suffix.data(), suffix.size()}};
+    std::string wire;
+    size_t first = 0;
+    constexpr size_t budget = 8;
+    auto send = [&](const msghdr& msg) -> ssize_t {
+        size_t count = 0;
+        for (size_t i = 0; i < msg.msg_iovlen; ++i) {
+            const auto& entry = msg.msg_iov[i];
+            count += entry.iov_len;
+            wire.append(static_cast<const char*>(entry.iov_base), entry.iov_len);
+        }
+        require(count <= budget, "aliased payload exceeded poll byte budget");
+        return count;
+    };
+    using msg::tcp::detail::send_result;
+    auto blocked = msg::tcp::detail::send_buffers(vectors, first, 3, [](const msghdr&) -> ssize_t {
+        errno = EAGAIN;
+        return -1;
+    }, budget);
+    require(blocked == send_result::blocked && vectors[1].iov_len == payload.size(),
+            "blocked send changed the aliased buffer");
+    send_result result = send_result::progress;
+    for (size_t i = 0; i < 8 && result == send_result::progress; ++i)
+        result = msg::tcp::detail::send_buffers(vectors, first, 3, send, budget);
+    require(result == send_result::done && wire == prefix + payload + suffix,
+            "budgeted sends lost or reordered bytes");
+}
+
 void test_external_bytes(size_t size) {
     unsigned released = 0;
     auto storage = std::shared_ptr<char>(new char[size + 37], [&released](char* p) {
@@ -145,6 +178,7 @@ int main() {
     for (size_t size : {0u, 1u, 127u, 128u, 4095u, 4096u, 256u * 1024, 4u * 1024 * 1024})
         test_native_encoding(size);
     test_partial_writes();
+    test_poll_send_budget();
     for (size_t size : {1u, 127u, 128u, 4095u, 4096u, 64u * 1024, 4u * 1024 * 1024})
         test_external_bytes(size);
     ::alarm(0);

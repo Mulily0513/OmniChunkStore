@@ -25,7 +25,9 @@
 #include "runtime/utils.h"
 
 #include "runtime/simple_poller.h"
+#include "transport/address_lookup.h"
 
+#include <deque>
 #include <spdk/env.h>
 #include <spdk/log.h>
 #include <spdk/thread.h>
@@ -227,7 +229,6 @@ public:
           , _busy_priority_list{busy_priority_list}
           , _master{master}
           , _owner{master->get_thread()}
-          , _poller{_owner}
           , _sock_id{sock_id} {}
 
         connection(const connection&) = delete;
@@ -522,11 +523,6 @@ public:
             return is_busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
         }
 
-        static int connection_poller(void* arg) {
-            auto* this_conn = reinterpret_cast<connection*>(arg);
-            return this_conn->handle_poll();
-        }
-
         void start() {
             _recv_pool = std::make_unique<memory_pool<::ibv_recv_wr>>(
               _sock->pd(), OMNISTORE_FMT_1("crv_%1%", utils::random_string(5)),
@@ -534,7 +530,6 @@ public:
               _opts->metadata_memory_pool_element_size, 0, _sock_id);
             _recv_ctx = std::make_unique<memory_pool<::ibv_recv_wr>::net_context*[]>(
               _opts->per_post_recv_num);
-            _poller.register_poller(connection_poller, this, 0, "rpc_cli_conn");
         }
 
         void enqueue_request(std::unique_ptr<rpc_request> req) {
@@ -847,7 +842,8 @@ public:
                 return false;
             }
 
-            auto cqe = std::move(cqe_list.front());
+            const auto completion = cqe_list.front();
+            const auto* cqe = &completion;
             cqe_list.pop_front();
 
             auto send_it = _external_send_ctx.find(cqe->wr_id);
@@ -1092,8 +1088,6 @@ public:
 
         void free_resources() {
             if (_resources_freed.exchange(true, std::memory_order_acq_rel)) return;
-            _poller.unregister_poller();
-            SPDK_INFOLOG(msg, "The poller of the connection has been unregistered\n");
 
             // Destroy the QP before returning registered blocks or running callbacks.
             if (_sock) _sock->close();
@@ -1247,7 +1241,6 @@ public:
         std::shared_ptr<std::list<std::weak_ptr<connection>>> _busy_priority_list{};
         std::shared_ptr<client> _master{};
         spdk_thread* const _owner;
-        utils::simple_poller _poller{};
 
         bool _should_signal{false};
         int32_t _onflight_send_wr{0};
@@ -1264,7 +1257,7 @@ public:
     public:
 
         probe rdma_probe{};
-        std::list<std::unique_ptr<::ibv_wc>> cqe_list{};
+        std::deque<::ibv_wc> cqe_list{};
     };
 
 private:
@@ -1301,6 +1294,12 @@ private:
     struct reconnect_context {
         std::chrono::system_clock::time_point connect_fail_at{std::chrono::system_clock::now()};
         size_t retry_times{0};
+    };
+
+    struct pending_resolution {
+        std::unique_ptr<emplace_connection_context> request;
+        std::shared_ptr<address_lookup> lookup;
+        std::chrono::steady_clock::time_point deadline;
     };
 
     struct connect_task {
@@ -1378,6 +1377,7 @@ private:
             }
         }
 
+        _poll_connections.clear();
         _connections.clear();
         _cm_records.clear();
         _cqe_dispatch_map.clear();
@@ -1429,7 +1429,7 @@ public:
 
     static void on_emplace_connection(void* arg) {
         auto* ctx = reinterpret_cast<emplace_connection_context*>(arg);
-        ctx->this_client->handle_emplace_eonnection(
+        ctx->this_client->handle_emplace_connection(
           std::unique_ptr<emplace_connection_context>(ctx));
     }
 
@@ -1487,17 +1487,73 @@ public:
         }
 
         _is_terminated = true;
+        auto cancelled = std::move(_pending_resolutions);
+        for (auto& pending : cancelled) pending.request->cb(false, nullptr);
         _stop_ctx = std::move(ctx);
         _stop_timeout_at = std::chrono::system_clock::now() + _opts->shutdown_timeout;
         _stop_poller.register_poller(stop_poller, this, 0, "rpc_cli_stop");
     }
 
-    void handle_emplace_eonnection(std::unique_ptr<emplace_connection_context> ctx) {
+    void handle_emplace_connection(std::unique_ptr<emplace_connection_context> ctx) {
+        if (_is_terminated) {
+            ctx->cb(false, nullptr);
+            return;
+        }
+        addrinfo hints{};
+        hints.ai_flags = AI_NUMERICHOST | AI_NUMERICSERV;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* numeric = nullptr;
+        if (::getaddrinfo(ctx->addr.c_str(), nullptr, &hints, &numeric) == 0) {
+            ::freeaddrinfo(numeric);
+            dial(std::move(ctx));
+            return;
+        }
+        auto lookup = std::make_shared<address_lookup>(ctx->addr, ctx->port);
+        if (!address_lookup::start_async(lookup)) {
+            ctx->cb(false, nullptr);
+            return;
+        }
+        _pending_resolutions.push_back({std::move(ctx), std::move(lookup),
+          std::chrono::steady_clock::now() + std::chrono::seconds{2}});
+    }
+
+    bool poll_address_resolution() {
+        const auto count = std::min(size_t{8}, _pending_resolutions.size());
+        const auto now = std::chrono::steady_clock::now();
+        for (size_t i = 0; i < count; ++i) {
+            auto iter = _pending_resolutions.begin();
+            _pending_resolutions.splice(_pending_resolutions.end(), _pending_resolutions, iter);
+            const bool ready = iter->lookup->ready.load(std::memory_order_acquire);
+            if (!ready && now < iter->deadline) continue;
+            auto pending = std::move(*iter);
+            _pending_resolutions.erase(iter);
+            char host[NI_MAXHOST];
+            const auto* result = ready ? pending.lookup->request.ar_result : nullptr;
+            if (!result || ::getnameinfo(result->ai_addr, result->ai_addrlen,
+                                          host, sizeof(host), nullptr, 0, NI_NUMERICHOST) != 0) {
+                pending.request->cb(false, nullptr);
+            } else {
+                pending.request->addr = host;
+                dial(std::move(pending.request));
+            }
+            return true;
+        }
+        return false;
+    }
+
+    void dial(std::unique_ptr<emplace_connection_context> ctx) {
         endpoint ep = *(_opts->ep);
         ep.addr = ctx->addr;
         ep.port = ctx->port;
         ep.passive = false;
-        auto sock = std::make_unique<socket>(ep, *_pd, _channel.value());
+        std::unique_ptr<socket> sock;
+        try {
+            sock = std::make_unique<socket>(ep, *_pd, _channel.value());
+        } catch (const std::exception& error) {
+            SPDK_ERRLOG("Failed to start RDMA dial to %s:%u: %s\n", ep.addr.c_str(), ep.port, error.what());
+            ctx->cb(false, nullptr);
+            return;
+        }
         auto* cm_id = sock->id();
         auto conn = std::make_shared<connection>(
           connection_id{},
@@ -1663,6 +1719,7 @@ public:
                 _connections.emplace(task_ptr->conn->id(), task_ptr->conn);
                 _cqe_dispatch_map.emplace(task_ptr->conn->dispatch_id(), task_ptr->conn);
                 task_ptr->conn->start();
+                _poll_connections.push_back(task_ptr->conn);
                 task_ptr->conn->per_post_recv();
                 SPDK_INFOLOG(msg, "Connected to %s\n", task_ptr->conn->fd().peer_address().c_str());
                 task_ptr->cb(true, task_ptr->conn);
@@ -1746,6 +1803,26 @@ public:
     }
 
     int handle_core_poll() {
+        const int cq_result = poll_completion_queue();
+        bool busy = cq_result == SPDK_POLLER_BUSY;
+        if (!_pending_resolutions.empty()) busy |= poll_address_resolution();
+        // Keep a bounded round-robin pass. A completion can erase a connection
+        // from the dispatch maps, so the poll list keeps it alive through the call.
+        constexpr size_t connection_budget = 64;
+        const auto count = std::min(connection_budget, _poll_connections.size());
+        for (size_t i = 0; i < count; ++i) {
+            auto current = _poll_connections.begin();
+            auto conn = *current;
+            busy |= conn->handle_poll() == SPDK_POLLER_BUSY;
+            if (conn->is_terminated())
+                _poll_connections.erase(current);
+            else
+                _poll_connections.splice(_poll_connections.end(), _poll_connections, current);
+        }
+        return busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+    }
+
+    int poll_completion_queue() {
         handle_cm_event();
 
         auto rc = _cq->poll(_wcs.get(), _opts->poll_cq_batch_size);
@@ -1793,8 +1870,7 @@ public:
                 continue;
             }
 
-            auto cpy_cqe = std::make_unique<::ibv_wc>(_wcs[i]);
-            conn->cqe_list.push_back(std::move(cpy_cqe));
+            conn->cqe_list.push_back(*cqe);
         }
 
         return SPDK_POLLER_BUSY;
@@ -1833,13 +1909,27 @@ public:
 
     void start(std::optional<std::function<void()>> on_start_cb = std::nullopt) {
         SPDK_DEBUGLOG(msg, "sending rpc client start message\n");
-        auto* ctx = new start_context{this, std::move(on_start_cb)};
-        ::spdk_thread_send_msg(_thread, on_start, ctx);
+        auto ctx = std::make_unique<start_context>(start_context{this, std::move(on_start_cb)});
+        if (::spdk_get_thread() == _thread) {
+            handle_start(std::move(ctx));
+            return;
+        }
+        const int rc = ::spdk_thread_send_msg(_thread, on_start, ctx.get());
+        if (rc != 0)
+            throw std::runtime_error{"failed to schedule RDMA client start"};
+        ctx.release();
     }
 
     void stop(std::optional<std::function<void()>>&& on_stop_cb = std::nullopt) {
-        auto* ctx = new stop_context{this, std::move(on_stop_cb)};
-        ::spdk_thread_send_msg(_thread, on_stop, ctx);
+        auto ctx = std::make_unique<stop_context>(stop_context{this, std::move(on_stop_cb)});
+        if (::spdk_get_thread() == _thread) {
+            handle_stop(std::move(ctx));
+            return;
+        }
+        const int rc = ::spdk_thread_send_msg(_thread, on_stop, ctx.get());
+        if (rc != 0)
+            throw std::runtime_error{"failed to schedule RDMA client stop"};
+        ctx.release();
     }
 
     void emplace_connection(
@@ -1889,8 +1979,10 @@ private:
     std::unique_ptr<::ibv_wc[]> _wcs{nullptr};
 
     std::unordered_map<work_request_id::dispatch_id_type, std::shared_ptr<connection>> _cqe_dispatch_map{};
+    std::list<std::shared_ptr<connection>> _poll_connections;
     std::unordered_map<connection_id, std::shared_ptr<connection>> _connections{};
     std::unordered_map<::rdma_cm_id*, std::shared_ptr<connection>> _cm_records{};
+    std::list<pending_resolution> _pending_resolutions;
     std::unordered_map<::rdma_cm_id*, std::unique_ptr<connect_task>> _connect_tasks{};
     int _sock_id{SPDK_ENV_SOCKET_ID_ANY};
     std::shared_ptr<memory_pool<::ibv_send_wr>> _meta_pool{nullptr};

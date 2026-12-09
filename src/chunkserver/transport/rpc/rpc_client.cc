@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "transport/rpc/rpc_client.h"
 
-#include "runtime/spdk_executor.h"
 #include "transport/rdma/client.h"
 #include "transport/tcp/client.h"
 
@@ -9,9 +8,8 @@ namespace msg {
 rpc_client::rpc_client(std::string name, spdk_thread* thread,
                        boost::property_tree::ptree& settings, int socket) {
     if (settings.get<std::string>("transport", settings.get<std::string>("transport_mode", "rdma")) == "tcp") {
-        tcp::execution executor{runtime::spdk_executor{thread}, runtime::prepare_blocking_worker};
         _tcp = std::make_shared<tcp::client>(
-          std::move(name), tcp::client::make_options(settings), std::move(executor));
+          std::move(name), tcp::client::make_options(settings));
     } else {
         _rdma = std::make_shared<rdma::client>(
           std::move(name), thread, rdma::client::make_options(settings), socket);
@@ -44,7 +42,7 @@ void rpc_client::emplace_connection(std::string address, uint16_t port, connecti
             _tcp_connect_poller = ::spdk_poller_register([](void* arg) -> int {
                 auto client = static_cast<tcp::client*>(arg)->shared_from_this();
                 return client->poll_connections() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-            }, tcp.get(), 1000);
+            }, tcp.get(), 0);
             if (!_tcp_connect_poller) {
                 done(false, nullptr);
                 return;

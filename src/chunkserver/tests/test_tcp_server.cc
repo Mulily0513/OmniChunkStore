@@ -2,6 +2,8 @@
 #include "transport/tcp/server.h"
 #include "transport/generated/chunkserver.pb.h"
 
+#include <condition_variable>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <map>
@@ -152,7 +154,12 @@ int main() {
     service handler;
     server.add_service(&handler);
     server.create_listener(0);
-    server.start();
+    server.start_polled();
+    std::jthread poller([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            if (!server.poll()) std::this_thread::yield();
+        }
+    });
     const auto fd = connect_client(server.listen_port());
 
     std::string large(4 * 1024 * 1024, '\0');
@@ -263,13 +270,43 @@ int main() {
     auto late = handler.take("late-completion");
     ::shutdown(fd, SHUT_RDWR);
     ::close(fd);
-    server.stop();
+    poller.request_stop();
+    poller.join();
+    bool stopped = false;
+    server.begin_drain(std::chrono::milliseconds{0}, [&] { stopped = true; });
+    server.poll();
+    require(!stopped, "drain finished with a late service callback");
     require(!server.drained(), "server reported drain while a service callback was pending");
     ::close(slow_fd);
     // Completion after disconnect/stop must release both messages without
     // accessing the service worker, a dead socket or a destroyed controller.
     complete_external(late, large);
-    require(server.drained(), "server did not drain after the last service callback");
+    server.poll();
+    require(stopped && server.drained(), "server did not drain after the last service callback");
     require(buffers_released.load() == 7, "external buffers leaked or released twice on completion/stop/error");
+    msg::tcp::server graceful(options);
+    graceful.add_service(&handler);
+    graceful.create_listener(0);
+    graceful.start_polled();
+    const auto graceful_fd = connect_client(graceful.listen_port());
+    std::jthread graceful_poller([&](std::stop_token stop) {
+        while (!stop.stop_requested()) graceful.poll();
+    });
+    send_read(graceful_fd, 300, "drain-reply");
+    auto reply = handler.take("drain-reply");
+    graceful_poller.request_stop();
+    graceful_poller.join();
+    bool finished = false;
+    graceful.begin_drain(std::chrono::seconds{1}, [&] { finished = true; });
+    graceful.poll();
+    require(!finished, "drain finished before service completion");
+    complete(reply, "drained");
+    const auto drain_limit = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (!finished && std::chrono::steady_clock::now() < drain_limit) graceful.poll();
+    require(finished, "graceful shutdown did not finish");
+    expected.Clear();
+    expected.set_data("drained");
+    receive_frame(graceful_fd, 300, &expected);
+    ::close(graceful_fd);
     std::puts("TCP response ownership/wire/error/disconnect regression passed");
 }
