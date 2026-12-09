@@ -30,6 +30,7 @@
 #include <memory>
 
 #include "raft_types.h"
+#include "raft_entry.h"
 #include "raft_node.h"
 #include "raft_log.h"
 #include "state_machine.h"
@@ -39,7 +40,6 @@
 #include "pg/mutable/raftgroup/append_entry_buffer.h"
 #include "localstore/kvstore/kv_store.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
-#include "localstore/objectstore/object_recovery.h"
 #include "observability/metrics.h"
 
 constexpr int32_t HEARTBEAT_TIMER_INTERVAL_MSEC = 500;   //毫秒
@@ -168,25 +168,6 @@ public:
         return utils::get_time() - _election_timer;
     }
 
-    void raft_set_voted_for(raft_node_id_t node_id)
-    {
-        _core.restore_vote(node_id);
-    }
-
-    /**
-     * @return node ID of who I voted for */
-    raft_node_id_t raft_get_voted_for()
-    {
-        return _core.vote();
-    }
-
-    /** Set the current term.
-     * This should be used to reload persistent state, ie. the current_term field.
-     * @param[in] term The new current term
-     * @return
-     *  0 on success */
-    int raft_set_current_term(const raft_term_t term);
-
     raft_term_t raft_get_current_term()
     {
         return _core.term();
@@ -261,10 +242,6 @@ public:
     }
 
     void finish_apply(raft::apply_task task, int result);
-    void raft_set_last_applied_idx(raft_index_t idx)
-    {
-        _core.restore_applied(idx);
-    }
 
     /**
      * @return index of last applied entry */
@@ -276,12 +253,6 @@ public:
     raft_index_t raft_get_commit_idx()
     {
         return _core.commit_index();
-    }
-
-    void raft_set_identity(raft_identity identity)
-    {
-        if (_core.set_role(identity, _node_id))
-            observability::observe_raft_leader_change(static_cast<int>(identity));
     }
 
     /** Tell if we are a leader, candidate or follower.
@@ -318,11 +289,6 @@ public:
         return _core.leader();
     }
 
-    void raft_set_current_leader(raft_node_id_t node_id)
-    {
-        _core.set_leader(node_id);
-    }
-
     bool raft_is_follower()
     {
         return raft_get_identity() == RAFT_STATE_FOLLOWER;
@@ -356,7 +322,7 @@ public:
     bool raft_get_snapshot_in_progress() const { return _core.snapshot_creating(); }
 
     /** Get last applied entry **/
-    std::shared_ptr<raft_entry_t> raft_get_last_applied_entry();
+    std::shared_ptr<raft::entry> raft_get_last_applied_entry();
 
     std::shared_ptr<raft_log> raft_get_log(){
         return _log;
@@ -382,7 +348,7 @@ public:
         return _core.prevote();
     }
 
-    using get_entry_complete = std::function<void (std::shared_ptr<raft_entry_t>)>;
+    using get_entry_complete = std::function<void (std::shared_ptr<raft::entry>)>;
     /**
      * @param[in] idx The entry's index
      **/
@@ -397,12 +363,12 @@ public:
         raft_get_log()->disk_read(
           idx,
           idx,
-          [cb_fn = std::move(cb_fn)](std::vector<raft_entry_t>&& entries, int rberrno){
+          [cb_fn = std::move(cb_fn)](std::vector<raft::entry>&& entries, int rberrno){
              if(rberrno != 0 || entries.size() == 0){
                cb_fn(nullptr);
                return;
              }
-             cb_fn(std::make_shared<raft_entry_t>(entries[0]));
+             cb_fn(std::make_shared<raft::entry>(std::move(entries[0])));
           }
         );
     }
@@ -426,7 +392,6 @@ public:
      * @param[in] nodeid The server to vote for by nodeid
      * @return
      *  0 on success */
-    int raft_vote_for_nodeid(const raft_node_id_t nodeid);
 
     int raft_count_votes();
 
@@ -471,7 +436,7 @@ public:
 
     /** Become follower. This may be used to give up leadership. It does not change
      * currentTerm. */
-    void raft_become_follower(int proposal_error = 0);
+    void raft_become_follower(int proposal_error = 0, raft_node_id_t leader = -1);
 
     void raft_write_entry_finish(raft_index_t start_idx, raft_index_t end_idx, int result);
 
@@ -488,7 +453,7 @@ public:
      *  PG_NOT_LEADER server is not the leader;
      *  RAFT_ERR_NOMEM memory allocation failure
      */
-    int raft_write_entry(std::shared_ptr<raft_entry_t> ety, utils::context *complete);
+    int raft_write_entry(std::shared_ptr<raft::entry> ety, utils::context *complete);
 
     void raft_mark_flush_pending() noexcept {
         if (!_flush_pending) {
@@ -539,7 +504,7 @@ public:
     // commit callback has returned.
     void raft_flush_if_ready();
     void raft_flush();
-    void process_conf_change_entry(std::shared_ptr<raft_entry_t> entry);
+    void process_conf_change_entry(std::shared_ptr<raft::entry> entry);
 
     std::optional<raft::append_header> prepare_append(raft_index_t next);
     std::optional<raft::append_header> take_heartbeat(const std::shared_ptr<raft_node>& node, raft_time_t now);
@@ -555,37 +520,10 @@ public:
      * */
 
     //截断idx（包含）之后的log entry
-    int raft_log_truncate(raft_index_t idx, log_op_complete cb_fn, void* arg);
-
-    /** Add entries to the server's log cache. used by follower
-     * @param[in] entries List of entries to be appended
-     * @return
-     *  0 on success;
-     * */
-    int raft_append_entries(std::vector<std::pair<std::shared_ptr<raft_entry_t>, utils::context*>>& entries){
-        return raft_get_log()->log_append(entries);
-    }
-
-    /** Add entry to the server's log cache.  used by leader
-     */
-    int raft_append_entry(std::shared_ptr<raft_entry_t> entry, utils::context* complete){
-        if (!_commit_latency_active) {
-            _commit_latency_started_at = std::chrono::steady_clock::now();
-            _commit_latency_active = true;
-        }
-        const auto result = raft_get_log()->log_append(entry, complete);
-        if (result != 0 && raft_get_log()->entry_queue_size() == 0) {
-            _commit_latency_active = false;
-        }
-        return result;
-    }
+    void raft_log_truncate(raft_index_t idx, log_op_complete cb_fn, void* arg);
 
     void raft_disk_append_entries(raft_index_t start_idx, raft_index_t end_idx, utils::context* complete);
     int advance_log_write(raft::log_write_task task, int status);
-
-    int entry_queue_flush(){
-        return raft_get_log()->entry_queue_flush();
-    }
 
     raft_index_t raft_get_last_cache_entry(){
         return raft_get_log()->get_last_cache_entry();
@@ -656,12 +594,6 @@ public:
         return _core.term();
     }
 
-    int save_node_configuration(std::string& value){
-        std::string key = persistent_key("node_cfg");
-        _kv->put(key, value);
-        return 0;
-    }
-
     int save_last_apply_index(raft_index_t last_applied_idx){
         std::string key = persistent_key("lapply_idx");
         _kv->put(key, std::to_string(last_applied_idx));
@@ -676,13 +608,6 @@ public:
         auto last_applied_idx = atol(val.value().c_str());
         return last_applied_idx;
     }
-
-    std::optional<std::string> load_node_configuration(){
-        std::string key = persistent_key("node_cfg");
-        auto val = _kv->get(key);
-        return val;
-    }
-
 
     void configure_timeouts(int heartbeat, int lease, int election);
 
@@ -731,14 +656,14 @@ public:
     //变更多个成员
     void change_raft_membership(std::vector<raft_node_info>&& new_nodes, utils::context* complete);
 
-    int raft_configuration_entry(std::shared_ptr<raft_entry_t> ety, utils::context *complete);
+    int raft_configuration_entry(std::shared_ptr<raft::entry> ety, utils::context *complete);
 
     std::vector<raft_node_id_t> raft_get_nodes_id(){
         return _configuration_manager.get_last_node_configuration().get_nodes_id();
     }
 
-    void process_conf_change_add_nonvoting(std::shared_ptr<raft_entry_t> entry);
-    void process_conf_change_configuration(std::shared_ptr<raft_entry_t> entry);
+    void process_conf_change_add_nonvoting(std::shared_ptr<raft::entry> entry);
+    void process_conf_change_configuration(std::shared_ptr<raft::entry> entry);
 
     cfg_state get_configuration_state(){
         return _configuration_manager.get_state();
@@ -759,7 +684,7 @@ public:
         return _configuration_manager.get_catch_up_node(node_id);
     }
 
-    void set_cfg_entry_complete(std::shared_ptr<raft_entry_t> cfg_entry, utils::context* cfg_complete){
+    void set_cfg_entry_complete(std::shared_ptr<raft::entry> cfg_entry, utils::context* cfg_complete){
         _configuration_manager.set_cfg_entry_complete(cfg_entry, cfg_complete);
     }
 
@@ -775,7 +700,7 @@ public:
         return _configuration_manager.get_cfg_entry_complete();
     }
 
-    void check_and_set_configuration(std::shared_ptr<raft_entry_t> entry);
+    void check_and_set_configuration(std::shared_ptr<raft::entry> entry);
 
     void update_nodes_stat(node_configuration& cfg, std::vector<std::shared_ptr<raft_node>> new_add_nodes = {}) {
         _nodes_stat.update_with_node_configuration(cfg, std::move(new_add_nodes));
@@ -816,28 +741,11 @@ public:
     int raft_send_snapshot_check(std::shared_ptr<raft_node> node);
     int raft_send_installsnapshot(installsnapshot_request *req, raft_node_id_t node_id);
 
-    std::shared_ptr<state_machine>  get_machine(){
-        return _machine;
-    }
-
-    object_recovery* get_object_recovery(){
-        return _obr;
-    }
-
-    void free_object_recovery(){
-        delete _obr;
-        _obr = nullptr;
-    }
-
     /*
      *  follower节点在接收完leader的快照后，才能调用
      */
     void set_index_after_snapshot(raft_index_t index, raft_term_t term);
 
-
-    node_configuration_manager &get_node_configuration_manager(){
-        return _configuration_manager;
-    }
 
     bool refresh_node_endpoints(const std::vector<pg::osd_info_t>& osds, uint32_t shard_id);
 
@@ -870,12 +778,23 @@ public:
     void send_pg_member_change_finished_notify(int result, std::function<void(bool)> cb = {});
 
 private:
+    bool save_node_configuration() {
+        return _configuration_manager.save_node_configuration(*_kv, persistent_key("node_cfg"));
+    }
+    void finish_membership_change(int result);
+    int append_configuration(const raft_configuration& config);
+    void learner_result(int result, const std::shared_ptr<raft_node>& node);
+    void advance_membership_change();
+    void observe_higher_term(raft_term_t term);
+    bool cache_proposals();
+    void cancel_proposals(int status);
+    std::deque<std::pair<std::shared_ptr<raft::entry>, utils::context*>> _proposals;
     int _recovery_by_snapshot(std::shared_ptr<raft_node> node);
     bool _has_majority_leases(raft_time_t now, int with_grace);
     int _has_lease(std::shared_ptr<raft_node> node, raft_time_t now, int with_grace);
     void _raft_get_entries_from_idx(raft_index_t start_index, raft_index_t end_index, msg_appendentries_t* ae);
     void _send_leader_be_elected_notify();
-    void _recovery_delete(recovery_op_complete cb_fn, void* arg);
+    void _recovery_delete(stm_complete cb_fn, void* arg);
     void _static_merger_info(int64_t merger_num, raft_index_t current_idx);
 
     raft::core _core;
@@ -956,7 +875,6 @@ private:
     raft_nodes  _nodes_stat;  //配置更新后，这个需要更新为最新的
     node_configuration_manager _configuration_manager;
 
-    object_recovery *_obr = nullptr;
     std::queue<task_info> _tasks;
 
     std::shared_ptr<const pg_event_handlers> _events;
@@ -985,25 +903,6 @@ private:
 #define RAFT_REQUESTVOTE_ERR_NOT_GRANTED      0
 #define RAFT_REQUESTVOTE_ERR_UNKNOWN_NODE    -1
 
-typedef enum {
-    /**
-     * Regular log type.
-     * This is solely for application data intended for the FSM.
-     */
-    RAFT_LOGTYPE_WRITE,
-    RAFT_LOGTYPE_DELETE,
-
-    /**
-     * Membership change.
-     * Non-voting nodes can't cast votes or start elections.
-     * Used to start the first phase of a member change: catch up with the leader,
-     */
-    RAFT_LOGTYPE_ADD_NONVOTING_NODE,
-
-    RAFT_LOGTYPE_CONFIGURATION,
-    RAFT_LOGTYPE_NOOP,
-} raft_logtype_e;
-
 /** Initialise a new Raft server.
  *
  * @return newly initialised Raft server */
@@ -1014,9 +913,9 @@ extern std::shared_ptr<raft_server_t> raft_new(raft_client_protocol& client,
 /** Determine if entry is voting configuration change.
  * @param[in] ety The entry to query.
  * @return 1 if this is a voting configuration change. */
-bool raft_entry_is_voting_cfg_change(raft_entry_t* ety);
+bool raft_entry_is_voting_cfg_change(raft::entry* ety);
 
 /** Determine if entry is configuration change.
  * @param[in] ety The entry to query.
  */
-bool raft_entry_is_cfg_change(std::shared_ptr<raft_entry_t> ety);
+bool raft_entry_is_cfg_change(std::shared_ptr<raft::entry> ety);

@@ -133,40 +133,6 @@ public:
           0);
     }
 
-    void append(log_entry_t& entry, log_op_complete cb_fn, void* arg) {
-        if (_append_error) {
-            cb_fn(arg, _append_error);
-            return;
-        }
-        const auto prepare_started_at = std::chrono::steady_clock::now();
-        struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
-
-        uint64_t pos = _rblob->front_pos();
-        auto sbuf = buffer_pool_get();
-        EncodeLogHeader(sbuf, entry);
-
-        ctx->headers.emplace_back(sbuf);
-        ctx->bl.append_buffer(sbuf);
-        ctx->bl.append_buffer(entry.data);
-        ctx->idx_pos.emplace_back(entry.index, pos, entry.size + 4_KB, entry.term_id);
-
-        observability::observe_stage(
-          "raft", "log_prepare",
-          std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - prepare_started_at).count(),
-          0);
-        observability::observe_raft_log_batch(ctx->bl.bytes());
-
-        ctx->blob_io_started_at = std::chrono::steady_clock::now();
-        const auto blob_submit_started_at = std::chrono::steady_clock::now();
-        _rblob->append(ctx->bl, log_append_done, ctx);
-        observability::observe_stage(
-          "raft", "log_blob_submit",
-          std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - blob_submit_started_at).count(),
-          0);
-    }
-
     // TODO(sunyifang): 改成用reader类来读，因为有些状态是只属于本次读取的。
     void read(uint64_t index, log_op_with_entry_complete cb_fn, void* arg) {
         read(index, index, cb_fn, arg);

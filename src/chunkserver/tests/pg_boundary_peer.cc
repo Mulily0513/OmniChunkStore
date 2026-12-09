@@ -32,7 +32,11 @@ bool restored_joint_configuration_uses_shared_progress() {
     auto shared_peer = peers.get_node(1);
     if (!shared_peer || peers.get_new_node(1) != shared_peer)
         return false;
-    shared_peer->record_durable(8);
+    raft::core core;
+    core.restore_log_tail(8);
+    if (core.advance_replication(1, shared_peer->progress(), raft::replication_reply::accepted,
+                                 1, 8, false, false) != raft::replication_action::check_commit)
+        return false;
     if (peers.get_new_node(1)->raft_node_get_match_idx() != 8 ||
         peers.size() != 3 || peers.new_node_size() != 3)
         return false;

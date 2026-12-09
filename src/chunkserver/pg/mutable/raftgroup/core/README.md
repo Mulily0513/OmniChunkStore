@@ -10,12 +10,21 @@ incoming voter IDs used for elections, durable commits, and lease reads.
 
 ```mermaid
 flowchart TD
-    PG[Mutable PG] --> Driver[Raft Driver]
+    PG[MutablePG: request admission and completion] --> Driver[Raft Driver]
+    PG --> Chunk[ChunkStateMachine]
     Shard[Shard work poller, tick and heartbeat batching] --> Driver
     Driver --> Core[Raft Core]
-    Driver --> RPC[Raft RPC adapter]
-    Driver --> Storage[DiskLog and KV WAL]
-    Driver --> Apply[State machine Apply]
+    Driver --> RPC[Raft RPC adapter: TCP or RDMA]
+    Driver --> Config[Configuration history and endpoint adapter]
+    Config --> Core
+    Driver --> WAL[LocalStore KV WAL]
+    Config --> WAL
+    Driver --> Log[RaftLog: entry cache and async I/O]
+    Log --> Disk[DiskLog: record codec and index-to-offset mapping]
+    Disk --> Blob[LocalStore LogStore: blob positions and I/O]
+    Driver --> SM[StateMachine: Apply and snapshots]
+    Chunk -. implements .-> SM
+    Chunk --> Objects[LocalStore ObjectStore]
 ```
 
 The Driver remains implemented by `raft_server_t`. Its apply, storage, and
@@ -36,14 +45,29 @@ client callbacks, or payload buffers.
 
 `raft.h` defines the Driver entry points, including `raft_write_entry`,
 `receive_vote`, `append_entries_to_buffer`, the snapshot receivers, and `stop`.
-The Driver owns the Core and log adapter; `mutable_pg` and the Shard's execution
-index hold Driver references. `raft_log` and `disk_log` still own the cached entry
-objects, physical index cursor, and log format. The state machine implements
-business I/O; request submission and read admission use a narrow request
-interface, not Raft fields.
-All Core state is advanced on the owning SPDK thread. RPC callbacks hold request
-buffers and use weak Driver references on return; local I/O that must finish
-before log close participates in the Driver drain.
+One OSD owns one disk; each Shard runs on its own core and hosts multiple PGs.
+Raft, RDMA and SPDK I/O progress on that Shard's existing reactor. The Driver
+owns the Core and log adapter; `mutable_pg` and the Shard's execution index
+hold Driver references. No new per-PG poller or worker thread is required.
+
+| Owner | State and responsibility |
+| --- | --- |
+| Core | Term, vote, role, leader, active voter IDs, membership phase, commit and apply, logical and stable log tails, campaign, checkpoint and snapshot generations. It decides how replication replies change peer progress. |
+| Driver | Clock and scheduling inputs, proposal staging, transport and storage execution, client completion and shutdown fences, KV persistence order, and translation of Core actions into RPCs or I/O. |
+| Configuration manager and peer handles | The manager stores durable endpoint history and transient learner handles. Each peer handle contains one progress record shared across overlapping joint voter sets; Core drives its protocol transitions. Endpoint history is not used to compute quorum. |
+| RaftLog | Cached entries and attached local proposal completions, exposed by index; append, truncate and read return I/O status. Driver decides when to complete or cancel proposals. |
+| DiskLog and LocalStore LogStore | DiskLog owns the Raft record encoding and the durable logical-index-to-byte-offset map; LogStore owns blob positions, reservations and byte I/O, not a second Raft tail. |
+| MutablePG and ChunkStateMachine | PG owns admission, proposal creation and RPC completion. The state machine owns the object lock registry, local Read/Apply and object snapshot iteration and installation. It neither submits a proposal nor checks Raft state. |
+
+`raft::entry` owns its metadata and payload strings. The RPC boundary converts
+to or from the existing `raft_entry_t`; the wire schema and disk record encoding
+are unchanged. A cached entry keeps its strings alive across Apply and send
+preparation. Disk writes copy into aligned SPDK pool buffers held through the
+storage completion; DiskLog retains its own header buffers for that operation.
+After disk replay, outbound RPCs can take ownership of decoded strings. A
+snapshot buffer stays with its Driver/transport context while StateMachine
+reads or writes object data into it. There is no cross-layer zero-copy claim.
+Local I/O that must finish before log close participates in the Driver drain.
 
 `pg_group.*` registers and unregisters Drivers and shares the RPC client. Each
 Shard has one work poller for AppendEntries, Apply and proposal draining (with
@@ -78,9 +102,10 @@ per Shard, not one RPC per PG.
   commit by the matched durable prefix. Apply and checkpoint each have their
   own completion: the Driver flushes object writes before persisting the Apply
   checkpoint and advancing the log trim watermark.
-- **Client write.** `mutable_pg::process` delegates to `write_and_wait`, which
-  validates and locks the object, encodes a business entry and submits it to
-  the Driver. `raft_write_entry` consults Core admission and queues the entry;
+- **Client I/O.** `mutable_pg::process` validates and locks the object, encodes
+  a business entry and submits it to the Driver for a write. Reads check the
+  Driver's lease and apply barrier after obtaining the read lock, then invoke
+  the state machine. `raft_write_entry` consults Core admission and queues the entry;
   `raft_flush` executes the Core's batch plan and issues the local log write.
   The Core only opens a new normal batch once the previous tail is committed;
   a membership record is published separately. Once the Core commits,
@@ -105,9 +130,9 @@ per Shard, not one RPC per PG.
   cancel the change without invalidating the iteration. An overlapping voter
   in a joint configuration has one progress and lease record even after a
   cold load. It counts independently in both required quorums, but receives
-  only one message from a broadcast. The configuration adapter updates the
-  Core voter IDs and the Driver's endpoint/progress handles together, including
-  after log truncation and startup recovery.
+  only one message from a broadcast. The Driver refreshes the Core voter IDs
+  and endpoint/progress handles from one configuration history, including after
+  log truncation and recovery. The history adapter does not call the Driver.
 - **Recovery and lease reads.** Startup derives the committed prefix from the
   applied checkpoint and compacted boundary. A new leader uses a current-term
   no-op before serving lease reads, then checks quorum leases and applied
@@ -120,9 +145,9 @@ per Shard, not one RPC per PG.
   the leader term, the destination, and a transfer generation. Creation IO
   fences Apply and membership proposals until the Driver reports completion.
   Only a final acknowledgement from the matching peer, generation, and term
-  advances durable peer progress. The Driver owns object iteration, read
-  buffers, RPCs, and asynchronous cleanup. The receiver persists the receiving
-  boundary before mutating objects. Once the full object state is flushed it records reset pending,
+  advances durable peer progress. ChunkStateMachine owns object iteration;
+  the Driver owns transfer buffers, RPCs and asynchronous cleanup. The receiver
+  persists the receiving boundary before mutating objects. Once the full object state is flushed it records reset pending,
   resets and flushes the log, then marks installation complete. Startup can
   repeat a pending reset. A replica that had only received some batches asks
   for retransmission.
@@ -158,6 +183,33 @@ run directory under `.cache/wsl-logstore-fwcpeNw4/` in the enclosing OmniStore
 workspace. The independent Core tests also cover stale log completions,
 protected committed prefixes, both majorities and local flush when resuming
 a joint change, and a leader outside the final quorum.
+
+### Boundary Refactor After `c03e4861`
+
+Each row denotes a separate binary, not a cumulative pass for the final build.
+The targeted suite covers TCP and Soft-RoCE interrupted snapshot retransmission,
+TCP voter addition, lost leader during joint consensus, failed learners and retry,
+same-ID PG remove/recreate, and Soft-RoCE member replacement. Full integration
+includes the TCP SDK workloads, unavailable replicas, restart and capacity tests,
+and the SPDK startup and LocalStore fault checks.
+
+| Candidate | Checked independently |
+| --- | --- |
+| `raft-arch-log-20261209/` | Standalone Core, full C++ build, 19 C++ test binaries, targeted suite and full integration. The first integration invocation hit a Docker subnet conflict before tests; the isolated fixture passed. |
+| `raft-arch-pg-20261209/` | Standalone Core, full C++ build, 19 C++ test binaries, targeted suite and full integration. |
+| `raft-arch-core-20261209/` | Standalone Core, full C++ build, 19 C++ test binaries, targeted suite and full integration. |
+| `raft-arch-boundaries-20261209/` | Final binary: standalone Debug Core, full C++ build, 19 C++ test binaries, all seven targeted scenarios, full `make integration-omnistore`, four-OSD joint cold restart, two Shards/eight PGs with batched heartbeats and restart readback, and two additional Soft-RoCE interrupted snapshot runs with clean survivor exit. |
+
+The final readback used the same binary in all scenarios. In the lab-only
+debugger fixtures, the configuration-append breakpoint and its caller check
+followed the code into the Driver. The first cold restart completed membership
+but the readback client selected a leader from an older term that had already
+stepped down. The rerun selected the latest-term leader in the final voter set
+and passed the same readback. The original logs are under `attempts/`; no test
+assertions or timeout budgets were relaxed. The runtime C++ diff from `c03e4861`
+adds 980 lines and removes 1,211, excluding tests, docs and build configuration.
+
+### Earlier Evidence
 
 | Build | Verified scenarios |
 | --- | --- |
@@ -238,7 +290,7 @@ the independent Core, 19 C++ unit binaries, the full TCP integration suite
 membership fixtures. The TCP unit test verifies delayed connect completion and
 pending-dial cancellation before stop completion.
 
-`raft-shard-poll-20261209/` is the current WSL acceptance build. Its saved
+`raft-shard-poll-20261209/` is the `c03e4861` WSL acceptance build. Its saved
 `chunkserver.sha256` was checked before the additional cluster runs. The same
 build passed the independent Debug Core (C/C++ runtime dependencies only),
 the full C++ build and 19 unit binaries, `make integration-omnistore` including
@@ -279,10 +331,15 @@ not a performance result for the membership-stage build.
 
 The design reference is [etcd Raft v3.6.0](https://github.com/etcd-io/raft/tree/v3.6.0),
 in particular RawNode's Ready and async storage completions, unstable log
-acknowledgement, and the joint quorum. OmniStore uses separate typed decisions
-and completion methods rather than a unified Ready/Advance queue. The Driver
-translates between `raft_entry_t` and persisted/wire entries and assembles
-outbound RPCs. It executes the Core's batch, durability, recovery, and membership
-work rather than reconstructing the quorum or log-matching decisions. The
-configuration adapter still owns endpoint metadata and compatibility with the
-on-disk configuration history.
+acknowledgement, and the joint quorum. [TiKV raft-rs](https://github.com/tikv/raft-rs)
+provides a second reference for separating protocol progress from persistence.
+OmniStore keeps operation-specific tasks and completion fences instead of a
+shared Ready/Advance queue. Peer progress stays physically embedded in the
+stable peer handle so async RPCs and both halves of a joint configuration refer
+to the same record, without adding a second lookup table. The Driver still owns
+timer scheduling and RPC execution; protocol decisions do not require that I/O
+machinery. `raft_client_protocol` and the inbound append queue are parts of the
+Driver layer, not independent transport or protocol layers: they route replies
+and dispatch work on the owning Shard. TCP/RDMA, LocalStore and the standalone
+Core do not refer back to the Driver. Hardware RDMA, mixed-version rollout and
+paired throughput or latency are outside this run.

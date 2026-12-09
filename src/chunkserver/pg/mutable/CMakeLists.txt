@@ -4,6 +4,7 @@ compile_library(
   NAME mutable_pg
   SRCS
     pg.cc
+    pg_io.cc
     runtime.cc
     chunk_state_machine.cc
   DEPS

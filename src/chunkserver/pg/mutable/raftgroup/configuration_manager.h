@@ -11,8 +11,10 @@
 #pragma once
 
 #include "core/raft_core.h"
+#include "raft_entry.h"
 #include "pg/types.h"
 #include <deque>
+#include <functional>
 #include <vector>
 #include<memory>
 #include <assert.h>
@@ -23,7 +25,7 @@
 #include "pg/mutable/raftgroup/raft_node.h"
 #include "runtime/utils.h"
 
-class raft_server_t;
+class kvstore;
 
 class node_configuration{
 public:
@@ -108,7 +110,8 @@ private:
 
 class node_configuration_manager{
 public:
-    node_configuration_manager(raft_server_t* raft, raft::membership_change& change);
+    node_configuration_manager(raft::core& core, const std::string& pg_name)
+      : _core(core), _pg_name(pg_name) {}
 
     void add_node_configuration(node_configuration&& node_config){
         _configurations.emplace_back(std::move(node_config));
@@ -119,12 +122,11 @@ public:
         return _configurations.back();
     }
 
-    cfg_state get_state() const { return _change.state(); }
-    bool begin() { return _change.begin(); }
+    cfg_state get_state() const { return _core.membership_state(); }
+    bool begin() { return _core.begin_membership(); }
     void reset_change();
     void cancel_change(int result);
     void resume_change();
-    void advance_change();
     raft::membership_delta plan_change(const raft_configuration& target);
     void begin_catch_up(const raft_configuration& target);
 
@@ -132,7 +134,7 @@ public:
         return get_state() != cfg_state::CFG_NONE;
     }
 
-    void set_cfg_entry_complete(std::shared_ptr<raft_entry_t> cfg_entry, utils::context* cfg_complete){
+    void set_cfg_entry_complete(std::shared_ptr<raft::entry> cfg_entry, utils::context* cfg_complete){
         _cfg_entry = cfg_entry;
         _cfg_complete = cfg_complete;
     }
@@ -154,8 +156,6 @@ public:
         return std::make_pair(_cfg_entry, _cfg_complete);
     }
 
-    void learner_result(int result, const std::shared_ptr<raft_node>& node);
-
     std::vector<std::shared_ptr<raft_node>> catch_up_nodes() const {
         std::vector<std::shared_ptr<raft_node>> nodes;
         nodes.reserve(_catch_up_nodes.size());
@@ -166,7 +166,7 @@ public:
 
     bool defer_catch_up_probe(const std::shared_ptr<raft_node>& node) {
         if (get_state() != cfg_state::CFG_CATCHING_UP ||
-            !_change.awaiting_learner(node->raft_node_get_id()))
+            !_core.awaiting_learner(node->raft_node_get_id()))
             return false;
         const auto learner = _catch_up_nodes.find(node->raft_node_get_id());
         if (learner == _catch_up_nodes.end() || learner->second.node != node)
@@ -179,7 +179,7 @@ public:
         if (get_state() != cfg_state::CFG_CATCHING_UP)
             return;
         for (const auto& [node_id, learner] : _catch_up_nodes) {
-            if (learner.retry_probe && _change.awaiting_learner(node_id))
+            if (learner.retry_probe && _core.awaiting_learner(node_id))
                 send_heartbeat(learner.node);
         }
     }
@@ -216,17 +216,11 @@ public:
         return get_last_node_configuration().get_new_node_size();
     }
 
-    void track_entry(raft_index_t index, bool joint){
-        _change.track_entry(index, joint);
-    }
-
-    void updatet_raft_nodes_stat();
-
-    void truncate_by_idx(raft_index_t index);
-
-    bool save_node_configuration();
-
-    bool load_node_configuration(raft_index_t stable, raft_index_t compacted, raft_index_t committed);
+    bool truncate_by_idx(raft_index_t index);
+    bool save_node_configuration(kvstore& store, std::string key);
+    bool load_node_configuration(kvstore& store, std::string key, raft_index_t stable,
+                                 raft_index_t compacted, raft_index_t committed,
+                                 const std::function<bool(raft_index_t, raft_term_t&)>& lookup_term);
 
     // Refresh endpoint metadata learned from the current Monitor map. This
     // repairs configurations written by older versions that persisted peer
@@ -234,21 +228,18 @@ public:
     bool refresh_node_endpoints(const std::vector<pg::osd_info_t>& osds, uint32_t shard_id);
 
 private:
-    void finish_change(int result);
-    int append_configuration(raft_configuration& config);
     std::pair<bool, std::string> serialize();
     bool deserialize(std::string& data);
 
-    raft_server_t* _raft;
-    raft::membership_change& _change;
+    raft::core& _core;
     std::deque<node_configuration> _configurations;
 
     //暂存类型位RAFT_LOGTYPE_ADD_NONVOTING_NODE的log entry
-    std::shared_ptr<raft_entry_t> _cfg_entry;
-    utils::context* _cfg_complete;
+    std::shared_ptr<raft::entry> _cfg_entry;
+    utils::context* _cfg_complete{};
 
     //进入CFG_CATCHING_UP状态时设置，保存添加的所有节点
     absl::node_hash_map<raft_node_id_t, catch_up_node> _catch_up_nodes;
 
-    std::string _pg_name;
+    const std::string& _pg_name;
 };

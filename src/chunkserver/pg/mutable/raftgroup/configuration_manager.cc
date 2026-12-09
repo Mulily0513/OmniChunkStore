@@ -12,21 +12,13 @@
 #include "pg/types.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
 #include "pg/mutable/raftgroup/raft_node.h"
-#include "pg/mutable/raftgroup/raft.h"
+#include "localstore/kvstore/kv_store.h"
 #include "runtime/memory/buffer_encoding.h"
-
-node_configuration_manager::node_configuration_manager(raft_server_t* raft, raft::membership_change& change)
-  : _raft(raft)
-  , _change(change)
-  , _cfg_entry(nullptr)
-  , _cfg_complete(nullptr)
-  , _pg_name(raft->raft_get_pg_name())
-{}
 
 void node_configuration_manager::reset_change(){
     reset_cfg_entry_complete();
     _catch_up_nodes.clear();
-    _change.reset();
+    _core.cancel_membership();
 }
 
 void node_configuration_manager::cancel_change(int result)
@@ -40,8 +32,7 @@ void node_configuration_manager::cancel_change(int result)
 void node_configuration_manager::resume_change()
 {
     auto& cfg = get_last_node_configuration();
-    if (!cfg.get_new_nodes().empty() || cfg.get_index() > _raft->raft_get_commit_idx())
-        _change.track_entry(cfg.get_index(), !cfg.get_new_nodes().empty());
+    _core.resume_membership(cfg.get_index(), !cfg.get_new_nodes().empty());
 }
 
 raft::membership_delta node_configuration_manager::plan_change(const raft_configuration& target)
@@ -60,117 +51,32 @@ void node_configuration_manager::begin_catch_up(const raft_configuration& target
         if (delta.added.count(peer.node_id()) != 0)
             _catch_up_nodes.try_emplace(peer.node_id(), std::make_shared<raft_node>(peer));
     }
-    _change.begin_catch_up(std::move(delta));
+    _core.start_learner_catch_up(std::move(delta));
 }
 
-void node_configuration_manager::finish_change(int result)
-{
-    auto* complete = _cfg_complete;
-    reset_change();
-    if (result == 0 && !find_node(_raft->raft_get_nodeid()))
-        _raft->raft_step_down(get_last_node_configuration().get_index());
-    _raft->send_pg_member_change_finished_notify(result, [complete, result](bool ok) {
-        if (complete)
-            complete->complete(ok ? result : err::PEER_NOT_CONNECTED);
-    });
+bool node_configuration_manager::truncate_by_idx(raft_index_t index) {
+    const auto size = _configurations.size();
+    while (!_configurations.empty() && _configurations.back().get_index() >= index)
+        _configurations.pop_back();
+    return size != _configurations.size();
 }
 
-int node_configuration_manager::append_configuration(raft_configuration& config)
-{
-    auto entry = std::make_shared<raft_entry_t>();
-    entry->set_type(RAFT_LOGTYPE_CONFIGURATION);
-    config.SerializeToString(entry->mutable_meta());
-    return _raft->raft_write_entry(std::move(entry), nullptr);
-}
-
-void node_configuration_manager::learner_result(int result, const std::shared_ptr<raft_node>& node)
-{
-    if (get_state() != cfg_state::CFG_CATCHING_UP || get_catch_up_node(node->raft_node_get_id()) != node)
-        return;
-    const auto action = _change.learner_result(node->raft_node_get_id(), result == 0);
-    if (action == raft::membership_action::abort) {
-        finish_change(result);
-    } else if (action == raft::membership_action::append_joint || action == raft::membership_action::append_final) {
-        raft_configuration config;
-        raft_configuration target;
-        target.ParseFromString(_cfg_entry->meta());
-        *config.mutable_new_nodes() = target.new_nodes();
-        reset_cfg_entry();
-        if (action == raft::membership_action::append_joint) {
-            for (const auto& peer : get_last_node_configuration().get_nodes())
-                *config.add_old_nodes() = peer;
-        }
-        if (const int status = append_configuration(config); status != 0)
-            finish_change(status);
-    }
-}
-
-void node_configuration_manager::advance_change()
-{
-    switch (_change.on_commit(_raft->raft_get_commit_idx())) {
-    case raft::membership_action::append_final: {
-        if (_raft->raft_get_snapshot_in_progress())
-            return;
-        raft_configuration config;
-        for (const auto& peer : get_last_node_configuration().get_new_nodes())
-            *config.add_new_nodes() = peer;
-        if (append_configuration(config) == 0)
-            _change.track_entry(0, false);
-        break;
-    }
-    case raft::membership_action::finish:
-        finish_change(0);
-        break;
-    default:
-        break;
-    }
-}
-
-void node_configuration_manager::updatet_raft_nodes_stat(){
-    std::vector<std::shared_ptr<raft_node>> new_add_nodes;
-    for(auto &[node_id, catchup_node] : _catch_up_nodes){
-        new_add_nodes.emplace_back(catchup_node.node);
-    }
-    auto &cfg = get_last_node_configuration();
-    _raft->update_nodes_stat(cfg, new_add_nodes);
-}
-
-void node_configuration_manager::truncate_by_idx(raft_index_t index){
-    bool update = false;
-    while(!_configurations.empty()){
-        auto &cfg = _configurations.back();
-        if(cfg.get_index() >= index){
-            _configurations.pop_back();
-            update = true;
-        }else{
-            break;
-        }
-    }
-    if(update){
-        auto &cfg = _configurations.back();
-        save_node_configuration();
-        _raft->update_nodes_stat(cfg);
-    }
-}
-
-bool node_configuration_manager::save_node_configuration(){
+bool node_configuration_manager::save_node_configuration(kvstore& store, std::string key) {
     auto [res, value] = serialize();
     if(!res){
         SPDK_INFOLOG(pg_group, "in pg %s , serialize node_configuration failed.\n", _pg_name.c_str());
         return false;
     }
 
-    if(_raft->save_node_configuration(value) != 0){
-        SPDK_INFOLOG(pg_group, "in pg %s , save_node_configuration failed.\n", _pg_name.c_str());
-        return false;
-    }
-    return true;        
+    store.put(std::move(key), std::move(value));
+    return true;
 }
 
 bool node_configuration_manager::load_node_configuration(
-    raft_index_t stable, raft_index_t compacted, raft_index_t committed)
+    kvstore& store, std::string key, raft_index_t stable, raft_index_t compacted,
+    raft_index_t committed, const std::function<bool(raft_index_t, raft_term_t&)>& lookup_term)
 {
-    auto val = _raft->load_node_configuration();
+    auto val = store.get(key);
     if(!val.has_value()){
         SPDK_INFOLOG(pg_group, "in pg %s , no find node configuration\n", _pg_name.c_str());
         return false;    
@@ -181,7 +87,7 @@ bool node_configuration_manager::load_node_configuration(
     while (!_configurations.empty()) {
         const auto index = _configurations.back().get_index();
         raft_term_t term{};
-        if (index <= compacted || (index <= stable && _raft->raft_get_entry_term(index, term) &&
+        if (index <= compacted || (index <= stable && lookup_term(index, term) &&
                                    term == _configurations.back().get_term()))
             break;
         if (index <= committed)
@@ -189,7 +95,7 @@ bool node_configuration_manager::load_node_configuration(
         _configurations.pop_back();
         pruned = true;
     }
-    return !_configurations.empty() && (!pruned || save_node_configuration());
+    return !_configurations.empty() && (!pruned || save_node_configuration(store, std::move(key)));
 }
 
 bool node_configuration_manager::refresh_node_endpoints(
@@ -227,9 +133,6 @@ bool node_configuration_manager::refresh_node_endpoints(
         }
     }
 
-    if (changed && !save_node_configuration()) {
-        SPDK_WARNLOG("persist refreshed raft node endpoints for pg %s failed\n", _pg_name.c_str());
-    }
     return changed;
 }
 

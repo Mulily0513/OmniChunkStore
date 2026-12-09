@@ -15,11 +15,10 @@
 #include <list>
 #include <memory>
 
-#include "transport/generated/raft_msg.pb.h"
-#include "raft_types.h"
+#include "raft_entry.h"
 #include "runtime/utils.h"
 
-typedef void (*func_handle_entry_f)(void *arg, raft_index_t idx, std::shared_ptr<raft_entry_t> entry);
+typedef void (*func_handle_entry_f)(void *arg, raft_index_t idx, std::shared_ptr<raft::entry> entry);
 
 class entry_cache
 {
@@ -27,19 +26,19 @@ public:
     class cache_item
     {
     public:
-        cache_item(std::shared_ptr<raft_entry_t> _entry, utils::context *_complete)
+        cache_item(std::shared_ptr<raft::entry> _entry, utils::context *_complete)
             : entry(_entry), complete(_complete) {}
 
-        std::shared_ptr<raft_entry_t> entry;
+        std::shared_ptr<raft::entry> entry;
         utils::context *complete;
     };
     typedef std::list<std::shared_ptr<cache_item>> cache_type;
     typedef std::map<raft_index_t, cache_type::iterator> map_cache_t;
 
-    void add(std::shared_ptr<raft_entry_t> entry, utils::context *complete)
+    void add(std::shared_ptr<raft::entry> entry, utils::context *complete)
     {
         auto item = std::make_shared<cache_item>(entry, complete);
-        raft_index_t idx = entry->idx();
+        raft_index_t idx = entry->index;
         auto it = _cache.emplace(_cache.end(), item);
         _idx_mcs.insert(std::pair<raft_index_t, cache_type::iterator>(idx, it));
     }
@@ -58,12 +57,12 @@ public:
         auto iter = it->second;
         auto item = *iter;
         auto entry_ptr = item->entry;
-        _idx_mcs.erase(entry_ptr->idx());
+        _idx_mcs.erase(entry_ptr->index);
         iter = _cache.erase(iter);
     }
 
-    // 获取cache中raft_entry_t的idx大于等于idx的entry
-    bool get_upper(raft_index_t idx, std::vector<std::shared_ptr<raft_entry_t>> &entries)
+    // 获取cache中raft::entry的idx大于等于idx的entry
+    bool get_upper(raft_index_t idx, std::vector<std::shared_ptr<raft::entry>> &entries)
     {
         auto it = _idx_mcs.find(idx);
         if (it == _idx_mcs.end())
@@ -80,7 +79,7 @@ public:
     }
 
     // 获取[start_idx, end_idx]区间的entry
-    void get_between(raft_index_t start_idx, raft_index_t end_idx, std::vector<std::shared_ptr<raft_entry_t>> &entries)
+    void get_between(raft_index_t start_idx, raft_index_t end_idx, std::vector<std::shared_ptr<raft::entry>> &entries)
     {
         if (start_idx > end_idx)
             return;
@@ -93,7 +92,7 @@ public:
         {
             auto item = *itr;
             entries.push_back(item->entry);
-            if (item->entry->idx() == end_idx)
+            if (item->entry->index == end_idx)
                 break;
             itr++;
         }
@@ -117,7 +116,7 @@ public:
                 item->complete->complete(result);
                 item->complete = nullptr;
             }
-            if (item->entry->idx() == end_idx)
+            if (item->entry->index == end_idx)
                 break;
             itr++;
         }
@@ -137,10 +136,10 @@ public:
         while (iter != _cache.end())
         {
             auto item = *iter;
-            idx = item->entry->idx();
+            idx = item->entry->index;
 
             auto entry_ptr = item->entry;
-            _idx_mcs.erase(entry_ptr->idx());
+            _idx_mcs.erase(entry_ptr->index);
             iter = _cache.erase(iter);
 
             if (idx == end_idx)
@@ -148,7 +147,7 @@ public:
         }
     }
 
-    std::shared_ptr<raft_entry_t> get(raft_index_t idx)
+    std::shared_ptr<raft::entry> get(raft_index_t idx)
     {
         auto it = _idx_mcs.find(idx);
         if (it == _idx_mcs.end())
@@ -158,7 +157,7 @@ public:
         return item->entry;
     }
 
-    std::shared_ptr<raft_entry_t> get_first_entry()
+    std::shared_ptr<raft::entry> get_first_entry()
     {
         if (_cache.empty())
             return nullptr;
@@ -166,7 +165,7 @@ public:
         return item->entry;
     }
 
-    void get(raft_index_t idx, int num, std::vector<std::shared_ptr<raft_entry_t>> &entrys)
+    void get(raft_index_t idx, int num, std::vector<std::shared_ptr<raft::entry>> &entrys)
     {
         auto it = _idx_mcs.find(idx);
         if (it == _idx_mcs.end())
@@ -197,7 +196,7 @@ public:
         {
             auto item = *iter;
             auto entry_ptr = item->entry;
-            handle(arg, entry_ptr->idx(), entry_ptr);
+            handle(arg, entry_ptr->index, entry_ptr);
             n--;
             num++;
             iter++;
@@ -221,7 +220,7 @@ public:
         {
             auto item = *iter;
             auto entry_ptr = item->entry;
-            _idx_mcs.erase(entry_ptr->idx());
+            _idx_mcs.erase(entry_ptr->index);
             iter = _cache.erase(iter);
             num--;
         }
@@ -238,7 +237,7 @@ public:
         if (_cache.empty())
             return 0;
         auto last = _cache.back();
-        return last->entry->idx();
+        return last->entry->index;
     }
 
 private:

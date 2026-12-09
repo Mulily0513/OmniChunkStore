@@ -30,11 +30,24 @@
 #include "spdk/env.h"
 #include "error.h"
 #include "localstore/kvstore/kv_store.h"
+#include "localstore/core/blob_manager.h"
 #include "runtime/md5.h"
 #include "observability/metrics.h"
 
 
 constexpr long recovery_max_entry_num = 100;
+
+namespace {
+template <typename Entry>
+void encode_entry(Entry&& entry, raft_entry_t& message)
+{
+    message.set_term(entry.term);
+    message.set_idx(entry.index);
+    message.set_type(entry.type);
+    message.set_meta(std::forward<Entry>(entry).metadata);
+    message.set_data(std::forward<Entry>(entry).payload);
+}
+}
 
 int raft_state_to_errno(raft_op_state state){
     switch (state){
@@ -62,8 +75,6 @@ std::shared_ptr<raft_server_t> raft_new(raft_client_protocol& client,
 
 void raft_server_t::raft_set_timer()
 {
-    raft_get_log()->log_set_raft(this);
-
     /* We couldn't initialize the time fields without the callback. */
     raft_time_t now = utils::get_time();
     raft_set_election_timer(now);
@@ -83,19 +94,18 @@ void raft_server_t::raft_become_leader()
 {
     SPDK_WARNLOG("becoming leader of pg %lu.%lu at term:%ld\n", _pool_id, _pg_id, raft_get_current_term());
 
-    raft_set_identity(RAFT_STATE_LEADER);
+    if (_core.enter_leadership(_node_id))
+        observability::observe_raft_leader_change(RAFT_STATE_LEADER);
     _configuration_manager.resume_change();
     raft_time_t now = utils::get_time();
     raft_set_election_timer(now);
     const auto index = raft_get_current_idx() + 1;
-    _core.set_read_barrier(index);
 
     auto node_func = [this, now, index](std::shared_ptr<raft_node> node){
-        node->raft_node_set_match_idx(0);
+        _core.initialize_peer_progress(node->raft_node_get_id(), _node_id, node->progress());
         if (raft_is_self(node))
             return;
 
-        node->raft_node_set_next_idx(raft_get_current_idx() + 1);
         node->raft_node_set_effective_time(now);
         SPDK_INFOLOG(pg_group, "after become leader pool.pg %lu.%lu, send emptry appendentries to osd %d\n",
                 _pool_id, _pg_id, node->raft_node_get_id());
@@ -105,10 +115,10 @@ void raft_server_t::raft_become_leader()
 
     // A committed entry from this term is required before the old suffix can
     // be applied. Bypass the normal one-batch gate for this first batch.
-    auto barrier = std::make_shared<raft_entry_t>();
-    barrier->set_term(raft_get_current_term());
-    barrier->set_type(RAFT_LOGTYPE_NOOP);
-    _log->log_append(std::move(barrier), nullptr, true);
+    auto barrier = std::make_shared<raft::entry>();
+    barrier->term = raft_get_current_term();
+    barrier->type = RAFT_LOGTYPE_NOOP;
+    _proposals.emplace_front(std::move(barrier), nullptr);
     raft_flush();
 
     _send_leader_be_elected_notify();
@@ -148,10 +158,8 @@ int raft_server_t::raft_become_candidate()
 {
     SPDK_INFOLOG(pg_group, "becoming candidate pool.pg %lu.%lu term: %ld\n", _pool_id, _pg_id, raft_get_current_term());
 
-    raft_set_identity(RAFT_STATE_CANDIDATE);
-    _core.begin_campaign(true, raft_get_nodeid());
-
-    raft_set_current_leader(-1);
+    if (_core.begin_prevote(_node_id))
+        observability::observe_raft_leader_change(RAFT_STATE_CANDIDATE);
     raft_randomize_election_timeout();
     auto election_timer = utils::get_time();
     raft_set_election_timer(election_timer);
@@ -174,16 +182,12 @@ int raft_server_t::raft_become_prevoted_candidate()
 {
     SPDK_INFOLOG(pg_group, "becoming prevoted candidate\n");
 
-    int e = raft_set_current_term(raft_get_current_term() + 1);
-    if (0 != e)
-        return e;
-
-    e = raft_vote_for_nodeid(raft_get_nodeid());
-    if (0 != e)
-        return e;
-    _core.begin_campaign(false, raft_get_nodeid());
-
-    const auto pending = _core.current_hard_state();
+    const bool already_candidate = raft_is_candidate();
+    const auto pending = _core.begin_election(_node_id);
+    if (!already_candidate)
+        observability::observe_raft_leader_change(RAFT_STATE_CANDIDATE);
+    save_current_term(pending.term);
+    save_vote_for(pending.vote);
     const auto generation = _core.campaign_generation();
     wait_for_hard_state([this, pending, generation](int rc) {
         if (raft_get_op_state() == raft_op_state::RAFT_DOWN ||
@@ -207,11 +211,12 @@ int raft_server_t::raft_become_prevoted_candidate()
     return 0;
 }
 
-void raft_server_t::raft_become_follower(int proposal_error)
+void raft_server_t::raft_become_follower(int proposal_error, raft_node_id_t leader)
 {
     const bool was_leader = raft_is_leader();
     SPDK_INFOLOG(pg_group, "becoming follower, term: %ld\n", raft_get_current_term());
-    raft_set_identity(RAFT_STATE_FOLLOWER);
+    if (_core.follow(leader))
+        observability::observe_raft_leader_change(RAFT_STATE_FOLLOWER);
     raft_randomize_election_timeout();
     auto election_timer = utils::get_time();
     raft_set_election_timer(election_timer);
@@ -287,7 +292,6 @@ int raft_server_t::raft_periodic()
     case raft::tick_action::step_down:
         SPDK_WARNLOG("pg: %lu.%lu unable to maintain majority leases\n", _pool_id, _pg_id);
         raft_become_follower();
-        raft_set_current_leader(-1);
         break;
     case raft::tick_action::start_prevote:
         if (const int rc = raft_election_start(); rc)
@@ -309,7 +313,7 @@ bool raft_server_t::raft_get_entry_term(raft_index_t idx, raft_term_t& term)
     raft_term_t _term;
     auto entry = raft_get_log()->log_get_at_idx(idx);
     if(entry){
-        term = entry->term();
+        term = entry->term;
         return true;
     }
 
@@ -347,7 +351,7 @@ int raft_server_t::raft_process_appendentries_reply(
     auto process_response = [this, node](int result, raft_index_t end_idx){
         if (result != 0) {
             node->raft_node_set_recovering(false);
-            _configuration_manager.learner_result(result, node);
+            learner_result(result, node);
             return;
         }
 
@@ -370,9 +374,8 @@ int raft_server_t::raft_process_appendentries_reply(
     case raft::append_reply_action::ignore:
         return 1;
     case raft::append_reply_action::advance_term:
-        raft_set_current_term(r->term());
+        observe_higher_term(r->term());
         raft_become_follower();
-        raft_set_current_leader(-1);
         SPDK_ERRLOG("node %d stepped down: peer %d reported term %ld\n",
                     raft_get_nodeid(), node->raft_node_get_id(), r->term());
         process_response(err::PG_NOT_LEADER, node->raft_get_end_idx());
@@ -454,6 +457,7 @@ bool raft_server_t::advance_follower_append(raft::follower_append append)
 struct follow_disk_append_complete : public utils::context{
     follow_disk_append_complete(raft_index_t _start_idx, raft_index_t _end_idx,
     raft_index_t _commit_idx, raft_server_t* _raft, raft_node_id_t _leader, msg_appendentries_response_t *_rsp,
+    utils::context* _complete,
     std::chrono::steady_clock::time_point _started_at,
     std::chrono::steady_clock::time_point _log_io_started_at)
     : start_idx(_start_idx)
@@ -463,6 +467,7 @@ struct follow_disk_append_complete : public utils::context{
     , term(_raft->raft_get_current_term())
     , leader(_leader)
     , rsp(_rsp)
+    , complete(_complete)
     , started_at(_started_at)
     , log_io_started_at(_log_io_started_at) {}
 
@@ -487,7 +492,7 @@ struct follow_disk_append_complete : public utils::context{
           std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - log_io_started_at).count(),
           r);
-        raft->raft_get_log()->raft_write_entry_finish(start_idx, end_idx, r);
+        complete->complete(r);
     }
     raft_index_t start_idx;
     raft_index_t end_idx;
@@ -496,6 +501,7 @@ struct follow_disk_append_complete : public utils::context{
     raft_term_t term;
     raft_node_id_t leader;
     msg_appendentries_response_t *rsp;
+    utils::context* complete;
     std::chrono::steady_clock::time_point started_at;
     std::chrono::steady_clock::time_point log_io_started_at;
 };
@@ -507,7 +513,6 @@ int raft_server_t::raft_recv_appendentries(
     utils::context* complete
     )
 {
-    int e = 0;
     raft_time_t election_timer1;
     int entries_num = ae->entries_size();
 
@@ -545,18 +550,15 @@ int raft_server_t::raft_recv_appendentries(
     case raft::append_term_action::reject:
         return hand_error(-EINVAL);
     case raft::append_term_action::advance_term:
-        if ((e = raft_set_current_term(ae->term())) != 0)
-            return hand_error(e);
+        observe_higher_term(ae->term());
         [[fallthrough]];
     case raft::append_term_action::follow:
-        raft_become_follower();
+        raft_become_follower(0, node_id);
         break;
     case raft::append_term_action::accept:
+        _core.follow(node_id);
         break;
     }
-
-    /* update current leader because ae->term is up to date */
-    raft_set_current_leader(node_id);
 
     election_timer1 = utils::get_time();
     raft_set_election_timer(election_timer1);
@@ -617,24 +619,20 @@ int raft_server_t::raft_recv_appendentries(
         const auto append_started_at = std::chrono::steady_clock::now();
         /* 4. Append any new entries not already in the log */
         int k = entries_num - i;
-        std::vector<std::pair<std::shared_ptr<raft_entry_t>, utils::context*>> entrys;
-
+        const raft_index_t start_idx = ae->prev_log_idx() + 1 + i;
+        const raft_index_t end_idx = start_idx + k - 1;
+        std::vector<std::shared_ptr<raft::entry>> entries;
+        entries.reserve(k);
         for(auto j = i; j < entries_num; j++){
-            const raft_entry_t& ety = ae->entries(j);
-
-            std::shared_ptr<raft_entry_t> ety_ptr = std::make_shared<raft_entry_t>(std::move(ety));
-            if(j == entries_num - 1){
-                entrys.emplace_back(std::make_pair(std::move(ety_ptr), complete));
-            }else{
-                entrys.emplace_back(std::make_pair(std::move(ety_ptr), nullptr));
-            }
+            const auto& wire = ae->entries(j);
+            auto entry = std::make_shared<raft::entry>(wire.term(), start_idx + j - i, wire.type(),
+                                                       wire.meta(), wire.data());
+            _log->cache_entry(entry, nullptr);
+            entries.emplace_back(std::move(entry));
         }
-        raft_index_t start_idx = ae->prev_log_idx() + 1 + i;
-        raft_index_t end_idx =  start_idx + k - 1;
         SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, start_idx: %ld  end_idx: %ld \n", _pool_id, _pg_id, start_idx, end_idx);
-        raft_append_entries(entrys);
-        for (const auto& item : entrys)
-            check_and_set_configuration(item.first);
+        for (const auto& entry : entries)
+            check_and_set_configuration(entry);
         i += k;
         r->set_current_idx(ae->prev_log_idx() + i);
 
@@ -656,7 +654,7 @@ int raft_server_t::raft_recv_appendentries(
             complete->complete(0);
             return;
         }
-        _core.log().publish(end_idx);
+        _core.cache_log_tail(end_idx);
         const auto log_io_started_at = std::chrono::steady_clock::now();
         observability::observe_stage(
           "raft", "appendentries_follower_prepare",
@@ -664,7 +662,7 @@ int raft_server_t::raft_recv_appendentries(
             log_io_started_at - append_started_at).count(),
           0);
         auto append_complete = new follow_disk_append_complete(
-          start_idx, end_idx, ae->leader_commit(), this, node_id, r, append_started_at,
+          start_idx, end_idx, ae->leader_commit(), this, node_id, r, complete, append_started_at,
           log_io_started_at);
         raft_disk_append_entries(start_idx, end_idx, append_complete);
     };
@@ -733,8 +731,6 @@ int raft_server_t::raft_recv_requestvote(raft_node_id_t node_id,
                           msg_requestvote_response_t *r)
 {
     raft_time_t now = utils::get_time();
-    int e = 0;
-
     SPDK_INFOLOG(pg_group, "raft_recv_requestvote from node %d pg %lu.%lu term %ld current_term %ld candidate_id %d \
             last_log_idx %ld last_log_term %ld prevote %d\n",
             node_id, vr->pool_id(), vr->pg_id(),
@@ -755,13 +751,8 @@ int raft_server_t::raft_recv_requestvote(raft_node_id_t node_id,
     if (_core.should_advance_vote_term(vr->term(), vr->prevote()))
     {
         SPDK_INFOLOG(pg_group, "current_term %ld  request term %ld\n", raft_get_current_term(), vr->term());
-        e = raft_set_current_term(vr->term());
-        if (0 != e) {
-            r->set_vote_granted(0);
-            goto done;
-        }
+        observe_higher_term(vr->term());
         raft_become_follower();
-        raft_set_current_leader(-1);
     }
 
     if (_core.vote_protected(vr->candidate_id(), now - raft_get_election_timer(),
@@ -793,12 +784,7 @@ int raft_server_t::raft_recv_requestvote(raft_node_id_t node_id,
         r->set_vote_granted(1);
         if (!vr->prevote())
         {
-            e = raft_vote_for_nodeid(vr->candidate_id());
-            if (0 != e)
-                r->set_vote_granted(0);
-
-            /* there must be in an election. */
-            raft_set_current_leader(-1);
+            save_vote_for(_core.vote());
             raft_set_election_timer(now);
         }
     }
@@ -815,7 +801,7 @@ done:
     r->set_term(vr->prevote() && r->vote_granted() == 1 ?
                 vr->term() : raft_get_current_term());
     r->set_prevote(vr->prevote());
-    return e;
+    return 0;
 }
 
 int raft_server_t::raft_process_requestvote_reply(
@@ -834,10 +820,8 @@ int raft_server_t::raft_process_requestvote_reply(
     case raft::vote_reply_action::ignore:
         return 0;
     case raft::vote_reply_action::advance_term:
-        if (const int rc = raft_set_current_term(r->term()); rc)
-            return rc;
+        observe_higher_term(r->term());
         raft_become_follower();
-        raft_set_current_leader(-1);
         return 0;
     case raft::vote_reply_action::count:
         if (_core.record_campaign_vote(r->node_id()))
@@ -884,7 +868,7 @@ void raft_server_t::raft_node_process_commit(raft_index_t index){
 void raft_server_t::raft_flush_if_ready(){
     if (!raft_is_leader() || raft_get_op_state() != raft_op_state::RAFT_ACTIVE)
         return;
-    _configuration_manager.advance_change();
+    advance_membership_change();
     if (!_flush_pending || !_core.can_flush_proposals()) {
         return;
     }
@@ -895,7 +879,6 @@ void raft_server_t::raft_flush_if_ready(){
 void raft_server_t::raft_disk_append_finish(raft_index_t start_idx, raft_index_t end_idx, int result){
     if (result) {
         raft_become_follower(result);
-        raft_set_current_leader(-1);
         // The failed batch never acquired local durability. Fail its callers
         // and drain queued proposals without discarding earlier applied entries.
         const auto first_uncommitted = std::max(start_idx, raft_get_commit_idx() + 1);
@@ -932,7 +915,7 @@ struct disk_append_complete : public utils::context{
     std::chrono::steady_clock::time_point started_at;
 };
 
-int raft_server_t::raft_write_entry(std::shared_ptr<raft_entry_t> ety,
+int raft_server_t::raft_write_entry(std::shared_ptr<raft::entry> ety,
                     utils::context *complete)
 {
     auto handle_error = [this, complete](int rerrno){
@@ -963,16 +946,58 @@ int raft_server_t::raft_write_entry(std::shared_ptr<raft_entry_t> ety,
         break;
     }
 
-    ety->set_term(proposal.term);
-    int e = raft_append_entry(ety, complete);
-    if (0 != e){
-        return handle_error(e);
+    ety->term = proposal.term;
+    if (!_commit_latency_active) {
+        _commit_latency_started_at = std::chrono::steady_clock::now();
+        _commit_latency_active = true;
     }
+    _proposals.emplace_back(std::move(ety), complete);
 
     raft_mark_flush_pending();
     SPDK_DEBUGLOG(pg_group, "append entry to queue, current index %ld, commit index %ld\n",
                   raft_get_current_idx(), raft_get_commit_idx());
     return 0;
+}
+
+bool raft_server_t::cache_proposals()
+{
+    if (_proposals.empty())
+        return false;
+
+    auto next = raft_get_current_idx() + 1;
+    if (raft_entry_is_cfg_change(_proposals.front().first)) {
+        auto [entry, complete] = std::move(_proposals.front());
+        _proposals.pop_front();
+        entry->index = next;
+        if (entry->type == RAFT_LOGTYPE_ADD_NONVOTING_NODE) {
+            if (complete || !get_cfg_entry_complete().first)
+                set_cfg_entry_complete(std::move(entry), complete);
+        } else {
+            ++next;
+            if (complete)
+                set_cfg_complete(complete);
+            reset_cfg_entry();
+            _log->cache_entry(std::move(entry), nullptr);
+        }
+    }
+
+    while (!_proposals.empty() && !raft_entry_is_cfg_change(_proposals.front().first)) {
+        auto [entry, complete] = std::move(_proposals.front());
+        _proposals.pop_front();
+        entry->index = next++;
+        _log->cache_entry(std::move(entry), complete);
+    }
+    return true;
+}
+
+void raft_server_t::cancel_proposals(int status)
+{
+    while (!_proposals.empty()) {
+        auto* complete = _proposals.front().second;
+        _proposals.pop_front();
+        if (complete)
+            complete->complete(status);
+    }
 }
 
 void raft_server_t::stop_flush(int state){
@@ -982,14 +1007,14 @@ void raft_server_t::stop_flush(int state){
     const auto current = raft_get_current_idx();
     SPDK_INFOLOG(pg_group, "delete entrys [%lu, %lu]\n", current + 1, last_cache_idx);
     if(last_cache_idx <= current){
-        raft_get_log()->clear_entry_queue(state);
+        cancel_proposals(state);
         return;
     }
 
     raft_get_log()->raft_write_entry_finish(current + 1, last_cache_idx, state);
     raft_get_log()->remove_entry_between(current + 1, last_cache_idx);
 
-    raft_get_log()->clear_entry_queue(state);
+    cancel_proposals(state);
 }
 
 void raft_server_t::stop_processing_entrys(int state){
@@ -1065,7 +1090,7 @@ void raft_server_t::raft_flush(){
     }
 
     const auto cached = raft_get_last_cache_entry();
-    std::shared_ptr<raft_entry_t> entry;
+    std::shared_ptr<raft::entry> entry;
     const auto plan = _core.plan_leader_batch(cached, [this, &entry](raft_index_t index) -> std::optional<bool> {
         entry = _log->get_entry(index);
         if (!entry) return std::nullopt;
@@ -1073,7 +1098,7 @@ void raft_server_t::raft_flush(){
     });
     switch (plan.action) {
     case raft::leader_batch_action::pull_proposals:
-        if(entry_queue_flush() == 0){
+        if(!cache_proposals()){
             return;
         }
         if(get_configuration_state() == cfg_state::CFG_CATCHING_START){
@@ -1093,7 +1118,7 @@ void raft_server_t::raft_flush(){
         return;
     case raft::leader_batch_action::membership:
         _first_idx = plan.first;
-        _core.log().publish(plan.last);
+        _core.cache_log_tail(plan.last);
         process_conf_change_entry(entry);
         return;
     case raft::leader_batch_action::replicate:
@@ -1102,7 +1127,7 @@ void raft_server_t::raft_flush(){
 
     _first_idx = plan.first;
     const auto last_cache_idx = plan.last;
-    _core.log().publish(last_cache_idx);
+    _core.cache_log_tail(last_cache_idx);
     observability::observe_raft_batch(
       _pool_id, _pg_id, last_cache_idx - _first_idx + 1);
     SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu first_idx: %lu current_idx: %lu _commit_idx: %lu\n",
@@ -1132,14 +1157,14 @@ void raft_server_t::raft_flush(){
     raft_disk_append_entries(_first_idx, last_cache_idx, append_complete);
 }
 
-void raft_server_t::check_and_set_configuration(std::shared_ptr<raft_entry_t> entry){
-    if(entry->type() != RAFT_LOGTYPE_CONFIGURATION)
+void raft_server_t::check_and_set_configuration(std::shared_ptr<raft::entry> entry){
+    if(entry->type != RAFT_LOGTYPE_CONFIGURATION)
         return;
 
     SPDK_INFOLOG(pg_group, "update configuration, pg %lu.%lu entry type %d, index: %ld \n",
-            raft_get_pool_id(), raft_get_pg_id(), entry->type(), entry->idx());
+            raft_get_pool_id(), raft_get_pg_id(), entry->type, entry->index);
     raft_configuration config;
-    config.ParseFromString(entry->meta());
+    config.ParseFromString(entry->metadata);
 
     int old_node_size = config.old_nodes_size();
     int new_node_size = config.new_nodes_size();
@@ -1156,22 +1181,22 @@ void raft_server_t::check_and_set_configuration(std::shared_ptr<raft_entry_t> en
     }
 
     if(old_node_size > 0){
-        node_configuration node_config(entry->idx(), entry->term(), std::move(new_nodes), std::move(old_nodes));
+        node_configuration node_config(entry->index, entry->term, std::move(new_nodes), std::move(old_nodes));
         _configuration_manager.add_node_configuration(std::move(node_config));
     }else{
         /*
           CFG_UPDATE_NEW_CFG阶段的entry里面config中old_nodes为空，既old_nodes为空
           此时应该设置node_configuration的_nodes为new_nodes，_new_nodes为空
         */
-        node_configuration node_config(entry->idx(), entry->term(), std::vector<raft_node_info>{}, std::move(new_nodes));
+        node_configuration node_config(entry->index, entry->term, std::vector<raft_node_info>{}, std::move(new_nodes));
         _configuration_manager.add_node_configuration(std::move(node_config));
     }
 
     update_nodes_stat(_configuration_manager.get_last_node_configuration());
 }
 
-void raft_server_t::process_conf_change_entry(std::shared_ptr<raft_entry_t> entry){
-    switch (entry->type()){
+void raft_server_t::process_conf_change_entry(std::shared_ptr<raft::entry> entry){
+    switch (entry->type){
     case RAFT_LOGTYPE_ADD_NONVOTING_NODE:
     {
         process_conf_change_add_nonvoting(entry);
@@ -1189,13 +1214,76 @@ void raft_server_t::process_conf_change_entry(std::shared_ptr<raft_entry_t> entr
 }
 
 
-void raft_server_t::process_conf_change_configuration(std::shared_ptr<raft_entry_t> entry){
-    SPDK_INFOLOG(pg_group, "in pg %lu.%lu , process entry type %d, index: %ld \n", _pool_id, _pg_id, entry->type(), entry->idx());
+void raft_server_t::finish_membership_change(int result)
+{
+    auto* complete = get_cfg_entry_complete().second;
+    _configuration_manager.reset_change();
+    if (result == 0 && !_configuration_manager.find_node(raft_get_nodeid()))
+        raft_step_down(_configuration_manager.get_last_node_configuration().get_index());
+    send_pg_member_change_finished_notify(result, [complete, result](bool ok) {
+        if (complete)
+            complete->complete(ok ? result : err::PEER_NOT_CONNECTED);
+    });
+}
+
+int raft_server_t::append_configuration(const raft_configuration& config)
+{
+    auto entry = std::make_shared<raft::entry>();
+    entry->type = RAFT_LOGTYPE_CONFIGURATION;
+    config.SerializeToString(&entry->metadata);
+    return raft_write_entry(std::move(entry), nullptr);
+}
+
+void raft_server_t::learner_result(int result, const std::shared_ptr<raft_node>& node)
+{
+    const auto id = node->raft_node_get_id();
+    if (_core.membership_state() != cfg_state::CFG_CATCHING_UP ||
+        _configuration_manager.get_catch_up_node(id) != node)
+        return;
+    const auto action = _core.learner_completed(id, result == 0);
+    if (action == raft::membership_action::abort) {
+        finish_membership_change(result);
+    } else if (action == raft::membership_action::append_joint || action == raft::membership_action::append_final) {
+        raft_configuration config;
+        raft_configuration target;
+        target.ParseFromString(get_cfg_entry_complete().first->metadata);
+        *config.mutable_new_nodes() = target.new_nodes();
+        reset_cfg_entry();
+        if (action == raft::membership_action::append_joint) {
+            for (const auto& peer : _configuration_manager.get_last_node_configuration().get_nodes())
+                *config.add_old_nodes() = peer;
+        }
+        if (const int status = append_configuration(config); status != 0)
+            finish_membership_change(status);
+    }
+}
+
+void raft_server_t::advance_membership_change()
+{
+    switch (_core.membership_at_commit()) {
+    case raft::membership_action::append_final: {
+        raft_configuration config;
+        for (const auto& peer : _configuration_manager.get_last_node_configuration().get_new_nodes())
+            *config.add_new_nodes() = peer;
+        if (append_configuration(config) == 0)
+            _core.final_configuration_queued();
+        break;
+    }
+    case raft::membership_action::finish:
+        finish_membership_change(0);
+        break;
+    default:
+        break;
+    }
+}
+
+void raft_server_t::process_conf_change_configuration(std::shared_ptr<raft::entry> entry){
+    SPDK_INFOLOG(pg_group, "in pg %lu.%lu , process entry type %d, index: %ld \n", _pool_id, _pg_id, entry->type, entry->index);
     raft_configuration config;
-    config.ParseFromString(entry->meta());
+    config.ParseFromString(entry->metadata);
 
     int old_node_size = config.old_nodes_size();
-    _configuration_manager.track_entry(entry->idx(), old_node_size > 0);
+    _core.configuration_appended(entry->index, old_node_size > 0);
 
     std::vector<raft_node_info> new_nodes;
     std::vector<raft_node_info> old_nodes;
@@ -1215,23 +1303,22 @@ void raft_server_t::process_conf_change_configuration(std::shared_ptr<raft_entry
     }
 
     if(old_node_size > 0){
-        node_configuration node_config(entry->idx(), entry->term(), std::move(new_nodes), std::move(old_nodes));
+        node_configuration node_config(entry->index, entry->term, std::move(new_nodes), std::move(old_nodes));
         _configuration_manager.add_node_configuration(std::move(node_config));
-        _configuration_manager.updatet_raft_nodes_stat();
     }else{
         /*
           CFG_UPDATE_NEW_CFG阶段的entry里面config中old_nodes为空，既old_nodes为空
           此时应该设置node_configuration的_nodes为new_nodes，_new_nodes为空
         */
-        node_configuration node_config(entry->idx(), entry->term(), std::vector<raft_node_info>{}, std::move(new_nodes));
+        node_configuration node_config(entry->index, entry->term, std::vector<raft_node_info>{}, std::move(new_nodes));
         _configuration_manager.add_node_configuration(std::move(node_config));
-        _configuration_manager.updatet_raft_nodes_stat();
     }
+    update_nodes_stat(_configuration_manager.get_last_node_configuration(), _configuration_manager.catch_up_nodes());
 
     std::for_each(
       std::cbegin(nodes),
       std::cend(nodes),
-      [this, index = entry->idx()](const raft_node_id_t &node_id){
+      [this, index = entry->index](const raft_node_id_t &node_id){
         auto node = raft_get_cfg_node(node_id);
         if(!node){
             return;
@@ -1250,23 +1337,23 @@ void raft_server_t::process_conf_change_configuration(std::shared_ptr<raft_entry
         }
       }
     );
-    auto* complete = new disk_append_complete(_first_idx, entry->idx(), this);
-    raft_disk_append_entries(_first_idx, entry->idx(), complete);
+    auto* complete = new disk_append_complete(_first_idx, entry->index, this);
+    raft_disk_append_entries(_first_idx, entry->index, complete);
 }
 
-void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft_entry_t> entry){
-    SPDK_INFOLOG(pg_group, "in pg %lu.%lu , process entry type %d, index: %ld \n", _pool_id, _pg_id, entry->type(), entry->idx());
+void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft::entry> entry){
+    SPDK_INFOLOG(pg_group, "in pg %lu.%lu , process entry type %d, index: %ld \n", _pool_id, _pg_id, entry->type, entry->index);
     raft_configuration config;
-    config.ParseFromString(entry->meta());
+    config.ParseFromString(entry->metadata);
     _configuration_manager.begin_catch_up(config);
 
-    const auto next_idx = entry->idx();
+    const auto next_idx = entry->index;
     const auto term = raft_get_current_term();
     for (const auto& node : _configuration_manager.catch_up_nodes()) {
         const auto target = node->raft_node_get_id();
         if (!owns_leader_completion(term) || _configuration_manager.get_catch_up_node(target) != node)
             break;
-        node->raft_node_set_next_idx(next_idx);
+        _core.initialize_learner_progress(node->progress());
 
         auto created = [weak = weak_from_this(), node, target, next_idx, term](int result) {
             auto raft = weak.lock();
@@ -1277,7 +1364,7 @@ void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft_entry
                 SPDK_ERRLOG("create pg %lu.%lu on node %d failed: %s\n",
                             raft->_pool_id, raft->_pg_id, target, err::string_status(result));
                 node->raft_node_set_recovering(false);
-                raft->_configuration_manager.learner_result(result, node);
+                raft->learner_result(result, node);
                 return;
             }
             SPDK_INFOLOG(pg_group, "in pg %lu.%lu , send appendentries to node %d next_idx: %ld\n",
@@ -1285,7 +1372,7 @@ void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft_entry
             auto* ae = raft->create_appendentries(node, next_idx);
             if (!ae) {
                 node->raft_node_set_recovering(false);
-                raft->_configuration_manager.learner_result(-EAGAIN, node);
+                raft->learner_result(-EAGAIN, node);
                 return;
             }
 
@@ -1294,7 +1381,7 @@ void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft_entry
                 delete ae;
                 node->raft_set_suppress_heartbeats(false);
                 node->raft_node_set_recovering(false);
-                raft->_configuration_manager.learner_result(ret, node);
+                raft->learner_result(ret, node);
             }
         };
 
@@ -1330,14 +1417,13 @@ int raft_server_t::raft_send_requestvote(std::shared_ptr<raft_node> node)
 
 void raft_server_t::_raft_get_entries_from_idx(raft_index_t start_index, raft_index_t end_index, msg_appendentries_t* ae)
 {
-    std::vector<std::shared_ptr<raft_entry_t>> entrys;
+    std::vector<std::shared_ptr<raft::entry>> entrys;
     int num = end_index - start_index + 1;
     raft_get_log()->log_get_from_idx(start_index, num, entrys);
     SPDK_DEBUGLOG(pg_group, "at [%ld, %ld] get %lu entry\n", start_index, end_index, entrys.size());
     ae->mutable_entries()->Reserve(static_cast<int>(entrys.size()));
     for(auto entry : entrys){
-        auto entry_ptr = ae->add_entries();
-        *entry_ptr = *entry;
+        encode_entry(*entry, *ae->add_entries());
     }
 }
 
@@ -1440,15 +1526,14 @@ void raft_server_t::stop(raft_complete cb_fn, void* arg){
                           done(rc);
                   }, nullptr);
               };
-              if (!_obr) {
+              if (!_machine->has_snapshot()) {
                   close_log(0);
                   return;
               }
 
               // RPC contexts retain their own request buffers and ignore
               // replies after RAFT_DOWN. Release the local snapshot here.
-              _recovery_delete([this, close_log = std::move(close_log)](void*, int rc) mutable {
-                  free_object_recovery();
+              _recovery_delete([close_log = std::move(close_log)](void*, int rc) {
                   close_log(rc);
               }, nullptr);
           });
@@ -1491,27 +1576,18 @@ void raft_server_t::raft_destroy(raft_complete cb_fn, void* arg)
     stop(std::move(stop_done), arg);
 }
 
-int raft_server_t::raft_vote_for_nodeid(const raft_node_id_t nodeid)
+bool raft_entry_is_voting_cfg_change(raft::entry* ety)
 {
-    int ret = save_vote_for(nodeid);
-    if(0 != ret)
-        return ret;
-    raft_set_voted_for(nodeid);
-    return 0;
+    return RAFT_LOGTYPE_CONFIGURATION  == ety->type;
 }
 
-bool raft_entry_is_voting_cfg_change(raft_entry_t* ety)
-{
-    return RAFT_LOGTYPE_CONFIGURATION  == ety->type();
-}
-
-bool raft_entry_is_cfg_change(std::shared_ptr<raft_entry_t> ety)
+bool raft_entry_is_cfg_change(std::shared_ptr<raft::entry> ety)
 {
     if (!ety) {
         return false;
     }
-    return RAFT_LOGTYPE_ADD_NONVOTING_NODE == ety->type() ||
-           RAFT_LOGTYPE_CONFIGURATION  == ety->type();
+    return RAFT_LOGTYPE_ADD_NONVOTING_NODE == ety->type ||
+           RAFT_LOGTYPE_CONFIGURATION  == ety->type;
 }
 
 void raft_server_t::configure_timeouts(int heartbeat, int lease, int election) {
@@ -1542,7 +1618,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
     }
     const auto entry_num = plan.count;
     if (plan.source == raft::recovery_source::cache) {
-        std::vector<std::shared_ptr<raft_entry_t>> entries;
+        std::vector<std::shared_ptr<raft::entry>> entries;
         raft_get_log()->log_get_from_idx(next_idx, entry_num, entries);
         msg_appendentries_t*ae = create_appendentries(node, next_idx);
         if (!ae) {
@@ -1553,8 +1629,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
         SPDK_DEBUGLOG(pg_group, "read %ld entry first: %ld from cache for recovery to node %d. entry_num: %ld\n",
                 entries.size(), next_idx, node->raft_node_get_id(), entry_num);
         for(auto entry : entries){
-            auto entry_ptr = ae->add_entries();
-            *entry_ptr = *entry;
+            encode_entry(*entry, *ae->add_entries());
         }
         if(_client.send_appendentries(this, node->raft_node_get_id(), ae) != err::E_SUCCESS){
             delete ae;
@@ -1567,7 +1642,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
     _driver_work.begin();
     raft_get_log()->disk_read(next_idx, next_idx + entry_num - 1,
       [this, node = std::move(node), next_idx, request_term]
-      (std::vector<raft_entry_t>&& entries, int rc) {
+      (std::vector<raft::entry>&& entries, int rc) {
         if (owns_leader_completion(request_term) &&
             raft_get_cfg_node(node->raft_node_get_id()) == node &&
             node->raft_node_get_next_idx() == next_idx) {
@@ -1581,7 +1656,7 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
                     node->raft_set_suppress_heartbeats(false);
                 } else {
                     for (auto& entry : entries)
-                        *request->add_entries() = std::move(entry);
+                        encode_entry(std::move(entry), *request->add_entries());
                     if (_client.send_appendentries(this, node->raft_node_get_id(), request) != err::E_SUCCESS) {
                         delete request;
                         node->raft_set_suppress_heartbeats(false);
@@ -1605,7 +1680,7 @@ void raft_server_t::dispatch_recovery(std::shared_ptr<raft_node> node){
     const auto matched = node->raft_node_get_match_idx();
     node->raft_node_set_recovering(!decision.finished);
     if (decision.notify_learner) {
-        _configuration_manager.learner_result(0, node);
+        learner_result(0, node);
         if (!owns_leader_completion(term) || raft_get_cfg_node(peer) != node) {
             node->raft_node_set_recovering(false);
             return;
@@ -1641,7 +1716,7 @@ raft_server_t::raft_server_t(raft_client_protocol& client, disk_log* log,
     , _kv(kv)
     , _op_state(raft_op_state::RAFT_INIT)
     , _nodes_stat()
-    , _configuration_manager(this, _core.membership())
+    , _configuration_manager(_core, _pg_name)
     , _events(events)
     , _disk_io_num(0)
     , _merger_tow_num(0)
@@ -1653,23 +1728,11 @@ raft_server_t::raft_server_t(raft_client_protocol& client, disk_log* log,
 {
         raft_randomize_election_timeout();
         _log = log_new(std::move(log));
-        _machine->set_request_hooks({
-            [this](auto entry, auto* done) { raft_write_entry(std::move(entry), done); },
-            [this] {
-                if (auto rc = raft_state_to_errno(raft_get_op_state()); rc)
-                    return rc;
-                return is_lease_valid() ? int{0} : int{err::PG_NOT_LEADER};
-            },
-            [this] { return raft_is_leader(); },
-        });
 }
 
 raft_server_t::~raft_server_t()
 {
     observability::remove_raft_snapshot(_pool_id, _pg_id);
-    if (_machine) {
-        _machine->set_request_hooks({});
-    }
 }
 
 void raft_server_t::refresh_observability() noexcept
@@ -1680,7 +1743,7 @@ void raft_server_t::refresh_observability() noexcept
     observability::observe_raft_snapshot(
       _pool_id,
       _pg_id,
-      _log ? _log->entry_queue_size() : 0,
+      _proposals.size(),
       _append_entries_buffer.queue_depth(),
       _tasks.size(),
       current >= commit ? current - commit : 0,
@@ -1718,13 +1781,13 @@ void raft_server_t::init(
           static_cast<int>(port_it->second.port));
     }
     _configuration_manager.add_node_configuration(std::move(configuration));
-    _configuration_manager.save_node_configuration();
+    save_node_configuration();
     update_nodes_stat(_configuration_manager.get_last_node_configuration());
     configure_timeouts(raft_heartbeat_period_time_msec, raft_lease_time_msec, raft_election_timeout_msec);
     raft_set_op_state(raft_op_state::RAFT_ACTIVE);
 }
 
-std::shared_ptr<raft_entry_t> raft_server_t::raft_get_last_applied_entry()
+std::shared_ptr<raft::entry> raft_server_t::raft_get_last_applied_entry()
 {
     if (raft_get_last_applied_idx() == 0)
         return nullptr;
@@ -1749,9 +1812,9 @@ void raft_server_t::add_raft_membership(const raft_node_info& node, utils::conte
     std::string buf;
     config.SerializeToString(&buf);
 
-    auto entry_ptr = std::make_shared<raft_entry_t>();
-    entry_ptr->set_type(RAFT_LOGTYPE_ADD_NONVOTING_NODE);
-    entry_ptr->set_meta(std::move(buf));
+    auto entry_ptr = std::make_shared<raft::entry>();
+    entry_ptr->type = RAFT_LOGTYPE_ADD_NONVOTING_NODE;
+    entry_ptr->metadata = std::move(buf);
 
     raft_configuration_entry(entry_ptr, complete);
 }
@@ -1774,9 +1837,9 @@ void raft_server_t::remove_raft_membership(const raft_node_info& node, utils::co
     std::string buf;
     config.SerializeToString(&buf);
 
-    auto entry_ptr = std::make_shared<raft_entry_t>();
-    entry_ptr->set_type(RAFT_LOGTYPE_CONFIGURATION);
-    entry_ptr->set_meta(std::move(buf));
+    auto entry_ptr = std::make_shared<raft::entry>();
+    entry_ptr->type = RAFT_LOGTYPE_CONFIGURATION;
+    entry_ptr->metadata = std::move(buf);
 
     raft_configuration_entry(entry_ptr, complete);
 }
@@ -1801,17 +1864,17 @@ void raft_server_t::change_raft_membership(std::vector<raft_node_info>&& new_nod
     std::string buf;
     config.SerializeToString(&buf);
 
-    auto entry_ptr = std::make_shared<raft_entry_t>();
+    auto entry_ptr = std::make_shared<raft::entry>();
     if(!_configuration_manager.plan_change(config).added.empty())
-        entry_ptr->set_type(RAFT_LOGTYPE_ADD_NONVOTING_NODE);
+        entry_ptr->type = RAFT_LOGTYPE_ADD_NONVOTING_NODE;
     else
-        entry_ptr->set_type(RAFT_LOGTYPE_CONFIGURATION);
-    entry_ptr->set_meta(std::move(buf));
+        entry_ptr->type = RAFT_LOGTYPE_CONFIGURATION;
+    entry_ptr->metadata = std::move(buf);
 
     raft_configuration_entry(entry_ptr, complete);
 }
 
-int raft_server_t::raft_configuration_entry(std::shared_ptr<raft_entry_t> ety, utils::context *complete){
+int raft_server_t::raft_configuration_entry(std::shared_ptr<raft::entry> ety, utils::context *complete){
     if (!_configuration_manager.begin()) {
         auto err_num = err::PG_MEMBERSHIP_CHANGING;
         SPDK_INFOLOG(pg_group, "change the membership of the pg %lu.%lu failed: %s\n",
@@ -1842,8 +1905,6 @@ int raft_server_t::receive_timeout_now(raft_node_id_t sender, raft_term_t term)
 
     // The current leader explicitly authorized the transfer. Start a formal
     // campaign and use the same durable self-vote gate as a normal election.
-    raft_set_identity(RAFT_STATE_CANDIDATE);
-    raft_set_current_leader(-1);
     raft_randomize_election_timeout();
     raft_set_election_timer(utils::get_time());
     return raft_become_prevoted_candidate();
@@ -1869,7 +1930,6 @@ int raft_server_t::raft_process_timeout_now_reply(timeout_now_response* rsp){
 
 void raft_server_t::raft_step_down(raft_index_t commit_index){
     raft_become_follower();
-    raft_set_current_leader(-1);
 
     std::optional<raft::transfer_peer> target;
     for (const auto& [id, node] : _nodes_stat) {
@@ -1884,9 +1944,11 @@ void raft_server_t::raft_step_down(raft_index_t commit_index){
 bool raft_server_t::refresh_node_endpoints(
   const std::vector<pg::osd_info_t>& osds,
   uint32_t shard_id) {
-    const bool persisted = _configuration_manager.refresh_node_endpoints(osds, shard_id);
+    const bool changed = _configuration_manager.refresh_node_endpoints(osds, shard_id);
+    if (changed && !save_node_configuration())
+        SPDK_WARNLOG("persist refreshed raft node endpoints for pg %s failed\n", _pg_name.c_str());
     update_nodes_stat(_configuration_manager.get_last_node_configuration());
-    return persisted;
+    return changed;
 }
 
 void raft_server_t::active_raft(){

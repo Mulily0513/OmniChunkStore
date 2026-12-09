@@ -22,15 +22,11 @@
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "runtime/memory/spdk_buffer.h"
 
-class raft_server_t;
-namespace raft { struct log_write_task; }
-
 class raft_log
 {
 public:
     raft_log(disk_log* log)
     : _log(log)
-    , _next_idx(1)
     , _max_applied_entry_num_in_cache(500) {}
 
     ~raft_log(){
@@ -38,32 +34,22 @@ public:
         _log = nullptr;
     }
 
-    void log_set_raft(raft_server_t* raft){
-        _raft = raft;
+    void cache_entry(std::shared_ptr<raft::entry> entry, utils::context* complete) {
+        _entries.add(std::move(entry), complete);
     }
 
-    /**
-     * Add 'n' entries to the log cache
-     */
-    int log_append(std::vector<std::pair<std::shared_ptr<raft_entry_t>, utils::context*>>& entries);
 
-    int log_append(std::shared_ptr<raft_entry_t>, utils::context*, bool push_front = false);
-
-
-    log_entry_t raft_entry_to_log_entry(raft_entry_t& raft_entry) {
+    log_entry_t raft_entry_to_log_entry(const raft::entry& raft_entry) {
         log_entry_t entry;
 
-        entry.index = raft_entry.idx();
-        entry.term_id = raft_entry.term();;
-        const auto data_size = raft_entry.data().size();
+        entry.index = raft_entry.index;
+        entry.term_id = raft_entry.term;
+        const auto data_size = raft_entry.payload.size();
         entry.size = utils::align_up<uint64_t>(data_size, 4096);
-        entry.type = raft_entry.type();
-        entry.meta = raft_entry.meta();
+        entry.type = raft_entry.type;
+        entry.meta = raft_entry.metadata;
 
-        // protobuf returns a const reference here. Copying the full object
-        // payload before splitting it into 4 KiB log buffers adds another
-        // allocation and memcpy on every replicated write.
-        const auto& datastr = raft_entry.data();
+        const auto& datastr = raft_entry.payload;
         entry.data = make_buffer_list(entry.size / 4096);
         uint64_t copied = 0;
         for (auto sbuf : entry.data) {
@@ -84,24 +70,24 @@ public:
         return entry;
     }
 
-    void disk_append(raft::log_write_task task, utils::context* complete);
+    void disk_append(raft_index_t first, raft_index_t last, std::function<void(int)> done);
 
-    raft_entry_t log_entry_to_raft_entry(log_entry_t& log_entry){
-        raft_entry_t raft_entry;
-        raft_entry.set_term(log_entry.term_id);
-        raft_entry.set_idx(log_entry.index);
-        raft_entry.set_type(log_entry.type);
-        raft_entry.set_meta(log_entry.meta);
+    raft::entry log_entry_to_raft_entry(log_entry_t& log_entry){
+        raft::entry raft_entry;
+        raft_entry.term = log_entry.term_id;
+        raft_entry.index = log_entry.index;
+        raft_entry.type = log_entry.type;
+        raft_entry.metadata = std::move(log_entry.meta);
         std::string data;
         data.reserve(log_entry.data.bytes());
         for (auto sbuf : log_entry.data){
             data.append(sbuf.get_buf(), sbuf.size());
         }
-        raft_entry.set_data(std::move(data));
+        raft_entry.payload = std::move(data);
         return raft_entry;
     }
 
-    using log_read_complete = std::function<void (std::vector<raft_entry_t>&&, int rberrno)>;
+    using log_read_complete = std::function<void (std::vector<raft::entry>&&, int rberrno)>;
     void disk_read(raft_index_t start_idx, raft_index_t end_idx, log_read_complete cb_fn){
         SPDK_INFOLOG(pg_group, "start_idx:%lu end_idx:%lu.\n", start_idx, end_idx);
         _log->read(
@@ -121,7 +107,7 @@ public:
                 } else {
                     SPDK_INFOLOG(pg_group, "after disk_read, rberrno: %d, entry size: %lu\n", rberrno, entries.size());
                 }
-                std::vector<raft_entry_t> raft_entries;
+                std::vector<raft::entry> raft_entries;
                 if (rberrno != 0)
                 {
                     cb_fn({}, rberrno);
@@ -155,17 +141,17 @@ public:
     /** Get an array of entries from this index onwards.
      * This is used for batching.
      */
-    void log_get_from_idx(raft_index_t idx, std::vector<std::shared_ptr<raft_entry_t>> &entrys)
+    void log_get_from_idx(raft_index_t idx, std::vector<std::shared_ptr<raft::entry>> &entrys)
     {
         _entries.get_upper(idx, entrys);
     }
 
-    void log_get_from_idx(raft_index_t idx, int num, std::vector<std::shared_ptr<raft_entry_t>> &entrys)
+    void log_get_from_idx(raft_index_t idx, int num, std::vector<std::shared_ptr<raft::entry>> &entrys)
     {
         return _entries.get(idx, num, entrys);
     }
 
-    std::shared_ptr<raft_entry_t> log_get_at_idx(raft_index_t idx)
+    std::shared_ptr<raft::entry> log_get_at_idx(raft_index_t idx)
     {
         return _entries.get(idx);
     }
@@ -174,7 +160,7 @@ public:
         auto entry = _entries.get_first_entry();
         if(!entry)
             return std::numeric_limits<raft_index_t>::max();
-        return entry->idx();
+        return entry->index;
     }
 
     void log_clear()
@@ -189,7 +175,9 @@ public:
     }
   
     //截断idx（包含）之后的log entry
-    int log_truncate(raft_index_t idx, log_op_complete cb_fn, void* arg);
+    void truncate_disk(raft_index_t idx, log_op_complete done, void* arg) {
+        _log->truncate(idx, std::move(done), arg);
+    }
 
     raft_index_t log_get_base_index()
     {
@@ -254,38 +242,16 @@ public:
         }
     }
 
-    void clear_entry_queue(int state){
-        while(!_entry_queue.empty()){
-            auto &ec = _entry_queue.front();
-            auto complete = ec.second;
-            if(complete)
-                complete->complete(state);
-            _entry_queue.pop_front();
-        }
-    }
-
-    // int config_cache_flush();
-    int entry_queue_flush();
-
-    size_t entry_queue_size() const noexcept {
-        return _entry_queue.size();
-    }
-
-    std::shared_ptr<raft_entry_t> get_entry(raft_index_t idx){
+    std::shared_ptr<raft::entry> get_entry(raft_index_t idx){
         return _entries.get(idx);
     }
 
-    void set_next_idx(raft_index_t next_idx){
-        _next_idx = next_idx;
-    }
-
-    raft_index_t get_next_idx(){
-        return _next_idx;
+    raft_index_t disk_last_index() const {
+        return _log->get_highest_index();
     }
 
     void restore_snapshot_floor(raft_index_t index) {
         _log->restore_snapshot_floor(index);
-        _next_idx = _log->get_highest_index() + 1;
     }
 
     void set_disk_log_index(raft_index_t index, log_op_complete cb_fn, void* arg){
@@ -297,38 +263,20 @@ public:
     }
 
     void load(log_op_complete cb_fn, void* arg){
-        _log->load(
-          [this, cb_fn = std::move(cb_fn)](void* arg, int lerrno){
-            if(lerrno != 0){
-                cb_fn(arg, lerrno);
-                return;
-            }
-            _next_idx = _log->get_highest_index() + 1;
-            cb_fn(arg, lerrno);
-          },
-          arg);
+        _log->load(std::move(cb_fn), arg);
     }
 
 private:
     disk_log* _log;
     int _metadata_error = 0;
 
-    /* position of the queue */
-    // raft_index_t front;
-
-    raft_index_t _next_idx;
-
-    // raft_entry_t* entries;
+    // raft::entry* entries;
     entry_cache  _entries;
     size_t _inflight_appends{};
     std::function<void()> _appends_drained;
 
-    raft_server_t* _raft;
-    
     /* The maximum number of entries that have been applied in the cache */
     uint32_t _max_applied_entry_num_in_cache;
-    
-    std::deque<std::pair<std::shared_ptr<raft_entry_t>, utils::context*>> _entry_queue;
 };
 
 std::shared_ptr<raft_log> log_new(disk_log *log);

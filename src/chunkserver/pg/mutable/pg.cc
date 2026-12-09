@@ -52,28 +52,6 @@ int mutable_pg::list(const std::string& prefix, const std::string& marker, uint3
     return err::E_SUCCESS;
 }
 
-void mutable_pg::process(
-        const osd::write_request* request,
-        osd::write_reply* response,
-        google::protobuf::Closure* done){
-    _machine->write_and_wait(request, response, done);
-}
-
-void mutable_pg::process(
-        const osd::read_request* request,
-        osd::read_reply* response,
-        google::protobuf::Closure* done){
-
-    _machine->read_and_wait(request, response, done);
-}
-
-void mutable_pg::process(
-        const osd::delete_request* request,
-        osd::delete_reply* response,
-        google::protobuf::Closure* done){
-    _machine->delete_and_wait(request, response, done);
-}
-
 template<typename response_type>
 class membership_complete : public utils::context {
 public:

@@ -110,7 +110,7 @@ int raft_server_t::raft_apply_entry()
 
     raft_get_entry_by_idx(
       log_idx,
-      [this, log_idx, task = *ready.entry](std::shared_ptr<raft_entry_t> ety){
+      [this, log_idx, task = *ready.entry](std::shared_ptr<raft::entry> ety){
         if (!ety){
             SPDK_INFOLOG(pg_group, "pg %lu.%lu not find log %ld\n",
                                raft_get_pool_id(), raft_get_pg_id(), log_idx);
@@ -119,16 +119,16 @@ int raft_server_t::raft_apply_entry()
         }
         SPDK_DEBUGLOG(pg_group, "pg %lu.%lu osd %d applying log: %ld, idx: %ld size: %u \n",
                            raft_get_pool_id(), raft_get_pg_id(),
-                           raft_get_nodeid(), log_idx, ety->idx(), (uint32_t)ety->data().size());
+                           raft_get_nodeid(), log_idx, ety->index, (uint32_t)ety->payload.size());
 
         const char* operation = "raft";
-        if (ety->type() == RAFT_LOGTYPE_WRITE) {
+        if (ety->type == RAFT_LOGTYPE_WRITE) {
             operation = "write";
-        } else if (ety->type() == RAFT_LOGTYPE_DELETE) {
+        } else if (ety->type == RAFT_LOGTYPE_DELETE) {
             operation = "delete";
         }
         apply_complete *complete = new apply_complete(task, this, operation);
-        _machine->apply(ety, complete);
+        _machine->apply(std::move(ety), complete);
       });
     return SPDK_POLLER_BUSY;
 }

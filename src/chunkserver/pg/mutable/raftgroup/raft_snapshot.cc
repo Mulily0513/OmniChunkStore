@@ -5,6 +5,7 @@
 #include "error.h"
 #include "runtime/md5.h"
 #include "spdk/log.h"
+#include "localstore/core/blob_manager.h"
 
 class write_ctx;
 static void write_snapshot(write_ctx *wc);
@@ -17,12 +18,12 @@ public:
         char *buf;
         std::size_t size;
     };
-    write_ctx(int count, raft_server_t* raft, write_complete cb_fn)
+    write_ctx(int count, state_machine& machine, write_complete cb_fn)
     : utils::context(false)
     , _count(count)
     , _num(0)
     , _rerrno(0)
-    , _raft(raft)
+    , _machine(machine)
     , _fn(std::move(cb_fn)) {}
 
     ~write_ctx(){
@@ -72,7 +73,7 @@ public:
     int _num;
     std::vector<object_info> _objects;
     int _rerrno;
-    raft_server_t* _raft;
+    state_machine& _machine;
     write_complete _fn;
 };
 
@@ -82,7 +83,6 @@ static void write_snapshot(write_ctx *wc){
         return;
     }
     int num = std::min(wc->_count - wc->_num, SNAPSHOT_MAX_CONCURRENT);
-    auto store = wc->_raft->get_machine()->get_object_store();
     const int start = wc->_num;
 
     auto write_done = [](void *arg, int obj_errno){
@@ -92,9 +92,7 @@ static void write_snapshot(write_ctx *wc){
 
     for(int i = 0; i < num; i++){
         const auto& object = wc->_objects[start + i];
-        SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, write object %s size %ld\n",
-                wc->_raft->raft_get_pool_id(), wc->_raft->raft_get_pg_id(), object.object_name.c_str(), object.size);
-        store->write(object.object_name, 0, object.buf, object.size, write_done, wc);
+        wc->_machine.install_snapshot_object(object.object_name, object.buf, object.size, write_done, wc);
     }
 }
 
@@ -134,11 +132,12 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
         return -EINVAL;
     }
     if (request->term() > raft_get_current_term())
-        raft_set_current_term(request->term());
+        observe_higher_term(request->term());
     response->set_term(raft_get_current_term());
     if (!raft_is_follower())
-        raft_become_follower();
-    raft_set_current_leader(node_id);
+        raft_become_follower(0, node_id);
+    else
+        _core.follow(node_id);
 
     if (!_core.term_is_durable()) {
         persist_observed_term();
@@ -198,7 +197,7 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
           });
     };
     auto object_size = request->objects_size();
-    write_ctx *wc = new write_ctx(object_size, this, std::move(write_fn));
+    write_ctx *wc = new write_ctx(object_size, *_machine, std::move(write_fn));
 
     for(int i = 0; i < object_size; i++){
         const object_data_info& object = request->objects(i);
@@ -238,7 +237,6 @@ void raft_server_t::fail_snapshot_transfer(raft_node_id_t target, uint64_t gener
     _recovery_delete([this, target](void*, int rc) {
         if (rc)
             SPDK_ERRLOG("pg %lu.%lu snapshot cleanup failed: %d\n", _pool_id, _pg_id, rc);
-        free_object_recovery();
         if (auto node = raft_get_cfg_node(target)) {
             node->raft_set_suppress_heartbeats(false);
             node->raft_node_set_recovering(false);
@@ -247,16 +245,16 @@ void raft_server_t::fail_snapshot_transfer(raft_node_id_t target, uint64_t gener
     }, nullptr);
 }
 
-void raft_server_t::_recovery_delete(recovery_op_complete cb_fn, void* arg){
-    if (!_obr) {
+void raft_server_t::_recovery_delete(stm_complete cb_fn, void* arg){
+    if (!_machine->has_snapshot()) {
         cb_fn(arg, 0);
         return;
     }
     // Deletion reuses the snapshot iterator. Stop admitting replies before
-    // the iterator is reset, while _obr still blocks another transfer.
+    // the iterator is reset, while the snapshot still blocks another transfer.
     _core.end_snapshot_transfer();
     _driver_work.begin();
-    _obr->recovery_delete(
+    _machine->delete_snapshot(
       [this, keep_alive = shared_from_this(), done = std::move(cb_fn)](void* arg, int rc) {
           done(arg, rc);
           _driver_work.finish();
@@ -284,7 +282,6 @@ int raft_server_t::raft_process_installsnapshot_reply(installsnapshot_response *
     auto snap_end = [this, node](void*, int rc) {
         if (rc)
             SPDK_ERRLOG("pg %lu.%lu snapshot cleanup failed: %d\n", _pool_id, _pg_id, rc);
-        free_object_recovery();
         node->raft_set_suppress_heartbeats(false);
         if (raft_is_leader() && raft_get_op_state() == raft_op_state::RAFT_ACTIVE &&
             raft_get_cfg_node(node->raft_node_get_id()) == node)
@@ -299,9 +296,8 @@ int raft_server_t::raft_process_installsnapshot_reply(installsnapshot_response *
     }
 
     if (raft_get_current_term() < rsp->term()){
-        raft_set_current_term(rsp->term());
+        observe_higher_term(rsp->term());
         raft_become_follower();
-        raft_set_current_leader(-1);
         SPDK_ERRLOG("node %d change from leader to follow: node id %d term %ld\n",
                 raft_get_nodeid(), node->raft_node_get_id(), rsp->term());
         abort_transfer();
@@ -317,7 +313,7 @@ int raft_server_t::raft_process_installsnapshot_reply(installsnapshot_response *
         return 1;
     }
 
-    const bool final = _obr->iter_is_end();
+    const bool final = !_machine->next_snapshot_name();
     if (!_core.acknowledge_snapshot(rsp->node_id(), generation, rsp->term(), final, node->progress())) {
         abort_transfer();
         return 1;
@@ -358,11 +354,9 @@ public:
     objects_read(
             const snapshot_check_request* request,
             snapshot_check_response *response,
-            utils::context* complete,
-            raft_server_t *raft)
+            state_machine& machine)
     : _response(response)
-    , _complete(complete)
-    , _raft(raft)
+    , _machine(machine)
     , _idx(0) {
         auto object_num = request->object_names_size();
         for(int i = 0; i < object_num; i++){
@@ -375,16 +369,7 @@ public:
         ctx->idx = get_iter_idx();
         auto obj_name = iter_next_name();
 
-        auto obs = _raft->get_machine()->get_object_store();
-        if(!obs->is_exist(obj_name)){
-            SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, object %s is not exist\n", _raft->raft_get_pool_id(), _raft->raft_get_pg_id(), obj_name.c_str());
-            auto object = _response->add_objects();
-            object->set_obj_name(obj_name);
-            object->set_exist(false);
-            read_continue(ctx, -ENOENT);
-        }else{
-            obs->read(obj_name, 0, ctx->buf, object_unit_size, read_continue, ctx);
-        }
+        _machine.read_snapshot_object(obj_name, ctx->buf, object_unit_size, read_continue, ctx);
     }
 
     void first_read(objects_read_complete cb_fn){
@@ -410,16 +395,13 @@ public:
             delete ctx;
             return;
         }
-        if(objerrno == 0){
-            auto obj_name = ctx->obr->get_iter_name(ctx->idx);
-            auto object = ctx->obr->get_response()->add_objects();
-            object->set_obj_name(obj_name);
-            object->set_exist(true);
+        auto object = ctx->obr->_response->add_objects();
+        object->set_obj_name(ctx->obr->get_iter_name(ctx->idx));
+        object->set_exist(objerrno == 0);
+        if (objerrno == 0) {
             auto hash_val = utils::md5(ctx->buf, object_unit_size);
             object->set_data_hash(hash_val);
 
-            SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, object %s\n",
-                    ctx->obr->_raft->raft_get_pool_id(), ctx->obr->_raft->raft_get_pg_id(), obj_name.c_str());
             memset(ctx->buf, 0, object_unit_size);
         }
 
@@ -442,14 +424,10 @@ public:
     std::string& get_iter_name(size_t index)  { return _object_names[index]; }
     size_t get_iter_idx() { return _idx; }
 
-    snapshot_check_response* get_response(){
-        return _response;
-    }
-// private:
+private:
     std::vector<std::string> _object_names;
     snapshot_check_response *_response;
-    utils::context* _complete;
-    raft_server_t *_raft;
+    state_machine& _machine;
     size_t _idx;
 };
 
@@ -478,11 +456,12 @@ int raft_server_t::raft_recv_snapshot_check(raft_node_id_t node_id,
         return -EAGAIN;
     }
     if (term > raft_get_current_term())
-        raft_set_current_term(term);
+        observe_higher_term(term);
     response->set_term(raft_get_current_term());
     if (!raft_is_follower())
-        raft_become_follower();
-    raft_set_current_leader(node_id);
+        raft_become_follower(0, node_id);
+    else
+        _core.follow(node_id);
 
     if (!_core.term_is_durable()) {
         persist_observed_term();
@@ -499,7 +478,7 @@ int raft_server_t::raft_recv_snapshot_check(raft_node_id_t node_id,
           "pg: %lu.%lu, snapshot_check ready commit_idx=%ld last_applied_idx=%ld object_num=%d\n",
           _pool_id, _pg_id, raft_get_commit_idx(), raft_get_last_applied_idx(),
           request->object_names_size());
-        auto obr = std::make_shared<objects_read>(request, response, complete, this);
+        auto obr = std::make_shared<objects_read>(request, response, *_machine);
         _driver_work.begin();
         obr->first_read(
           [this, keep_alive = shared_from_this(), obr, complete, response, term, node_id](int rc) {
@@ -576,7 +555,6 @@ public:
 
     void handle_end() {
         _raft->_recovery_delete([this](void*, int) {
-            _raft->free_object_recovery();
             if (auto node = _raft->raft_get_cfg_node(_node_id)) {
                 node->raft_set_suppress_heartbeats(false);
                 node->raft_node_set_recovering(false);
@@ -596,10 +574,7 @@ public:
         snapshot->set_term(boundary->leader_term);
         snapshot->set_last_idx(boundary->index);
         snapshot->set_last_term(boundary->snapshot_term);
-        if(_raft->get_object_recovery()->iter_is_end())
-            snapshot->set_done(true);
-        else
-            snapshot->set_done(false);
+        snapshot->set_done(!_raft->_machine->next_snapshot_name());
         int obj_num = 0;
         for(auto &[obj_name, obj] : objects){
             if(obj.follower_data_hash.size() == 0){
@@ -623,11 +598,10 @@ public:
             }
         }
         SPDK_NOTICELOG(
-          "pg: %lu.%lu, send_snapshot to node %d obj_num=%d done=%d iter_end=%d iter_idx=%lu\n",
+          "pg: %lu.%lu, send_snapshot to node %d obj_num=%d done=%d\n",
           _raft->raft_get_pool_id(), _raft->raft_get_pg_id(), _node_id, obj_num,
-          snapshot->done(), _raft->get_object_recovery()->iter_is_end(),
-          _raft->get_object_recovery()->get_iter_idx());
-        if(obj_num == 0 && !_raft->get_object_recovery()->iter_is_end()){
+          snapshot->done());
+        if(obj_num == 0 && !snapshot->done()){
             delete snapshot;
             auto node = _raft->raft_get_cfg_node(_node_id);
             if(!node){
@@ -678,6 +652,8 @@ public:
 
     void finish(int ) override {}
 
+    state_machine& machine() { return *_raft->_machine; }
+
     void add_object(const std::string &obj_name, const std::string &follower_data_hash){
         objects[obj_name] = object_info(obj_name, follower_data_hash);
     }
@@ -701,7 +677,7 @@ public:
 
 static void read_snapshot(read_ctx* rc){
     int num = std::min(rc->_count - rc->_num, SNAPSHOT_MAX_CONCURRENT);
-    auto obr = rc->_raft->get_object_recovery();
+    auto& machine = rc->machine();
 
     auto read_fn = [](void *arg, int rerrno){
         read_ctx *rc = (read_ctx *)arg;
@@ -709,26 +685,18 @@ static void read_snapshot(read_ctx* rc){
     };
 
     for(int i = 0; i < num; i++){
-        if (obr->iter_is_end()) {
+        const auto* object_name = machine.next_snapshot_name();
+        if (!object_name) {
             rc->complete(-EINVAL);
             continue;
         }
-        auto current_idx = obr->get_iter_idx();
-        auto object_name = obr->get_iter_name(current_idx);
         char* buf = (char*)spdk_zmalloc(object_unit_size, 0x1000, NULL, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA);
-        if (!buf || !rc->set_object(object_name, buf)) {
+        if (!buf || !rc->set_object(*object_name, buf)) {
             spdk_free(buf);
-            obr->iter_next_name();
             rc->complete(buf ? -EINVAL : -ENOMEM);
             continue;
         }
-        SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, read object %s size %u current_idx %lu\n", rc->_raft->raft_get_pool_id(),
-                rc->_raft->raft_get_pg_id(), object_name.c_str(), object_unit_size, current_idx);
-        if(current_idx == 0){
-            obr->recovery_read_iter_first(read_fn, buf, rc);
-        }else{
-            obr->recovery_read_iter_next(read_fn, buf, rc);
-        }
+        machine.read_snapshot_next(buf, read_fn, rc);
     }
 }
 
@@ -757,9 +725,8 @@ int raft_server_t::raft_process_snapshot_check_reply(snapshot_check_response *rs
     }
 
     if (raft_get_current_term() < rsp->term()){
-        raft_set_current_term(rsp->term());
+        observe_higher_term(rsp->term());
         raft_become_follower();
-        raft_set_current_leader(-1);
         SPDK_ERRLOG("node %d change from leader to follow: node id %d term %ld\n",
                 raft_get_nodeid(), node->raft_node_get_id(), rsp->term());
         handle_error();
@@ -809,10 +776,10 @@ int raft_server_t::raft_send_snapshot_check(std::shared_ptr<raft_node> node){
     if (!boundary || !owns_leader_completion(boundary->leader_term))
         return err::PG_NOT_LEADER;
 
-    auto obj_names = _obr->recovery_get_obj_names(_obr->get_iter_idx(), SNAPSHOT_MAX_CHUNK);
-    SPDK_NOTICELOG("send snapshot_check_request to node %d pg %lu.%lu term %ld start obj_idx %lu obj num %lu\n",
+    auto obj_names = _machine->snapshot_names(SNAPSHOT_MAX_CHUNK);
+    SPDK_NOTICELOG("send snapshot_check_request to node %d pg %lu.%lu term %ld obj num %lu\n",
                    node->raft_node_get_id(), _pool_id, _pg_id, raft_get_current_term(),
-                   _obr->get_iter_idx(), obj_names.size());
+                   obj_names.size());
     snapshot_check_request *ae = new snapshot_check_request();
     ae->set_node_id(raft_get_nodeid());
     ae->set_pool_id(_pool_id);
@@ -840,15 +807,7 @@ int raft_server_t::raft_send_installsnapshot(installsnapshot_request *req, raft_
 }
 
 int raft_server_t::_recovery_by_snapshot(std::shared_ptr<raft_node> node){
-    // Snapshot recovery is asynchronous and _obr is the single recovery
-    // context owned by this PG.  A follower can report the same lag more than
-    // once while the first snapshot request is still in flight.  Starting a
-    // second recovery here would overwrite _obr; the first completion could
-    // then delete the second context (or the second completion could use a
-    // freed context), which was observed as an OSD crash during JuiceFS
-    // workloads.  Keep the original recovery in charge and let its callback
-    // schedule the next step.
-    if (_obr != nullptr) {
+    if (_machine->has_snapshot()) {
         SPDK_DEBUGLOG(
           pg_group,
           "pg: %lu.%lu, snapshot recovery already in progress, skip duplicate request to node %d\n",
@@ -870,14 +829,12 @@ int raft_server_t::_recovery_by_snapshot(std::shared_ptr<raft_node> node){
     }
 
     node->raft_set_suppress_heartbeats(true);
-    _obr = new object_recovery(_machine->get_object_store());
     _driver_work.begin();
 
     auto snap_fn = [this, node, transfer = *transfer](void*, int rc) {
         auto discard = [this, node](void*, int cleanup_rc) {
             if (cleanup_rc)
                 SPDK_ERRLOG("pg %lu.%lu snapshot cleanup failed: %d\n", _pool_id, _pg_id, cleanup_rc);
-            free_object_recovery();
             node->raft_set_suppress_heartbeats(false);
             node->raft_node_set_recovering(false);
             _driver_work.finish();
@@ -893,7 +850,6 @@ int raft_server_t::_recovery_by_snapshot(std::shared_ptr<raft_node> node){
             return;
         }
 
-        _obr->iter_start();
         if (const int send_rc = raft_send_snapshot_check(node); send_rc != err::E_SUCCESS) {
             SPDK_WARNLOG("pg %lu.%lu could not start snapshot transfer to node %d: %d\n",
                          _pool_id, _pg_id, node->raft_node_get_id(), send_rc);
@@ -903,9 +859,6 @@ int raft_server_t::_recovery_by_snapshot(std::shared_ptr<raft_node> node){
         _driver_work.finish();
     };
 
-    std::map<std::string, xattr_val_type> xattr;
-    xattr["type"] = blob_type::object;
-    xattr["pg"] = raft_get_pg_name();
-    _obr->recovery_create(std::move(xattr), std::move(snap_fn), nullptr);
+    _machine->create_snapshot(std::move(snap_fn), nullptr);
     return 0;
 }

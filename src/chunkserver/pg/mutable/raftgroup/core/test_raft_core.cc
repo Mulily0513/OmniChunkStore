@@ -21,15 +21,14 @@ static void test_partition_and_restart()
     std::array<raft::core, 3> nodes;
     auto& isolated = nodes[0];
     isolated.restore_term(1);
-    isolated.set_role(RAFT_STATE_LEADER, 1);
+    isolated.enter_leadership(1);
     require(!isolated.can_commit(1, 1, true, {3, 0}, {1, 0}),
             "an isolated leader cannot commit its durable suffix");
 
     auto& candidate = nodes[1];
     auto& voter = nodes[2];
-    candidate.observe_term(2);
-    candidate.set_role(RAFT_STATE_CANDIDATE, 2);
-    candidate.restore_vote(2);
+    candidate.restore_term(1);
+    const auto ballot = candidate.begin_election(2);
     require(candidate.count_votes({3, 0}, {2, 0}) == raft::vote_action::wait,
             "peer acknowledgement cannot bypass delayed self-vote persistence");
 
@@ -38,11 +37,11 @@ static void test_partition_and_restart()
     voter.restore_vote(2);
     voter.advance_hard_state({2, voter.vote()}, true);
     candidate.advance_hard_state({2, candidate.vote()}, true);
-    require(candidate.election_persisted({2, candidate.vote()}, candidate.campaign_generation(), true) == raft::election_action::request_votes,
+    require(candidate.election_persisted(ballot, candidate.campaign_generation(), true) == raft::election_action::request_votes,
             "the successful self-vote flush starts a formal campaign");
     require(candidate.count_votes({3, 0}, {2, 0}) == raft::vote_action::become_leader,
             "the reachable majority elects a new leader");
-    candidate.set_role(RAFT_STATE_LEADER, 2);
+    candidate.enter_leadership(2);
 
     // Restart the voter from its disk image. Deliver an old request and a
     // competing same-term request after restart.
@@ -56,7 +55,7 @@ static void test_partition_and_restart()
             "replication alone does not commit the previous term directly");
     require(candidate.can_commit(2, 2, true, {3, 0}, {2, 0}),
             "a replicated current-term entry commits the prefix");
-    candidate.log().restore(2);
+    candidate.restore_log_tail(2);
     candidate.advance_commit(2);
     require(isolated.match_entry(1, 1, 1, 1, 2) == raft::log_match::truncate,
             "the isolated replica can replace its uncommitted suffix");
@@ -72,9 +71,9 @@ static void test_reordered_joint_replication()
     for (int run = 0; run < 128; ++run) {
         raft::core leader;
         leader.restore_term(4);
-        leader.set_role(RAFT_STATE_LEADER, 0);
-        leader.log().publish(2);
-        const auto local_write = leader.log().begin_append(1, 2);
+        leader.enter_leadership(0);
+        leader.cache_log_tail(2);
+        const auto local_write = leader.start_log_append(1, 2);
         require(local_write.has_value(), "publish the current-term batch before dispatching replication");
         std::array<raft::peer_progress, 5> progress{};
         std::array<std::pair<int, raft_index_t>, 10> events{{
@@ -90,7 +89,7 @@ static void test_reordered_joint_replication()
             const auto previous = peer.matched();
             if (node == 0) {
                 local_flush = true;
-                require(leader.log().advance(*local_write, true), "the local flush completes the batch");
+                require(leader.finish_log_write(*local_write, true), "the local flush completes the batch");
                 peer.record_durable(index);
             } else {
                 leader.advance_replication(node, peer, raft::replication_reply::accepted, 1, index, false, false);
@@ -114,35 +113,35 @@ static void test_log_write_generations()
 {
     raft::core follower;
     follower.restore_term(3);
-    follower.set_leader(4);
-    auto& log = follower.log();
-    log.restore(8);
+    follower.follow(4);
+    const auto& log = follower.log();
+    follower.restore_log_tail(8);
     require(follower.commit_from_leader(5, 8), "set up a committed prefix");
-    require(!log.begin_truncate(5, follower.commit_index()), "cannot truncate committed data");
-    const auto truncate = log.begin_truncate(6, follower.commit_index());
+    require(!follower.start_log_truncate(5), "cannot truncate committed data");
+    const auto truncate = follower.start_log_truncate(6);
     require(truncate.has_value() && log.busy() && log.last() == 8 && log.stable() == 8,
             "the old suffix remains visible until truncate completes");
-    require(!log.begin_append(9, 9), "an append cannot overlap a suffix mutation");
-    require(log.advance(*truncate, false) && log.last() == 8 && log.stable() == 8,
+    require(!follower.start_log_append(9, 9), "an append cannot overlap a suffix mutation");
+    require(follower.finish_log_write(*truncate, false) && log.last() == 8 && log.stable() == 8,
             "failed truncation does not move either boundary");
-    const auto retry = log.begin_truncate(6, follower.commit_index());
-    require(retry.has_value() && !log.advance(*truncate, true), "a late completion cannot finish a retry");
-    require(log.advance(*retry, true) && log.last() == 5 && log.stable() == 5,
+    const auto retry = follower.start_log_truncate(6);
+    require(retry.has_value() && !follower.finish_log_write(*truncate, true), "a late completion cannot finish a retry");
+    require(follower.finish_log_write(*retry, true) && log.last() == 5 && log.stable() == 5,
             "successful truncation removes the old durable suffix");
-    log.publish(7);
-    require(!log.begin_append(7, 7), "the storage task cannot skip the first unstable entry");
-    const auto append = log.begin_append(6, 7);
+    follower.cache_log_tail(7);
+    require(!follower.start_log_append(7, 7), "the storage task cannot skip the first unstable entry");
+    const auto append = follower.start_log_append(6, 7);
     require(append.has_value(), "publish a replacement suffix");
     follower.observe_term(4);
-    require(log.advance(*append, true) && log.stable() == 7,
+    require(follower.finish_log_write(*append, true) && log.stable() == 7,
             "role and term changes do not undo successful physical writes");
     require(follower.advance_follower_append({3, 4, 7, 7}) == raft::follower_append_result::stale_or_unstable &&
             follower.commit_index() == 5, "an old leader cannot authorize acknowledgement or commit");
-    log.publish(8);
-    const auto pending = log.begin_append(8, 8);
+    follower.cache_log_tail(8);
+    const auto pending = follower.start_log_append(8, 8);
     require(pending.has_value(), "dispatch an append before resetting the log");
-    log.restore(10);
-    require(!log.advance(*pending, true) && log.last() == 10 && log.stable() == 10,
+    follower.restore_log_tail(10);
+    require(!follower.finish_log_write(*pending, true) && log.last() == 10 && log.stable() == 10,
             "a previous log generation cannot overwrite the restored snapshot boundary");
 }
 
@@ -159,10 +158,10 @@ static void test_replication_with_delayed_storage()
     std::array<raft::core, 3> nodes;
     std::array<raft_index_t, 3> disk{1, 0, 0};
     nodes[0].restore_term(2);
-    nodes[0].set_role(RAFT_STATE_LEADER, 0);
-    nodes[0].log().restore(disk[0]);
+    nodes[0].enter_leadership(0);
+    nodes[0].restore_log_tail(disk[0]);
     nodes[1].restore_term(2);
-    nodes[1].set_leader(0);
+    nodes[1].follow(0);
     raft::peer_progress progress;
     int incarnation = 0;
 
@@ -174,7 +173,7 @@ static void test_replication_with_delayed_storage()
             ++incarnation;
             nodes[1] = raft::core{};
             nodes[1].restore_term(2);
-            nodes[1].set_leader(0);
+            nodes[1].follow(0);
             require(disk[1] == 0, "restart discards entries not yet persisted");
             queue.emplace(3, message{event::receive, false, incarnation});
             queue.emplace(7, message{event::receive, true, incarnation});
@@ -187,8 +186,8 @@ static void test_replication_with_delayed_storage()
             case event::receive: {
                 require(nodes[1].owns_follower_completion(2, 0),
                         "the follower accepts work for the current leader");
-                nodes[1].log().publish(1);
-                const auto write = nodes[1].log().begin_append(1, 1);
+                nodes[1].cache_log_tail(1);
+                const auto write = nodes[1].start_log_append(1, 1);
                 require(write.has_value(), "an append dispatch carries a storage token");
                 queue.emplace(tick + 2, message{event::flush, next.success, next.incarnation, write});
                 break;
@@ -198,7 +197,7 @@ static void test_replication_with_delayed_storage()
                     break;
                 if (next.success)
                     disk[1] = 1;
-                require(nodes[1].log().advance(*next.write, next.success), "only the in-flight write completes");
+                require(nodes[1].finish_log_write(*next.write, next.success), "only the in-flight write completes");
                 if (nodes[1].advance_follower_append({2, 0, 1, 0}) ==
                     raft::follower_append_result::accepted) {
                     queue.emplace(tick + 1, message{event::acknowledge, true, incarnation});
@@ -226,7 +225,7 @@ static void test_replication_with_delayed_storage()
 static void test_apply_ready()
 {
     raft::core node;
-    node.log().restore(3);
+    node.restore_log_tail(3);
     node.advance_commit(3);
     const auto first = node.take_apply_ready(true);
     require(first.entry && first.entry->index == 1 && !first.checkpoint,
@@ -274,7 +273,7 @@ static void test_compacted_probe()
     raft::core leader;
     leader.restore_term(4);
     require(!leader.compacted_probe(3, 5, 9), "followers cannot issue a recovery probe");
-    leader.set_role(RAFT_STATE_LEADER, 0);
+    leader.enter_leadership(0);
     require(!leader.prepare_append(3, 11, std::nullopt), "the compacted term is unavailable");
     const auto probe = leader.compacted_probe(3, 5, 9);
     require(probe && *probe == 10, "compaction fallback probes only the durable tail");
@@ -290,11 +289,11 @@ static void test_snapshot_reload_plan()
 {
     raft::core sender;
     sender.restore_term(4);
-    sender.log().restore(7);
+    sender.restore_log_tail(7);
     sender.advance_commit(7);
     sender.restore_applied(6);
     require(!sender.prepare_snapshot(3), "a follower cannot prepare a recovery snapshot");
-    sender.set_role(RAFT_STATE_LEADER, 1);
+    sender.enter_leadership(1);
     const auto snapshot = sender.prepare_snapshot(3);
     require(snapshot && snapshot->index == 6 && snapshot->snapshot_term == 3 &&
             snapshot->leader_term == 4, "the snapshot captures the applied prefix and leader term");
@@ -329,8 +328,8 @@ static void test_snapshot_transfer()
 {
     raft::core sender;
     sender.restore_term(4);
-    sender.set_role(RAFT_STATE_LEADER, 1);
-    sender.log().restore(7);
+    sender.enter_leadership(1);
+    sender.restore_log_tail(7);
     sender.advance_commit(7);
     sender.restore_applied(6);
 
@@ -364,7 +363,7 @@ static void test_snapshot_transfer()
     require(retry && retry->generation != generation && sender.snapshot_created(retry->generation) &&
             !sender.acknowledge_snapshot(2, generation, 4, true, progress),
             "a delayed acknowledgement cannot complete the next transfer to the same peer");
-    sender.set_role(RAFT_STATE_FOLLOWER, 1);
+    sender.follow();
     require(!sender.snapshot_to_send(2, retry->generation) &&
             !sender.acknowledge_snapshot(2, retry->generation, 4, true, progress),
             "a demoted leader cannot send or accept snapshot completions");
@@ -375,8 +374,8 @@ static void test_snapshot_restart_and_log_resume()
 {
     raft::core leader;
     leader.restore_term(4);
-    leader.set_role(RAFT_STATE_LEADER, 1);
-    leader.log().restore(7);
+    leader.enter_leadership(1);
+    leader.restore_log_tail(7);
     require(leader.commit_replicated(7, 4, {3, 0}, {2, 0}),
             "the surviving majority commits while a replica is offline");
     leader.restore_applied(6);
@@ -389,8 +388,8 @@ static void test_snapshot_restart_and_log_resume()
 
     raft::core replica;
     replica.restore_term(4);
-    replica.set_leader(1);
-    replica.log().restore(1);
+    replica.follow(1);
+    replica.restore_log_tail(1);
     require(replica.plan_snapshot_chunk(6, 3, 4) == raft::snapshot_chunk::begin,
             "a compacted replica accepts the first snapshot chunk");
     replica.begin_snapshot_receive(6, 3);
@@ -400,8 +399,8 @@ static void test_snapshot_restart_and_log_resume()
 
     replica = raft::core{};
     replica.restore_term(4);
-    replica.set_leader(1);
-    replica.log().restore(1);
+    replica.follow(1);
+    replica.restore_log_tail(1);
     require(raft::core::plan_snapshot_reload(6, 3, raft::snapshot_marker::receiving, 2, 1) ==
                 raft::snapshot_reload::request_snapshot,
             "restart from a durable receiving marker requires retransmission");
@@ -414,7 +413,7 @@ static void test_snapshot_restart_and_log_resume()
     require(replica.plan_snapshot_chunk(6, 3, 4) == raft::snapshot_chunk::resume &&
             replica.advance_follower_append({4, 1, 6, 7}) == raft::follower_append_result::stale_or_unstable,
             "retry the same snapshot but do not acknowledge AppendEntries before install");
-    replica.log().restore(6);
+    replica.restore_log_tail(6);
     replica.restore_snapshot_boundary(6, 3);
     require(leader.acknowledge_snapshot(3, retry->generation, 4, true, lagging) &&
             lagging.matched() == 6 && lagging.next() == 7,
@@ -429,12 +428,12 @@ static void test_snapshot_restart_and_log_resume()
                                 replica.snapshot_term_at(append->previous), append->previous_term) ==
                 raft::log_match::compatible,
             "the first post-snapshot append matches the restored boundary term");
-    replica.log().publish(7);
-    const auto write = replica.log().begin_append(7, 7);
+    replica.cache_log_tail(7);
+    const auto write = replica.start_log_append(7, 7);
     const raft::follower_append completion{append->term, 1, 7, append->committed};
     require(write && replica.advance_follower_append(completion) == raft::follower_append_result::stale_or_unstable,
             "post-snapshot replication obeys the same flush barrier");
-    require(replica.log().advance(*write, true) &&
+    require(replica.finish_log_write(*write, true) &&
             replica.advance_follower_append(completion) == raft::follower_append_result::committed,
             "the durable suffix advances commit after snapshot recovery");
     const auto apply = replica.take_apply_ready(false);
@@ -449,8 +448,8 @@ static void test_replication_replies()
     using raft::replication_reply;
     raft::core leader;
     leader.restore_term(4);
-    leader.set_role(RAFT_STATE_LEADER, 1);
-    leader.log().restore(8);
+    leader.enter_leadership(1);
+    leader.restore_log_tail(8);
     leader.advance_commit(8);
     leader.restore_applied(6);
     raft::peer_progress progress;
@@ -487,8 +486,8 @@ static void test_follower_append_plan()
 {
     using action = raft::follower_append_action;
     raft::core follower;
-    follower.log().restore(8);
-    follower.log().publish(9);
+    follower.restore_log_tail(8);
+    follower.cache_log_tail(9);
     follower.advance_commit(6);
     const auto local = [](raft_index_t index) -> std::optional<raft_term_t> {
         if (index < 5 || index > 9) return std::nullopt;
@@ -527,9 +526,9 @@ static void test_active_voter_configuration()
 {
     raft::core leader;
     leader.restore_term(4);
-    leader.set_role(RAFT_STATE_LEADER, 1);
+    leader.enter_leadership(1);
     leader.set_voters({1, 2, 1, 3, 1}, {5, 4, 1, 4});
-    leader.log().restore(8);
+    leader.restore_log_tail(8);
     require(leader.is_voter(2) && leader.is_voter(4) && !leader.is_voter(6),
             "both voter sets are eligible, but a learner is not");
     require(!leader.has_voter_quorum([](raft_node_id_t voter) { return voter == 1 || voter == 4; }),
@@ -550,10 +549,10 @@ static void test_leader_batch_plan()
 {
     using action = raft::leader_batch_action;
     raft::core leader;
-    leader.log().restore(7);
+    leader.restore_log_tail(7);
     leader.advance_commit(7);
     require(!leader.can_flush_proposals(), "a follower cannot flush leader proposals");
-    leader.set_role(RAFT_STATE_LEADER, 1);
+    leader.enter_leadership(1);
     require(leader.can_flush_proposals(), "a committed tail allows the next proposal batch");
     const auto plan = [&](raft_index_t cached, std::optional<bool> membership) {
         return leader.plan_leader_batch(cached, [&](raft_index_t first) {
@@ -569,7 +568,7 @@ static void test_leader_batch_plan()
     const auto replication = plan(10, false);
     require(replication.action == action::replicate && replication.first == 8 && replication.last == 10,
             "normal entries keep the full replication batch");
-    leader.log().publish(replication.last);
+    leader.cache_log_tail(replication.last);
     require(!leader.can_flush_proposals(), "do not open another proposal batch before commit");
 }
 
@@ -617,7 +616,7 @@ int main()
             "reject an inconsistent compacted boundary");
 
     raft::core recovery;
-    recovery.log().restore(20);
+    recovery.restore_log_tail(20);
     raft::peer_progress recovering_peer;
     const auto plan = [&](raft_index_t next, raft_index_t batch, bool has_prefix = true) {
         recovering_peer.probe_from(next);
@@ -642,10 +641,10 @@ int main()
             "recovery cannot read beyond the leader tail");
     require(recovering_peer.next() == 21 && !recovery.check_recovery(4, recovering_peer).finished,
             "probing beyond the tail is not an acknowledgement");
-    recovery.log().restore(250);
+    recovery.restore_log_tail(250);
     recovery.advance_commit(220);
-    require(recovery.membership().begin(), "start membership change for the recovering learner");
-    recovery.membership().begin_catch_up(raft::membership_change::plan({1, 2, 3}, {1, 2, 3, 4}));
+    require(recovery.begin_membership(), "start membership change for the recovering learner");
+    recovery.start_learner_catch_up(raft::membership_change::plan({1, 2, 3}, {1, 2, 3, 4}));
     recovering_peer.record_durable(20);
     require(!recovery.check_recovery(4, recovering_peer).notify_learner,
             "a learner at the lag limit still needs to recover");
@@ -659,71 +658,70 @@ int main()
     const auto recovered = recovery.check_recovery(4, recovering_peer);
     require(recovered.finished && recovered.notify_learner,
             "a durable tail acknowledgement finishes recovery and learner catch-up");
-    require(recovery.membership().learner_result(4, true) == raft::membership_action::append_final &&
+    require(recovery.learner_completed(4, true) == raft::membership_action::append_final &&
             !recovery.check_recovery(4, recovering_peer).notify_learner,
             "learner completion is not emitted again after the pending learner is consumed");
 
     using action = raft::membership_action;
     raft::core membership_core;
-    auto& change = membership_core.membership();
-    require(change.begin() && !change.begin(), "only one membership proposal is active");
-    change.reset();
-    require(change.begin(), "failed proposal admission releases the membership slot");
+    require(membership_core.begin_membership() && !membership_core.begin_membership(), "only one membership proposal is active");
+    membership_core.cancel_membership();
+    require(membership_core.begin_membership(), "failed proposal admission releases the membership slot");
     const auto removal = raft::membership_change::plan({1, 2, 3}, {3, 1});
     require(removal.added.empty() && removal.removed == 1,
             "removing a voter does not create a learner");
-    change.begin_catch_up(raft::membership_change::plan({1, 2, 3}, {4, 1, 3, 2}));
-    require(change.learner_result(5, true) == action::ignore && change.awaiting_learner(4),
+    membership_core.start_learner_catch_up(raft::membership_change::plan({1, 2, 3}, {4, 1, 3, 2}));
+    require(membership_core.learner_completed(5, true) == action::ignore && membership_core.awaiting_learner(4),
             "non-learners cannot advance the catch-up phase");
     require(!raft::membership_change::learner_is_close(20, 220) &&
             raft::membership_change::learner_is_close(21, 220), "learner catch-up lag boundary");
-    require(change.learner_result(4, true) == action::append_final,
+    require(membership_core.learner_completed(4, true) == action::append_final,
             "a single addition does not need a joint entry");
-    require(change.learner_result(4, true) == action::ignore,
+    require(membership_core.learner_completed(4, true) == action::ignore,
             "a repeated learner completion cannot propose a second configuration");
-    change.reset();
-    require(change.begin(), "a reset clears learner state");
-    change.begin_catch_up(raft::membership_change::plan({1, 2, 3}, {4, 1, 2}));
-    require(change.learner_result(4, true) == action::append_joint,
+    membership_core.cancel_membership();
+    require(membership_core.begin_membership(), "a reset clears learner state");
+    membership_core.start_learner_catch_up(raft::membership_change::plan({1, 2, 3}, {4, 1, 2}));
+    require(membership_core.learner_completed(4, true) == action::append_joint,
             "a replacement must enter the joint phase");
-    change.reset();
-    require(change.begin(), "start a two-learner change");
-    change.begin_catch_up(raft::membership_change::plan({1, 2, 3}, {5, 4, 1, 2, 3}));
-    require(change.learner_result(5, true) == action::wait &&
-            change.learner_result(4, true) == action::append_joint,
+    membership_core.cancel_membership();
+    require(membership_core.begin_membership(), "start a two-learner change");
+    membership_core.start_learner_catch_up(raft::membership_change::plan({1, 2, 3}, {5, 4, 1, 2, 3}));
+    require(membership_core.learner_completed(5, true) == action::wait &&
+            membership_core.learner_completed(4, true) == action::append_joint,
             "multiple additions remain joint after the first learner finishes");
-    change.reset();
+    membership_core.cancel_membership();
     membership_core.restore_term(5);
-    membership_core.set_role(RAFT_STATE_LEADER, 1);
-    membership_core.log().restore(8);
-    change.track_entry(8, true);
-    require(!change.begin(), "a recovered joint entry blocks competing changes");
+    membership_core.enter_leadership(1);
+    membership_core.restore_log_tail(8);
+    membership_core.configuration_appended(8, true);
+    require(!membership_core.begin_membership(), "a recovered joint entry blocks competing changes");
     require(!membership_core.commit_replicated(8, 4, {3, 3}, {2, 2}) &&
-            change.on_commit(membership_core.commit_index()) == action::ignore,
+            membership_core.membership_at_commit() == action::ignore,
             "a new leader cannot finish an old-term joint entry from its acknowledgements");
-    membership_core.log().publish(9);
-    const auto barrier = membership_core.log().begin_append(9, 9);
+    membership_core.cache_log_tail(9);
+    const auto barrier = membership_core.start_log_append(9, 9);
     require(barrier && !membership_core.commit_replicated(9, 5, {3, 3}, {2, 2}),
             "a joint quorum cannot commit an unstable leader barrier");
-    require(membership_core.log().advance(*barrier, true) &&
+    require(membership_core.finish_log_write(*barrier, true) &&
             !membership_core.commit_replicated(9, 5, {3, 3}, {2, 1}),
             "a durable leader barrier still needs both voter majorities");
     require(membership_core.commit_replicated(9, 5, {3, 3}, {2, 2}) &&
-            change.on_commit(membership_core.commit_index()) == action::append_final,
+            membership_core.membership_at_commit() == action::append_final,
             "committing the leader barrier resumes the joint transition");
-    change.track_entry(0, false);
-    require(change.on_commit(9) == action::ignore && !change.begin(),
+    membership_core.final_configuration_queued();
+    require(membership_core.membership_at_commit() == action::ignore && !membership_core.begin_membership(),
             "a queued final entry cannot complete or produce a second proposal");
-    change.track_entry(10, false);
-    require(change.on_commit(9) == action::ignore,
+    membership_core.configuration_appended(10, false);
+    require(membership_core.membership_at_commit() == action::ignore,
             "the joint commit does not cover the final entry");
-    membership_core.log().publish(10);
-    const auto final = membership_core.log().begin_append(10, 10);
+    membership_core.cache_log_tail(10);
+    const auto final = membership_core.start_log_append(10, 10);
     require(final && !membership_core.commit_replicated(10, 5, {3, 0}, {2, 0}),
             "even a leader excluded from the final quorum must wait for its own disk");
-    require(membership_core.log().advance(*final, true) &&
+    require(membership_core.finish_log_write(*final, true) &&
             membership_core.commit_replicated(10, 5, {3, 0}, {2, 0}) &&
-            change.on_commit(membership_core.commit_index()) == action::finish,
+            membership_core.membership_at_commit() == action::finish,
             "only the durable new quorum is needed to commit the final entry");
 
     std::optional<raft::transfer_peer> target;
@@ -739,11 +737,11 @@ int main()
 
     raft::core transfer;
     transfer.restore_term(4);
-    transfer.set_leader(1);
+    transfer.follow(1);
     require(transfer.accepts_transfer(1, 4), "accept transfer from the current leader");
     require(!transfer.accepts_transfer(1, 3), "ignore delayed transfer from an old term");
     require(!transfer.accepts_transfer(2, 4), "ignore transfer from another peer");
-    transfer.set_role(RAFT_STATE_CANDIDATE, 2);
+    transfer.begin_prevote(2);
     require(!transfer.accepts_transfer(1, 4), "ignore repeated transfer after campaigning");
 
     require(!raft::core::can_acknowledge_prefix(8, 7),
@@ -773,10 +771,10 @@ int main()
     inbound.restore_term(4);
     require(inbound.check_append_term(3) == raft::append_term_action::reject,
             "reject stale leader traffic");
-    inbound.set_role(RAFT_STATE_CANDIDATE, 1);
+    inbound.begin_prevote(1);
     require(inbound.check_append_term(4) == raft::append_term_action::follow,
             "a current-term leader ends candidacy");
-    inbound.set_role(RAFT_STATE_LEADER, 1);
+    inbound.enter_leadership(1);
     require(inbound.check_append_term(4) == raft::append_term_action::reject,
             "reject conflicting leadership in the same term");
     require(inbound.check_append_term(5) == raft::append_term_action::advance_term,
@@ -787,10 +785,10 @@ int main()
 
     raft::core follower;
     follower.restore_term(4);
-    follower.set_leader(1);
+    follower.follow(1);
     require(follower.owns_follower_completion(4, 1), "the matching follower operation can complete");
     follower.observe_term(5);
-    follower.set_leader(2);
+    follower.follow(2);
     require(!follower.owns_follower_completion(4, 1), "an old leader completion cannot commit");
     require(!follower.owns_follower_completion(5, 1), "a different sender cannot complete");
 
@@ -808,12 +806,12 @@ int main()
     require(!raft::core::confirms_request(8, 7, 0), "heartbeats cannot acknowledge new entries");
 
     raft::core vote_guard;
-    vote_guard.set_leader(1);
+    vote_guard.follow(1);
     require(vote_guard.vote_protected(2, 9, 50, 10, true),
             "a live lease protects the known leader against another candidate");
     require(!vote_guard.vote_protected(2, 10, 50, 10, true),
             "the lease expires at the election boundary");
-    vote_guard.set_leader(-1);
+    vote_guard.follow(-1);
     require(vote_guard.vote_protected(2, 50, 9, 10, false),
             "restart preserves the possible lease protection window");
     require(!vote_guard.vote_protected(2, 50, 9, 10, true),
@@ -821,30 +819,29 @@ int main()
 
     raft::core reader;
     reader.restore_term(3);
-    reader.set_role(RAFT_STATE_LEADER, 1);
+    reader.enter_leadership(1);
     require(!reader.can_serve_lease_read(), "leadership alone cannot authorize a lease read");
-    reader.set_read_barrier(1);
-    reader.log().restore(2);
+    reader.restore_log_tail(2);
     reader.advance_commit(1);
     require(!reader.can_serve_lease_read(), "wait for the current-term barrier to apply");
     require(reader.applied(*reader.begin_apply(), true) == raft::apply_result::advanced && reader.can_serve_lease_read(), "applied barrier unlocks reads");
     reader.advance_commit(2);
     require(!reader.can_serve_lease_read(), "do not serve lease reads from a lagging state machine");
     require(reader.applied(*reader.begin_apply(), true) == raft::apply_result::advanced && reader.can_serve_lease_read(), "reads resume after apply catches up");
-    reader.set_role(RAFT_STATE_FOLLOWER, 1);
-    reader.set_role(RAFT_STATE_LEADER, 1);
+    reader.follow();
+    reader.enter_leadership(1);
     require(!reader.can_serve_lease_read(), "the previous leadership barrier cannot be reused");
 
     raft::core replication;
     replication.restore_term(4);
-    replication.set_role(RAFT_STATE_LEADER, 1);
-    replication.log().restore(7);
-    replication.log().publish(8);
-    const auto leader_write = replication.log().begin_append(8, 8);
+    replication.enter_leadership(1);
+    replication.restore_log_tail(7);
+    replication.cache_log_tail(8);
+    const auto leader_write = replication.start_log_append(8, 8);
     require(leader_write.has_value(), "leader dispatches the unstably published suffix");
     require(!replication.commit_replicated(8, 4, {3, 0}, {2, 0}),
             "a peer majority cannot skip the local flush");
-    require(replication.log().advance(*leader_write, true), "local flush stabilizes the suffix");
+    require(replication.finish_log_write(*leader_write, true), "local flush stabilizes the suffix");
     require(replication.commit_replicated(8, 4, {3, 0}, {2, 0}) &&
             replication.commit_index() == 8, "a durable current-term quorum advances commit");
     require(!replication.commit_replicated(8, 4, {3, 0}, {3, 0}),
@@ -852,15 +849,15 @@ int main()
 
     raft::core follower_append;
     follower_append.restore_term(4);
-    follower_append.set_leader(1);
-    follower_append.log().restore(7);
-    follower_append.log().publish(8);
-    const auto follower_write = follower_append.log().begin_append(8, 8);
+    follower_append.follow(1);
+    follower_append.restore_log_tail(7);
+    follower_append.cache_log_tail(8);
+    const auto follower_write = follower_append.start_log_append(8, 8);
     require(follower_write.has_value(), "follower dispatches a write for the missing suffix");
     require(follower_append.advance_follower_append({4, 1, 8, 6}) ==
                 raft::follower_append_result::stale_or_unstable,
             "append Advance rejects a partially durable batch");
-    require(follower_append.log().advance(*follower_write, true), "the persisted prefix can now be acknowledged");
+    require(follower_append.finish_log_write(*follower_write, true), "the persisted prefix can now be acknowledged");
     require(follower_append.advance_follower_append({4, 2, 8, 6}) ==
                 raft::follower_append_result::stale_or_unstable,
             "append Advance rejects a stale sender even when its batch became durable");
@@ -873,12 +870,12 @@ int main()
 
     raft::core follower_commit;
     follower_commit.restore_term(4);
-    follower_commit.log().restore(7);
+    follower_commit.restore_log_tail(7);
     require(!follower_commit.commit_from_leader(10, 8),
             "a follower cannot apply an unflushed matched prefix");
     require(!follower_commit.commit_from_leader(6, 8) && follower_commit.commit_index() == 0,
             "a lower commit hint cannot bypass durability of the matched prefix");
-    follower_commit.log().restore(9);
+    follower_commit.restore_log_tail(9);
     require(follower_commit.commit_from_leader(10, 8) &&
             follower_commit.commit_index() == 8, "bound leader commit by the matched prefix");
     require(!follower_commit.commit_from_leader(6, 8), "leader hints cannot rewind commit");
@@ -890,7 +887,7 @@ int main()
     proposer.restore_term(4);
     require(proposer.propose(false).status == raft::proposal_status::not_leader,
             "a follower cannot accept proposals");
-    proposer.set_role(RAFT_STATE_LEADER, 1);
+    proposer.enter_leadership(1);
     const auto proposal = proposer.propose(false);
     require(proposal.status == raft::proposal_status::accept && proposal.term == 4,
             "normal data proposals keep the active leader term");
@@ -902,7 +899,7 @@ int main()
     sender.restore_term(4);
     require(!sender.prepare_append(2, 2, 4), "a follower cannot prepare replication");
     require(!sender.heartbeat_due(10, 5, 5, false), "followers do not produce heartbeats");
-    sender.set_role(RAFT_STATE_LEADER, 1);
+    sender.enter_leadership(1);
     require(sender.heartbeat_due(10, 5, 5, false) && !sender.heartbeat_due(9, 5, 5, false) &&
             !sender.heartbeat_due(10, 5, 5, true) && !sender.heartbeat_due(4, 5, 5, false),
             "logical heartbeat deadlines respect in-flight replication and a backward clock");
@@ -913,14 +910,13 @@ int main()
 
     raft::core campaign;
     campaign.restore_term(4);
-    campaign.set_role(RAFT_STATE_CANDIDATE, 1);
-    campaign.set_prevote(true);
+    campaign.begin_prevote(1);
     const auto pre_vote = campaign.prepare_vote(5, 3);
     require(pre_vote && pre_vote->prevote && pre_vote->term == 4 &&
             pre_vote->last_index == 5 && pre_vote->last_term == 3, "generate pre-vote metadata");
-    campaign.set_prevote(false);
+    const auto self_vote = campaign.begin_election(1);
     require(!campaign.prepare_vote(5, 3), "formal vote waits for the persisted self-vote");
-    campaign.election_persisted({4, campaign.vote()}, campaign.campaign_generation(), true);
+    campaign.election_persisted(self_vote, campaign.campaign_generation(), true);
     require(campaign.prepare_vote(5, 3) && !campaign.prepare_vote(5, 3)->prevote,
             "generate formal vote after persistence");
     require(!campaign.prepare_vote(5, std::nullopt), "missing local log term cannot be advertised");
@@ -928,15 +924,14 @@ int main()
     raft::core ballot;
     ballot.set_voters({1, 2, 3}, {});
     ballot.restore_term(5);
-    ballot.set_role(RAFT_STATE_CANDIDATE, 1);
-    ballot.begin_campaign(true, 1);
+    ballot.begin_prevote(1);
     const auto previous_campaign = ballot.campaign_generation();
     require(ballot.owns_vote_reply(5, true, previous_campaign), "accept the active pre-vote reply");
     require(!ballot.record_campaign_vote(4) && ballot.record_campaign_vote(2) && !ballot.record_campaign_vote(2),
             "record each voter once per campaign");
     require(ballot.count_campaign_votes() == raft::vote_action::start_formal_election,
             "the self-vote and one reply form a majority");
-    ballot.begin_campaign(true, 1);
+    ballot.begin_prevote(1);
     require(!ballot.owns_vote_reply(5, true, previous_campaign),
             "ignore delayed votes from a same-term pre-vote retry");
     require(ballot.count_campaign_votes() == raft::vote_action::wait,
@@ -945,8 +940,8 @@ int main()
             "a formal vote does not belong to a pre-vote campaign");
 
     raft::core receiver;
-    receiver.restore_term(4);
-    receiver.set_role(RAFT_STATE_CANDIDATE, 1);
+    receiver.restore_term(3);
+    receiver.begin_election(1);
     require(receiver.receive_vote_reply(4, false, true) == raft::vote_reply_action::ignore,
             "do not count a reply before local election persistence");
     require(receiver.receive_vote_reply(5, false, false) == raft::vote_reply_action::advance_term,
@@ -959,7 +954,7 @@ int main()
 
     raft::core snapshot_receiver;
     snapshot_receiver.restore_term(5);
-    snapshot_receiver.log().restore(3);
+    snapshot_receiver.restore_log_tail(3);
     snapshot_receiver.advance_commit(2);
     const auto before_snapshot = snapshot_receiver.take_apply_ready(false);
     require(before_snapshot.entry &&
@@ -994,16 +989,17 @@ int main()
             "do not campaign during snapshot IO");
     require(election.tick(10, 10, true, false) == raft::tick_action::start_prevote,
             "begin pre-vote exactly at the logical timeout");
-    election.set_role(RAFT_STATE_CANDIDATE, 1);
-    election.begin_campaign(true, 1);
+    election.begin_prevote(1);
     require(election.record_campaign_vote(2), "capture the pre-vote from the outgoing quorum");
     require(election.count_campaign_votes() == raft::vote_action::wait,
             "pre-vote needs both majorities during a joint configuration");
     require(election.record_campaign_vote(4) &&
             election.count_campaign_votes() == raft::vote_action::start_formal_election,
             "pre-vote quorum starts a formal election");
-    election.restore_term(4);
-    election.begin_campaign(false, 1);
+    election.restore_term(3);
+    const auto formal_ballot = election.begin_election(1);
+    require(formal_ballot.term == 4 && formal_ballot.vote == 1 && !election.term_is_durable(),
+            "formal campaign publishes a new term and selected self-vote together");
     require(!election.can_count_votes(), "formal votes cannot win before local persistence");
     require(!election.record_campaign_vote(2), "do not record votes before the local ballot persists");
     require(election.election_persisted({4, election.vote()}, election.campaign_generation() - 1, true) ==
@@ -1027,12 +1023,11 @@ int main()
 
     raft::core node;
     require(node.role() == RAFT_STATE_FOLLOWER && node.leader() == -1, "initial role");
-    require(node.set_role(RAFT_STATE_CANDIDATE, 1), "enter candidacy");
-    node.set_prevote(true);
+    require(node.begin_prevote(1), "enter candidacy");
     require(node.prevote(), "record the pre-vote phase");
-    node.set_prevote(false);
-    require(node.set_role(RAFT_STATE_LEADER, 1) && node.leader() == 1, "record local leadership");
-    require(!node.set_role(RAFT_STATE_LEADER, 1), "ignore repeated role transition");
+    node.begin_election(1);
+    require(node.enter_leadership(1) && node.leader() == 1, "record local leadership");
+    require(!node.enter_leadership(1), "ignore repeated role transition");
     require(node.tick(100, 10, true, true) == raft::tick_action::none,
             "a leader with quorum does not campaign");
     require(node.tick(0, 10, true, false) == raft::tick_action::step_down,
@@ -1065,6 +1060,8 @@ int main()
     require(durable_vote.advance_hard_state(pending_vote, true) && durable_vote.term_is_durable(),
             "the current term and vote become durable together");
     durable_vote.observe_term(6);
+    require(durable_vote.vote() == -1 && !durable_vote.observe_term(5),
+            "observing a newer term atomically clears the prior vote and ignores a stale term");
     require(!durable_vote.advance_hard_state(pending_vote, true) && !durable_vote.term_is_durable(),
             "a delayed vote completion cannot make a later term durable");
 
@@ -1084,7 +1081,7 @@ int main()
     require(!node.can_accept_commit(7, 8, false), "follower must not commit after failed append");
     require(!node.can_accept_commit(9, 8, true), "follower cannot commit beyond local log");
     require(node.can_accept_commit(7, 8, true), "follower accepts a durable commit");
-    node.log().restore(8);
+    node.restore_log_tail(8);
     node.advance_commit(7);
     require(node.match_entry(9, 8, 1, std::nullopt, 4) == raft::log_match::missing_tail,
             "distinguish an absent tail from compacted history");

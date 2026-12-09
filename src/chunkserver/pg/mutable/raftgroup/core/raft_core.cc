@@ -5,13 +5,53 @@
 
 namespace raft {
 
-bool core::set_role(raft_identity role, raft_node_id_t self)
+bool core::transition_role(raft_identity role)
 {
-    if (role == RAFT_STATE_LEADER)
-        _leader = self;
     if (_role != role)
         _read_barrier.reset();
     return std::exchange(_role, role) != role;
+}
+
+bool core::follow(raft_node_id_t leader)
+{
+    _leader = leader;
+    return transition_role(RAFT_STATE_FOLLOWER);
+}
+
+bool core::enter_leadership(raft_node_id_t self)
+{
+    if (!transition_role(RAFT_STATE_LEADER))
+        return false;
+    _leader = self;
+    _read_barrier = _log.last() + 1;
+    return true;
+}
+
+bool core::observe_term(raft_term_t term)
+{
+    if (term <= _term)
+        return false;
+    _term = term;
+    _vote = -1;
+    return true;
+}
+
+void core::initialize_peer_progress(raft_node_id_t peer, raft_node_id_t self, peer_progress& progress) const
+{
+    progress.reset_match(0);
+    if (peer != self)
+        progress.probe_from(_log.last() + 1);
+}
+
+void core::initialize_learner_progress(peer_progress& progress) const
+{
+    progress.probe_from(_log.last() + 1);
+}
+
+membership_action core::membership_at_commit() const
+{
+    const auto action = _membership.on_commit(_commit);
+    return action == membership_action::append_final && snapshot_creating() ? membership_action::wait : action;
 }
 
 bool core::can_serve_lease_read() const
@@ -206,13 +246,24 @@ tick_action core::tick(raft_time_t elapsed, raft_time_t election_timeout,
     return tick_action::none;
 }
 
-void core::begin_campaign(bool prevote, raft_node_id_t self)
+bool core::begin_campaign(bool prevote, raft_node_id_t self)
 {
+    _leader = -1;
+    const bool changed = transition_role(RAFT_STATE_CANDIDATE);
     ++_campaign_generation;
     _prevote = prevote;
     _durable_campaign.reset();
     _campaign_votes.clear();
     _campaign_votes.insert(self);
+    return changed;
+}
+
+hard_state core::begin_election(raft_node_id_t self)
+{
+    observe_term(_term + 1);
+    _vote = self;
+    begin_campaign(false, self);
+    return current_hard_state();
 }
 
 bool core::record_campaign_vote(raft_node_id_t voter)
@@ -505,10 +556,17 @@ bool core::can_vote(raft_term_t term, raft_node_id_t candidate, bool prevote) co
 }
 
 bool core::grant_vote(raft_node_id_t candidate, const vote_request& request,
-                      raft_index_t local_index, std::optional<raft_term_t> local_term) const
+                      raft_index_t local_index, std::optional<raft_term_t> local_term)
 {
-    return !snapshot_recovery_required() && local_term && can_vote(request.term, candidate, request.prevote) &&
-           log_is_up_to_date(*local_term, local_index, request.last_term, request.last_index);
+    if (snapshot_recovery_required() || !local_term || (!request.prevote && request.term != _term) ||
+        !can_vote(request.term, candidate, request.prevote) ||
+        !log_is_up_to_date(*local_term, local_index, request.last_term, request.last_index))
+        return false;
+    if (!request.prevote) {
+        _vote = candidate;
+        _leader = -1;
+    }
+    return true;
 }
 
 bool core::log_is_up_to_date(raft_term_t local_term, raft_index_t local_index,

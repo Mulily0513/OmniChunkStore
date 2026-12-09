@@ -9,25 +9,28 @@
 
 void raft_server_t::raft_disk_append_entries(raft_index_t first, raft_index_t last, utils::context* complete)
 {
-    const auto task = _core.log().begin_append(first, last);
+    const auto task = _core.start_log_append(first, last);
     if (!task) {
         complete->complete(-EIO);
         return;
     }
+    auto finished = [this, keep_alive = shared_from_this(), task = *task, complete](int rc) {
+        complete->complete(advance_log_write(task, rc));
+    };
     const auto config_index = _configuration_manager.get_last_node_configuration().get_index();
     if (config_index < first || config_index > last) {
-        _log->disk_append(*task, complete);
+        _log->disk_append(first, last, std::move(finished));
         return;
     }
-    auto write = [this, task = *task, complete](int rc) {
+    auto write = [this, first, last, finished = std::move(finished)](int rc) mutable {
         if (rc) {
             _log->fail_append(rc);
-            complete->complete(advance_log_write(task, rc));
+            finished(rc);
         } else {
-            _log->disk_append(task, complete);
+            _log->disk_append(first, last, std::move(finished));
         }
     };
-    if (_configuration_manager.save_node_configuration())
+    if (save_node_configuration())
         wait_for_hard_state(std::move(write));
     else
         write(-EIO);
@@ -35,21 +38,32 @@ void raft_server_t::raft_disk_append_entries(raft_index_t first, raft_index_t la
 
 int raft_server_t::advance_log_write(raft::log_write_task task, int status)
 {
-    if (!_core.log().advance(task, status == 0) && status == 0)
+    if (!_core.finish_log_write(task, status == 0) && status == 0)
         return -EAGAIN;
     return status;
 }
 
-int raft_server_t::raft_log_truncate(raft_index_t index, log_op_complete done, void* arg)
+void raft_server_t::raft_log_truncate(raft_index_t index, log_op_complete done, void* arg)
 {
-    const auto task = _core.log().begin_truncate(index, _core.commit_index());
+    const auto task = _core.start_log_truncate(index);
     if (!task) {
         done(arg, -EAGAIN);
-        return 0;
+        return;
     }
     _driver_work.begin();
-    return _log->log_truncate(task->first,
+    _log->truncate_disk(task->first,
       [this, keep_alive = shared_from_this(), task = *task, done = std::move(done)](void* data, int rc) {
+          if (!rc) {
+              const auto cached = _log->get_last_cache_entry();
+              if (task.first <= cached) {
+                  _log->raft_write_entry_finish(task.first, cached, err::PG_NOT_LEADER);
+                  _log->remove_entry_between(task.first, cached);
+              }
+              if (_configuration_manager.truncate_by_idx(task.first)) {
+                  save_node_configuration();
+                  update_nodes_stat(_configuration_manager.get_last_node_configuration());
+              }
+          }
           done(data, advance_log_write(task, rc));
           _driver_work.finish();
       }, arg);
@@ -128,10 +142,9 @@ void raft_server_t::set_index_after_snapshot(raft_index_t index, raft_term_t ter
     if (first_cached <= last_cached)
         _log->raft_write_entry_finish(first_cached, last_cached, err::PG_NOT_LEADER);
     _log->log_clear();
-    _log->clear_entry_queue(err::PG_NOT_LEADER);
-    _core.log().restore(index);
+    cancel_proposals(err::PG_NOT_LEADER);
+    _core.restore_log_tail(index);
     _core.restore_snapshot_boundary(index, term);
-    _log->set_next_idx(index + 1);
 }
 
 void raft_server_t::persist_observed_term()
@@ -148,14 +161,10 @@ void raft_server_t::persist_observed_term()
     });
 }
 
-int raft_server_t::raft_set_current_term(const raft_term_t term)
+void raft_server_t::observe_higher_term(raft_term_t term)
 {
-    if (_core.term() < term) {
-        _core.observe_term(term);
-        _core.restore_vote(-1);
+    if (_core.observe_term(term))
         persist_observed_term();
-    }
-    return 0;
 }
 
 void raft_server_t::load(raft_node_id_t current_node, raft_complete cb_fn, void *arg,
@@ -168,7 +177,7 @@ void raft_server_t::load(raft_node_id_t current_node, raft_complete cb_fn, void 
             return;
         }
 
-        _core.log().restore(_log->get_next_idx() - 1);
+        _core.restore_log_tail(_log->disk_last_index());
         load_current_term();
         load_vote_for();
         // A durable log entry may never have reached a quorum. Recover only
@@ -180,7 +189,11 @@ void raft_server_t::load(raft_node_id_t current_node, raft_complete cb_fn, void 
             cb_fn(arg, -EUCLEAN);
             return;
         }
-        if (!_configuration_manager.load_node_configuration(stable_log_index(), compacted, *prefix)) {
+        const auto lookup_term = [this](raft_index_t index, raft_term_t& term) {
+            return raft_get_entry_term(index, term);
+        };
+        if (!_configuration_manager.load_node_configuration(*_kv, persistent_key("node_cfg"),
+                                                             stable_log_index(), compacted, *prefix, lookup_term)) {
             SPDK_WARNLOG("load_node_configuration failed\n");
             cb_fn(arg, -EUCLEAN);
             return;
@@ -219,7 +232,7 @@ void raft_server_t::load(raft_node_id_t current_node, raft_complete cb_fn, void 
             return;
         }
         switch (raft::core::plan_snapshot_reload(index, term, static_cast<raft::snapshot_marker>(phase),
-                                                 _log->get_next_idx(), _log->log_get_base_index())) {
+                                                 _log->disk_last_index() + 1, _log->log_get_base_index())) {
         case raft::snapshot_reload::invalid:
             finish_load(arg, -EUCLEAN);
             return;

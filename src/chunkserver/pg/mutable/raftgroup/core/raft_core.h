@@ -214,10 +214,32 @@ private:
 
 class core {
 public:
-    membership_change& membership() { return _membership; }
-    log_progress& log() { return _log; }
+    cfg_state membership_state() const { return _membership.state(); }
+    bool begin_membership() { return _membership.begin(); }
+    void cancel_membership() { _membership.reset(); }
+    void start_learner_catch_up(membership_delta delta) { _membership.begin_catch_up(std::move(delta)); }
+    bool awaiting_learner(raft_node_id_t peer) const { return _membership.awaiting_learner(peer); }
+    membership_action learner_completed(raft_node_id_t peer, bool success) {
+        return _membership.learner_result(peer, success);
+    }
+    void configuration_appended(raft_index_t index, bool joint) { _membership.track_entry(index, joint); }
+    void final_configuration_queued() { _membership.track_entry(0, false); }
+    void resume_membership(raft_index_t index, bool joint) {
+        if (joint || index > _commit)
+            _membership.track_entry(index, joint);
+    }
+    membership_action membership_at_commit() const;
+
     const log_progress& log() const { return _log; }
-    void set_read_barrier(raft_index_t index) { _read_barrier = index; }
+    void restore_log_tail(raft_index_t last) { _log.restore(last); }
+    void cache_log_tail(raft_index_t last) { _log.publish(last); }
+    std::optional<log_write_task> start_log_append(raft_index_t first, raft_index_t last) {
+        return _log.begin_append(first, last);
+    }
+    std::optional<log_write_task> start_log_truncate(raft_index_t first) {
+        return _log.begin_truncate(first, _commit);
+    }
+    bool finish_log_write(log_write_task task, bool success) { return _log.advance(task, success); }
     bool can_serve_lease_read() const;
     std::optional<vote_request> prepare_vote(raft_index_t last,
                                              std::optional<raft_term_t> last_term) const;
@@ -248,9 +270,8 @@ public:
                                                 raft_index_t durable_tail) const;
 
     bool prevote() const { return _prevote; }
-    bool set_role(raft_identity role, raft_node_id_t self);
-    void set_leader(raft_node_id_t leader) { _leader = leader; }
-    void set_prevote(bool prevote) { _prevote = prevote; }
+    bool follow(raft_node_id_t leader = -1);
+    bool enter_leadership(raft_node_id_t self);
 
     raft_term_t term() const { return _term; }
     raft_node_id_t vote() const { return _vote; }
@@ -306,7 +327,7 @@ public:
     // Called after HardState has been loaded or the update has been accepted
     // by the persistence layer.
     void restore_term(raft_term_t term) { _term = _durable_term = term; }
-    void observe_term(raft_term_t term) { _term = term; }
+    bool observe_term(raft_term_t term);
     bool term_is_durable() const { return _term == _durable_term; }
     hard_state current_hard_state() const { return {_term, _vote}; }
     std::optional<hard_state> take_term_write();
@@ -320,7 +341,8 @@ public:
         return _role == RAFT_STATE_FOLLOWER && _leader >= 0 && sender == _leader && term == _term;
     }
 
-    void begin_campaign(bool prevote, raft_node_id_t self);
+    bool begin_prevote(raft_node_id_t self) { return begin_campaign(true, self); }
+    hard_state begin_election(raft_node_id_t self);
     bool record_campaign_vote(raft_node_id_t voter);
     vote_action count_campaign_votes() const;
     uint64_t campaign_generation() const { return _campaign_generation; }
@@ -361,7 +383,10 @@ public:
 
     bool can_vote(raft_term_t term, raft_node_id_t candidate, bool prevote) const;
     bool grant_vote(raft_node_id_t candidate, const vote_request& request,
-                    raft_index_t local_index, std::optional<raft_term_t> local_term) const;
+                    raft_index_t local_index, std::optional<raft_term_t> local_term);
+
+    void initialize_peer_progress(raft_node_id_t peer, raft_node_id_t self, peer_progress& progress) const;
+    void initialize_learner_progress(peer_progress& progress) const;
     static bool log_is_up_to_date(raft_term_t local_term, raft_index_t local_index,
                                   raft_term_t candidate_term, raft_index_t candidate_index);
     static bool lease_valid(raft_time_t now, raft_time_t expires, raft_time_t effective,
@@ -447,6 +472,8 @@ public:
                     bool local_stable, quorum_counts voters, quorum_counts stable) const;
 
 private:
+    bool transition_role(raft_identity role);
+    bool begin_campaign(bool prevote, raft_node_id_t self);
     quorum_counts voter_counts() const { return {_current_voters.size(), _incoming_voters.size()}; }
 
     template<typename Acknowledged>

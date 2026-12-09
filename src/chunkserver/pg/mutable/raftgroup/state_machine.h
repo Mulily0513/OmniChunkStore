@@ -9,52 +9,28 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
-#include "raft_types.h"
-#include "transport/generated/raft_msg.pb.h"
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "raft_entry.h"
 #include "runtime/utils.h"
-#include "spdk/thread.h"
-#include "localstore/objectstore/object_store.h"
-#include "localstore/core/blob_manager.h"
 
 using stm_complete = std::function<void (void *, int)>;
 
 class state_machine{
 public:
-    state_machine()
-    : _store(global_blobstore(core_sharded::get_core_sharded().this_shard_id()), global_io_channel(core_sharded::get_core_sharded().this_shard_id())) {}
-
     virtual ~state_machine() = default;
 
-    struct request_hooks {
-        std::function<void(std::shared_ptr<raft_entry_t>, utils::context*)> propose;
-        std::function<int()> read_status;
-        std::function<bool()> is_leader;
-    };
+    virtual void apply(std::shared_ptr<const raft::entry> entry, utils::context *complete) = 0;
 
-    void set_request_hooks(request_hooks hooks) { _requests = std::move(hooks); }
-
-    virtual void apply(std::shared_ptr<raft_entry_t> entry, utils::context *complete) = 0;
-
-    bool raft_is_leader() const { return _requests.is_leader && _requests.is_leader(); }
-    object_store* get_object_store(){
-        return &_store;
-    }
-
-    std::string& get_pg_name() { return _pg_name; }
-
-    void set_pg(std::string pg_name) {
-        _store.set_pg(pg_name);
-        _pg_name = std::move(pg_name);
-    }
-
-    void load_object(object_store::container objects){
-        _store.load(std::move(objects));
-    }
-
-private:
-    std::string _pg_name;
-
-protected:
-    request_hooks _requests;
-    object_store _store;
+    virtual bool has_snapshot() const = 0;
+    virtual void create_snapshot(stm_complete, void*) = 0;
+    virtual void delete_snapshot(stm_complete, void*) = 0;
+    virtual std::vector<std::string> snapshot_names(size_t limit) const = 0;
+    virtual const std::string* next_snapshot_name() const = 0;
+    virtual void read_snapshot_next(char*, stm_complete, void*) = 0;
+    virtual void read_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
+    virtual void install_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
 };

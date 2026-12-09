@@ -46,28 +46,11 @@ public:
         return _progress.next();
     }
 
-    void raft_node_set_next_idx(raft_index_t next_idx)
-    {
-        /* log index begins at 1 */
-        _progress.probe_from(next_idx);
-    }
-
-    /**
-     * @return this node's user data */
-    void record_durable(raft_index_t index) {
-        _progress.record_durable(index);
-    }
-
     raft::peer_progress& progress() { return _progress; }
 
     raft_index_t raft_node_get_match_idx()
     {
         return _progress.matched();
-    }
-
-    void raft_node_set_match_idx(raft_index_t match_idx)
-    {
-        _progress.reset_match(match_idx);
     }
 
     /** Get node's ID.

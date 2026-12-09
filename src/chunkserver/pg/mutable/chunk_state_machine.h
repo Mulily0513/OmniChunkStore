@@ -13,9 +13,8 @@
 #include <string>
 
 #include "pg/mutable/raftgroup/state_machine.h"
+#include "localstore/objectstore/object_recovery.h"
 #include "runtime/time_check.h"
-#include "transport/generated/chunkserver.pb.h"
-#include "transport/generated/internal_osd.pb.h"
 
 enum class object_operation : uint16_t { NONE, READ, WRITE, DELETE };
 
@@ -219,11 +218,27 @@ private:
 };
 
 using object_complete = std::function<void (void *arg, int objerrno)>;
-class chunk_state_machine : public state_machine {
+class chunk_state_machine : public state_machine, public std::enable_shared_from_this<chunk_state_machine> {
 public:
     chunk_state_machine();
 
-    void apply(std::shared_ptr<raft_entry_t> entry, utils::context *complete) override;
+    void apply(std::shared_ptr<const raft::entry> entry, utils::context *complete) override;
+
+    bool has_snapshot() const override { return bool(_snapshot); }
+    void create_snapshot(stm_complete, void*) override;
+    void delete_snapshot(stm_complete, void*) override;
+    std::vector<std::string> snapshot_names(size_t limit) const override;
+    const std::string* next_snapshot_name() const override;
+    void read_snapshot_next(char*, stm_complete, void*) override;
+    void read_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) override;
+    void install_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) override;
+
+    std::string& get_pg_name() { return _pg_name; }
+    void set_pg(std::string pg_name) {
+        _store.set_pg(pg_name);
+        _pg_name = std::move(pg_name);
+    }
+    void load_object(object_store::container objects) { _store.load(std::move(objects)); }
 
     void write_obj(const std::string& obj_name, uint64_t offset,
                    const char* data, uint64_t length,
@@ -256,9 +271,12 @@ public:
         return false;
     }
 
-    void write_and_wait(const osd::write_request* request, osd::write_reply* response, google::protobuf::Closure* done);
-    void read_and_wait(const osd::read_request* request, osd::read_reply* response, google::protobuf::Closure* done);
-    void delete_and_wait(const osd::delete_request* request, osd::delete_reply* response, google::protobuf::Closure* done);
+    void read_obj(const std::string& object_name, uint64_t offset, uint64_t& length,
+                  std::string& output, utils::context* complete);
+
+    void lock(const std::string& key, object_operation type, utils::context* complete) {
+        _object_rw_lock.lock(key, type, complete);
+    }
 
     auto unlock(const std::string& key, const object_operation type){
         return _object_rw_lock.unlock(key, type);
@@ -271,6 +289,9 @@ public:
     void destroy_objects(object_complete cb_fn, void* arg);
     void finish_read();
 private:
+    std::string _pg_name;
+    object_store _store;
+    std::unique_ptr<object_recovery> _snapshot;
     lock_manager<op_type_excl_lock<object_operation>>   _object_rw_lock;
     uint32_t  _sockid;
     size_t _reads_in_progress{};
