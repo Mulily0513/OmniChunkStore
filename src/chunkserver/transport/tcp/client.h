@@ -46,6 +46,8 @@ class client : public std::enable_shared_from_this<client> {
 public:
     struct options {
         std::chrono::milliseconds connect_timeout{std::chrono::seconds{5}};
+        std::chrono::milliseconds rpc_timeout{std::chrono::seconds{5}};
+        size_t max_in_flight{64};
     };
 
     static std::shared_ptr<options> make_options(boost::property_tree::ptree& conf) {
@@ -53,15 +55,23 @@ public:
         if (auto value = conf.get_optional<int64_t>("msg_tcp_connect_timeout_ms")) {
             result->connect_timeout = std::chrono::milliseconds{*value};
         }
+        result->rpc_timeout = std::chrono::milliseconds{
+          std::max<int64_t>(1, conf.get<int64_t>("msg_tcp_rpc_timeout_ms", 5000))};
+        result->max_in_flight = std::max<size_t>(1, conf.get<size_t>("msg_tcp_max_in_flight", 64));
         return result;
     }
 
     // Submission, polling and shutdown run on the owning Shard thread.
     class connection final : public msg::rpc_connection {
     public:
-        connection(const int fd, std::string peer_address)
+        connection(int fd, std::string peer_address)
+          : connection(fd, std::move(peer_address), options{}) {}
+
+        connection(int fd, std::string peer_address, const options& opts)
           : _fd(fd)
-          , _peer_address(std::move(peer_address)) {}
+          , _peer_address(std::move(peer_address))
+          , _rpc_timeout(opts.rpc_timeout)
+          , _max_in_flight(opts.max_in_flight) {}
 
         connection(const connection&) = delete;
         connection& operator=(const connection&) = delete;
@@ -75,8 +85,9 @@ public:
 
         bool poll() {
             if (!is_running()) return false;
-            const bool sent = poll_send();
-            return (is_running() && poll_receive()) || sent;
+            const bool expired = expire_requests();
+            const bool sent = is_running() && poll_send();
+            return (is_running() && poll_receive()) || sent || expired;
         }
 
         const std::string& peer_address() const noexcept {
@@ -110,6 +121,12 @@ public:
                 if (done) {
                     done->Run();
                 }
+                return;
+            }
+
+            if (!is_running() || _pending.size() >= _max_in_flight || _write_queue.size() >= _max_in_flight) {
+                controller->SetFailed(is_running() ? "rpc request queue full" : "connection terminated");
+                done->Run();
                 return;
             }
 
@@ -155,14 +172,9 @@ public:
               std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - serialize_started_at).count(), 0);
 
-            if (!is_running()) {
-                controller->SetFailed("connection terminated");
-                done->Run();
-                return;
-            }
-
             _pending.emplace(request_id, call);
-            _write_queue.push_back({std::move(frame), std::chrono::steady_clock::now(), std::move(bytes)});
+            _next_deadline = std::min(_next_deadline, call.submitted_at + _rpc_timeout);
+            _write_queue.push_back({request_id, std::move(frame), std::chrono::steady_clock::now(), std::move(bytes)});
         }
 
     private:
@@ -174,16 +186,42 @@ public:
         };
 
         struct queued_request {
+            uint64_t id{};
             std::string frame{};
             std::chrono::steady_clock::time_point queued_at{};
             std::unique_ptr<msg::response_bytes> bytes;
 
         };
 
+        bool expire_requests() {
+            const auto now = std::chrono::steady_clock::now();
+            if (now < _next_deadline) return false;
+            _next_deadline = std::chrono::steady_clock::time_point::max();
+            std::vector<pending_call> expired;
+            for (auto iter = _pending.begin(); iter != _pending.end();) {
+                const auto deadline = iter->second.submitted_at + _rpc_timeout;
+                if (deadline <= now) {
+                    expired.push_back(iter->second);
+                    iter = _pending.erase(iter);
+                } else {
+                    _next_deadline = std::min(_next_deadline, deadline);
+                    ++iter;
+                }
+            }
+            // Keep a partially transmitted frame intact for stream framing.
+            // Its eventual response will have no matching call.
+            for (const auto& call : expired) complete_call(call, 1, {}, "rpc request timed out");
+            return !expired.empty();
+        }
+
         bool poll_send() {
             if (_write_queue.empty()) return false;
             auto& request = _write_queue.front();
             if (_send_vectors.empty()) {
+                if (!_pending.contains(request.id)) {
+                    _write_queue.pop_front();
+                    return true;
+                }
                 _send_vectors.push_back({request.frame.data(), request.frame.size()});
                 if (request.bytes)
                     _send_vectors.push_back({const_cast<char*>(request.bytes->data.get()), request.bytes->size});
@@ -275,6 +313,9 @@ public:
 
         int _fd{-1};
         std::string _peer_address;
+        const std::chrono::milliseconds _rpc_timeout;
+        const size_t _max_in_flight;
+        std::chrono::steady_clock::time_point _next_deadline = std::chrono::steady_clock::time_point::max();
         uint64_t _next_request_id{1};
         std::deque<queued_request> _write_queue;
         std::unordered_map<uint64_t, pending_call> _pending;
@@ -484,7 +525,7 @@ private:
             return;
         }
 
-        auto channel = std::make_shared<connection>(attempt->fd, attempt->lookup->host);
+        auto channel = std::make_shared<connection>(attempt->fd, attempt->lookup->host, _opts ? *_opts : options{});
         attempt->fd = -1;
         _connections.push_back(channel);
         attempt->callback(true, std::move(channel));

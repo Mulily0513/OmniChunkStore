@@ -674,47 +674,29 @@ private:
             return SPDK_POLLER_IDLE;
         }
 
-        auto& task = _reply_task_list.front();
-        if (task->conn->sock->is_closed()) {
-            _reply_task_list.pop_front();
-            return SPDK_POLLER_BUSY;
-        }
-        if (not task->reply_status) {
-            return SPDK_POLLER_IDLE;
-        }
-
-        SPDK_DEBUGLOG(msg, "task id is %d, task->response_data addr is %p\n", task->id, task->response_data.get());
-        if (not task->response_data->is_ready()) {
-            return SPDK_POLLER_IDLE;
-        }
-
-        auto err = send_reply(task.get());
-        if (err) {
-            if (err->err.value() == ENOMEM) {
-                SPDK_NOTICELOG(
-                  "Post the reply wr of request %u return enomem\n",
-                  task->id);
-                return SPDK_POLLER_IDLE;
-            }
-
-            SPDK_ERRLOG(
-             "ERROR: Send reply of task '%d' error '%s'\n",
-              task->id, err->err.message().c_str());
-            close_connection(task->conn.get());
-            _reply_task_list.pop_front();
-
-            return SPDK_POLLER_BUSY;
-        }
-        SPDK_INFOLOG(msg, "send reply of rpc task %d\n", task->id);
-        // Even after local SEND completion, a non-inline reply is still a
-        // remote READ source. Its registered buffers belong to the connection
-        // until the client releases them or disconnect destroys the QP.
-        auto& record = task->conn->rpc_tasks[task->id];
-        record.receiving = nullptr;
-        record.sent_reply = std::move(task->response_data);
+        if (!try_send_reply(*_reply_task_list.front())) return SPDK_POLLER_IDLE;
         _reply_task_list.pop_front();
-
         return SPDK_POLLER_BUSY;
+    }
+
+    bool try_send_reply(rpc_task& task) {
+        if (task.conn->sock->is_closed()) return true;
+        if (!task.reply_status || !task.response_data->is_ready()) return false;
+
+        auto err = send_reply(&task);
+        if (err) {
+            if (err->err.value() == ENOMEM) return false;
+
+            SPDK_ERRLOG("Send reply of task %u failed: %s\n", task.id, err->err.message().c_str());
+            close_connection(task.conn.get());
+            return true;
+        }
+
+        // A posted reply remains a remote READ source until peer release or QP destruction.
+        auto& record = task.conn->rpc_tasks[task.id];
+        record.receiving = nullptr;
+        record.sent_reply = std::move(task.response_data);
+        return true;
     }
 
     int handle_rdma_read_task() {
@@ -860,6 +842,11 @@ private:
             auto task_it = conn->rpc_tasks.find(task_id);
 
             if (is_new_task or is_inlined) {
+                if (task_it != conn->rpc_tasks.end()) {
+                    SPDK_ERRLOG("Duplicate active RDMA RPC id %u\n", task_id);
+                    close_connection(conn.get());
+                    return true;
+                }
                 SPDK_DEBUGLOG(msg, "new rpc task with correlation index %d\n", task_id);
                 auto task = std::make_unique<rpc_task>(_task_id_gen++, task_id, conn);
                 task->this_server = this; // FIXME: The server pointed to by this may have been destructed at access time.
@@ -1099,9 +1086,10 @@ public:
             make_response_data(task, status::success);
         }
 
-        _reply_task_list.push_back(std::move(it->second));
-        SPDK_DEBUGLOG(msg, "task id %d rpc exec done\n", task->id);
+        auto completed = std::move(it->second);
         _on_fligh_tasks.erase(it);
+        if (!_reply_task_list.empty() || !try_send_reply(*completed))
+            _reply_task_list.push_back(std::move(completed));
     }
 
     int handle_ib_cm_event_poll() {

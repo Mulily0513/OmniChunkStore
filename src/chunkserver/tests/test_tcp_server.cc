@@ -4,6 +4,7 @@
 
 #include <condition_variable>
 #include <thread>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <map>

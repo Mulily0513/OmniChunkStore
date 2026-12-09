@@ -12,127 +12,48 @@
 
 #include <spdk/log.h>
 #include <spdk/thread.h>
-#include <cerrno>
-#include <functional>
-#include <optional>
-#include <string>
-
-#include <utility>
+#include <exception>
+#include <new>
 
 namespace utils {
 
+// The owner must stop the poller before publishing destruction to another
+// thread. Callers schedule whole lifecycle operations, never a message that
+// captures the address of this member.
 class simple_poller {
-
 public:
-
-    struct register_context {
-        simple_poller* this_poller{nullptr};
-        ::spdk_poller_fn fn{nullptr};
-        void* arg{nullptr};
-        uint64_t period_microseconds{0};
-        std::optional<std::string> name{std::nullopt};
-    };
-
-    struct unregister_context {
-        simple_poller* this_poller{nullptr};
-        std::optional<std::function<void()>> cb{std::nullopt};
-    };
-
-public:
-
-    simple_poller() : _thread{::spdk_get_thread()} {}
-
-    explicit simple_poller(::spdk_thread* thread) : _thread{thread} {}
-
+    explicit simple_poller(::spdk_thread* owner = ::spdk_get_thread()) noexcept : _owner(owner) {}
     simple_poller(const simple_poller&) = delete;
-
-    simple_poller(simple_poller&& r) noexcept
-      : _poller{std::exchange(r._poller, nullptr)}
-      , _thread{std::exchange(r._thread, nullptr)} {}
-
     simple_poller& operator=(const simple_poller&) = delete;
 
-    simple_poller& operator=(simple_poller&&) = delete;
+    ~simple_poller() noexcept { unregister_poller(); }
 
-    ~simple_poller() noexcept {
-        if (not _poller) {
-            return;
+    void register_poller(::spdk_poller_fn fn, void* arg, uint64_t period, const char* name) {
+        require_owner();
+        if (_poller) {
+            SPDK_ERRLOG("SPDK poller registered twice: %s\n", name);
+            std::terminate();
         }
-
-        unregister_poller();
+        _poller = ::spdk_poller_register_named(fn, arg, period, name);
+        if (!_poller) throw std::bad_alloc{};
     }
 
-public:
-
-    static void handle_unregister(void *arg) noexcept {
-        auto* ctx = reinterpret_cast<unregister_context*>(arg);
-        ctx->this_poller->do_unregister(std::move(ctx->cb));
-        delete ctx;
-    }
-
-    static void handle_register(void* arg) noexcept {
-        auto* ctx = reinterpret_cast<register_context*>(arg);
-        if (ctx->name) {
-            ctx->this_poller->_poller =
-              ::spdk_poller_register_named(ctx->fn, ctx->arg, ctx->period_microseconds, ctx->name.value().c_str());
-        } else {
-            ctx->this_poller->_poller = SPDK_POLLER_REGISTER(ctx->fn, ctx->arg, ctx->period_microseconds);
-        }
-        delete ctx;
-    }
-
-public:
-
-    int unregister_poller(std::optional<std::function<void()>>&& cb = std::nullopt) noexcept {
-        if (not _poller) {
-            if(cb){
-                (cb.value())();
-            }
-            return 0;
-        }
-
-        if (_thread == nullptr || _thread == ::spdk_get_thread()) {
-            do_unregister(std::move(cb));
-            return 0;
-        }
-
-        auto* ctx = new unregister_context{this, std::move(cb)};
-        const int rc = ::spdk_thread_send_msg(_thread, simple_poller::handle_unregister, ctx);
-        if (rc != 0) delete ctx;
-        return rc;
-    }
-
-    int register_poller(::spdk_poller_fn fn, void *arg, uint64_t period_microseconds, std::optional<std::string> name = std::nullopt) {
-        if (_thread == ::spdk_get_thread()) {
-            _poller = name ? ::spdk_poller_register_named(fn, arg, period_microseconds, name->c_str())
-                           : SPDK_POLLER_REGISTER(fn, arg, period_microseconds);
-            return _poller ? 0 : -ENOMEM;
-        }
-        auto* ctx = new register_context{this, fn, arg, period_microseconds, std::move(name)};
-        const int rc = ::spdk_thread_send_msg(_thread, simple_poller::handle_register, ctx);
-        if (rc != 0) delete ctx;
-        return rc;
-    }
-
-    void set_thread(::spdk_thread* thread) noexcept {
-        _thread = thread;
+    void unregister_poller() noexcept {
+        if (!_poller) return;
+        require_owner();
+        ::spdk_poller_unregister(&_poller);
     }
 
 private:
-    void do_unregister(std::optional<std::function<void()>> cb = std::nullopt) noexcept {
-        ::spdk_poller_unregister(&_poller);
-        _poller = nullptr;
-        if (cb) {
-            try {
-                (cb.value())();
-            } catch (const std::exception& e) {
-                SPDK_ERRLOG("unregister_poller call user callback error: %s\n", e.what());
-            }
+    void require_owner() const noexcept {
+        if (!_owner || _owner != ::spdk_get_thread()) {
+            SPDK_ERRLOG("SPDK poller lifecycle attempted outside its owner thread\n");
+            std::terminate();
         }
     }
 
-    ::spdk_poller* _poller{nullptr};
-    ::spdk_thread* _thread{nullptr};
+    ::spdk_thread* const _owner;
+    ::spdk_poller* _poller{};
 };
 
-}
+} // namespace utils

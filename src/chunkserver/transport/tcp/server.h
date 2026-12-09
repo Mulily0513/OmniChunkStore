@@ -21,7 +21,6 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -67,7 +66,6 @@ public:
 
     void add_service(::google::protobuf::Service* service) {
         if (service) {
-            std::lock_guard<std::mutex> lk(_services_mutex);
             _services.push_back(service);
         }
     }
@@ -136,7 +134,7 @@ public:
         for (size_t i = 0; i < count && !_connections.empty(); ++i) {
             if (_poll_index >= _connections.size()) _poll_index = 0;
             auto conn = _connections[_poll_index];
-            if (conn->running.load(std::memory_order_acquire)) {
+            if (conn->running) {
                 // Count requests until their responses leave the socket, so a
                 // slow peer cannot grow the response queue indefinitely.
                 if (!closing && conn->pending < max_pending_requests) {
@@ -156,7 +154,7 @@ public:
                     busy = true;
                 }
             }
-            if (!conn->running.load(std::memory_order_acquire)) {
+            if (!conn->running) {
                 conn->stop();
                 _draining.emplace_back(conn);
                 _connections[_poll_index] = std::move(_connections.back());
@@ -271,14 +269,16 @@ private:
         }
 
         void stop() noexcept {
-            running.store(false, std::memory_order_release);
+            {
+                std::lock_guard lock(write_mutex);
+                running = false;
+                write_queue.clear();
+            }
             if (fd >= 0) {
                 ::shutdown(fd, SHUT_RDWR);
                 ::close(fd);
                 fd = -1;
             }
-            std::lock_guard lock(write_mutex);
-            write_queue.clear();
             sending.reset();
         }
 
@@ -288,7 +288,7 @@ private:
 
         bool enqueue_response(queued_response response) noexcept {
             std::lock_guard<std::mutex> lk(write_mutex);
-            if (!running.load(std::memory_order_acquire)) {
+            if (!running) {
                 return false;
             }
             response.queued_at = std::chrono::steady_clock::now();
@@ -297,7 +297,7 @@ private:
         }
 
         bool poll_write() {
-            if (!running.load(std::memory_order_acquire)) return false;
+            if (!running) return false;
             if (!sending) {
                 std::lock_guard lock(write_mutex);
                 if (write_queue.empty()) return false;
@@ -339,7 +339,9 @@ private:
         std::chrono::steady_clock::time_point write_started_at{};
 
         int fd{-1};
-        std::atomic<bool> running{true};
+        // The socket owner alone changes this flag. Completion producers
+        // on other threads observe it under write_mutex.
+        bool running{true};
         std::mutex write_mutex{};
         std::deque<queued_response> write_queue{};
     };
@@ -387,9 +389,7 @@ private:
             // Encoded message bytes, not application payload length.
             observability::observe_object_stage(
               "tcp_rpc_server", "response_serialize", body_size, serialize_us, successful ? 0 : 1);
-            if (!_connection->enqueue_response(std::move(response))) {
-                _connection->running.store(false, std::memory_order_release);
-            }
+            _connection->enqueue_response(std::move(response));
             delete this;
         }
 
@@ -410,7 +410,6 @@ private:
     };
 
     ::google::protobuf::Service* find_service(const std::string& name) const {
-        std::lock_guard<std::mutex> lk(_services_mutex);
         for (auto* service : _services) {
             const auto* descriptor = service->GetDescriptor();
             if (name == descriptor->full_name() || name == descriptor->name()) {
@@ -479,9 +478,7 @@ private:
         const auto header = make_header(rpc_flag_response, request_id, 0, 0, 0, 1);
         std::string frame;
         frame.append(reinterpret_cast<const char*>(&header), sizeof(header));
-        if (!connection->enqueue_response(std::move(frame))) {
-            connection->running.store(false, std::memory_order_release);
-        }
+        connection->enqueue_response(std::move(frame));
     }
 
     std::shared_ptr<options> _opts{};
@@ -490,7 +487,6 @@ private:
     bool _running{false};
     std::function<void()> _on_drained;
     std::chrono::steady_clock::time_point _drain_deadline{};
-    mutable std::mutex _services_mutex{};
     std::vector<::google::protobuf::Service*> _services{};
     std::vector<std::weak_ptr<connection_state>> _draining;
     std::vector<std::shared_ptr<connection_state>> _connections{};

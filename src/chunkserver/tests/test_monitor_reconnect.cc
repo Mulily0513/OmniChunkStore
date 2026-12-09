@@ -48,7 +48,7 @@ int invoke(monitor::monitor_client::cluster& client) {
     auto completion = std::make_shared<std::promise<int>>();
     auto future = completion->get_future();
     require(client.call_async(msg::Request{},
-      [completion](int result, std::shared_ptr<msg::Response>) {
+      [completion](int result, std::shared_ptr<msg::Response>, msg::Request) {
           completion->set_value(result);
       }), "failed to enqueue Monitor request");
     drain_until(client, future);
@@ -120,14 +120,14 @@ int main() {
         auto queued = std::make_shared<std::promise<int>>();
         auto active_result = active->get_future();
         auto queued_result = queued->get_future();
-        require(client.call_async({}, [active](int rc, auto) { active->set_value(rc); }),
+        require(client.call_async({}, [active](int rc, auto, auto) { active->set_value(rc); }),
                 "failed to submit active RPC");
         for (int i = 0; i < 1000 && !alternate.entered.load(); ++i) {
             client.poll();
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         require(alternate.entered.load(), "active RPC never reached Monitor");
-        require(client.call_async({}, [queued](int rc, auto) { queued->set_value(rc); }),
+        require(client.call_async({}, [queued](int rc, auto, auto) { queued->set_value(rc); }),
                 "failed to queue RPC for cancellation");
         client.request_stop();
         alternate.hold.store(false);
@@ -142,7 +142,7 @@ int main() {
         monitor::monitor_client::cluster cancelled_client(
           {{"127.0.0.1", static_cast<uint16_t>(live_port)}}, 1, std::chrono::seconds(1));
         unsigned completions = 0;
-        require(cancelled_client.call_async({}, [&](int rc, auto) {
+        require(cancelled_client.call_async({}, [&](int rc, auto, auto) {
             require(rc != 0, "cancelled RPC reported success");
             ++completions;
         }), "failed to enqueue RPC for active cancellation");

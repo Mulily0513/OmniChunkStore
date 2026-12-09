@@ -822,17 +822,19 @@ public:
                 stack_ptr->ctrlr->SetFailed("unserialize error");
             }
 
-            _free_server_list.push_back(stack_ptr->request_key);
+            const auto key = stack_ptr->request_key;
+            const auto rpc_dur = std::chrono::system_clock::now() - stack_ptr->start_at;
+            auto* done = stack_ptr->closure;
+            _free_server_list.push_back(key);
             --_onflight_rpc_task_size;
-            stack_ptr->closure->Run();
-            auto rpc_dur = std::chrono::system_clock::now() - stack_ptr->start_at;
             _wait_read_requests.pop_front();
 
             if (rpc_dur >= _opts->slow_rpc_warn) {
                 SPDK_WARNLOG(
                   "slow rpc detected, request id %d, rpc duration %ldms\n",
-                  stack_ptr->request_key, rpc_dur.count() / 1000 / 1000);
+                  key, rpc_dur.count() / 1000 / 1000);
             }
+            done->Run();
 
             return true;
         }

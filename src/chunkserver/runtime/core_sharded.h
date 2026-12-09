@@ -225,29 +225,19 @@ public:
 
     template <typename Func, typename... Args>
     int invoke_on(uint32_t shard_id, Func func, Args&&... args){
-        auto lambda = new lambda_ctx(std::move(func), std::forward<Args>(args)...);
-
-        if (shard_id >= _threads.size() || _threads[shard_id] == nullptr) {
-            delete lambda;
+        if (shard_id >= _threads.size() || _threads[shard_id] == nullptr)
             return -ENODEV;
-        }
 
-        uint32_t core = _shard_cores[shard_id];
-        auto cur_thread = spdk_get_thread();
-        if(core == spdk_env_get_current_core() && cur_thread == _threads[shard_id]){
-            core_context::run(static_cast<void *>(lambda));
+        auto* owner = _threads[shard_id];
+        if (spdk_get_thread() == owner) {
+            lambda_ctx local(std::move(func), std::forward<Args>(args)...);
+            local.run_task();
             return 0;
-        }else {
-            auto rc = spdk_thread_send_msg(_threads[shard_id], &core_context::run,
-                                           static_cast<void *>(lambda));
-            if (rc != 0) {
-                // spdk_thread_send_msg does not take ownership when it fails.
-                // Every caller relies on the callback to finish the request;
-                // make the failed dispatch explicit and avoid leaking lambda.
-                delete lambda;
-            }
-            return rc;
         }
+        auto* context = new lambda_ctx(std::move(func), std::forward<Args>(args)...);
+        const int rc = spdk_thread_send_msg(owner, &core_context::run, context);
+        if (rc != 0) delete context;
+        return rc;
     }
 
     uint32_t count(){

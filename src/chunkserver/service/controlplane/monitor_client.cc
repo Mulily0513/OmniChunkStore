@@ -20,11 +20,11 @@ monitor_client::cluster::~cluster() noexcept {
     while (_cq.Next(&tag, &ok)) {}
 }
 
-bool monitor_client::cluster::call_async(const msg::Request& request, call_callback callback) noexcept {
+bool monitor_client::cluster::call_async(msg::Request request, call_callback callback) noexcept {
     if (_stopping)
         return false;
     try {
-        _queue.push_back({request, std::move(callback)});
+        _queue.push_back({std::move(request), std::move(callback)});
         return true;
     } catch (...) {
         return false;
@@ -40,14 +40,15 @@ bool monitor_client::cluster::request_reconnect() noexcept {
 
 void monitor_client::cluster::request_stop(bool cancel_active) noexcept {
     _stopping = true;
+    _cancel_active = cancel_active;
     if (cancel_active && _active)
         _active->context.TryCancel();
 }
 
 void monitor_client::cluster::complete(int rc, std::shared_ptr<msg::Response> response) {
-    auto callback = std::move(_queue.front().callback);
+    auto call = std::move(_queue.front());
     _queue.pop_front();
-    callback(rc, std::move(response));
+    call.callback(rc, std::move(response), std::move(call.request));
 }
 
 bool monitor_client::cluster::connect() {
@@ -101,6 +102,10 @@ bool monitor_client::cluster::poll() {
         if (_cq.AsyncNext(&tag, &ok, std::chrono::system_clock::now()) != ::grpc::CompletionQueue::GOT_EVENT)
             return false;
         auto call = std::move(_active);
+        if (_stopping && _cancel_active) {
+            complete(-ESHUTDOWN);
+            return true;
+        }
         const bool success = ok && tag == call.get() && call->status.ok();
         if (success) {
             _current_ep->fail_count = 0;
@@ -180,61 +185,38 @@ void monitor_client::enqueue(request req) {
         if (req.done) req.done(-ESHUTDOWN, nullptr);
         return;
     }
-    _queue.push_back(std::move(req));
+    if (!_cluster.call_async(std::move(req.payload),
+          [this, done = req.done, mode = req.retry_mode](int rc, auto response, auto payload) mutable {
+        if (!_stopping && _retry_enabled && rc &&
+            (mode == retry::idempotent || (mode == retry::unsent && rc == -ENOTCONN))) {
+            enqueue({std::move(payload), std::move(done), mode});
+        } else if (done) {
+            done(rc, response.get());
+        }
+    }) && req.done) {
+        req.done(-EIO, nullptr);
+    }
 }
 
 void monitor_client::stop(std::function<void()> done) {
     _stopping = true;
     _on_stop = std::move(done);
     _cluster.request_stop(true);
-    if (_active && _active->done) {
-        auto complete = std::move(_active->done);
-        complete(-ESHUTDOWN, nullptr);
-    }
 }
 
 int monitor_client::poll() {
-    const bool progressed = _cluster.poll();
+    constexpr unsigned stop_budget = 16;
+    bool progressed = _cluster.poll();
     if (_stopping) {
-        // Bound cancellation work per turn while keeping pending request
-        // completions on the ControlPlane owner.
-        constexpr unsigned cancel_budget = 16;
-        unsigned cancelled = 0;
-        for (; cancelled < cancel_budget && !_queue.empty(); ++cancelled) {
-            auto req = std::move(_queue.front());
-            _queue.pop_front();
-            if (req.done) req.done(-ESHUTDOWN, nullptr);
-        }
-        if (!_queue.empty() || !_cluster.finished())
-            return progressed || cancelled ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-        _active.reset();
-        _result.reset();
-        _poller.unregister_poller();
-        auto done = std::move(_on_stop);
-        if (done) done();
-        return SPDK_POLLER_BUSY;
-    }
-
-    if (_active) {
-        auto outcome = std::exchange(_result, std::nullopt);
-        if (!outcome) return SPDK_POLLER_IDLE;
-        auto req = std::exchange(_active, std::nullopt);
-        if (_retry_enabled && outcome->status && (req->retry_mode == retry::idempotent ||
-            (req->retry_mode == retry::unsent && outcome->status == -ENOTCONN))) {
-            _queue.push_back(std::move(*req));
-        } else if (req->done) {
-            req->done(outcome->status, outcome->response.get());
+        for (unsigned i = 1; i < stop_budget && progressed && !_cluster.finished(); ++i)
+            progressed = _cluster.poll();
+        if (_cluster.finished()) {
+            _poller.unregister_poller();
+            auto done = std::move(_on_stop);
+            if (done) done();
+            return SPDK_POLLER_BUSY;
         }
     }
-
-    if (_stopping || _queue.empty()) return progressed ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-    _active.emplace(std::move(_queue.front()));
-    _queue.pop_front();
-    if (!_cluster.call_async(_active->payload, [this](int rc, std::shared_ptr<msg::Response> response) {
-        _result.emplace(result{rc, std::move(response)});
-    })) {
-        _result.emplace(result{-EIO, {}});
-    }
-    return SPDK_POLLER_BUSY;
+    return progressed ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 } // namespace monitor

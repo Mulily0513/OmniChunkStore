@@ -46,7 +46,7 @@ public:
 
     public:
 
-        using call_callback = std::function<void(int, std::shared_ptr<msg::Response>)>;
+        using call_callback = std::function<void(int, std::shared_ptr<msg::Response>, msg::Request)>;
 
         cluster(const std::vector<endpoint>& eps, size_t max_fail,
                 std::chrono::system_clock::duration period, bool auto_reconnect = true);
@@ -54,7 +54,7 @@ public:
         cluster(const cluster&) = delete;
         cluster& operator=(const cluster&) = delete;
 
-        bool call_async(const msg::Request&, call_callback) noexcept;
+        bool call_async(msg::Request, call_callback) noexcept;
         bool request_reconnect() noexcept;
         void request_stop(bool cancel_active = false) noexcept;
         bool finished() const noexcept { return _stopping && !_active && !_probe_pending && _queue.empty(); }
@@ -90,6 +90,7 @@ public:
         std::unique_ptr<active_rpc> _active;
         bool _reconnect_requested{};
         bool _stopping{};
+        bool _cancel_active{};
     };
 
     using completion = std::function<void(int, const msg::Response*)>;
@@ -109,20 +110,12 @@ private:
         completion done;
         retry retry_mode{retry::never};
     };
-    struct result {
-        int status{};
-        std::shared_ptr<msg::Response> response;
-    };
-
     void enqueue(request);
     int poll();
 
     cluster _cluster;
     spdk_thread* _owner;
     utils::simple_poller _poller;
-    std::deque<request> _queue;
-    std::optional<request> _active;
-    std::optional<result> _result;
     bool _stopping{};
     bool _retry_enabled{true};
     std::function<void()> _on_stop;

@@ -106,6 +106,57 @@ void test_external_payload() {
     connection->stop();
     ::close(sockets[1]);
 }
+void test_timeout_and_late_reply() {
+    int sockets[2];
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair failed");
+    msg::tcp::client::options opts;
+    opts.max_in_flight = 1;
+    opts.rpc_timeout = std::chrono::milliseconds{50};
+    auto connection = std::make_shared<msg::tcp::client::connection>(sockets[0], "timeout", opts);
+    osd::rpc_service_osd_Stub stub(connection.get());
+    osd::read_request request;
+    osd::read_reply reply;
+    struct counter final : google::protobuf::Closure {
+        void Run() override { ++calls; }
+        unsigned calls{};
+    } timed_out, rejected, accepted;
+    msg::rpc_controller expired, full, ok;
+    stub.process_read(&expired, &request, &reply, &timed_out);
+    stub.process_read(&full, &request, &reply, &rejected);
+    require(rejected.calls == 1 && full.Failed(), "in-flight limit did not reject excess request");
+
+    auto read_request = [&](uint64_t expected) {
+        msg::tcp::rpc_frame_header header{};
+        require(msg::tcp::read_full(sockets[1], &header, sizeof(header)), "missing request header");
+        uint64_t id{};
+        uint32_t service{}, method{}, body{};
+        require(msg::tcp::decode_header(header, nullptr, &id, &service, &method, &body, nullptr) &&
+                id == expected, "unexpected request id");
+        std::string bytes(service + method + body, '\0');
+        require(msg::tcp::read_full(sockets[1], bytes.data(), bytes.size()), "missing request body");
+    };
+    auto send_reply = [&](uint64_t id) {
+        const auto header = msg::tcp::make_header(msg::tcp::rpc_flag_response, id, 0, 0, 0);
+        require(msg::tcp::write_full(sockets[1], &header, sizeof(header)), "reply failed");
+        connection->poll();
+    };
+
+    connection->poll();
+    read_request(1);
+    std::this_thread::sleep_for(std::chrono::milliseconds{55});
+    connection->poll();
+    require(timed_out.calls == 1 && expired.Failed(), "RPC did not time out once");
+    stub.process_read(&ok, &request, &reply, &accepted);
+    connection->poll();
+    read_request(2);
+    send_reply(1);
+    require(timed_out.calls == 1 && accepted.calls == 0, "late reply completed another call");
+    send_reply(2);
+    require(accepted.calls == 1 && !ok.Failed(), "connection did not recover after timeout");
+    connection->stop();
+    ::close(sockets[1]);
+}
+
 void test_poll_and_cancel_connection(const char* host) {
     const auto listener = ::socket(AF_INET, SOCK_STREAM, 0);
     require(listener >= 0, "create listener failed");
@@ -155,6 +206,7 @@ void observe_stage(const char*, const char*, uint64_t, int) noexcept {}
 int main() {
     // Bound a regression to a failure rather than hanging the whole unit suite.
     ::alarm(15);
+    test_timeout_and_late_reply();
     test_poll_and_cancel_connection("127.0.0.1");
     test_poll_and_cancel_connection("localhost");
     test_external_payload();
