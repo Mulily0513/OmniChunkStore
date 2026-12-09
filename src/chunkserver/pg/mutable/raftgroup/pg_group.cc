@@ -85,7 +85,7 @@ void pg_group_t::start(utils::complete_fun fun, void *arg)
     }
 }
 
-static int heartbeat_task(void *arg){
+static int raft_heartbeat_poller(void *arg){
     shard_manager* manager = (shard_manager *)arg;
     manager->tick();
     return 0;
@@ -122,24 +122,26 @@ int shard_manager::poll_drivers()
 }
 
 int shard_manager::start(){
-    if (_work_poller) return 0;
+    if (_raft_work_poller) return 0;
     constexpr uint64_t proposal_poll_us = 100;
     _flush_interval_ticks = std::max<uint64_t>(1, spdk_get_ticks_hz() / (1000000 / proposal_poll_us));
     _next_flush_tick = 0;
-    _heartbeat_timer = SPDK_POLLER_REGISTER(&heartbeat_task, this, HEARTBEAT_TIMER_INTERVAL_MSEC * 1000);
-    if (!_heartbeat_timer) return -ENOMEM;
-    _work_poller = SPDK_POLLER_REGISTER([](void* arg) -> int {
+    _raft_heartbeat_poller = spdk_poller_register_named(
+      raft_heartbeat_poller, this, HEARTBEAT_TIMER_INTERVAL_MSEC * 1000, "raft_heartbeat_poller");
+    if (!_raft_heartbeat_poller) return -ENOMEM;
+    const auto raft_work_poller = [](void* arg) -> int {
         return static_cast<shard_manager*>(arg)->poll_drivers();
-    }, this, 0);
-    if (_work_poller) return 0;
-    spdk_poller_unregister(&_heartbeat_timer);
+    };
+    _raft_work_poller = spdk_poller_register_named(raft_work_poller, this, 0, "raft_work_poller");
+    if (_raft_work_poller) return 0;
+    spdk_poller_unregister(&_raft_heartbeat_poller);
     return -ENOMEM;
 }
 
 void shard_manager::stop(utils::complete_fun fun, void *arg)
 {
-    spdk_poller_unregister(&_heartbeat_timer);
-    spdk_poller_unregister(&_work_poller);
+    spdk_poller_unregister(&_raft_heartbeat_poller);
+    spdk_poller_unregister(&_raft_work_poller);
     auto stopping = driver_batch();
     _driver_batch.reset();
     if (stopping->empty()) {

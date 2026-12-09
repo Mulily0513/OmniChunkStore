@@ -115,7 +115,7 @@ private:
 
     cluster _cluster;
     spdk_thread* _owner;
-    utils::simple_poller _poller;
+    utils::simple_poller _monitor_rpc_poller;
     bool _stopping{};
     bool _retry_enabled{true};
     std::function<void()> _on_stop;

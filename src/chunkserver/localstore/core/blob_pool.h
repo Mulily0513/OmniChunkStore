@@ -59,7 +59,7 @@ class blob_pool {
   // does not spend minutes provisioning and replaying unused blobs.
   static constexpr uint32_t init_blob_num = 16;
   static constexpr uint32_t min_blob_num = 8;
-  static constexpr uint64_t poller_period_us = 5000; // 每隔 5ms poll一次
+  static constexpr uint64_t blob_pool_replenish_period_us = 5000; // 每隔 5ms poll一次
 public:
   void set_blobstore(struct spdk_blob_store* bs) { _bs = bs; }
 
@@ -92,7 +92,8 @@ public:
           return;
       }
       SPDK_INFOLOG(blob_log, "blob_pool: start!\n");
-      _worker_poller = SPDK_POLLER_REGISTER(worker_poll, this, poller_period_us);
+      _blob_pool_replenish_poller = spdk_poller_register_named(
+        blob_pool_replenish_poller, this, blob_pool_replenish_period_us, "blob_pool_replenish_poller");
       if (size() == 0) {
           allocate_blob(init_blob_num, std::move(cb_fn), arg);
           return;
@@ -107,8 +108,8 @@ public:
   }
 
   void stop(pool_create_complete cb_fn, void* arg) {
-      if (_worker_poller) {
-          spdk_poller_unregister(&_worker_poller);
+      if (_blob_pool_replenish_poller) {
+          spdk_poller_unregister(&_blob_pool_replenish_poller);
       }
       if (!enabled) {
           cb_fn(arg, 0);
@@ -164,7 +165,7 @@ private:
   /**
    * 空闲blob数量小于 min_blob_num 时，尝试申请blob
    */
-  static int worker_poll(void *arg) {
+  static int blob_pool_replenish_poller(void *arg) {
       blob_pool* ctx = (blob_pool*)arg;
       if (!enabled) {
           return SPDK_POLLER_IDLE;
@@ -278,7 +279,7 @@ private:
   struct spdk_blob_store* _bs = nullptr;
   std::vector<omnistore_blob>    _blobs;
 
-  struct spdk_poller *_worker_poller = nullptr;
+  struct spdk_poller *_blob_pool_replenish_poller = nullptr;
   pool_create_complete _stop;
   void* _stop_arg = nullptr;
   bool                _working = false;

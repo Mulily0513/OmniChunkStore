@@ -75,7 +75,7 @@ private:
     std::shared_ptr<pg_manager> _pm;
     std::shared_ptr<connect_cache> _connections;
     spdk_thread* _owner{spdk_get_thread()};
-    utils::simple_poller _poller{_owner};
+    utils::simple_poller _cluster_map_poller{_owner};
 
     // Only the owner writes these maps. Other shards read an immutable copy of OSD endpoints.
     std::shared_ptr<const osd_map> _routing;

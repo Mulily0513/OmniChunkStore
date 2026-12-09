@@ -34,6 +34,6 @@ public:
 private:
     std::shared_ptr<rdma::client> _rdma;
     std::shared_ptr<tcp::client> _tcp;
-    spdk_poller* _tcp_connect_poller = nullptr;
+    spdk_poller* _tcp_client_io_poller = nullptr;
 };
 }

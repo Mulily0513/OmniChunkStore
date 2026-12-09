@@ -73,10 +73,10 @@ private:
                                         uint32_t slot_count, uint32_t slot_size, uint64_t lease_us);
     std::shared_ptr<queue> create_write_ring(ibv_pd* pd, const std::shared_ptr<void>& connection,
                                           uint32_t slot_count, uint32_t slot_size, uint64_t lease_us);
-    static int poll_expired(void* arg);
+    static int write_ring_gc_poller(void* arg);
     int cleanup_expired_write_rings();
 
-    utils::simple_poller _gc;
+    utils::simple_poller _write_ring_gc_poller;
     std::mutex _write_ring_mutex;
     std::unordered_map<uint64_t, std::shared_ptr<queue>> _write_rings;
     std::unordered_map<const void*, uint64_t> _write_ring_owners;

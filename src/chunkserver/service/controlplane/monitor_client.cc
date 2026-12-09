@@ -153,11 +153,11 @@ monitor_client::monitor_client(const std::vector<endpoint>& endpoints, size_t ma
                                bool auto_reconnect, std::chrono::system_clock::duration log_period)
     : _cluster(endpoints, max_fail, log_period, auto_reconnect)
     , _owner(spdk_get_thread())
-    , _poller(_owner) {}
+    , _monitor_rpc_poller(_owner) {}
 
 void monitor_client::start() {
-    _poller.register_poller([](void* arg) { return static_cast<monitor_client*>(arg)->poll(); },
-                            this, 1000, "monitor_rpc");
+    const auto monitor_rpc_poller = [](void* arg) { return static_cast<monitor_client*>(arg)->poll(); };
+    _monitor_rpc_poller.register_poller(monitor_rpc_poller, this, 1000, "monitor_rpc_poller");
 }
 
 void monitor_client::submit(msg::Request payload, completion done, retry retry_mode) {
@@ -211,7 +211,7 @@ int monitor_client::poll() {
         for (unsigned i = 1; i < stop_budget && progressed && !_cluster.finished(); ++i)
             progressed = _cluster.poll();
         if (_cluster.finished()) {
-            _poller.unregister_poller();
+            _monitor_rpc_poller.unregister_poller();
             auto done = std::move(_on_stop);
             if (done) done();
             return SPDK_POLLER_BUSY;

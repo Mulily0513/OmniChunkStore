@@ -12,8 +12,8 @@ struct spdk_poller;
 
 namespace observability {
 
-spdk_poller* start_spdk_sampler(bool sample_bdev);
-void stop_spdk_sampler(spdk_poller*& poller);
+spdk_poller* start_spdk_metrics_poller(bool sample_bdev);
+void stop_spdk_metrics_poller(spdk_poller*& poller);
 
 
 // Bounded diagnostic labels, not Chunk IDs or exact payload lengths.

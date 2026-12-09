@@ -41,8 +41,8 @@ std::vector<controlplane::endpoint> controlplane::monitor_endpoints(
 
 void controlplane::register_osd(const std::string& uuid, std::function<void(int, int)> done) {
     _client->start();
-    _poller.register_poller([](void* arg) { return static_cast<controlplane*>(arg)->poll(); },
-                            this, 1000, "cluster_map");
+    const auto cluster_map_poller = [](void* arg) { return static_cast<controlplane*>(arg)->poll(); };
+    _cluster_map_poller.register_poller(cluster_map_poller, this, 1000, "cluster_map_poller");
     if (uuid.empty()) {
         done(-EINVAL, -1);
         return;
@@ -142,7 +142,7 @@ int controlplane::poll() {
     }
     for (auto& work : deliveries) work();
     if (_on_stop && !_pg_operations) {
-        _poller.unregister_poller();
+        _cluster_map_poller.unregister_poller();
         _client->stop(std::move(_on_stop));
         return SPDK_POLLER_BUSY;
     }

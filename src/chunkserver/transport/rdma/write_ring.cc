@@ -13,12 +13,12 @@
 
 namespace msg::rdma {
 
-write_ring_registry::write_ring_registry() : _gc{spdk_get_thread()} {
-    _gc.register_poller(poll_expired, this, 1000ULL * 1000ULL, "rpc_write_ring_gc");
+write_ring_registry::write_ring_registry() : _write_ring_gc_poller{spdk_get_thread()} {
+    _write_ring_gc_poller.register_poller(write_ring_gc_poller, this, 1000ULL * 1000ULL, "write_ring_gc_poller");
 }
 
 void write_ring_registry::stop() noexcept {
-    _gc.unregister_poller();
+    _write_ring_gc_poller.unregister_poller();
     std::scoped_lock lock(_write_ring_mutex);
     _write_ring_owners.clear();
     _write_rings.clear();
@@ -118,7 +118,7 @@ std::shared_ptr<write_ring_registry::queue> write_ring_registry::create_write_ri
     return queue;
 }
 
-int write_ring_registry::poll_expired(void* arg) {
+int write_ring_registry::write_ring_gc_poller(void* arg) {
     auto* service = static_cast<write_ring_registry*>(arg);
     return service->cleanup_expired_write_rings();
 }

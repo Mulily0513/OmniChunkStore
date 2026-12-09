@@ -229,9 +229,9 @@ public:
     // The caller owns the SPDK thread and keeps it alive through stop().
     server(::spdk_thread* thread, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
       : _thread{thread}
-      , _ib_cm_event_poller{_thread}
-      , _data_poller{_thread}
-      , _stop_poller{_thread}
+      , _rdma_server_cm_poller{_thread}
+      , _rdma_server_io_poller{_thread}
+      , _rdma_server_drain_poller{_thread}
       , _opts{std::move(opts)}
       , _dev{std::make_shared<device>(process_ib_event)}
       , _pd{std::make_unique<protection_domain>(_dev, _opts->ep->device_name)}
@@ -931,10 +931,10 @@ private:
         _cm_records.clear();
         _listener.reset();
 
-        _ib_cm_event_poller.unregister_poller();
-        _data_poller.unregister_poller();
-        _stop_poller.unregister_poller();
-        SPDK_NOTICELOG("Pollers of rpc server have been unregistered\n");
+        _rdma_server_cm_poller.unregister_poller();
+        _rdma_server_io_poller.unregister_poller();
+        _rdma_server_drain_poller.unregister_poller();
+        SPDK_NOTICELOG("RDMA server CM, I/O and drain pollers unregistered\n");
 
         _meta_pool->free();
         _data_pool->free();
@@ -979,12 +979,12 @@ public:
         task->this_server->handle_rpc_done(task);
     }
 
-    static int ib_cm_event_poller(void* arg) {
+    static int rdma_server_cm_poller(void* arg) {
         auto* this_server = reinterpret_cast<server*>(arg);
         return this_server->handle_ib_cm_event_poll();
     }
 
-    static int data_poller(void* arg) {
+    static int rdma_server_io_poller(void* arg) {
         auto* self = static_cast<server*>(arg);
         bool busy = self->handle_cq_poll() == SPDK_POLLER_BUSY;
         // Advance ready requests immediately after CQ dispatch, while retaining
@@ -1020,7 +1020,7 @@ public:
         return busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
     }
 
-    static int stop_timeout_poller(void* arg) {
+    static int rdma_server_drain_poller(void* arg) {
         auto* this_server = reinterpret_cast<server*>(arg);
         return this_server->handle_stop_timeout();
     }
@@ -1034,8 +1034,8 @@ public:
      */
 
     void handle_start() {
-        _ib_cm_event_poller.register_poller(ib_cm_event_poller, this, 0, "rpc_srv_ib_evt");
-        _data_poller.register_poller(data_poller, this, 0, "rpc_srv_data");
+        _rdma_server_cm_poller.register_poller(rdma_server_cm_poller, this, 0, "rdma_server_cm_poller");
+        _rdma_server_io_poller.register_poller(rdma_server_io_poller, this, 0, "rdma_server_io_poller");
         SPDK_INFOLOG(msg, "Rpc server started\n");
     }
 
@@ -1051,7 +1051,7 @@ public:
         _stop_ctx->timeout_at = std::chrono::system_clock::now() + _opts->shutdown_timeout;
         _is_terminated = true;
         SPDK_NOTICELOG("Start stop the rpc server\n");
-        _stop_poller.register_poller(stop_timeout_poller, this, 0, "rpc_srv_stop");
+        _rdma_server_drain_poller.register_poller(rdma_server_drain_poller, this, 0, "rdma_server_drain_poller");
     }
 
     void handle_add_service(std::unique_ptr<add_service_ctx> ctx) {
@@ -1313,9 +1313,9 @@ private:
     std::unique_ptr<protection_domain> _pd{nullptr};
     std::shared_ptr<completion_queue> _cq{nullptr};
     std::unique_ptr<socket> _listener{nullptr};
-    utils::simple_poller _ib_cm_event_poller{};
-    utils::simple_poller _data_poller{};
-    utils::simple_poller _stop_poller{};
+    utils::simple_poller _rdma_server_cm_poller{};
+    utils::simple_poller _rdma_server_io_poller{};
+    utils::simple_poller _rdma_server_drain_poller{};
     std::unordered_map<::rdma_cm_id*, std::unique_ptr<socket>> _cm_records{};
     connection_id::serial_type _serial{0};
     work_request_id::connection_id_type _cq_dispatch_id{1};

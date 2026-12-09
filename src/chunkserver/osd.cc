@@ -86,7 +86,7 @@ private:
     std::unique_ptr<dataplane> _service;
     msg::rpc_server _listeners;
     std::shared_ptr<observability::Metrics> _metrics;
-    std::vector<spdk_poller*> _samplers;
+    std::vector<spdk_poller*> _spdk_metrics_pollers;
 };
 
 // SPDK's shutdown callback does not carry an argument.
@@ -296,10 +296,10 @@ void osd_app::start_services() {
     const auto count = core_sharded::get_core_sharded().count();
     _listeners.resize(count);
     _service = std::make_unique<dataplane>(_pg.get(), _monitor, _listeners);
-    _samplers.resize(count);
+    _spdk_metrics_pollers.resize(count);
     _startup_io = true;
     on_shards([this](uint32_t shard, auto done) {
-        if (_metrics) _samplers[shard] = observability::start_spdk_sampler(shard == 0);
+        if (_metrics) _spdk_metrics_pollers[shard] = observability::start_spdk_metrics_poller(shard == 0);
         try {
             _listeners.start_shard(shard, _config.directory, _config.settings, _service->services());
         } catch (const std::exception& error) {
@@ -367,7 +367,7 @@ void osd_app::stop_next(int rc) {
         _stop_step = stop_step::statistics;
         if (_listeners.count()) {
             return on_shards([this](uint32_t shard, auto done) {
-                observability::stop_spdk_sampler(_samplers[shard]);
+                observability::stop_spdk_metrics_poller(_spdk_metrics_pollers[shard]);
                 _listeners.stop_shard(shard, [done = std::move(done)] { done(0); });
             }, [this](int result) { stop_next(result); });
         }

@@ -30,6 +30,42 @@ consume the shared metric names rather than importing component internals.
 | Monitor | `http://<monitor>:3332/debug/pprof/` | optional Go profiling |
 | ChunkServer | `http://<chunkserver>:9100/metrics` | data-plane request metrics |
 
+### OSD SPDK pollers
+
+Use the SPDK RPC method `thread_get_pollers` on the OSD's `osd.sock` Unix
+socket. The application uses explicit `<module>_<responsibility>_poller`
+names. SPDK's own pollers retain their library names.
+
+| Owner | Poller | Responsibility |
+| --- | --- | --- |
+| OSD management | `cluster_map_poller` | Apply cluster map updates and deliver control-plane results |
+| OSD management | `monitor_rpc_poller` | Advance asynchronous Monitor gRPC requests and completions |
+| OSD management | `write_ring_gc_poller` | Reclaim expired RDMA Write Ring leases |
+| OSD management | `io_statistics_poller` | Report data-plane I/O statistics |
+| Data Shard | `rdma_server_cm_poller` | Handle RDMA server connection events |
+| Data Shard | `rdma_server_io_poller` | Advance RDMA receives, reads, and replies |
+| Data Shard | `rdma_client_io_poller` | Advance RDMA client connections and RPCs |
+| Data Shard | `rdma_server_drain_poller` | Drain the RDMA server during shutdown |
+| Data Shard | `rdma_client_drain_poller` | Drain the RDMA client during shutdown |
+| Data Shard | `tcp_server_io_poller` | Accept sockets, advance RPC I/O, and drain on shutdown |
+| Data Shard | `tcp_client_io_poller` | Advance TCP connections and RPC I/O after the first dial |
+| Data Shard | `raft_heartbeat_poller` | Drive Raft timers and batched heartbeats |
+| Data Shard | `raft_work_poller` | Advance Raft proposals and ready work |
+| Mutable PG owner | `raft_log_trim_poller` | Reclaim applied Raft log records |
+| LocalStore Shard | `blob_pool_replenish_poller` | Replenish the pool of free blobs |
+| LocalStore Shard | `kv_store_persistence_poller` | Advance KV commits and checkpoints |
+| Data Shard with metrics enabled | `spdk_metrics_poller` | Sample SPDK resource metrics |
+
+Transport pollers reflect the configured transport. Drain pollers appear
+during shutdown. PG-specific pollers appear once the corresponding PG exists.
+
+From the repository root, verify selected names on a running TCP OSD:
+
+```sh
+python3 tests/integration/omnistore/cluster/check-poller-names.py \
+  /path/to/osd.sock monitor_rpc_poller cluster_map_poller tcp_server_io_poller
+```
+
 ChunkServer stage histograms use bounded `operation`, `stage`, and `result`
 labels. The current stages are:
 

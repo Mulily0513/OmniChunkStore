@@ -90,15 +90,15 @@ public:
     ~kvstore() {
         spdk_free(write_buf.get_buf());
         spdk_free(read_buf.get_buf());
-        if (_worker_poller) {
-            spdk_poller_unregister(&_worker_poller);
+        if (_kv_store_persistence_poller) {
+            spdk_poller_unregister(&_kv_store_persistence_poller);
         }
     }
 
     bool buffers_ready() { return write_buf.get_buf() && read_buf.get_buf(); }
 
     void start() {
-        _worker_poller = SPDK_POLLER_REGISTER(worker_poll, this, 100000); // 10ms写一次
+        _kv_store_persistence_poller = spdk_poller_register_named(kv_store_persistence_poller, this, 100000, "kv_store_persistence_poller");
         SPDK_INFOLOG(kvlog, "start kvstore in shard %u, thread  %lu\n",
             core_sharded::get_core_sharded().this_shard_id(), utils::get_spdk_thread_id());
     }
@@ -116,11 +116,11 @@ public:
         uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
         SPDK_INFOLOG(kvlog, "stop kvstore in shard %u, thread %lu \n",
             shard_id, utils::get_spdk_thread_id());
-        if (_worker_poller) {
+        if (_kv_store_persistence_poller) {
             /* 注意：注册、注销poller要在一个thread里，一个cpu core有一个thread，因此注册、注销poller要在一个cpu core里
              */
-            spdk_poller_unregister(&_worker_poller);
-            _worker_poller = nullptr;
+            spdk_poller_unregister(&_kv_store_persistence_poller);
+            _kv_store_persistence_poller = nullptr;
         }
 
         if (working) {
@@ -317,7 +317,7 @@ public:
      *                              commit() ---> [no operation]
      * 整个流程不可重入，因此用 working 变量上锁。
      */
-    static int worker_poll(void *arg) {
+    static int kv_store_persistence_poller(void *arg) {
         kvstore* ctx = (kvstore*)arg;
         return ctx->maybe_work() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
     }
@@ -553,7 +553,7 @@ private:
     std::unique_ptr<localstore::log_store> wal;
     kv_checkpoint checkpoint;
     // checkpoint和commit都由poller触发执行
-    struct spdk_poller *_worker_poller = nullptr;
+    struct spdk_poller *_kv_store_persistence_poller = nullptr;
     bool working = false;
     std::vector<std::function<void(int)>> commit_waiters;
     kvstore_rw_complete pending_stop;

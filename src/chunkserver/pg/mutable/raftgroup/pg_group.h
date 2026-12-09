@@ -77,8 +77,8 @@ private:
     // 记录此cpu核上的所有pg
     std::map<std::string, std::shared_ptr<raft_server_t>> _pgs;
     std::shared_ptr<const driver_list> _driver_batch;
-    struct spdk_poller *_heartbeat_timer{};
-    struct spdk_poller *_work_poller{};
+    struct spdk_poller *_raft_heartbeat_poller{};
+    struct spdk_poller *_raft_work_poller{};
     uint64_t _flush_interval_ticks{};
     uint64_t _next_flush_tick{};
 };

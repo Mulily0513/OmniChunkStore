@@ -38,7 +38,7 @@ public:
     data_statistics();
 
     void stop(std::optional<std::function<void()>>&& cb) {
-        spdk_poller_unregister(&_timer);
+        spdk_poller_unregister(&_io_statistics_poller);
         _ios.clear();
         (cb.value())();
     }
@@ -73,7 +73,7 @@ private:
     struct spdk_thread * _thread;
     report_function _report;
     std::map<std::string, observability::cluster_io> _ios;
-    struct spdk_poller * _timer;
+    struct spdk_poller * _io_statistics_poller;
 };
 
 extern std::shared_ptr<data_statistics> g_data_statistics;

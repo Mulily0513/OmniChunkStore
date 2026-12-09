@@ -59,7 +59,7 @@ bool rpc_server::configure(const boost::property_tree::ptree& settings) {
 void rpc_server::resize(uint32_t shards) {
     if (_tcp) {
         _tcp_servers.resize(shards);
-        _tcp_pollers.resize(shards);
+        _tcp_server_io_pollers.resize(shards);
     } else {
         _write_rings = std::make_unique<rdma::write_ring_registry>();
         _rdma_servers.resize(shards);
@@ -123,12 +123,14 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
         server->create_listener(saved_port);
         for (auto* service : services) server->add_service(service);
         server->start_polled();
-        _tcp_pollers.at(shard) = SPDK_POLLER_REGISTER([](void* arg) {
+        const auto tcp_server_io_poller = [](void* arg) {
             return static_cast<int>(static_cast<tcp::server*>(arg)->poll() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE);
-        }, server.get(), 0);
-        if (!_tcp_pollers.at(shard)) {
+        };
+        _tcp_server_io_pollers.at(shard) =
+          spdk_poller_register_named(tcp_server_io_poller, server.get(), 0, "tcp_server_io_poller");
+        if (!_tcp_server_io_pollers.at(shard)) {
             server.reset();
-            throw std::runtime_error{"register TCP server poller failed"};
+            throw std::runtime_error{"register tcp_server_io_poller failed"};
         }
     } else {
         auto opts = rdma::server::make_options(settings);
@@ -164,9 +166,9 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
 
 void rpc_server::stop_shard(uint32_t shard, std::function<void()> done) {
     if (_tcp) {
-        if (auto& server = _tcp_servers.at(shard); server && _tcp_pollers.at(shard)) {
+        if (auto& server = _tcp_servers.at(shard); server && _tcp_server_io_pollers.at(shard)) {
             server->begin_drain(std::chrono::seconds{5}, [this, shard, done = std::move(done)] {
-                spdk_poller_unregister(&_tcp_pollers.at(shard));
+                spdk_poller_unregister(&_tcp_server_io_pollers.at(shard));
                 done();
             });
             return;

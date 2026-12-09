@@ -81,13 +81,13 @@ public:
     explicit disk_log(std::unique_ptr<localstore::log_store> log) : _rblob(std::move(log)) {}
 
     ~disk_log() {
-      if (_trim_poller) {
-          spdk_poller_unregister(&_trim_poller);
+      if (_raft_log_trim_poller) {
+          spdk_poller_unregister(&_raft_log_trim_poller);
       }
     }
 
     void start(){
-      _trim_poller = SPDK_POLLER_REGISTER(trim_poller, this, 5000);
+      _raft_log_trim_poller = spdk_poller_register_named(raft_log_trim_poller, this, 5000, "raft_log_trim_poller");
     }
 
     int append_error() const noexcept { return _append_error; }
@@ -181,8 +181,8 @@ public:
     // TODO(sunyifang): 不应该这样free。
     // 但现在rblob是在外面用户new出来，然后传进来的。
     void stop(log_op_complete cb_fn, void* arg) {
-        if (_trim_poller) {
-            spdk_poller_unregister(&_trim_poller);
+        if (_raft_log_trim_poller) {
+            spdk_poller_unregister(&_raft_log_trim_poller);
         }
         // 始终记住cb_fn是上面一层传入的函数，我们传入的lambda会在close之后调用
         // 调用时，里面会把arg传进lambda的第一个参数
@@ -290,7 +290,7 @@ private:
     }
 
 public:
-    static int trim_poller(void *arg) {
+    static int raft_log_trim_poller(void *arg) {
         disk_log* ctx = (disk_log*)arg;
         return ctx->maybe_trim() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
     }
@@ -504,7 +504,7 @@ public:
     }
 private:
     std::unique_ptr<localstore::log_store> _rblob;
-    struct spdk_poller *_trim_poller{nullptr};
+    struct spdk_poller *_raft_log_trim_poller{nullptr};
     uint64_t _polls_count = 0;
     uint64_t _trims_count = 0;
 

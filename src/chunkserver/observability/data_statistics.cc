@@ -2,7 +2,7 @@
 
 std::shared_ptr<data_statistics> g_data_statistics{nullptr};
 
-static int hand_data(void *arg) {
+static int io_statistics_poller(void *arg) {
     data_statistics *ds = (data_statistics *)arg;
     ds->send_data_to_mon();
     return 0;
@@ -19,7 +19,7 @@ void data_statistics::send_data_to_mon() {
 
 data_statistics::data_statistics()
 : _thread(spdk_get_thread()){
-    _timer = SPDK_POLLER_REGISTER(&hand_data, this, 1 * 500 * 1000);  // 1 second interval
+    _io_statistics_poller = spdk_poller_register_named(io_statistics_poller, this, 1 * 500 * 1000, "io_statistics_poller");
 }
 
 struct thread_context {

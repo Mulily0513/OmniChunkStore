@@ -17,7 +17,7 @@ rpc_client::rpc_client(std::string name, spdk_thread* thread,
 }
 
 rpc_client::~rpc_client() {
-    if (_tcp_connect_poller) ::spdk_poller_unregister(&_tcp_connect_poller);
+    if (_tcp_client_io_poller) ::spdk_poller_unregister(&_tcp_client_io_poller);
 }
 
 void rpc_client::start() {
@@ -27,7 +27,7 @@ void rpc_client::start() {
 
 void rpc_client::stop(std::optional<std::function<void()>> done) noexcept {
     if (auto tcp = _tcp) {
-        if (_tcp_connect_poller) ::spdk_poller_unregister(&_tcp_connect_poller);
+        if (_tcp_client_io_poller) ::spdk_poller_unregister(&_tcp_client_io_poller);
         tcp->stop(std::move(done));
     } else _rdma->stop(std::move(done));
 }
@@ -38,12 +38,14 @@ void rpc_client::emplace_connection(std::string address, uint16_t port, connecti
             done(false, nullptr);
             return;
         }
-        if (!_tcp_connect_poller) {
-            _tcp_connect_poller = ::spdk_poller_register([](void* arg) -> int {
+        if (!_tcp_client_io_poller) {
+            const auto tcp_client_io_poller = [](void* arg) -> int {
                 auto client = static_cast<tcp::client*>(arg)->shared_from_this();
                 return client->poll_connections() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-            }, tcp.get(), 0);
-            if (!_tcp_connect_poller) {
+            };
+            _tcp_client_io_poller =
+              ::spdk_poller_register_named(tcp_client_io_poller, tcp.get(), 0, "tcp_client_io_poller");
+            if (!_tcp_client_io_poller) {
                 done(false, nullptr);
                 return;
             }

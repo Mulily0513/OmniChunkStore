@@ -1323,8 +1323,8 @@ public:
       , _cq{std::make_shared<completion_queue>(_opts->ep->cq_num_entries, *_pd)}
       , _wcs{std::make_unique<::ibv_wc[]>(_opts->poll_cq_batch_size)}
       , _thread{thread}
-      , _core_poller{_thread}
-      , _stop_poller{_thread}
+      , _rdma_client_io_poller{_thread}
+      , _rdma_client_drain_poller{_thread}
       , _sock_id{sock_id}
       , _meta_pool{std::make_shared<memory_pool<::ibv_send_wr>>(
         _pd->value(), OMNISTORE_FMT_1("%1%_m", name),
@@ -1364,9 +1364,9 @@ private:
             return;
         }
         _resources_freed = true;
-        _core_poller.unregister_poller();
-        _stop_poller.unregister_poller();
-        SPDK_INFOLOG(msg, "The poller of the rpc client has been unregistered\n");
+        _rdma_client_io_poller.unregister_poller();
+        _rdma_client_drain_poller.unregister_poller();
+        SPDK_INFOLOG(msg, "RDMA client I/O and drain pollers unregistered\n");
 
         for (auto& [_, conn] : _connections) {
             if (conn) {
@@ -1444,12 +1444,12 @@ public:
         delete ctx;
     }
 
-    static int core_poller(void* arg) {
+    static int rdma_client_io_poller(void* arg) {
         auto* this_client = reinterpret_cast<client*>(arg);
         return this_client->handle_core_poll();
     }
 
-    static int stop_poller(void* arg) {
+    static int rdma_client_drain_poller(void* arg) {
         auto* this_client = reinterpret_cast<client*>(arg);
         return this_client->handle_stop_poll();
     }
@@ -1465,7 +1465,7 @@ public:
     void handle_start(std::unique_ptr<start_context> ctx) {
         if (_is_started) { return; }
         _is_started = true;
-        _core_poller.register_poller(core_poller, this, 0, "rpc_cli_core");
+        _rdma_client_io_poller.register_poller(rdma_client_io_poller, this, 0, "rdma_client_io_poller");
 
         if (ctx->on_start_cb) {
             ctx->on_start_cb.value()();
@@ -1493,7 +1493,7 @@ public:
         for (auto& pending : cancelled) pending.request->cb(false, nullptr);
         _stop_ctx = std::move(ctx);
         _stop_timeout_at = std::chrono::system_clock::now() + _opts->shutdown_timeout;
-        _stop_poller.register_poller(stop_poller, this, 0, "rpc_cli_stop");
+        _rdma_client_drain_poller.register_poller(rdma_client_drain_poller, this, 0, "rdma_client_drain_poller");
     }
 
     void handle_emplace_connection(std::unique_ptr<emplace_connection_context> ctx) {
@@ -1976,8 +1976,8 @@ private:
     std::unique_ptr<protection_domain> _pd{nullptr};
     std::shared_ptr<completion_queue> _cq{nullptr};
     ::spdk_thread* _thread{nullptr};
-    utils::simple_poller _core_poller{};
-    utils::simple_poller _stop_poller{};
+    utils::simple_poller _rdma_client_io_poller{};
+    utils::simple_poller _rdma_client_drain_poller{};
     std::unique_ptr<::ibv_wc[]> _wcs{nullptr};
 
     std::unordered_map<work_request_id::dispatch_id_type, std::shared_ptr<connection>> _cqe_dispatch_map{};

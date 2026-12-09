@@ -48,14 +48,16 @@ void Metrics::stop() noexcept {
     set_spdk_bdev_name(nullptr);
 }
 
-spdk_poller* start_spdk_sampler(bool sample_bdev) {
-    return SPDK_POLLER_REGISTER([](void* arg) {
+spdk_poller* start_spdk_metrics_poller(bool sample_bdev) {
+    const auto spdk_metrics_poller = [](void* arg) {
         observe_spdk(arg != nullptr);
         return static_cast<int>(SPDK_POLLER_IDLE);
-    }, sample_bdev ? reinterpret_cast<void*>(1) : nullptr, 500'000);
+    };
+    return spdk_poller_register_named(
+      spdk_metrics_poller, sample_bdev ? reinterpret_cast<void*>(1) : nullptr, 500'000, "spdk_metrics_poller");
 }
 
-void stop_spdk_sampler(spdk_poller*& poller) {
+void stop_spdk_metrics_poller(spdk_poller*& poller) {
     spdk_poller_unregister(&poller);
 }
 
