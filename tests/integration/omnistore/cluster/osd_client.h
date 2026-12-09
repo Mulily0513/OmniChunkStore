@@ -47,6 +47,7 @@ typedef struct
 
 class osd_client;
 using get_leader_done_func = std::function<void ()>;
+using operation_done_func = std::function<void(int)>;
 
 class get_leader_source{
 public:
@@ -76,8 +77,8 @@ private:
 template<typename request_type, typename response_type>
 class change_membership_source{
 public:
-    change_membership_source(request_type* request)
-    : _request(request){}
+    change_membership_source(request_type* request, operation_done_func done)
+    : _request(request), _done(std::move(done)) {}
 
     ~change_membership_source(){
         if(_request)
@@ -94,25 +95,22 @@ public:
               _request->pool_id(), _request->pg_id(), response.state());
         }
         auto result = ctrlr.Failed() ? 1 : (response.state() == err::E_SUCCESS ? 0 : 1);
-        // Stop the public SPDK shard before stopping the application.  The
-        // membership callback is asynchronous and otherwise leaves its
-        // shard thread alive until spdk_app_fini(), which reports an error and
-        // can leak resources across repeated regression runs.
-        core_sharded::stop_all();
+        auto done = std::move(_done);
         delete this;
-        spdk_app_stop(result);
+        done(result);
     }
 
     msg::rpc_controller ctrlr;
     response_type response;
 private:
     request_type* _request;
+    operation_done_func _done;
 };
 
 class create_pg_source{
 public:
-    create_pg_source(osd::create_pg_request* request)
-    : _request(request){}
+    create_pg_source(osd::create_pg_request* request, operation_done_func done)
+    : _request(request), _done(std::move(done)) {}
 
     ~create_pg_source(){
         if(_request)
@@ -129,15 +127,16 @@ public:
               _request->pool_id(), _request->pg_id(), response.state());
         }
         auto result = ctrlr.Failed() ? 1 : (response.state() == err::E_SUCCESS ? 0 : 1);
-        core_sharded::stop_all();
+        auto done = std::move(_done);
         delete this;
-        spdk_app_stop(result);
+        done(result);
     }
 
     msg::rpc_controller ctrlr;
     osd::create_pg_response response;
 private:
     osd::create_pg_request* _request;
+    operation_done_func _done;
 };
 
 class write_object_source{
@@ -231,6 +230,13 @@ public:
         _cache.stop(std::move(done));
     }
 
+    void stop_app(int result) {
+        stop([result] {
+            core_sharded::stop_all();
+            spdk_app_stop(result);
+        });
+    }
+
     void create_connect(const std::string &addr, int port, int node_id, auto&& conn_cb)
     {
         auto shard_num = _shard_cores.size();
@@ -287,7 +293,8 @@ public:
         info->set_node_id(node_id);
         info->set_addr(addr);
         info->set_port(port);
-        auto * source = new change_membership_source<osd::add_node_request, osd::add_node_response>(request);
+        auto * source = new change_membership_source<osd::add_node_request, osd::add_node_response>(
+          request, [this](int result) { stop_app(result); });
 
         auto done = google::protobuf::NewCallback(source,
                 &change_membership_source<osd::add_node_request, osd::add_node_response>::process_response);
@@ -308,7 +315,8 @@ public:
         info->set_node_id(node_id);
         info->set_addr(addr);
         info->set_port(port);
-        auto * source = new change_membership_source<osd::remove_node_request, osd::remove_node_response>(request);
+        auto * source = new change_membership_source<osd::remove_node_request, osd::remove_node_response>(
+          request, [this](int result) { stop_app(result); });
 
         auto done = google::protobuf::NewCallback(source,
                 &change_membership_source<osd::remove_node_request, osd::remove_node_response>::process_response);
@@ -329,7 +337,8 @@ public:
             auto node = request->add_new_nodes();
             *node = node_info;
         }
-        auto * source = new change_membership_source<osd::change_nodes_request, osd::change_nodes_response>(request);
+        auto * source = new change_membership_source<osd::change_nodes_request, osd::change_nodes_response>(
+          request, [this](int result) { stop_app(result); });
 
         auto done = google::protobuf::NewCallback(source,
                 &change_membership_source<osd::change_nodes_request, osd::change_nodes_response>::process_response);
@@ -348,7 +357,7 @@ public:
         request->set_pg_id(pg_id);
         request->set_vision_id(pool_version);
 
-        auto * source = new create_pg_source(request);
+        auto * source = new create_pg_source(request, [this](int result) { stop_app(result); });
         auto done = google::protobuf::NewCallback(source, &create_pg_source::process_response);
         auto stub = _get_internal_stub(shard_id, target_node_id);
         if(!stub){

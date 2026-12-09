@@ -120,6 +120,44 @@ void test_external_payload() {
     connection->stop();
     ::close(sockets[1]);
 }
+void test_poll_and_cancel_connection() {
+    const auto listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listener >= 0, "create listener failed");
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    require(::bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0 &&
+            ::listen(listener, 8) == 0, "start listener failed");
+    socklen_t address_size = sizeof(address);
+    require(::getsockname(listener, reinterpret_cast<sockaddr*>(&address), &address_size) == 0,
+            "read listener address failed");
+    const auto port = ntohs(address.sin_port);
+
+    auto client = std::make_shared<msg::tcp::client>("poll connect", std::make_shared<msg::tcp::client::options>());
+    client->start();
+    int completed = 0;
+    client->emplace_connection("127.0.0.1", port, [&](bool ok, auto connection) {
+        require(ok && connection && !connection->is_terminated(), "loopback dial failed");
+        ++completed;
+    });
+    require(completed == 0, "connect must return before the poller publishes a channel");
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+    while (!completed && std::chrono::steady_clock::now() < deadline) {
+        if (!client->poll_connections()) std::this_thread::yield();
+    }
+    require(completed == 1, "poller must publish the connected channel once");
+
+    int cancelled = 0;
+    client->emplace_connection("127.0.0.1", port, [&](bool ok, auto connection) {
+        require(!ok && !connection, "stop must not publish a pending dial");
+        ++cancelled;
+    });
+    require(cancelled == 0, "dial must still be pending before stop");
+    client->stop([&] { require(cancelled == 1, "stop completion must follow cancellation"); });
+    require(!client->poll_connections() && completed == 1 && cancelled == 1,
+            "no late or duplicate connect completion after stop");
+    ::close(listener);
+}
 } // namespace
 
 // Only the metrics hooks are stubbed; connection, locks, generated
@@ -131,6 +169,7 @@ void observe_stage(const char*, const char*, uint64_t, int) noexcept {}
 int main() {
     // Bound a regression to a failure rather than hanging the whole unit suite.
     ::alarm(15);
+    test_poll_and_cancel_connection();
     test_external_payload();
     test_failure_reentry(false);
     test_failure_reentry(true, true);

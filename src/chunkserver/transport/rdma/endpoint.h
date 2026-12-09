@@ -85,7 +85,7 @@ public:
     uint32_t max_recv_sge{128};
     uint32_t max_inline_data{16};
 
-    int cq_num_entries{16};
+    int cq_num_entries{8192};
     bool qp_sig_all{false};
     std::optional<std::string> device_name{std::nullopt};
     std::optional<uint8_t> device_port{std::nullopt};

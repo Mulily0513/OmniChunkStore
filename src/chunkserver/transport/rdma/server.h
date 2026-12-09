@@ -298,14 +298,16 @@ private:
     }
 
     void close_connection(connection_record* conn) {
-        conn->recv_pool->put_bulk(std::move(conn->recv_ctx), _opts->per_post_recv_num);
+        if (conn->sock->is_closed()) return;
         auto* sock_cm_id = conn->sock->id();
-        auto dis_id = conn->dispatch_id.dispatch_id();
 
         conn->sock->close();
-        _connections.erase(sock_cm_id);
+        conn->recv_ctx_map.clear();
+        conn->recv_pool->put_bulk(std::move(conn->recv_ctx), _opts->per_post_recv_num);
+        conn->rpc_tasks.clear();
+        _cqe_dispatch_map.erase(conn->dispatch_id.dispatch_id());
         _cm_records.erase(sock_cm_id);
-        _cqe_dispatch_map.erase(dis_id);
+        _connections.erase(sock_cm_id);
     }
 
     auto post_recv(connection_record* conn, memory_pool<::ibv_recv_wr>::net_context* recv_ctx) {
@@ -352,8 +354,10 @@ private:
     }
 
     void handle_connect_request(::rdma_cm_event* evt) {
-        evt->id->pd = _pd->value();
-        auto sock = std::make_unique<socket>(evt->id, _cq->cq(), *_pd);
+        auto* id = evt->id;
+        ::rdma_ack_cm_event(evt);
+        id->pd = _pd->value();
+        auto sock = std::make_unique<socket>(id, _cq->cq(), *_pd);
         SPDK_DEBUGLOG(
           msg,
           "add cm observer with id %p, current observers' size is %ld\n",
@@ -368,16 +372,18 @@ private:
             return;
         }
         _cm_records.emplace(sock->id(), std::move(sock));
-        SPDK_INFOLOG(msg, "acceptd on rdma cm event(id: %p)\n", evt->id);
+        SPDK_INFOLOG(msg, "acceptd on rdma cm event(id: %p)\n", id);
     }
 
     void handle_connection_established(::rdma_cm_event* evt) {
-        auto it = _cm_records.find(evt->id);
+        auto* id = evt->id;
+        ::rdma_ack_cm_event(evt);
+        auto it = _cm_records.find(id);
 
-        if (it == _cm_records.end()) {
+        if (it == _cm_records.end() || !it->second) {
             SPDK_ERRLOG(
-              "ERROR: Received cm event %s with id(%p) not found in cm observers\n",
-              ::rdma_event_str(evt->event), evt->id);
+              "ERROR: Received established cm event with id(%p) not found in cm observers\n",
+              id);
 
             return;
         }
@@ -398,10 +404,9 @@ private:
             pd, OMNISTORE_FMT_1("srv_recv_%1%", utils::random_string(5)),
             _opts->per_post_recv_num,
             _opts->metadata_memory_pool_element_size, 0, _sock_id));
-        per_post_recv(conn.get());
-
-        _connections.emplace(conn->sock->id(), conn);
+        _connections.emplace(id, conn);
         _cqe_dispatch_map.emplace(conn->dispatch_id.dispatch_id(), conn);
+        per_post_recv(conn.get());
     }
 
     void handle_other_cm_event(::rdma_cm_event* evt) {
@@ -420,8 +425,8 @@ private:
             SPDK_ERRLOG(
               "ERROR: Received cm event %s with rdma cm id(%p) not found in connections\n",
               ::rdma_event_str(evt->event), it->first);
-            _cm_records.erase(it);
             ::rdma_ack_cm_event(evt);
+            _cm_records.erase(it);
 
             return;
         }
@@ -437,7 +442,6 @@ private:
             ::rdma_ack_cm_event(evt);
             evt = nullptr;
         } catch (...) {
-            auto evt_id = evt->id;
             ::rdma_ack_cm_event(evt);
             evt = nullptr;
 
@@ -621,6 +625,7 @@ private:
             if (rc) {
                 SPDK_ERRLOG("ERROR: Post receive wr error, '%s'\n", rc->message().c_str());
                 close_connection(task->conn.get());
+                return;
             }
         } else {
             SPDK_DEBUGLOG(msg, "unserilaize no inlined data\n");
@@ -663,6 +668,10 @@ private:
         }
 
         auto& task = _reply_task_list.front();
+        if (task->conn->sock->is_closed()) {
+            _reply_task_list.pop_front();
+            return SPDK_POLLER_BUSY;
+        }
         if (not task->reply_status) {
             return SPDK_POLLER_IDLE;
         }
@@ -685,6 +694,7 @@ private:
              "ERROR: Send reply of task '%d' error '%s'\n",
               task->id, err->err.message().c_str());
             close_connection(task->conn.get());
+            _reply_task_list.pop_front();
 
             return SPDK_POLLER_BUSY;
         }
@@ -701,6 +711,10 @@ private:
         }
 
         auto& task = _read_task_list.front();
+        if (task->conn->sock->is_closed()) {
+            _read_task_list.pop_front();
+            return SPDK_POLLER_BUSY;
+        }
         if (is_timeout(task.get())) {
             handle_timeout_task(std::move(task));
             _read_task_list.pop_front();
@@ -726,6 +740,10 @@ private:
         }
 
         auto& task = _task_list.front();
+        if (task->conn->sock->is_closed()) {
+            _task_list.pop_front();
+            return SPDK_POLLER_BUSY;
+        }
         if (is_timeout(task.get())) {
             handle_timeout_task(std::move(task));
             _task_list.pop_front();
@@ -756,6 +774,8 @@ private:
               "ERROR: Post read request of rpc task '%d' error, '%s'\n",
               task->id, rc->err.message().c_str());
             close_connection(task->conn.get());
+            _task_list.pop_front();
+            return SPDK_POLLER_BUSY;
         }
         _read_task_list.push_back(std::move(task));
         _task_list.pop_front();
@@ -772,6 +792,7 @@ private:
         _cqe_conn_list.pop_front();
         auto cqe = std::move(conn->cqe_list.front());
         conn->cqe_list.pop_front();
+        if (conn->sock->is_closed()) return true;
 
         switch (cqe->opcode) {
         case ::IBV_WC_SEND: {
@@ -1038,6 +1059,11 @@ public:
             return;
         }
 
+        if (task->conn->sock->is_closed()) {
+            _on_fligh_tasks.erase(it);
+            return;
+        }
+
         if (task->rpc_ctrlr->Failed()) {
             SPDK_ERRLOG("ERROR: Exec rpc failed: %s\n", task->rpc_ctrlr->ErrorText().c_str());
             make_response_data(task, status::server_error);
@@ -1067,13 +1093,11 @@ public:
         switch (evt->event) {
         case ::RDMA_CM_EVENT_CONNECT_REQUEST: {
             handle_connect_request(evt);
-            ::rdma_ack_cm_event(evt);
             break;
         }
 
         case ::RDMA_CM_EVENT_ESTABLISHED: {
             handle_connection_established(evt);
-            ::rdma_ack_cm_event(evt);
             break;
         }
 
@@ -1103,41 +1127,24 @@ public:
 
         ::ibv_wc* cqe{nullptr};
         work_request_id::dispatch_id_type dis_id{};
-        decltype(_cqe_dispatch_map)::iterator dispatch_it{};
-        socket* sock{nullptr};
-        bool is_reset_signal_flag{false};
         for (int i{0}; i < rc; ++i) {
             cqe = &(_wcs[i]);
-            SPDK_DEBUGLOG(msg, "polled cqe with opcode %s\n", completion_queue::op_name(cqe->opcode).c_str());
-            if (cqe->opcode != ::IBV_WC_RECV) {
+            if (cqe->status == ::IBV_WC_SUCCESS && cqe->opcode != ::IBV_WC_RECV) {
                 continue;
             }
 
             dis_id = work_request_id::dispatch_id(cqe->wr_id);
             auto dispatch_it = _cqe_dispatch_map.find(dis_id);
             if (dispatch_it == _cqe_dispatch_map.end()) {
-                SPDK_NOTICELOG(
-                  "cant find the connection with dispatch id %ld, work request id %ld, cqe opcode is %s\n",
-                  dis_id, cqe->wr_id, completion_queue::op_name(cqe->opcode).c_str());
                 continue;
             }
 
             auto conn = dispatch_it->second;
             if (cqe->status != ::IBV_WC_SUCCESS) {
-                sock = conn->sock.get();
-                if (not sock->is_closed()) {
-                    sock->update_qp_attr();
-                    SPDK_ERRLOG(
-                      "ERROR: Got error wc, wc.vendor_err=%u, wc.status=%s, qp.state=%s\n",
-                      cqe->vendor_err,
-                      socket::wc_status_name(cqe->status).c_str(),
-                      sock->qp_state_str().c_str());
-                    sock->close();
-                }
-
-                _cqe_dispatch_map.erase(dispatch_it);
-                _connections.erase(sock->id());
-                _cm_records.erase(sock->id());
+                SPDK_ERRLOG(
+                  "ERROR: Got error wc, wc.vendor_err=%u, wc.status=%s\n",
+                  cqe->vendor_err, socket::wc_status_name(cqe->status).c_str());
+                close_connection(conn.get());
                 continue;
             }
 

@@ -49,10 +49,15 @@ constexpr bool owns_replication_service = requires(T& manager) { manager.make_re
 static_assert(!owns_replication_service<pg_manager>);
 
 const void* core_registry_peer_address();
+bool restored_joint_configuration_uses_shared_progress();
 
 int main() {
     if (&g_core_sharded != core_registry_peer_address()) {
         std::fputs("core_sharded registry is duplicated across translation units\n", stderr);
+        return 1;
+    }
+    if (!restored_joint_configuration_uses_shared_progress()) {
+        std::fputs("restored joint quorum must use one replication progress per peer and send once\n", stderr);
         return 1;
     }
     return 0;

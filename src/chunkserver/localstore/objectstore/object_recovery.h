@@ -113,6 +113,10 @@ public:
    * 删除所有对象的recovery snapshot。
    */
   void recovery_delete(recovery_op_complete cb_fn, void* arg) {
+      if (_obj_names.empty()) {
+          cb_fn(arg, 0);
+          return;
+      }
       recovery_op_ctx* ctx = new recovery_op_ctx{.recv = this, .obs = _obs,
                                     .cb_fn = std::move(cb_fn), .arg = arg};
       iter_start();

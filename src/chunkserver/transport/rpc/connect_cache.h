@@ -28,50 +28,14 @@
 class connect_cache {
 public:
     using connect_ptr = std::shared_ptr<msg::rpc_connection>;
+    using connect_listener = std::function<void(bool, msg::rpc_connection*)>;
 
     connect_cache(core_sharded& runtime, boost::property_tree::ptree& conf);
 
     connect_cache(const connect_cache&) = delete;
     connect_cache& operator=(const connect_cache&) = delete;
 
-    template<typename Callback>
-    void create_connect(
-      int32_t shard_id,
-      int node_id,
-      std::string addr,
-      uint16_t port,
-      Callback&& on_connect) {
-        if (shard_id < 0 || static_cast<size_t>(shard_id) >= _shard_count) {
-            on_connect(false, nullptr);
-            return;
-        }
-
-        const auto current = _cache[shard_id].find(node_id);
-        if (current != _cache[shard_id].end()) {
-            auto channel = current->second.channel;
-            if (current->second.address == addr && current->second.port == port && !channel->is_terminated()) {
-                on_connect(true, channel.get());
-                return;
-            }
-            observability::observe_transport_event(transport_name(), "reconnect");
-        }
-
-        auto callback = std::forward<Callback>(on_connect);
-        auto on_connected = [this,
-                             shard_id,
-                             node_id,
-                             address = addr, port,
-                             callback = std::move(callback)]
-          (bool is_ok, connect_ptr conn) mutable {
-              cached_connection cached{std::move(conn), address, port};
-              if (is_ok) {
-                  _cache[shard_id][node_id] = cached;
-              }
-              callback(is_ok, cached.channel.get());
-          };
-
-        emplace_connection(shard_id, std::move(addr), port, std::move(on_connected));
-    }
+    void create_connect(int32_t shard, int node, std::string address, uint16_t port, connect_listener done);
 
     // Submit an advertised endpoint from outside its owner shard.
     void update_endpoint(uint32_t shard, int key, std::string address, uint16_t port,
@@ -85,41 +49,7 @@ public:
         return _cache[shard_id].find(node_id) != _cache[shard_id].end();
     }
 
-    connect_ptr get_connect(uint32_t shard_id, int node_id) {
-        if (shard_id >= _shard_count) {
-            observability::observe_transport_pool_lookup(transport_name(), false);
-            return nullptr;
-        }
-        auto iter = _cache[shard_id].find(node_id);
-        if (iter == _cache[shard_id].end()) {
-            observability::observe_transport_pool_lookup(transport_name(), false);
-            return nullptr;
-        }
-        // Repair a terminated channel even before the caller refreshes its
-        // endpoint. An old reconnect must not overwrite a newer endpoint.
-        if (iter->second.channel->is_terminated()) {
-            if (!iter->second.reconnecting) {
-                iter->second.reconnecting = true;
-                const auto previous = iter->second.channel;
-                const auto address = iter->second.address;
-                const auto port = iter->second.port;
-                observability::observe_transport_event(transport_name(), "reconnect");
-                emplace_connection(shard_id, address, port,
-                  [this, shard_id, node_id, previous, address, port]
-                  (bool ok, connect_ptr channel) {
-                      auto current = _cache[shard_id].find(node_id);
-                      if (current == _cache[shard_id].end() || current->second.channel != previous) return;
-                      current->second.reconnecting = false;
-                      if (ok) current->second = cached_connection{
-                          std::move(channel), address, port};
-                  });
-            }
-            observability::observe_transport_pool_lookup(transport_name(), false);
-            return nullptr; // Retry only after a live channel is installed.
-        }
-        observability::observe_transport_pool_lookup(transport_name(), true);
-        return iter->second.channel;
-    }
+    connect_ptr get_connect(uint32_t shard, int node);
 
     template<typename Callback>
     void remove_connect(uint32_t shard_id, int node_id, Callback&& on_removed) {
@@ -127,9 +57,10 @@ public:
             on_removed(false);
             return;
         }
+        const bool pending = _pending[shard_id].erase(node_id) != 0;
         auto iter = _cache[shard_id].find(node_id);
         if (iter == _cache[shard_id].end()) {
-            on_removed(false);
+            on_removed(pending);
             return;
         }
 
@@ -156,7 +87,12 @@ private:
         connect_ptr channel;
         std::string address;
         uint16_t port;
-        bool reconnecting{false};
+    };
+
+    struct pending_connection {
+        std::string address;
+        uint16_t port;
+        std::vector<connect_listener> listeners;
     };
 
     const char* transport_name() const noexcept { return _clients.front()->transport_name(); }
@@ -197,6 +133,7 @@ public:
                     shard_id,
                     cached_conn_num);
                   _cache[shard_id].clear();
+                  _pending[shard_id].clear();
                   _clients[shard_id]->stop([complete] { complete->complete(0); });
               });
             if (rc) complete->complete(rc);
@@ -216,4 +153,5 @@ private:
     core_sharded& _runtime;
     uint32_t _shard_count;
     std::vector<std::map<int, cached_connection>> _cache;
+    std::vector<std::map<int, std::shared_ptr<pending_connection>>> _pending;
 };

@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "core/raft_core.h"
 #include "pg/types.h"
 #include <deque>
 #include <vector>
@@ -105,28 +106,12 @@ private:
     std::vector<raft_node_info>   _new_nodes;
 };
 
-enum class cfg_state {
-    /*  此阶段表示没有成员变更 */
-    CFG_NONE = 0,
-    /* 成员变更开始阶段 */
-    CFG_CATCHING_START,
-    /* 成员变更追赶阶段，只有添加成员（包括替换成员里的添加成员）时，才会进入这个阶段，类似于单步成员变更 */
-    CFG_CATCHING_UP,
-    /* 联合一致阶段 */
-    CFG_JOINT,
-    /*
-     * 更新配置阶段，把新的成员配置表发送给新成员配置表里的所有成员，达到多数派后，变更结束。
-     * */
-    CFG_UPDATE_NEW_CFG
-};
-
 class node_configuration_manager{
 public:
-    node_configuration_manager(raft_server_t* raft);
+    node_configuration_manager(raft_server_t* raft, raft::membership_change& change);
 
     void add_node_configuration(node_configuration&& node_config){
         _configurations.emplace_back(std::move(node_config));
-        save_node_configuration();
     }
 
     node_configuration& get_last_node_configuration(){
@@ -134,22 +119,17 @@ public:
         return _configurations.back();
     }
 
-    void set_state(cfg_state state){
-        _state = state;
-    }
-
-    cfg_state get_state(){
-        return _state;
-    }
+    cfg_state get_state() const { return _change.state(); }
+    bool begin() { return _change.begin(); }
+    void reset_change();
+    void cancel_change(int result);
+    void resume_change();
+    void advance_change();
+    raft::membership_delta plan_change(const raft_configuration& target);
+    void begin_catch_up(const raft_configuration& target);
 
     bool is_busy(){
-        return _state != cfg_state::CFG_NONE;
-    }
-
-    bool cfg_change_is_in_progress(){
-        return (_state == cfg_state::CFG_CATCHING_UP
-                || _state == cfg_state::CFG_JOINT
-                || _state == cfg_state::CFG_UPDATE_NEW_CFG);
+        return get_state() != cfg_state::CFG_NONE;
     }
 
     void set_cfg_entry_complete(std::shared_ptr<raft_entry_t> cfg_entry, utils::context* cfg_complete){
@@ -174,14 +154,33 @@ public:
         return std::make_pair(_cfg_entry, _cfg_complete);
     }
 
-    int cfg_change_process(int result, raft_index_t rsp_current_idx, std::shared_ptr<raft_node> node);
+    void learner_result(int result, const std::shared_ptr<raft_node>& node);
 
-    void add_catch_up_node(const raft_node_info& node_info);
+    std::vector<std::shared_ptr<raft_node>> catch_up_nodes() const {
+        std::vector<std::shared_ptr<raft_node>> nodes;
+        nodes.reserve(_catch_up_nodes.size());
+        for (const auto& [node_id, learner] : _catch_up_nodes)
+            nodes.push_back(learner.node);
+        return nodes;
+    }
 
-    template<typename _Function>
-    void for_catch_up_node(_Function fun){
-        for(auto &[node_id, cnode] : _catch_up_nodes){
-            fun(cnode.node);
+    bool defer_catch_up_probe(const std::shared_ptr<raft_node>& node) {
+        if (get_state() != cfg_state::CFG_CATCHING_UP ||
+            !_change.awaiting_learner(node->raft_node_get_id()))
+            return false;
+        const auto learner = _catch_up_nodes.find(node->raft_node_get_id());
+        if (learner == _catch_up_nodes.end() || learner->second.node != node)
+            return false;
+        learner->second.retry_probe = true;
+        return true;
+    }
+
+    void for_catch_up_probe(const each_node_func& send_heartbeat) {
+        if (get_state() != cfg_state::CFG_CATCHING_UP)
+            return;
+        for (const auto& [node_id, learner] : _catch_up_nodes) {
+            if (learner.retry_probe && _change.awaiting_learner(node_id))
+                send_heartbeat(learner.node);
         }
     }
 
@@ -192,41 +191,14 @@ public:
         return iter->second.node;
     }
 
-    void clear_catch_up_nodes(){
-        _catch_up_nodes.clear();
-    }
-
-    int get_catch_up_nodes_size(){
-        return _catch_up_nodes.size();
-    }
-
     class catch_up_node{
     public:
-        bool catch_up;
+        bool retry_probe = false;
         std::shared_ptr<raft_node> node;
 
         catch_up_node(std::shared_ptr<raft_node> nodep)
-        : catch_up(false)
-        , node(nodep) {}
+        : node(std::move(nodep)) {}
     };
-
-    void set_node_catch_up(raft_node_id_t node_id){
-        auto iter = _catch_up_nodes.find(node_id);
-        if(iter == _catch_up_nodes.end())
-            return;
-        iter->second.catch_up = true;
-    }
-
-    bool all_new_nodes_catch_up(){
-        int ret = true;
-        for(auto &[node_id, cnode] : _catch_up_nodes){
-            if(!cnode.catch_up){
-                ret = false;
-                break;
-            }
-        }
-        return ret;
-    }
 
     bool find_node(raft_node_id_t node_id){
         return get_last_node_configuration().find_node(node_id);
@@ -244,8 +216,8 @@ public:
         return get_last_node_configuration().get_new_node_size();
     }
 
-    void set_configuration_index(raft_index_t configuration_index){
-        _configuration_index = configuration_index;
+    void track_entry(raft_index_t index, bool joint){
+        _change.track_entry(index, joint);
     }
 
     void updatet_raft_nodes_stat();
@@ -254,7 +226,7 @@ public:
 
     bool save_node_configuration();
 
-    bool load_node_configuration();
+    bool load_node_configuration(raft_index_t stable, raft_index_t compacted, raft_index_t committed);
 
     // Refresh endpoint metadata learned from the current Monitor map. This
     // repairs configurations written by older versions that persisted peer
@@ -262,12 +234,14 @@ public:
     bool refresh_node_endpoints(const std::vector<pg::osd_info_t>& osds, uint32_t shard_id);
 
 private:
+    void finish_change(int result);
+    int append_configuration(raft_configuration& config);
     std::pair<bool, std::string> serialize();
     bool deserialize(std::string& data);
 
     raft_server_t* _raft;
+    raft::membership_change& _change;
     std::deque<node_configuration> _configurations;
-    cfg_state _state;
 
     //暂存类型位RAFT_LOGTYPE_ADD_NONVOTING_NODE的log entry
     std::shared_ptr<raft_entry_t> _cfg_entry;
@@ -276,14 +250,5 @@ private:
     //进入CFG_CATCHING_UP状态时设置，保存添加的所有节点
     absl::node_hash_map<raft_node_id_t, catch_up_node> _catch_up_nodes;
 
-    //用于在CFG_UPDATE_NEW_CFG状态时标记RAFT_LOGTYPE_CONFIGURATION类型的entry的index.只用在leader中
-    raft_index_t _configuration_index;
-
     std::string _pg_name;
-
-    //用于统计CFG_JOINT或CFG_UPDATE_NEW_CFG状态时，RAFT_LOGTYPE_CONFIGURATION类型entry的commit信息
-    int _old_node_match_size;
-    int _old_node_fail_size;
-    int _new_node_match_size;
-    int _new_node_fail_size;
 };

@@ -42,9 +42,16 @@ for node in 1 2 3; do
 done
 echo "[go-sdk] stop required follower OSD $follower: no Put may report success"
 docker compose "${compose_args[@]}" kill -s SIGKILL "omnistore-osd-$follower"
-docker compose "${compose_args[@]}" run --rm --no-deps \
+if docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" -e OMNISTORE_IMMUTABLE_UNAVAILABLE_CHECK=1 \
-  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableUnavailable$' ./..."
+  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableUnavailable$' ./..."; then
+  :
+else
+  test_rc=$?
+  echo "[go-sdk] replica fault test failed; collecting surviving OSD logs" >&2
+  docker compose "${compose_args[@]}" logs --no-color --tail 200 "${survivors[@]}" >&2 || true
+  exit "$test_rc"
+fi
 
 echo "[go-sdk] crash and restart all three OSDs; preserve only this run's volumes"
 docker compose "${compose_args[@]}" kill -s SIGKILL "${survivors[@]}"

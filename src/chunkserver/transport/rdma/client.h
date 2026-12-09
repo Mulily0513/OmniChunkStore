@@ -185,11 +185,6 @@ public:
             state change_state{state::running};
         };
 
-        struct shutdown_context {
-            connection* this_conn{nullptr};
-            state shutdown_state{};
-        };
-
     private:
 
         struct enqueue_request_context {
@@ -1064,6 +1059,7 @@ public:
             }
 
             if (_shutdown_timeout < std::chrono::system_clock::now() or shutdown_drained()) {
+                auto keep_alive = shared_from_this();
                 auto master = _master;
                 auto* cm_id = _sock ? _sock->id() : nullptr;
                 auto conn_id = _id;
@@ -1084,10 +1080,10 @@ public:
                       _onflight_send_wr);
                 }
                 free_resources();
+                _state = state::termianted;
                 if (master && cm_id) {
                     master->handle_connection_shutdown(cm_id, conn_id, dispatch_id);
                 }
-                _state = state::termianted;
                 return true;
             }
 
@@ -1155,24 +1151,12 @@ public:
             _opts.reset();
         }
 
-        auto async_shutdown(const state shutdown_state = state::shutdown) {
-            auto* thread = _master->get_thread();
-            auto* ctx = new shutdown_context{this, shutdown_state};
-            return ::spdk_thread_send_msg(thread, on_async_shutdown, ctx);
-        }
-
     public:
 
-        void handle_async_shutdown(const state shutdown_state) {
+        void request_shutdown(state shutdown_state = state::shutdown) {
             OMNISTORE_DUR_MAP_PRINT(_enqueue_dur_map);
             OMNISTORE_DUR_MAP_PRINT(_proc_rpc_map);
             _ctrl_ops.push_back(std::make_unique<control_operation>(shutdown_state));
-        }
-
-        static void on_async_shutdown(void* arg) {
-            auto* ctx = reinterpret_cast<shutdown_context*>(arg);
-            ctx->this_conn->handle_async_shutdown(ctx->shutdown_state);
-            delete ctx;
         }
 
     public:
@@ -1226,15 +1210,14 @@ public:
             return _unresponsed_requests.empty() and _wait_read_requests.empty();
         }
 
-        bool shutdown_drained() {
+        bool shutdown_drained() const {
             return _onflight_requests.empty()
                 && _priority_onflight_requests.empty()
                 && _wait_read_requests.empty()
                 && _send_read_requests.empty()
                 && _unresponsed_requests.empty()
                 && _external_send_ctx.empty()
-                && cqe_list.empty()
-                && _onflight_send_wr == 0;
+                && cqe_list.empty();
         }
 
     private:
@@ -1453,7 +1436,7 @@ public:
     static void on_remove_connection(void* arg){
         auto* ctx = reinterpret_cast<remove_connection_context*>(arg);
         if (ctx->conn && not ctx->conn->is_terminated()) {
-            ctx->conn->async_shutdown();
+            ctx->conn->request_shutdown();
         }
         ctx->cb(true);
         delete ctx;
@@ -1500,7 +1483,7 @@ public:
           _cm_records.size(),
           _cqe_dispatch_map.size());
         for (auto& conn_pair : _connections) {
-            conn_pair.second->async_shutdown();
+            conn_pair.second->request_shutdown();
         }
 
         _is_terminated = true;
@@ -1559,12 +1542,19 @@ public:
             task_ptr->retry_ctx->retry_times++;
             task_ptr->retry_ctx->connect_fail_at = std::chrono::system_clock::now();
             if (task_ptr->retry_ctx->retry_times > _opts->connect_max_retry) {
-                SPDK_ERRLOG(
-                  "ERROR: Trying reconnting to %s exceed max times %lu\n",
-                  task_ptr->conn->fd().peer_address().c_str(),
-                  task_ptr->retry_ctx->retry_times);
-                task_ptr->cb(false, nullptr);
-                _connect_tasks.erase(task_ptr->conn->fd().id());
+                auto failed = task_ptr->conn;
+                auto callback = std::move(task_ptr->cb);
+                const auto& destination = failed->fd().get_endpoint();
+                SPDK_ERRLOG("RDMA connect to %s:%u exhausted %lu attempts\n",
+                            destination.addr.c_str(), static_cast<unsigned>(destination.port),
+                            task_ptr->retry_ctx->retry_times);
+                const auto cm_id = failed->fd().id();
+                _connect_tasks.erase(cm_id);
+                _cm_records.erase(cm_id);
+                const auto connection = _connections.find(failed->id());
+                if (connection != _connections.end() && connection->second == failed)
+                    _connections.erase(connection);
+                callback(false, nullptr);
                 break;
             }
 
@@ -1747,7 +1737,7 @@ public:
               evt_id);
 
             SPDK_INFOLOG(msg, "Reomve the connection(id: %p)\n", evt_id);
-            conn_it->second->async_shutdown(connection::state::bad_event);
+            conn_it->second->request_shutdown(connection::state::bad_event);
         }
 
         if (evt) {
@@ -1797,7 +1787,7 @@ public:
                       cqe->vendor_err,
                       socket::wc_status_name(cqe->status).c_str(),
                       conn->fd().qp_state_str().c_str());
-                    conn->async_shutdown(connection::state::bad_event);
+                    conn->request_shutdown(connection::state::bad_event);
                 }
 
                 continue;
@@ -1812,6 +1802,12 @@ public:
 
     int handle_stop_poll() {
         auto timeout = _stop_timeout_at < std::chrono::system_clock::now();
+        if (timeout) {
+            for (auto& [id, conn] : _connections) {
+                if (!conn->is_terminated() && conn->shutdown_drained())
+                    conn->shutdown_now();
+            }
+        }
         if (timeout && !all_connection_termianted()) {
             SPDK_WARNLOG(
               "rpc client stop timeout: connections=%lu connect_tasks=%lu cm_records=%lu dispatch=%lu\n",

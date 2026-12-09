@@ -2,6 +2,7 @@
 #include "pg/mutable/runtime.h"
 
 #include "localstore/core/blob_manager.h"
+#include "localstore/storage_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_recovery.h"
 #include "pg/mutable/chunk_state_machine.h"
@@ -33,7 +34,18 @@ void mutable_runtime::create(uint32_t shard, uint64_t pool, uint64_t id, std::ve
         std::shared_ptr<const pg_event_handlers> events;
         created done;
     };
-    auto* pending = new creation{this, shard, pool, id, std::move(peers), std::move(events), std::move(done)};
+    auto pending = std::make_shared<creation>(creation{
+        this, shard, pool, id, std::move(peers), std::move(events), std::move(done)});
+    // A previous deletion may have removed its blob before its KV cleanup.
+    // Clear that state before a new blob can be discovered by a restart.
+    raft_server_t::clear_persistent_state(*global_storage(shard).kvs(), pool, id,
+      [pending](int rc) mutable {
+        if (rc)
+            return pending->done(rc, {});
+        const auto shard = pending->shard;
+        const auto pool = pending->pool;
+        const auto id = pending->id;
+        auto op = std::make_unique<creation>(std::move(*pending));
     make_disk_log(global_blobstore(shard), global_io_channel(shard), pg_id_to_name(pool, id),
       [](void* arg, disk_log* log, int rc) {
         std::unique_ptr<creation> op(static_cast<creation*>(arg));
@@ -44,7 +56,8 @@ void mutable_runtime::create(uint32_t shard, uint64_t pool, uint64_t id, std::ve
         group.create_pg(machine, op->shard, op->pool, op->id, std::move(op->peers), log, op->events);
         op->done(0, std::make_shared<mutable_pg>(op->shard, op->owner->_connections,
                   group.get_pg(op->shard, op->pool, op->id), std::move(machine)));
-      }, pending, shard);
+      }, op.release(), shard);
+      });
 }
 
 void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,

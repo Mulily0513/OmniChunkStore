@@ -1,3 +1,6 @@
+add_executable(test_raft_core ../pg/mutable/raftgroup/core/test_raft_core.cc)
+target_link_libraries(test_raft_core PRIVATE omnistore_raft_core)
+
 find_package(absl REQUIRED)
 find_package(OpenSSL REQUIRED)
 

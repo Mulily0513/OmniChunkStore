@@ -34,15 +34,7 @@ public:
                 msg_appendentries_response_t* response,
                 utils::context* complete);
 
-    void start();
-
-    static int buffer_flush(void *arg){
-        append_entries_buffer* buff = static_cast<append_entries_buffer *>(arg);
-        buff->do_flush();
-        return 0;
-    }
-
-    void do_flush();
+    bool do_flush();
 
     void stop(std::function<void()>);
     void set_in_progress(bool is_in_progress){
@@ -53,13 +45,15 @@ public:
         }
     }
 
+    bool in_progress() const noexcept { return _in_progress; }
+
     size_t queue_depth() const noexcept {
         return _request.size();
     }
 private:
     raft_server_t* _raft;
     std::queue<item_type> _request;
-    struct spdk_poller* _timer{};
     std::function<void()> _drained;
     bool _in_progress;
+    bool _stopping = false;
 };

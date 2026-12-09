@@ -318,7 +318,7 @@ void chunk_state_machine::write_and_wait(
           0);
 
         write_complete->mark_raft_submitted();
-        get_raft()->raft_write_entry(entry_ptr, write_complete);
+        _requests.propose(entry_ptr, write_complete);
     };
 
     lock_complete *complete = new lock_complete("write", std::move(write_func));
@@ -370,13 +370,8 @@ void chunk_state_machine::read_and_wait(
     auto read_func = [this, request, response, read_complete](){
         //Whether to need to wait until first commit applied in the new term？ todo
 
-        if (auto rc = raft_state_to_errno(get_raft()->raft_get_op_state()); rc) {
+        if (auto rc = _requests.read_status(); rc) {
             read_complete->complete(rc);
-            return;
-        }
-        if(!linearization()){
-            SPDK_DEBUGLOG(osd, "!linearization\n");
-            read_complete->complete(err::PG_NOT_LEADER);
             return;
         }
 
@@ -453,7 +448,7 @@ void chunk_state_machine::delete_and_wait(
         entry_ptr->set_meta(std::move(buf));
 
         delete_complete->mark_raft_submitted();
-        get_raft()->raft_write_entry(entry_ptr, delete_complete);
+        _requests.propose(entry_ptr, delete_complete);
     };
 
     lock_complete *complete = new lock_complete("delete", std::move(delete_func));

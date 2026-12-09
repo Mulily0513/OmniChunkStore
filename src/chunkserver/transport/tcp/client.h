@@ -32,6 +32,7 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -483,18 +484,22 @@ public:
     }
 
     void stop(std::optional<std::function<void()>> on_stop_cb = std::nullopt) noexcept {
+        _started.store(false, std::memory_order_release);
+        decltype(_connecting) connecting;
+        connecting.swap(_connecting);
         std::vector<std::shared_ptr<connection>> connections;
         {
             std::lock_guard<std::mutex> lk(_connections_mutex);
-            for (auto& connection : _connections) {
-                connections.push_back(connection);
-            }
-            _connections.clear();
+            connections.swap(_connections);
         }
         for (auto& connection : connections) {
             connection->stop();
         }
-        _started.store(false, std::memory_order_release);
+        for (auto& attempt : connecting) {
+            auto callback = std::move(attempt->callback);
+            attempt.reset();
+            callback(false, nullptr);
+        }
         if (on_stop_cb) {
             (*on_stop_cb)();
         }
@@ -504,19 +509,52 @@ public:
       std::string address,
       const uint16_t port,
       connection_callback callback) {
-        const auto fd = connect_socket(address, port);
-        if (fd < 0) {
+        if (!is_start()) {
             callback(false, nullptr);
             return;
         }
 
-        auto connection_ptr = std::make_shared<connection>(fd, address, _execution);
-        connection_ptr->start();
-        {
-            std::lock_guard<std::mutex> lk(_connections_mutex);
-            _connections.push_back(connection_ptr);
+        addrinfo hints{};
+        hints.ai_family = AF_UNSPEC;
+        hints.ai_socktype = SOCK_STREAM;
+        addrinfo* result = nullptr;
+        const auto port_string = std::to_string(port);
+        if (::getaddrinfo(address.c_str(), port_string.c_str(), &hints, &result) != 0) {
+            callback(false, nullptr);
+            return;
         }
-        callback(true, std::move(connection_ptr));
+
+        auto attempt = std::make_unique<connect_attempt>(result, std::move(address), std::move(callback));
+        if (start_next_address(*attempt) == dial_status::pending) {
+            _connecting.push_back(std::move(attempt));
+            return;
+        }
+        finish_connection(std::move(attempt));
+    }
+
+    bool poll_connections() {
+        for (auto iter = _connecting.begin(); iter != _connecting.end(); ++iter) {
+            auto& attempt = **iter;
+            pollfd descriptor{attempt.fd, POLLOUT, 0};
+            const auto ready = ::poll(&descriptor, 1, 0);
+            if ((ready == 0 || (ready < 0 && errno == EINTR)) &&
+                std::chrono::steady_clock::now() < attempt.deadline) continue;
+
+            int error = 0;
+            socklen_t error_size = sizeof(error);
+            if (!(ready > 0 && (descriptor.revents & POLLOUT) &&
+                  ::getsockopt(attempt.fd, SOL_SOCKET, SO_ERROR, &error, &error_size) == 0 &&
+                  error == 0 && make_blocking(attempt.fd))) {
+                ::close(std::exchange(attempt.fd, -1));
+                if (start_next_address(attempt) == dial_status::pending) continue;
+            }
+
+            auto completed = std::move(*iter);
+            _connecting.erase(iter);
+            finish_connection(std::move(completed));
+            return true;
+        }
+        return false;
     }
 
     void remove_connection(
@@ -537,69 +575,76 @@ public:
     }
 
 private:
-    int connect_socket(const std::string& address, const uint16_t port) const noexcept {
-        addrinfo hints{};
-        hints.ai_family = AF_UNSPEC;
-        hints.ai_socktype = SOCK_STREAM;
-        addrinfo* result = nullptr;
-        const auto port_string = std::to_string(port);
-        if (::getaddrinfo(address.c_str(), port_string.c_str(), &hints, &result) != 0) {
-            return -1;
+    enum class dial_status { pending, finished };
+
+    struct connect_attempt {
+        connect_attempt(addrinfo* result, std::string peer, connection_callback done)
+          : addresses(result, ::freeaddrinfo), next(result), address(std::move(peer)), callback(std::move(done)) {}
+
+        ~connect_attempt() {
+            if (fd >= 0) ::close(fd);
         }
 
-        int fd = -1;
-        for (auto* entry = result; entry != nullptr; entry = entry->ai_next) {
-            fd = ::socket(entry->ai_family, entry->ai_socktype, entry->ai_protocol);
-            if (fd < 0) {
-                continue;
-            }
+        std::unique_ptr<addrinfo, decltype(&::freeaddrinfo)> addresses;
+        addrinfo* next;
+        std::string address;
+        connection_callback callback;
+        std::chrono::steady_clock::time_point deadline{};
+        int fd{-1};
+    };
+
+    static bool make_blocking(int fd) {
+        const auto flags = ::fcntl(fd, F_GETFL, 0);
+        return flags >= 0 && ::fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) == 0;
+    }
+
+    dial_status start_next_address(connect_attempt& attempt) const {
+        while (attempt.next) {
+            const auto* entry = attempt.next;
+            attempt.next = entry->ai_next;
+            const auto fd = ::socket(entry->ai_family, entry->ai_socktype | SOCK_NONBLOCK, entry->ai_protocol);
+            if (fd < 0) continue;
             int one = 1;
             ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-            const auto flags = ::fcntl(fd, F_GETFL, 0);
-            if (flags < 0 || ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-                ::close(fd);
-                fd = -1;
-                continue;
-            }
 
-            auto connect_result = ::connect(fd, entry->ai_addr, entry->ai_addrlen);
-            if (connect_result != 0 && errno == EINPROGRESS) {
-                pollfd poll_descriptor{fd, POLLOUT, 0};
-                const auto timeout = static_cast<int>(
-                  std::max<int64_t>(1, _opts ? _opts->connect_timeout.count() : 1));
-                connect_result = ::poll(&poll_descriptor, 1, timeout);
-                if (connect_result > 0 && (poll_descriptor.revents & POLLOUT) != 0) {
-                    int socket_error = 0;
-                    socklen_t socket_error_len = sizeof(socket_error);
-                    if (::getsockopt(
-                          fd,
-                          SOL_SOCKET,
-                          SO_ERROR,
-                          &socket_error,
-                          &socket_error_len) != 0 ||
-                        socket_error != 0) {
-                        connect_result = -1;
-                    } else {
-                        connect_result = 0;
-                    }
-                } else {
-                    connect_result = -1;
-                }
+            const auto result = ::connect(fd, entry->ai_addr, entry->ai_addrlen);
+            if (result != 0 && errno == EINPROGRESS) {
+                attempt.fd = fd;
+                const auto minimum = std::chrono::milliseconds{1};
+                attempt.deadline = std::chrono::steady_clock::now() +
+                  (_opts ? std::max(minimum, _opts->connect_timeout) : minimum);
+                return dial_status::pending;
             }
-            if (connect_result == 0 && ::fcntl(fd, F_SETFL, flags) == 0) {
+            if (result == 0 && make_blocking(fd)) {
+                attempt.fd = fd;
                 break;
             }
             ::close(fd);
-            fd = -1;
         }
-        ::freeaddrinfo(result);
-        return fd;
+        return dial_status::finished;
+    }
+
+    void finish_connection(std::unique_ptr<connect_attempt> attempt) {
+        if (attempt->fd < 0) {
+            attempt->callback(false, nullptr);
+            return;
+        }
+
+        auto channel = std::make_shared<connection>(attempt->fd, std::move(attempt->address), _execution);
+        attempt->fd = -1;
+        channel->start();
+        {
+            std::lock_guard<std::mutex> lk(_connections_mutex);
+            _connections.push_back(channel);
+        }
+        attempt->callback(true, std::move(channel));
     }
 
     std::string _name{};
     std::shared_ptr<options> _opts{};
     execution _execution;
     std::atomic<bool> _started{false};
+    std::list<std::unique_ptr<connect_attempt>> _connecting{};
     std::mutex _connections_mutex{};
     std::vector<std::shared_ptr<connection>> _connections{};
 };

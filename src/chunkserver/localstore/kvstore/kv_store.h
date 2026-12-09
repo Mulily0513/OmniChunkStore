@@ -41,6 +41,7 @@ struct op {
 struct kvstore_write_ctx {
   std::vector<op> ops;
   uint64_t op_length;
+  bool flush;
   kvstore* kvs;
 
   kvstore_rw_complete cb_fn;
@@ -127,6 +128,9 @@ public:
             pending_stop_arg = arg;
             return;
         }
+        auto waiters = std::exchange(commit_waiters, {});
+        for (const auto& waiter : waiters)
+            waiter(-ECANCELED);
         wal->close(
           [cb_fn = std::move(cb_fn), this](void* arg, int rberrno){
             SPDK_NOTICELOG("kvstore stop\n");
@@ -175,6 +179,16 @@ public:
         }
     }
 
+    // Wait for the next WAL batch containing the caller's pending writes.
+    // Called on the owning shard immediately after enqueueing those writes.
+    void on_pending_commit(std::function<void(int)> done) {
+        if (!need_commit()) {
+            done(-EINVAL);
+            return;
+        }
+        commit_waiters.emplace_back(std::move(done));
+    }
+
     bool need_commit() { return op_log.size() > 0; }
 
     /**
@@ -192,6 +206,15 @@ public:
             cb_fn(arg, 0);
             return;
         }
+        auto waiters = std::exchange(commit_waiters, {});
+        const bool flush = !waiters.empty();
+        if (flush) {
+            cb_fn = [done = std::move(cb_fn), waiters = std::move(waiters)](void* arg, int rc) {
+                for (const auto& waiter : waiters)
+                    waiter(rc);
+                done(arg, rc);
+            };
+        }
         constexpr auto header = 2 * sizeof(uint64_t);
         if (!write_buf.get_buf() || op_length > write_buf.size() - header) {
             cb_fn(arg, !write_buf.get_buf() ? -ENOMEM : -E2BIG);
@@ -200,6 +223,7 @@ public:
         working = true;
 
         struct kvstore_write_ctx* ctx = new kvstore_write_ctx();
+        ctx->flush = flush;
         ctx->ops = std::exchange(op_log, {});
         ctx->op_length = std::exchange(op_length, 0);
         ctx->cb_fn = cb_fn;
@@ -235,8 +259,14 @@ public:
         SPDK_DEBUGLOG(kvlog, "commit result start_pos:%lu len:%lu, used:%lu size:%lu remain:%lu\n",
                 result.start_pos, result.len, ctx->kvs->wal->used(), ctx->kvs->wal->size(), ctx->kvs->wal->remain());
         SPDK_DEBUGLOG(kvlog, "commit_done, rblob back pos %lu  front pos %lu\n", ctx->kvs->wal->back_pos(), ctx->kvs->wal->front_pos());
-        ctx->kvs->finish_work(std::move(ctx->cb_fn), ctx->arg, 0);
-        delete ctx;
+        auto finish = [ctx](int rc) {
+            std::unique_ptr<kvstore_write_ctx> write(ctx);
+            ctx->kvs->finish_work(std::move(ctx->cb_fn), ctx->arg, rc);
+        };
+        if (ctx->flush)
+            storage_flush(core_sharded::get_core_sharded().this_shard_id(), std::move(finish));
+        else
+            finish(0);
     }
 
     void serialize_op(std::vector<op>& ops) {
@@ -525,6 +555,7 @@ private:
     // checkpoint和commit都由poller触发执行
     struct spdk_poller *_worker_poller = nullptr;
     bool working = false;
+    std::vector<std::function<void(int)>> commit_waiters;
     kvstore_rw_complete pending_stop;
     void* pending_stop_arg = nullptr;
 

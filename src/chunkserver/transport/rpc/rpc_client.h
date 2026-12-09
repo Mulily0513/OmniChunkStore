@@ -11,6 +11,7 @@
 #include <string>
 
 struct spdk_thread;
+struct spdk_poller;
 
 namespace msg {
 namespace rdma { class client; }
@@ -33,5 +34,6 @@ public:
 private:
     std::shared_ptr<rdma::client> _rdma;
     std::shared_ptr<tcp::client> _tcp;
+    spdk_poller* _tcp_connect_poller = nullptr;
 };
 }

@@ -26,9 +26,15 @@
 class raft_server_t;
 class raft_client_protocol;
 bool raft_can_receive_reply(raft_server_t&);
+bool raft_owns_snapshot_reply(const raft_server_t& raft, int32_t target, uint64_t generation);
+void raft_fail_snapshot_transfer(raft_server_t& raft, int32_t target, uint64_t generation);
+bool raft_owns_vote_reply(const raft_server_t& raft, int64_t term, bool prevote,
+                          uint64_t generation);
+bool raft_owns_append_reply(const raft_server_t& raft, int64_t request_term);
 
 void process_appendentries_response(raft_server_t *raft, msg_appendentries_response_t* response,
-        msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id);
+        msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id,
+        const msg_appendentries_t& request);
 void process_requestvote_response(raft_server_t *raft, msg_requestvote_response_t* response,
         msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id);
 void process_timeout_now_response(raft_server_t *raft, timeout_now_response* response,
@@ -57,12 +63,13 @@ public:
             std::weak_ptr<raft_server_t> raft,
             int32_t target_node_id,
             uint32_t shard_id,
-            raft_client_protocol* rcp)
+            raft_client_protocol* rcp, uint64_t generation = 0)
     : _request(request)
     , _raft(std::move(raft))
     , _target_node_id(target_node_id)
     , _shard_id(shard_id)
     , _rcp(rcp)
+    , _request_generation(generation)
     , _started_at(std::chrono::steady_clock::now())
     , _span(observability::tracing::start_client_span(rpc_operation<request_type>())) {}
 
@@ -72,18 +79,35 @@ public:
     }
 
     void process_msg_response(raft_server_t* raft, msg_appendentries_response_t* response, msg::rpc_controller *clr){
-        process_appendentries_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
+        if (!raft_owns_append_reply(*raft, _request->term()))
+            return;
+        process_appendentries_response(raft, response, clr, _target_node_id, _rcp, _shard_id, *_request);
     }
     void process_msg_response(raft_server_t* raft, msg_requestvote_response_t* response, msg::rpc_controller *clr){
+        if (!raft_owns_vote_reply(*raft, _request->term(), _request->prevote(), _request_generation) ||
+            (!clr->Failed() && response->node_id() != _target_node_id))
+            return;
         process_requestvote_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
     void process_msg_response(raft_server_t* raft, timeout_now_response* response, msg::rpc_controller *clr){
         process_timeout_now_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
     void process_msg_response(raft_server_t* raft, snapshot_check_response* response, msg::rpc_controller *clr){
+        if (!raft_owns_snapshot_reply(*raft, _target_node_id, _request_generation))
+            return;
+        if (clr->Failed() || response->node_id() != _target_node_id) {
+            raft_fail_snapshot_transfer(*raft, _target_node_id, _request_generation);
+            return;
+        }
         process_snapshot_check_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
     void process_msg_response(raft_server_t* raft, installsnapshot_response* response, msg::rpc_controller *clr){
+        if (!raft_owns_snapshot_reply(*raft, _target_node_id, _request_generation))
+            return;
+        if (clr->Failed() || response->node_id() != _target_node_id) {
+            raft_fail_snapshot_transfer(*raft, _target_node_id, _request_generation);
+            return;
+        }
         process_installsnapshot_response(raft, response, clr, _target_node_id, _rcp, _shard_id);
     }
 
@@ -134,6 +158,7 @@ private:
     int32_t _target_node_id;
     uint32_t _shard_id;
     raft_client_protocol* _rcp;
+    uint64_t _request_generation;
     std::chrono::steady_clock::time_point _started_at;
     observability::tracing::Span _span{};
 };

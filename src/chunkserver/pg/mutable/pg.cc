@@ -42,12 +42,12 @@ int mutable_pg::request_status() const {
 }
 int mutable_pg::leader_id() const { return _raft->raft_get_current_leader(); }
 int mutable_pg::stat(const std::string& object_name, uint32_t* size) {
-    if (!_machine || !_machine->linearization()) return err::PG_NOT_LEADER;
+    if (!_machine || !_raft->is_lease_valid()) return err::PG_NOT_LEADER;
     return _machine->stat_obj(object_name, size) ? err::E_SUCCESS : -ENOENT;
 }
 int mutable_pg::list(const std::string& prefix, const std::string& marker, uint32_t limit,
                      std::vector<object_store::object_info>* entries, bool* has_more) {
-    if (!_machine || !_machine->linearization()) return err::PG_NOT_LEADER;
+    if (!_machine || !_raft->is_lease_valid()) return err::PG_NOT_LEADER;
     *entries = _machine->list_obj(prefix, marker, limit, has_more);
     return err::E_SUCCESS;
 }
@@ -105,7 +105,7 @@ void mutable_pg::process(
         const osd::add_node_request* request,
         osd::add_node_response* response,
         google::protobuf::Closure* done){
-    auto raft = _machine->get_raft();
+    auto raft = _raft;
     // A node removed from a PG no longer has a cached Raft connection.  The
     // add path must restore that connection before the new node can be
     // caught up and receive the configuration entry.
@@ -140,7 +140,7 @@ void mutable_pg::process(
         const osd::remove_node_request* request,
         osd::remove_node_response* response,
         google::protobuf::Closure* done){
-    auto raft = _machine->get_raft();
+    auto raft = _raft;
     std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
     auto it = new_nodes.begin();
     bool found = false;
@@ -166,7 +166,7 @@ void mutable_pg::process(
         const osd::change_nodes_request* request,
         osd::change_nodes_response* response,
         google::protobuf::Closure* done){
-    auto raft = _machine->get_raft();
+    auto raft = _raft;
     std::vector<int32_t> new_nodes;
     std::vector<raft_node_info> nodes;
     for(int i = 0; i < request->new_nodes_size(); i++){
@@ -256,8 +256,7 @@ void mutable_pg::handle(const msg_appendentries_t* request, msg_appendentries_re
 
 void mutable_pg::handle(const msg_requestvote_t* request, msg_requestvote_response_t* response,
                         google::protobuf::Closure* done) {
-    _raft->raft_recv_requestvote(request->node_id(), request, response);
-    done->Run();
+    _raft->receive_vote(request, response, [done] { done->Run(); });
 }
 
 void mutable_pg::handle(const snapshot_check_request* request, snapshot_check_response* response,
@@ -270,12 +269,12 @@ void mutable_pg::handle(const installsnapshot_request* request, installsnapshot_
     _raft->raft_recv_installsnapshot(request->node_id(), request, response, new snapshot_done(done));
 }
 
-void mutable_pg::handle(const timeout_now_request*, timeout_now_response* response,
+void mutable_pg::handle(const timeout_now_request* request, timeout_now_response* response,
                         google::protobuf::Closure* done) {
-    _raft->raft_set_current_term(_raft->raft_get_current_term() + 1);
-    _raft->raft_election_start();
+    const auto rc = _raft->receive_timeout_now(request->node_id(), request->term());
     response->set_node_id(_raft->raft_get_nodeid());
-    response->set_success(0);
+    response->set_term(_raft->raft_get_current_term());
+    response->set_success(rc);
     done->Run();
 }
 

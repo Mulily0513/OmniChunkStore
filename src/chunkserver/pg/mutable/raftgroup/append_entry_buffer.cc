@@ -9,7 +9,6 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/mutable/raftgroup/append_entry_buffer.h"
-#include "spdk/thread.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/utils.h"
 #include "error.h"
@@ -36,18 +35,20 @@ struct flush_complete : public utils::context{
 void append_entries_buffer::enqueue(const msg_appendentries_t* request,
             msg_appendentries_response_t* response,
             utils::context* complete){
+    if (_stopping) {
+        response->set_success(err::PG_SHUTDOWN);
+        response->set_node_id(_raft->raft_get_nodeid());
+        complete->complete(err::PG_SHUTDOWN);
+        return;
+    }
     item_type item{request, response, complete, std::chrono::steady_clock::now()};
     _request.push(std::move(item));
     SPDK_DEBUGLOG(entry_buffer, "append to buffer, pg %s, prev_log_idx %ld, buffer count %ld\n",
             _raft->raft_get_pg_name().c_str(), request->prev_log_idx(), _request.size());
 }
 
-void append_entries_buffer::start(){
-    _timer = SPDK_POLLER_REGISTER(&append_entries_buffer::buffer_flush, this, TIMER_APPEND_ENTRIER_BUFFER_USEC);
-}
-
 void append_entries_buffer::stop(std::function<void()> done) {
-    spdk_poller_unregister(&_timer);
+    _stopping = true;
     while(!_request.empty()){
        auto item = _request.front();
        _request.pop();
@@ -61,11 +62,9 @@ void append_entries_buffer::stop(std::function<void()> done) {
     else done();
 }
 
-void append_entries_buffer::do_flush(){
-    if(_request.empty())
-        return;
-    if(_in_progress)
-        return;
+bool append_entries_buffer::do_flush(){
+    if (_stopping || _request.empty() || _in_progress || _raft->snapshot_installing())
+        return false;
 
     _in_progress = true;
 
@@ -86,8 +85,6 @@ void append_entries_buffer::do_flush(){
     SPDK_DEBUGLOG(entry_buffer, "handle the append entry, pg %s, prev_log_idx %ld, buffer count %ld\n",
             _raft->raft_get_pg_name().c_str(), request->prev_log_idx(), _request.size());
 
-    int ret = _raft->raft_recv_appendentries(request->node_id(), request, response, complete);
-    // if(ret != 0){
-        // complete->complete(ret);
-    // }
+    _raft->raft_recv_appendentries(request->node_id(), request, response, complete);
+    return true;
 }

@@ -148,8 +148,7 @@ raft_membership(void *arg1)
             // uncaught exception and generate a core dump.  The test
             // process should report the connection failure through its
             // exit status instead.
-            core_sharded::stop_all();
-            spdk_app_stop(1);
+            cli->stop_app(1);
             return;
         }
 

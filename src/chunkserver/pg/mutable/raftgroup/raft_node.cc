@@ -30,10 +30,13 @@ void raft_nodes::update_with_node_configuration(node_configuration& cfg,
     auto new_nodes = std::exchange(_new_nodes, {});
 
     // auto nodes = std::exchange(_nodes, {});
-    auto get_raft_node = [&nodes, &new_add_nodes](const raft_node_info& node_info){
+    auto get_raft_node = [&nodes, &new_nodes, &new_add_nodes](const raft_node_info& node_info){
         std::shared_ptr<raft_node> node;
         if(nodes.contains(node_info.node_id())){
             node = nodes[node_info.node_id()];
+            node->raft_node_update_info(node_info);
+        }else if (new_nodes.contains(node_info.node_id())) {
+            node = new_nodes.at(node_info.node_id());
             node->raft_node_update_info(node_info);
         }else{
             bool is_find = false;
@@ -60,7 +63,11 @@ void raft_nodes::update_with_node_configuration(node_configuration& cfg,
     }
 
     for(auto& new_node_info : new_node_infos){
-       auto add_new_node = get_raft_node(new_node_info);
+       auto add_new_node = get_node(new_node_info.node_id());
+       if (add_new_node)
+           add_new_node->raft_node_update_info(new_node_info);
+       else
+           add_new_node = get_raft_node(new_node_info);
        _new_nodes.emplace(new_node_info.node_id(), add_new_node);
        SPDK_DEBUGLOG(pg_group, "_new_nodes: osd id %d\n", new_node_info.node_id());
     }

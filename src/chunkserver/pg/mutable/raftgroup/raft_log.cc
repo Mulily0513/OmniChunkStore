@@ -37,7 +37,6 @@ int raft_log::log_append(std::vector<std::pair<std::shared_ptr<raft_entry_t>, ut
         entry->set_idx(_next_idx);
         _next_idx++;  
         _entries.add(entry, complete);
-        _raft->check_and_set_configuration(entry);
     }   
     
     return 0;
@@ -101,12 +100,14 @@ int raft_log::entry_queue_flush(){
     return count;    
 }
 
-void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::context* complete){
+void raft_log::disk_append(raft::log_write_task task, utils::context* complete){
     const auto encode_started_at = std::chrono::steady_clock::now();
+    const auto start_idx = task.first;
+    const auto end_idx = task.last;
     std::vector<std::shared_ptr<raft_entry_t>> raft_entries;
     _entries.get_between(start_idx, end_idx, raft_entries);
-    if(!_log){
-        complete->complete(0);
+    if (!_log || raft_entries.size() != static_cast<std::size_t>(end_idx - start_idx + 1)) {
+        complete->complete(_raft->advance_log_write(task, -EIO));
         return;
     }
     std::vector<log_entry_t> log_entries;
@@ -124,7 +125,7 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
     ++_inflight_appends;
     _log->append(
         log_entries,
-        [this, log_entries, start_idx, end_idx, pool_id = _raft->raft_get_pool_id(), pg_id = _raft->raft_get_pg_id()](void *arg, int rberrno) mutable
+        [this, log_entries, task, start_idx, end_idx, pool_id = _raft->raft_get_pool_id(), pg_id = _raft->raft_get_pg_id()](void *arg, int rberrno) mutable
         {
             SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, after disk_append [%ld, %ld]\n", pool_id, pg_id, start_idx, end_idx);
             utils::context *ctx = (utils::context *)arg;
@@ -132,7 +133,7 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
             {
                 free_buffer_list(entry.data);
             }
-            ctx->complete(rberrno);
+            ctx->complete(_raft->advance_log_write(task, rberrno));
             if (--_inflight_appends == 0 && _appends_drained) {
                 auto done = std::exchange(_appends_drained, {});
                 done();
@@ -143,13 +144,17 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::
 
 int raft_log::log_truncate(raft_index_t idx, log_op_complete cb_fn, void* arg)
 {
-    auto last_cache_idx = get_last_cache_entry();
-    raft_write_entry_finish(idx, last_cache_idx, 0);
-    remove_entry_between(idx, last_cache_idx);
-    
-    _raft->get_node_configuration_manager().truncate_by_idx(idx);
-    
-    _log->truncate(idx, std::move(cb_fn), arg);
+    _log->truncate(idx, [this, idx, done = std::move(cb_fn)](void* arg, int rc) {
+        if (!rc) {
+            auto last_cache_idx = get_last_cache_entry();
+            if (idx <= last_cache_idx)
+                raft_write_entry_finish(idx, last_cache_idx, err::PG_NOT_LEADER);
+            _next_idx = idx;
+            remove_entry_between(idx, last_cache_idx);
+            _raft->get_node_configuration_manager().truncate_by_idx(idx);
+        }
+        done(arg, rc);
+    }, arg);
 
     return 0;
 }

@@ -17,10 +17,7 @@ void get_leader_source::process_response(){
           _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
         auto* client = _client;
         delete this;
-        client->stop([] {
-            core_sharded::stop_all();
-            spdk_app_stop(1);
-        });
+        client->stop_app(1);
         return;
     }
     SPDK_NOTICELOG("leader of the pg %lu.%lu is %d\n", _request->pool_id(), _request->pg_id(), response.leader_id());

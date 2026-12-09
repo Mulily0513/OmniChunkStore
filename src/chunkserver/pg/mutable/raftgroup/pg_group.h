@@ -37,11 +37,13 @@ public:
     void add_pg(std::string &name, std::shared_ptr<raft_server_t> pg)
     {
         _pgs[name] = pg;
+        _driver_batch.reset();
     }
 
     void delete_pg(std::string name)
     {
         _pgs.erase(std::move(name));
+        _driver_batch.reset();
     }
 
     std::shared_ptr<raft_server_t> get_pg(std::string &name)
@@ -51,7 +53,7 @@ public:
         return _pgs[name];
     }
 
-    void start();
+    int start();
 
     void stop(utils::complete_fun fun, void *arg);
 
@@ -60,16 +62,25 @@ public:
         return _shard_id;
     }
 
+    void tick();
     void dispatch_heartbeats();
     std::map<raft_node_id_t, node_heartbeat> get_heartbeat_requests();
 
 private:
+    using driver_list = std::vector<std::shared_ptr<raft_server_t>>;
+    std::shared_ptr<const driver_list> driver_batch();
+    int poll_drivers();
+
     uint32_t _shard_id; // cpu shard id
     pg_group_t *_group;
 
     // 记录此cpu核上的所有pg
     std::map<std::string, std::shared_ptr<raft_server_t>> _pgs;
+    std::shared_ptr<const driver_list> _driver_batch;
     struct spdk_poller *_heartbeat_timer{};
+    struct spdk_poller *_work_poller{};
+    uint64_t _flush_interval_ticks{};
+    uint64_t _next_flush_tick{};
 };
 
 using pg_complete = std::function<void (void *, int)>;

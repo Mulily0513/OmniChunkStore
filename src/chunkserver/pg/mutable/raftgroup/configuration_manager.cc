@@ -15,249 +15,115 @@
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/memory/buffer_encoding.h"
 
-node_configuration_manager::node_configuration_manager(raft_server_t* raft)
-  : _raft(raft) 
-  , _state(cfg_state::CFG_NONE)
+node_configuration_manager::node_configuration_manager(raft_server_t* raft, raft::membership_change& change)
+  : _raft(raft)
+  , _change(change)
   , _cfg_entry(nullptr)
   , _cfg_complete(nullptr)
-  , _configuration_index(0)
   , _pg_name(raft->raft_get_pg_name())
-  , _old_node_match_size(0)
-  , _old_node_fail_size(0)
-  , _new_node_match_size(0)
-  , _new_node_fail_size(0) {}
+{}
 
-void node_configuration_manager::add_catch_up_node(const raft_node_info& node_info){
-    auto node = std::make_shared<raft_node>(node_info);
-    catch_up_node cnode(node);
-    _catch_up_nodes.emplace(node_info.node_id(), std::move(cnode));
+void node_configuration_manager::reset_change(){
+    reset_cfg_entry_complete();
+    _catch_up_nodes.clear();
+    _change.reset();
 }
 
-int node_configuration_manager::cfg_change_process(int result, raft_index_t rsp_current_idx, std::shared_ptr<raft_node> node){
-    auto finish_func = [this](int result){
-        auto* cfg_complete = _cfg_complete;
-        reset_cfg_entry_complete();
-        clear_catch_up_nodes();
-        set_state(cfg_state::CFG_NONE);
-        _configuration_index = 0;
-        _old_node_match_size = 0;
-        _old_node_fail_size = 0;
-        _new_node_match_size = 0;
-        _new_node_fail_size = 0;
-        auto final_result = result;
-        _raft->send_pg_member_change_finished_notify(
-          result,
-          [cfg_complete, final_result](bool ok) mutable {
-              if (cfg_complete) {
-                  cfg_complete->complete(ok ? final_result : err::PEER_NOT_CONNECTED);
-              }
-          });
-    };
+void node_configuration_manager::cancel_change(int result)
+{
+    auto* complete = _cfg_complete;
+    reset_change();
+    if (complete)
+        complete->complete(result);
+}
 
-    auto get_change_num = [this](std::shared_ptr<raft_entry_t> entry){
+void node_configuration_manager::resume_change()
+{
+    auto& cfg = get_last_node_configuration();
+    if (!cfg.get_new_nodes().empty() || cfg.get_index() > _raft->raft_get_commit_idx())
+        _change.track_entry(cfg.get_index(), !cfg.get_new_nodes().empty());
+}
+
+raft::membership_delta node_configuration_manager::plan_change(const raft_configuration& target)
+{
+    std::vector<raft_node_id_t> voters;
+    voters.reserve(target.new_nodes_size());
+    for (const auto& peer : target.new_nodes())
+        voters.push_back(peer.node_id());
+    return raft::membership_change::plan(get_last_node_configuration().get_nodes_id(), voters);
+}
+
+void node_configuration_manager::begin_catch_up(const raft_configuration& target)
+{
+    auto delta = plan_change(target);
+    for (const auto& peer : target.new_nodes()) {
+        if (delta.added.count(peer.node_id()) != 0)
+            _catch_up_nodes.try_emplace(peer.node_id(), std::make_shared<raft_node>(peer));
+    }
+    _change.begin_catch_up(std::move(delta));
+}
+
+void node_configuration_manager::finish_change(int result)
+{
+    auto* complete = _cfg_complete;
+    reset_change();
+    if (result == 0 && !find_node(_raft->raft_get_nodeid()))
+        _raft->raft_step_down(get_last_node_configuration().get_index());
+    _raft->send_pg_member_change_finished_notify(result, [complete, result](bool ok) {
+        if (complete)
+            complete->complete(ok ? result : err::PEER_NOT_CONNECTED);
+    });
+}
+
+int node_configuration_manager::append_configuration(raft_configuration& config)
+{
+    auto entry = std::make_shared<raft_entry_t>();
+    entry->set_type(RAFT_LOGTYPE_CONFIGURATION);
+    config.SerializeToString(entry->mutable_meta());
+    return _raft->raft_write_entry(std::move(entry), nullptr);
+}
+
+void node_configuration_manager::learner_result(int result, const std::shared_ptr<raft_node>& node)
+{
+    if (get_state() != cfg_state::CFG_CATCHING_UP || get_catch_up_node(node->raft_node_get_id()) != node)
+        return;
+    const auto action = _change.learner_result(node->raft_node_get_id(), result == 0);
+    if (action == raft::membership_action::abort) {
+        finish_change(result);
+    } else if (action == raft::membership_action::append_joint || action == raft::membership_action::append_final) {
         raft_configuration config;
-        config.ParseFromString(entry->meta()); 
-
-        std::map<int32_t, int32_t> new_nodes;
-        auto new_node_size = config.new_nodes_size();
-        for(int i = 0; i < new_node_size; i++){
-            auto &node_info = config.new_nodes(i);
-            new_nodes[node_info.node_id()] = 1;
+        raft_configuration target;
+        target.ParseFromString(_cfg_entry->meta());
+        *config.mutable_new_nodes() = target.new_nodes();
+        reset_cfg_entry();
+        if (action == raft::membership_action::append_joint) {
+            for (const auto& peer : get_last_node_configuration().get_nodes())
+                *config.add_old_nodes() = peer;
         }
+        if (const int status = append_configuration(config); status != 0)
+            finish_change(status);
+    }
+}
 
-        auto &cfg = get_last_node_configuration();
-        int add_size = get_catch_up_nodes_size();
-        int remove_size = 0;
-
-        auto old_node_ids = cfg.get_nodes_id();
-        for(auto node_id : old_node_ids){
-            if(new_nodes.find(node_id) == new_nodes.end()){
-                remove_size++;
-            }
-        }
-
-        return add_size + remove_size;
-    };
-
-    auto process_cfg_change = [this](
-                            cfg_state next_state, 
-                            std::shared_ptr<raft_entry_t> entry, 
-                            utils::context* complete){
+void node_configuration_manager::advance_change()
+{
+    switch (_change.on_commit(_raft->raft_get_commit_idx())) {
+    case raft::membership_action::append_final: {
+        if (_raft->raft_get_snapshot_in_progress())
+            return;
         raft_configuration config;
-        config.ParseFromString(entry->meta()); 
-        auto node_size = config.new_nodes_size();
-
-        raft_configuration cfg;
-        for(int i = 0; i < node_size; i++){
-            auto info = cfg.add_new_nodes();
-            *info = config.new_nodes(i);
-        }
-
-        if(next_state == cfg_state::CFG_JOINT){
-            auto &old_nodes = get_last_node_configuration().get_nodes();
-            for(uint64_t i = 0; i < old_nodes.size(); i++){
-                auto info = cfg.add_old_nodes();
-                *info = old_nodes[i];
-            }
-        }
-
-        std::string buf;
-        cfg.SerializeToString(&buf);
-
-        auto entry_ptr = std::make_shared<raft_entry_t>();
-        entry_ptr->set_type(RAFT_LOGTYPE_CONFIGURATION);
-        entry_ptr->set_meta(std::move(buf));
-
-        int ret = _raft->raft_write_entry(entry_ptr, nullptr);
-        //随后在finish_func中调用了_cfg_complete->complete
-        // if(ret != 0){
-            // complete->complete(ret);
-        // }
-        return ret;
-    };
-
-    auto create_cfg_entry = [this](utils::context* complete){
-        raft_configuration cfg;
-
-        auto &nodes = get_last_node_configuration().get_new_nodes();
-        for(uint64_t i = 0; i < nodes.size(); i++){
-            auto info = cfg.add_new_nodes();
-            *info = nodes[i];
-            SPDK_INFOLOG(pg_group, "in pg %s , new node %d\n", _pg_name.c_str(), info->node_id());
-        }
-
-        std::string buf;
-        cfg.SerializeToString(&buf);
-
-        auto entry_ptr = std::make_shared<raft_entry_t>();
-        entry_ptr->set_type(RAFT_LOGTYPE_CONFIGURATION);
-        entry_ptr->set_meta(std::move(buf));
-
-        int ret = _raft->raft_write_entry(entry_ptr, nullptr);
-        //随后在finish_func中调用了_cfg_complete->complete
-        // if(ret != 0){
-            // complete->complete(ret);
-        // }
-        return ret;
-    };
-
-    switch (get_state()){
-    case  cfg_state::CFG_CATCHING_UP:
-    {
-        if(!get_catch_up_node(node->raft_node_get_id()))
-            return 0;
-        SPDK_INFOLOG(pg_group, "in pg %s , state: %d node_id: %d result: %d\n", 
-                _pg_name.c_str(), (int)get_state(), node->raft_node_get_id(), result);
-        if(result != 0){
-            finish_func(result);
-            return 1;
-        }
-
-        set_node_catch_up(node->raft_node_get_id());
-        if(all_new_nodes_catch_up()){
-            SPDK_INFOLOG(pg_group, "in pg %s , all_new_nodes_catch_up\n", _pg_name.c_str());
-            int ret = 0;
-            if(get_change_num(_cfg_entry) > 1){
-                //添加和删除节点之和大于1
-                ret = process_cfg_change(cfg_state::CFG_JOINT, _cfg_entry, _cfg_complete);
-            }else{
-                //一次只添加1个节点
-                ret = process_cfg_change(cfg_state::CFG_UPDATE_NEW_CFG, _cfg_entry, _cfg_complete);
-            }
-            if(ret != 0){
-                finish_func(result);
-            }
-            reset_cfg_entry();
-        }
+        for (const auto& peer : get_last_node_configuration().get_new_nodes())
+            *config.add_new_nodes() = peer;
+        if (append_configuration(config) == 0)
+            _change.track_entry(0, false);
         break;
     }
-    case cfg_state::CFG_JOINT:
-    {
-        if(result != 0){
-            if(result == err::PG_NOT_LEADER || result == err::PG_DELETED){
-                finish_func(result);
-                // _raft->raft_flush();
-                return 1;
-            }
-            if(find_new_node(node->raft_node_get_id()))
-                _new_node_fail_size++;
-            if(find_node(node->raft_node_get_id()))
-                _old_node_fail_size++;
-            if((_new_node_fail_size > (get_new_node_size() / 2))
-                    || (_old_node_fail_size > (get_node_size() / 2))){
-                finish_func(result);
-                // _raft->raft_flush();
-                return 1;
-            }
-        }else{
-            if(find_new_node(node->raft_node_get_id()))
-                _new_node_match_size++;
-            if(find_node(node->raft_node_get_id()))
-                _old_node_match_size++;
-        }
-        SPDK_INFOLOG(pg_group, "in pg %s , state: %d node_id: %d rsp_current_idx:%ld result: %d\n", 
-                _pg_name.c_str(), (int)get_state(), node->raft_node_get_id(), rsp_current_idx, result);
-        if((_new_node_match_size  > get_new_node_size() / 2)
-                && (_old_node_match_size  > get_node_size() / 2)){
-            SPDK_INFOLOG(pg_group, "in pg %s , all nodes match\n", _pg_name.c_str());
-            int ret = create_cfg_entry(_cfg_complete);
-            if(ret != 0){
-                finish_func(ret);
-            }else{
-                set_state(cfg_state::CFG_UPDATE_NEW_CFG);
-                _configuration_index = 0;
-                _old_node_match_size = 0;
-                _old_node_fail_size = 0;
-                _new_node_match_size = 0;
-                _new_node_fail_size = 0;
-                _raft->raft_set_commit_idx(rsp_current_idx);
-            }
-            // _raft->raft_flush();
-        }
+    case raft::membership_action::finish:
+        finish_change(0);
         break;
-    }   
-    case cfg_state::CFG_UPDATE_NEW_CFG:
-    {
-        if(_configuration_index == 0 || _configuration_index != rsp_current_idx)
-            return 0;
-        SPDK_INFOLOG(pg_group, "in pg %s , state: %d node_id: %d rsp_current_idx: %ld result: %d\n", 
-                _pg_name.c_str(), (int)get_state(), node->raft_node_get_id(), _configuration_index, result);
-        if(result != 0){
-            if(result == err::PG_NOT_LEADER || result == err::PG_DELETED){
-                finish_func(result);
-                // _raft->raft_flush();
-                return 1;
-            }
-            if(find_node(node->raft_node_get_id()))
-                _new_node_fail_size++;
-            if(_new_node_fail_size > (get_node_size() / 2)){
-                finish_func(result);
-                // _raft->raft_flush();
-                return 1;
-            }
-        }else{
-            if(find_node(node->raft_node_get_id()))
-                _new_node_match_size++;
-        }       
-        if(_new_node_match_size > get_node_size() / 2){
-            SPDK_INFOLOG(pg_group, "in pg %s , all nodes match\n", _pg_name.c_str());
-            //更新raft的_nodes_stat
-            updatet_raft_nodes_stat();
-            finish_func(0);
-            _raft->raft_set_commit_idx(rsp_current_idx);
-
-            if(!find_node(_raft->raft_get_nodeid())){
-                //The leader node is not in the new membership list
-                _raft->raft_step_down(rsp_current_idx);
-            }
-            // _raft->raft_flush();            
-        } 
-        break;
-    }
     default:
         break;
     }
-    return 1;
 }
 
 void node_configuration_manager::updatet_raft_nodes_stat(){
@@ -301,13 +167,29 @@ bool node_configuration_manager::save_node_configuration(){
     return true;        
 }
 
-bool node_configuration_manager::load_node_configuration(){
+bool node_configuration_manager::load_node_configuration(
+    raft_index_t stable, raft_index_t compacted, raft_index_t committed)
+{
     auto val = _raft->load_node_configuration();
     if(!val.has_value()){
         SPDK_INFOLOG(pg_group, "in pg %s , no find node configuration\n", _pg_name.c_str());
         return false;    
     }
-    return  deserialize(val.value());     
+    if (!deserialize(*val))
+        return false;
+    bool pruned = false;
+    while (!_configurations.empty()) {
+        const auto index = _configurations.back().get_index();
+        raft_term_t term{};
+        if (index <= compacted || (index <= stable && _raft->raft_get_entry_term(index, term) &&
+                                   term == _configurations.back().get_term()))
+            break;
+        if (index <= committed)
+            return false;
+        _configurations.pop_back();
+        pruned = true;
+    }
+    return !_configurations.empty() && (!pruned || save_node_configuration());
 }
 
 bool node_configuration_manager::refresh_node_endpoints(
@@ -361,6 +243,7 @@ std::pair<bool, std::string> node_configuration_manager::serialize(){
     auto hand_end = [this, buf, &sbuf](bool res){
         if(res){
             std::string date(sbuf.get_buf(), sbuf.used());
+            spdk_free(buf);
             return std::make_pair(res, std::move(date));
         }
         spdk_free(buf);

@@ -15,27 +15,22 @@
  */
 
 #pragma once
+#include "core/raft_core.h"
 #include "pg/mutable/raftgroup/raft_types.h"
 // #include "pg/mutable/raftgroup/configuration_manager.h"
 #include "transport/generated/raft_msg.pb.h"
 
 #include <absl/container/node_hash_map.h>
 
-#define RAFT_NODE_VOTED_FOR_ME        (1 << 0)
-
 class raft_node
 {
 public:
     raft_node(raft_node_info node_info)
-    : _next_idx(1)
-    , _match_idx(0)
-    , _flags(0)
-    , _info(std::move(node_info))
+    : _info(std::move(node_info))
     , _lease(0)
     , _effective_time(0)
     , _suppress_heartbeats(false)
     , _append_time(0)
-    , _is_heartbeating(false)
     , _is_recovering(false)
     , _end_idx(0) {}
 
@@ -48,38 +43,31 @@ public:
      * @return the node's next index */
     raft_index_t raft_node_get_next_idx()
     {
-        return _next_idx;
+        return _progress.next();
     }
 
     void raft_node_set_next_idx(raft_index_t next_idx)
     {
         /* log index begins at 1 */
-        _next_idx = next_idx < 1 ? 1 : next_idx;
+        _progress.probe_from(next_idx);
     }
 
     /**
      * @return this node's user data */
+    void record_durable(raft_index_t index) {
+        _progress.record_durable(index);
+    }
+
+    raft::peer_progress& progress() { return _progress; }
+
     raft_index_t raft_node_get_match_idx()
     {
-        return _match_idx;
+        return _progress.matched();
     }
 
     void raft_node_set_match_idx(raft_index_t match_idx)
     {
-        _match_idx = match_idx;
-    }
-
-    void raft_node_vote_for_me(const int vote)
-    {
-        if (vote)
-            _flags |= RAFT_NODE_VOTED_FOR_ME;
-        else
-            _flags &= ~RAFT_NODE_VOTED_FOR_ME;
-    }
-
-    bool raft_node_has_vote_for_me()
-    {
-        return (_flags & RAFT_NODE_VOTED_FOR_ME) != 0;
+        _progress.reset_match(match_idx);
     }
 
     /** Get node's ID.
@@ -123,14 +111,6 @@ public:
         return _append_time;
     }
 
-    bool raft_node_is_heartbeating(){
-        return _is_heartbeating;
-    }
-
-    void raft_node_set_heartbeating(bool is_heartbeating){
-        _is_heartbeating = is_heartbeating;
-    }
-
     bool raft_node_is_recovering(){
         return _is_recovering;
     }
@@ -157,10 +137,7 @@ public:
 
 private:
 
-    raft_index_t _next_idx;
-    raft_index_t _match_idx;
-
-    int _flags;
+    raft::peer_progress _progress;
 
     raft_node_info _info;
 
@@ -171,7 +148,6 @@ private:
 
     bool _suppress_heartbeats;
     raft_time_t _append_time;
-    bool _is_heartbeating;
     bool _is_recovering;
 
     raft_index_t _end_idx;  //leader发给此node的append entry request中最后一个log
@@ -226,18 +202,12 @@ public:
         }
 
         for(auto &node : _new_nodes){
+            if (contains(node.first))
+                continue;
             auto node_ptr = node.second;
             f(node_ptr);
         }
     }
-
-    //遍历_new_nodes中所有的node,每个node都执行f
-    void for_new_nodes(each_node_func&& f)  {
-        for(auto &node : _new_nodes){
-            auto node_ptr = node.second;
-            f(node_ptr);
-        }
-    }    
 
     std::shared_ptr<raft_node> get_new_node(raft_node_id_t node_id){
         auto it = _new_nodes.find(node_id);

@@ -13,6 +13,7 @@
 
 #include "localstore/logstore/log_store.h"
 #include "localstore/core/blob_types.h"
+#include "localstore/core/blob_manager.h"
 #include "runtime/memory/buffer_pool.h"
 #include "log_entry.h"
 #include "runtime/core_sharded.h"
@@ -89,7 +90,13 @@ public:
       _trim_poller = SPDK_POLLER_REGISTER(trim_poller, this, 5000);
     }
 
+    int append_error() const noexcept { return _append_error; }
+
     void append(std::vector<log_entry_t>& entries, log_op_complete cb_fn, void* arg) {
+        if (_append_error) {
+            cb_fn(arg, _append_error);
+            return;
+        }
         const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
@@ -127,6 +134,10 @@ public:
     }
 
     void append(log_entry_t& entry, log_op_complete cb_fn, void* arg) {
+        if (_append_error) {
+            cb_fn(arg, _append_error);
+            return;
+        }
         const auto prepare_started_at = std::chrono::steady_clock::now();
         struct log_append_ctx* ctx = new log_append_ctx{ .cb_fn = cb_fn, .arg = arg, .log = this};
 
@@ -232,7 +243,17 @@ public:
 
 private:
     // 传进rolling_blob的回调函数
-    static void log_append_done(void *arg, rblob_rw_result result, int rberrno) {
+    static void log_append_done(void *arg, rblob_rw_result result, int rc) {
+        auto* ctx = static_cast<log_append_ctx*>(arg);
+        if (rc) {
+            finish_append(ctx, result, rc);
+            return;
+        }
+        storage_flush(core_sharded::get_core_sharded().this_shard_id(),
+                      [ctx, result](int flush_rc) { finish_append(ctx, result, flush_rc); });
+    }
+
+    static void finish_append(void *arg, rblob_rw_result result, int rberrno) {
         struct log_append_ctx* ctx = (struct log_append_ctx*)arg;
 
         observability::observe_stage(
@@ -242,6 +263,7 @@ private:
           rberrno);
 
         if (rberrno) {
+            ctx->log->_append_error = rberrno;
             SPDK_ERRLOG("log append fail. start:%lu len:%lu error:%s\n", result.start_pos, result.len, spdk_strerror(rberrno));
             for (auto header : ctx->headers) {
                 buffer_pool_put(header);
@@ -381,12 +403,21 @@ public:
         }
 
         // 处理 disklog 中保存的数据
-        _rblob->trim_front(trim_length, [this, start_index, done = std::move(cb_fn)](void* arg, int rc) {
-            if (!rc) {
-                _index_map.erase(_index_map.lower_bound(start_index), _index_map.end());
-                _highest_index = start_index - 1;
+        _rblob->trim_front(trim_length, [this, start_index, done = std::move(cb_fn)](void* arg, int rc) mutable {
+            if (rc) {
+                done(arg, rc);
+                return;
             }
-            done(arg, rc);
+            storage_flush(core_sharded::get_core_sharded().this_shard_id(),
+              [this, start_index, done = std::move(done), arg](int flush_rc) {
+                  if (flush_rc) {
+                      _append_error = flush_rc;
+                  } else {
+                      _index_map.erase(_index_map.lower_bound(start_index), _index_map.end());
+                      _highest_index = start_index - 1;
+                  }
+                  done(arg, flush_rc);
+              });
         }, arg);
     }
 
@@ -423,11 +454,21 @@ public:
      * index之前（包括index）的log可以trim掉了。但根据raft协议，这里follower都需要通过snapshot恢复数据了，log
      * 中index（包括index）之后的数据（正常情况下不应该有数据）也需要删除了
      */
+    void restore_snapshot_floor(uint64_t index) {
+        if (_index_map.empty()) {
+            _lowest_index = index + 1;
+            _highest_index = index;
+        }
+        _trim_index = std::max(_trim_index, index);
+    }
+
     void set_index(uint64_t index, log_op_complete cb_fn, void* arg){
         auto trim_done = [this, cb_fn = std::move(cb_fn), index](void *arg, int rberrno){
-            _lowest_index = std::max(_lowest_index, index + 1);
-            _trim_index = std::max(_trim_index, index);
-            _highest_index = std::max(_highest_index, index);
+            if (!rberrno) {
+                _lowest_index = index + 1;
+                _trim_index = index;
+                _highest_index = index;
+            }
             cb_fn(arg, rberrno);
         };
 
@@ -503,6 +544,7 @@ private:
 
     uint64_t _lowest_index = 1; //只有trim_back和set_index时候会改
     uint64_t _trim_index = 1;
+    int _append_error = 0;
     uint64_t _highest_index = 0;
     struct log_position {
         uint64_t pos;

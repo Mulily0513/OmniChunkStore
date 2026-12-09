@@ -26,6 +26,7 @@ static std::string g_object_name{"snapshot_pg_obj"};
 static std::string g_payload{};
 static uint32_t g_op_type = SNAP_WRITE;
 static uint32_t g_write_count = 64;
+static uint32_t g_object_count = 1;
 static uint32_t g_done_count = 0;
 static std::unique_ptr<osd_client> g_client;
 static bool g_stopping = false;
@@ -51,6 +52,7 @@ static void usage()
     printf(" Environment variables:\n");
     printf("   OMNISTORE_PG_OBJECT            target object name, default snapshot_pg_obj\n");
     printf("   OMNISTORE_PG_WRITES            number of writes in write mode, default 64\n");
+    printf("   OMNISTORE_PG_OBJECT_COUNT      distinct suffixed objects in write mode, default 1\n");
     printf("   OMNISTORE_PG_IO_SIZE           payload size in bytes, default 4096\n");
     printf("   OMNISTORE_PG_EXTERNAL_BYTES   use a separate request payload buffer when set\n");
     printf("   OMNISTORE_PG_MODE              write or read, default write\n");
@@ -130,10 +132,13 @@ static void on_write_finished(osd_client* cli, server_t* server, int state)
 
 static void issue_next_write(osd_client* cli, server_t* server)
 {
+    auto object_name = g_object_name;
+    if (g_object_count > 1)
+        object_name += "-" + std::to_string(g_done_count % g_object_count + 1);
     auto rc = cli->write_object(
       server->pool_id,
       server->pg_id,
-      g_object_name,
+      object_name,
       0,
       g_payload,
       [cli, server](int state) {
@@ -223,6 +228,12 @@ int main(int argc, char* argv[])
     }
     if (const char* writes = std::getenv("OMNISTORE_PG_WRITES")) {
         g_write_count = spdk_strtol(writes, 10);
+    }
+    if (const char* count = std::getenv("OMNISTORE_PG_OBJECT_COUNT")) {
+        const auto parsed = spdk_strtol(count, 10);
+        if (parsed <= 0 || static_cast<unsigned long>(parsed) > g_write_count)
+            return -EINVAL;
+        g_object_count = static_cast<uint32_t>(parsed);
     }
     if (const char* size = std::getenv("OMNISTORE_PG_IO_SIZE")) {
         g_payload.assign(spdk_strtol(size, 10), 0x5a);

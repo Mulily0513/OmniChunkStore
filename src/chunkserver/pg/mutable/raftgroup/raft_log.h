@@ -23,6 +23,7 @@
 #include "runtime/memory/spdk_buffer.h"
 
 class raft_server_t;
+namespace raft { struct log_write_task; }
 
 class raft_log
 {
@@ -83,7 +84,7 @@ public:
         return entry;
     }
 
-    void disk_append(raft_index_t start_idx, raft_index_t end_idx, utils::context* complete);
+    void disk_append(raft::log_write_task task, utils::context* complete);
 
     raft_entry_t log_entry_to_raft_entry(log_entry_t& log_entry){
         raft_entry_t raft_entry;
@@ -136,6 +137,11 @@ public:
             },
             nullptr);
     }
+
+    int append_error() const noexcept {
+        return _metadata_error ? _metadata_error : (_log ? _log->append_error() : 0);
+    }
+    void fail_append(int error) noexcept { _metadata_error = error; }
 
     bool disk_get_term(raft_index_t idx, raft_term_t& term){
         auto _term = _log->get_term_id(idx);
@@ -234,8 +240,8 @@ public:
             SPDK_DEBUGLOG(pg_group, "remove entry [%ld, %ld] from cache\n", first_entry_idx, end_remove_idx);
             get_entry_cache().remove_entry_between(first_entry_idx, end_remove_idx);
         }
-        set_trim_index(idx);
     }
+
 
     void drain_appends(std::function<void()> done) {
         if (_inflight_appends) _appends_drained = std::move(done);
@@ -277,10 +283,17 @@ public:
         return _next_idx;
     }
 
+    void restore_snapshot_floor(raft_index_t index) {
+        _log->restore_snapshot_floor(index);
+        _next_idx = _log->get_highest_index() + 1;
+    }
+
     void set_disk_log_index(raft_index_t index, log_op_complete cb_fn, void* arg){
-        if(_log){
-            _log->set_index(index, std::move(cb_fn), arg);
+        if (!_log) {
+            cb_fn(arg, -EINVAL);
+            return;
         }
+        _log->set_index(index, std::move(cb_fn), arg);
     }
 
     void load(log_op_complete cb_fn, void* arg){
@@ -298,6 +311,7 @@ public:
 
 private:
     disk_log* _log;
+    int _metadata_error = 0;
 
     /* position of the queue */
     // raft_index_t front;

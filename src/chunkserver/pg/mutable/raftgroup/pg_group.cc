@@ -18,6 +18,8 @@
 #include "localstore/storage_manager.h"
 
 #include <absl/container/flat_hash_map.h>
+#include <algorithm>
+#include <cerrno>
 
 SPDK_LOG_REGISTER_COMPONENT(pg_group)
 
@@ -77,8 +79,7 @@ void pg_group_t::start(utils::complete_fun fun, void *arg)
             i,
             [this, shard_id = i, complete](){
                 SPDK_INFOLOG(pg_group, "started shard manager on shard %d\n", shard_id);
-                _shard_mg[shard_id].start();
-                complete->complete(0);
+                complete->complete(_shard_mg[shard_id].start());
             });
         if (rc) complete->complete(rc);
     }
@@ -86,25 +87,69 @@ void pg_group_t::start(utils::complete_fun fun, void *arg)
 
 static int heartbeat_task(void *arg){
     shard_manager* manager = (shard_manager *)arg;
-    manager->dispatch_heartbeats();
+    manager->tick();
     return 0;
 }
 
-void shard_manager::start(){
+std::shared_ptr<const shard_manager::driver_list> shard_manager::driver_batch()
+{
+    if (!_driver_batch) {
+        auto drivers = std::make_shared<driver_list>();
+        drivers->reserve(_pgs.size());
+        for (const auto& entry : _pgs) drivers->push_back(entry.second);
+        _driver_batch = std::move(drivers);
+    }
+    return _driver_batch;
+}
+
+void shard_manager::tick()
+{
+    const auto drivers = driver_batch();
+    for (const auto& raft : *drivers)
+        raft->raft_periodic();
+    dispatch_heartbeats();
+}
+
+int shard_manager::poll_drivers()
+{
+    const auto now = spdk_get_ticks();
+    const bool flush_proposals = now >= _next_flush_tick;
+    if (flush_proposals) _next_flush_tick = now + _flush_interval_ticks;
+    const auto drivers = driver_batch();
+    bool processed = false;
+    for (const auto& raft : *drivers) processed |= raft->poll_ready(flush_proposals);
+    return processed ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+}
+
+int shard_manager::start(){
+    if (_work_poller) return 0;
+    constexpr uint64_t proposal_poll_us = 100;
+    _flush_interval_ticks = std::max<uint64_t>(1, spdk_get_ticks_hz() / (1000000 / proposal_poll_us));
+    _next_flush_tick = 0;
     _heartbeat_timer = SPDK_POLLER_REGISTER(&heartbeat_task, this, HEARTBEAT_TIMER_INTERVAL_MSEC * 1000);
+    if (!_heartbeat_timer) return -ENOMEM;
+    _work_poller = SPDK_POLLER_REGISTER([](void* arg) -> int {
+        return static_cast<shard_manager*>(arg)->poll_drivers();
+    }, this, 0);
+    if (_work_poller) return 0;
+    spdk_poller_unregister(&_heartbeat_timer);
+    return -ENOMEM;
 }
 
 void shard_manager::stop(utils::complete_fun fun, void *arg)
 {
     spdk_poller_unregister(&_heartbeat_timer);
-    if(_pgs.size() == 0){
+    spdk_poller_unregister(&_work_poller);
+    auto stopping = driver_batch();
+    _driver_batch.reset();
+    if (stopping->empty()) {
         fun(arg, 0);
         return;
     }
-    utils::multi_complete *complete = new utils::multi_complete(_pgs.size(), 1, fun, arg);
-    for(auto &[name, raft] : _pgs){
+    auto* complete = new utils::multi_complete(stopping->size() + 1, 1, std::move(fun), arg);
+    for (const auto& raft : *stopping)
         raft->stop(utils::complete_done, complete);
-    }
+    complete->complete(0);
 }
 
 std::map<raft_node_id_t, shard_manager::node_heartbeat> shard_manager::get_heartbeat_requests() {
@@ -113,39 +158,10 @@ std::map<raft_node_id_t, shard_manager::node_heartbeat> shard_manager::get_heart
     raft_time_t now = utils::get_time();
     for(auto& p : _pgs){
         auto raft = p.second;
-        if(raft->raft_get_identity() != RAFT_STATE_LEADER){
-            continue;
-        }
-
-        auto create_heartbeat_request = [this, raft, now, &pending_beats](std::shared_ptr<raft_node> node) mutable{
-            if (raft->raft_is_self(node))
+        auto create_heartbeat_request = [raft, now, &pending_beats](std::shared_ptr<raft_node> node) {
+            const auto header = raft->take_heartbeat(node, now);
+            if (!header)
                 return;
-            SPDK_DEBUGLOG(pg_group, "node: %d pg: %lu.%lu suppress_heartbeats: %d heartbeating: %d  append_time: %lu heartbeat_timeout: %d now: %lu\n",
-                                node->raft_node_get_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id(),
-                                node->raft_get_suppress_heartbeats(),
-                                node->raft_node_is_heartbeating(), node->raft_get_append_time(),
-                                raft->raft_get_heartbeat_timeout(), now);
-            if(node->raft_get_suppress_heartbeats())
-                return;
-
-            // if(node->raft_node_is_heartbeating())
-                // return;
-            if(node->raft_get_append_time() + raft->raft_get_heartbeat_timeout() > now)
-                return;
-
-            SPDK_DEBUGLOG(pg_group, "------ heartbeat to node: %d pg: %lu.%lu\n",
-                                node->raft_node_get_id(), raft->raft_get_pool_id(), raft->raft_get_pg_id());
-            // node->raft_node_set_heartbeating(true);
-            node->raft_set_append_time(now);
-
-            raft->raft_set_election_timer(now);
-
-            raft_index_t next_idx = node->raft_node_get_next_idx();
-            raft_term_t term = 0;
-            auto got = raft->raft_get_entry_term(next_idx - 1, term);
-            if(!got && next_idx - 1 != 0){
-                return;
-            }
 
             auto& batch = pending_beats[node->raft_node_get_id()];
             if (!batch.request) batch.request = std::make_unique<heartbeat_request>();
@@ -155,13 +171,13 @@ std::map<raft_node_id_t, shard_manager::node_heartbeat> shard_manager::get_heart
             meta_ptr->set_target_node_id(node->raft_node_get_id());
             meta_ptr->set_pool_id(raft->raft_get_pool_id());
             meta_ptr->set_pg_id(raft->raft_get_pg_id());
-            meta_ptr->set_term(raft->raft_get_current_term());
-            meta_ptr->set_prev_log_idx(next_idx - 1);
+            meta_ptr->set_term(header->term);
+            meta_ptr->set_prev_log_idx(header->previous);
 
-            meta_ptr->set_prev_log_term(term);
-            meta_ptr->set_leader_commit(raft->raft_get_commit_idx());
+            meta_ptr->set_prev_log_term(header->previous_term);
+            meta_ptr->set_leader_commit(header->committed);
         };
-        raft->for_each_node(create_heartbeat_request);
+        raft->for_each_heartbeat_node(create_heartbeat_request);
     }
 
     return pending_beats;

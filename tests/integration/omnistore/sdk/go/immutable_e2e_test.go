@@ -213,10 +213,20 @@ func TestDockerImmutableUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	// Keep probe retries in the loop below so each failure reports the
+	// original RPC error before SDK routing excludes the failed target.
+	probeClient, err := omnistore.New(omnistore.Config{
+		Monitors:    immutableMonitors(),
+		DialTimeout: time.Second, RequestTimeout: time.Second, MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probeClient.Close()
 	// Confirm the control plane and surviving Primary are reachable. Otherwise
 	// a Monitor timeout could make this data-replication test pass vacuously.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	_, probeErr := client.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: "restart-proof"})
+	_, probeErr := probeClient.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: "restart-proof"})
 	probeCancel()
 	if probeErr != nil {
 		t.Fatalf("surviving Primary/control plane must remain reachable: %v", probeErr)
@@ -230,7 +240,7 @@ func TestDockerImmutableUnavailable(t *testing.T) {
 		attempts := 0
 		for {
 			attempts++
-			_, probeErr = client.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: id})
+			_, probeErr = probeClient.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: id})
 			if errors.Is(probeErr, omnistore.ErrNotFound) ||
 				(!errors.Is(probeErr, omnistore.ErrUnavailable) && !errors.Is(probeErr, context.DeadlineExceeded)) ||
 				probeCtx.Err() != nil {

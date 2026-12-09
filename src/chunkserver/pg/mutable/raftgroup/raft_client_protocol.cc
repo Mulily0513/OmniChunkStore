@@ -39,7 +39,7 @@ public:
 
     void process_response() {
         auto& core_shard = core_sharded::get_core_sharded();
-        core_shard.invoke_on(
+        const auto rc = core_shard.invoke_on(
           _shard_id,
           [this]() {
             int result = response.state();
@@ -52,6 +52,8 @@ public:
             }
             delete this;
           });
+        if (rc)
+            delete this;
     }
 
     msg::rpc_controller ctrlr;
@@ -73,6 +75,32 @@ bool raft_can_receive_reply(raft_server_t& raft) {
     return state != raft_op_state::RAFT_DOWN && state != raft_op_state::RAFT_DELETE;
 }
 
+bool raft_owns_snapshot_reply(const raft_server_t& raft, int32_t target, uint64_t generation) {
+    return raft.owns_snapshot_reply(target, generation);
+}
+
+void raft_fail_snapshot_transfer(raft_server_t& raft, int32_t target, uint64_t generation) {
+    raft.fail_snapshot_transfer(target, generation);
+}
+
+bool raft_owns_vote_reply(const raft_server_t& raft, int64_t term, bool prevote,
+                          uint64_t generation) {
+    return raft.owns_vote_reply(term, prevote, generation);
+}
+
+bool raft_owns_append_reply(const raft_server_t& raft, int64_t request_term) {
+    return raft.owns_leader_completion(request_term);
+}
+
+static bool valid_append_confirmation(const msg_appendentries_response_t& response,
+                                      raft_term_t term, raft_index_t previous, int entries,
+                                      raft_node_id_t target)
+{
+    return response.term() != term || response.success() != 1 ||
+           (response.node_id() == target &&
+            raft::core::confirms_request(response.current_idx(), previous, entries));
+}
+
 void heartbeat_source::process_response() {
     auto& core_shard = core_sharded::get_core_sharded();
     const auto rc = core_shard.invoke_on(_shard_id, [this] {
@@ -81,8 +109,11 @@ void heartbeat_source::process_response() {
         const bool failed = ctrlr.Failed();
         for (int i = 0; i < count; ++i) {
             auto raft = _targets[i].lock();
-            if (!raft || !raft_can_receive_reply(*raft)) continue;
-            if (failed || i >= response.meta_size()) {
+            if (!raft || !raft_owns_append_reply(*raft, _request->heartbeats(i).term()))
+                continue;
+            const auto& request = _request->heartbeats(i);
+            if (failed || i >= response.meta_size() ||
+                !valid_append_confirmation(response.meta(i), request.term(), request.prev_log_idx(), 0, _target_node_id)) {
                 if (auto node = raft->raft_get_node(_target_node_id)) node->raft_set_suppress_heartbeats(false);
             } else {
                 raft->raft_process_appendentries_reply(response.mutable_meta(i), true);
@@ -100,13 +131,20 @@ void process_disconnect_rpc(raft_client_protocol* rcp, raft_server_t *raft, uint
 }
 
 void process_appendentries_response(raft_server_t *raft, msg_appendentries_response_t* response, 
-        msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id){
+        msg::rpc_controller *clr, int32_t target_node_id, raft_client_protocol* rcp, uint32_t shard_id,
+        const msg_appendentries_t& request){
     if (clr->Failed()){
         process_disconnect_rpc(rcp, raft, shard_id, target_node_id);
         auto node = raft->raft_get_cfg_node(target_node_id);
         if(node){
             node->raft_set_suppress_heartbeats(false);
         }
+        return;
+    }
+    if (!valid_append_confirmation(*response, request.term(), request.prev_log_idx(), request.entries_size(),
+                                   target_node_id)) {
+        if (auto node = raft->raft_get_cfg_node(target_node_id))
+            node->raft_set_suppress_heartbeats(false);
         return;
     }
     raft->raft_process_appendentries_reply(response);
@@ -203,7 +241,7 @@ int raft_client_protocol::send_vote(raft_server_t *raft, int32_t target_node_id,
         return err::PEER_NOT_CONNECTED;
     }
     auto source = new common_msg_source<msg_requestvote_t, msg_requestvote_response_t>(request, raft->weak_from_this(),
-                                                                                       target_node_id, shard_id, this);
+                                                                                       target_node_id, shard_id, this, raft->campaign_generation());
     auto done = google::protobuf::NewCallback(source,
                                               &common_msg_source<msg_requestvote_t, msg_requestvote_response_t>::process_response);
     rpc_service_raft_Stub stub(connection.get());
@@ -277,7 +315,7 @@ int raft_client_protocol::send_snapshot_check(raft_server_t *raft, int32_t targe
         return err::PEER_NOT_CONNECTED;
     }
     auto source = new common_msg_source<snapshot_check_request, snapshot_check_response>(request, raft->weak_from_this(),
-                                                                                         target_node_id, shard_id, this);
+                                                                                         target_node_id, shard_id, this, raft->snapshot_transfer_generation());
     auto done = google::protobuf::NewCallback(source,
                                               &common_msg_source<snapshot_check_request, snapshot_check_response>::process_response);
     rpc_service_raft_Stub stub(connection.get());
@@ -295,7 +333,7 @@ int raft_client_protocol::send_install_snapshot(raft_server_t *raft, int32_t tar
         return err::PEER_NOT_CONNECTED;
     }
     auto source = new common_msg_source<installsnapshot_request, installsnapshot_response>(request, raft->weak_from_this(),
-            target_node_id, shard_id, this);
+            target_node_id, shard_id, this, raft->snapshot_transfer_generation());
     auto done = google::protobuf::NewCallback(source,
             &common_msg_source<installsnapshot_request, installsnapshot_response>::process_response);
     rpc_service_raft_Stub stub(connection.get());
