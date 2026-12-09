@@ -121,6 +121,30 @@ int shard_manager::poll_drivers()
     return processed ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
 }
 
+void shard_manager::add_pg(std::string& name, std::shared_ptr<raft_server_t> pg)
+{
+    _pgs[name] = pg;
+    _driver_batch.reset();
+    if (_trim_stopping) return;
+    auto log = pg->raft_get_log();
+    log->set_trim_notifier([this, weak = std::weak_ptr<raft_log>(log)] {
+        if (!_trim_stopping) _pending_log_trims.push_back(weak);
+    });
+}
+
+int shard_manager::poll_log_trims()
+{
+    constexpr size_t trim_budget = 8;
+    const auto count = std::min(trim_budget, _pending_log_trims.size());
+    bool busy = false;
+    for (size_t i = 0; i < count; ++i) {
+        auto log = _pending_log_trims.front().lock();
+        _pending_log_trims.pop_front();
+        if (log) busy |= log->run_scheduled_trim();
+    }
+    return busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
+}
+
 int shard_manager::start(){
     if (_raft_work_poller) return 0;
     constexpr uint64_t proposal_poll_us = 100;
@@ -133,13 +157,24 @@ int shard_manager::start(){
         return static_cast<shard_manager*>(arg)->poll_drivers();
     };
     _raft_work_poller = spdk_poller_register_named(raft_work_poller, this, 0, "raft_work_poller");
-    if (_raft_work_poller) return 0;
+    if (_raft_work_poller) {
+        const auto raft_log_trim_poller = [](void* arg) {
+            return static_cast<shard_manager*>(arg)->poll_log_trims();
+        };
+        _raft_log_trim_poller =
+          spdk_poller_register_named(raft_log_trim_poller, this, 5000, "raft_log_trim_poller");
+        if (_raft_log_trim_poller) return 0;
+        spdk_poller_unregister(&_raft_work_poller);
+    }
     spdk_poller_unregister(&_raft_heartbeat_poller);
     return -ENOMEM;
 }
 
 void shard_manager::stop(utils::complete_fun fun, void *arg)
 {
+    _trim_stopping = true;
+    spdk_poller_unregister(&_raft_log_trim_poller);
+    _pending_log_trims.clear();
     spdk_poller_unregister(&_raft_heartbeat_poller);
     spdk_poller_unregister(&_raft_work_poller);
     auto stopping = driver_batch();

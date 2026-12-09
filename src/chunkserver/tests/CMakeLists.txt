@@ -83,3 +83,7 @@ target_include_directories(test_varint PRIVATE
   # dependency install volume was recreated while its CMake stamp survived.
   ${OMNISTORE_SPDK_BUILD_DIR}/include
 )
+
+add_executable(test_raft_log_trim test_raft_log_trim.cc)
+target_include_directories(test_raft_log_trim PRIVATE ${COMMON_INCLUDE_DIRS})
+target_link_libraries(test_raft_log_trim PRIVATE spdk::spdk absl::flat_hash_map)

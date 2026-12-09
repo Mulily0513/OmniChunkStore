@@ -231,6 +231,14 @@ public:
     }
 
 
+    void set_trim_notifier(std::function<void()> notify) {
+        _log->set_trim_notifier(std::move(notify));
+    }
+
+    bool run_scheduled_trim() {
+        return _log->run_scheduled_trim();
+    }
+
     void drain_appends(std::function<void()> done) {
         if (_inflight_appends) _appends_drained = std::move(done);
         else done();

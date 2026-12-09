@@ -11,6 +11,7 @@
 #pragma once
 #include "pg/types.h"
 #include "pg/events.h"
+#include <deque>
 #include <map>
 #include <memory>
 
@@ -34,11 +35,7 @@ public:
     shard_manager(uint32_t shard_id, pg_group_t *group)
         : _shard_id(shard_id), _group(group) {}
 
-    void add_pg(std::string &name, std::shared_ptr<raft_server_t> pg)
-    {
-        _pgs[name] = pg;
-        _driver_batch.reset();
-    }
+    void add_pg(std::string &name, std::shared_ptr<raft_server_t> pg);
 
     void delete_pg(std::string name)
     {
@@ -70,6 +67,7 @@ private:
     using driver_list = std::vector<std::shared_ptr<raft_server_t>>;
     std::shared_ptr<const driver_list> driver_batch();
     int poll_drivers();
+    int poll_log_trims();
 
     uint32_t _shard_id; // cpu shard id
     pg_group_t *_group;
@@ -79,6 +77,9 @@ private:
     std::shared_ptr<const driver_list> _driver_batch;
     struct spdk_poller *_raft_heartbeat_poller{};
     struct spdk_poller *_raft_work_poller{};
+    struct spdk_poller *_raft_log_trim_poller{};
+    std::deque<std::weak_ptr<raft_log>> _pending_log_trims;
+    bool _trim_stopping{};
     uint64_t _flush_interval_ticks{};
     uint64_t _next_flush_tick{};
 };

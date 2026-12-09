@@ -27,13 +27,10 @@ void make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg
         [attrs, done = std::move(done), arg](std::unique_ptr<localstore::log_store> log, int rc) {
             if (rc) { done(arg, nullptr, rc); return; }
             auto* result = new disk_log(std::move(log));
-            result->start();
             done(arg, result, 0);
         });
 }
 
 disk_log* make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, spdk_blob* blob) {
-    auto* result = new disk_log(localstore::log_store::adopt(bs, channel, blob));
-    result->start();
-    return result;
+    return new disk_log(localstore::log_store::adopt(bs, channel, blob));
 }

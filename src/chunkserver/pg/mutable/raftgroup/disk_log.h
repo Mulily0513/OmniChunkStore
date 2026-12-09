@@ -75,19 +75,16 @@ struct log_op_ctx {
 };
 
 class disk_log {
+    friend struct disk_log_trim_test_peer;
     static constexpr uint64_t header_size = 4_KB;
 
 public:
     explicit disk_log(std::unique_ptr<localstore::log_store> log) : _rblob(std::move(log)) {}
 
-    ~disk_log() {
-      if (_raft_log_trim_poller) {
-          spdk_poller_unregister(&_raft_log_trim_poller);
-      }
-    }
-
-    void start(){
-      _raft_log_trim_poller = spdk_poller_register_named(raft_log_trim_poller, this, 5000, "raft_log_trim_poller");
+    void set_trim_notifier(std::function<void()> notify) {
+        if (_trim_stopped) return;
+        _notify_trim = std::move(notify);
+        request_trim();
     }
 
     int append_error() const noexcept { return _append_error; }
@@ -178,21 +175,20 @@ public:
         _rblob->read(pos, size, ctx->bl, log_read_done, ctx);
     }
 
-    // TODO(sunyifang): 不应该这样free。
-    // 但现在rblob是在外面用户new出来，然后传进来的。
     void stop(log_op_complete cb_fn, void* arg) {
-        if (_raft_log_trim_poller) {
-            spdk_poller_unregister(&_raft_log_trim_poller);
+        _trim_stopped = true;
+        _notify_trim = {};
+        auto close = [this, done = std::move(cb_fn), arg] {
+            _rblob->close([done](void* arg, int rc) {
+                SPDK_NOTICELOG("disklog stop\n");
+                done(arg, rc);
+            }, arg);
+        };
+        if (_trim_in_flight) {
+            _after_trim = std::move(close);
+        } else {
+            close();
         }
-        // 始终记住cb_fn是上面一层传入的函数，我们传入的lambda会在close之后调用
-        // 调用时，里面会把arg传进lambda的第一个参数
-        _rblob->close(
-          [cb_fn, this](void* arg, int rberrno){
-            SPDK_NOTICELOG("disklog stop\n");
-            cb_fn(arg, rberrno);
-          },
-          arg);
-
     }
 
     //删除blob
@@ -250,6 +246,7 @@ private:
             ctx->log->maybe_index(idx, log_position{pos, size, term_id});
         }
 
+        ctx->log->request_trim();
         ctx->cb_fn(ctx->arg, 0);
         delete ctx;
     }
@@ -290,33 +287,30 @@ private:
     }
 
 public:
-    static int raft_log_trim_poller(void *arg) {
-        disk_log* ctx = (disk_log*)arg;
-        return ctx->maybe_trim() ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
-    }
+    bool run_scheduled_trim() {
+        _trim_queued = false;
+        if (!_notify_trim || _trim_in_flight || !trim_needed()) return false;
+        ++_polls_count;
+        const bool retain_window = _trim_index - _lowest_index > 1500;
+        const auto end = retain_window ? _trim_index - 1000 :
+          std::min(_trim_index, get_near_up_index(_rblob->get_trim_pos(TRIM_PERCENTAGE)));
+        if (end < _lowest_index || !_index_map.contains(end)) return false;
 
-    // 只保留apply_index前面的1000条，超过1500条就trim一次
-    bool maybe_trim() {
-      _polls_count++;
-      if (_trim_index > 1500 + _lowest_index) {
-          // trim前： lowest_index: 100  apply_index: 1700
-          //   trim:  从 100 到 700
-          // trim后： lowest_index: 701  apply_index: 1700 (一共保留1000条)
-          SPDK_INFOLOG(disk_log, "do trim [%lu, %lu]\n", _lowest_index, _trim_index - 1000);
-          trim_back(_lowest_index, _trim_index - 1000, [](void *, int){}, nullptr);
-          _trims_count++;
-          return true;
-      } else if(_rblob->should_trim(TRIM_TRIGGER_PERCENTAGE)) {
-          auto trim_pos = _rblob->get_trim_pos(TRIM_PERCENTAGE);
-          auto index = get_near_up_index(trim_pos);
-          if(index > _trim_index)
-              index = _trim_index;
-          if(index != 0){
-              SPDK_INFOLOG(disk_log, "do trim [%lu, %lu]\n", _lowest_index, index);
-              trim_back(_lowest_index, index, [](void *, int){}, nullptr);
-          }
-      }
-      return false;
+        SPDK_INFOLOG(disk_log, "do trim [%lu, %lu]\n", _lowest_index, end);
+        _trim_in_flight = true;
+        ++_trims_count;
+        trim_back(_lowest_index, end, [this](void*, int) {
+            _trim_in_flight = false;
+            if (_after_trim) {
+                auto close = std::exchange(_after_trim, {});
+                close();
+                return;
+            }
+            // Re-evaluate after success, busy, or failure. The Shard's
+            // next bounded pass retries it even without a new Raft event.
+            request_trim();
+        }, nullptr);
+        return true;
     }
 
     /**
@@ -381,6 +375,7 @@ public:
                   } else {
                       _index_map.erase(_index_map.lower_bound(start_index), _index_map.end());
                       _highest_index = start_index - 1;
+                      request_trim();
                   }
                   done(arg, flush_rc);
               });
@@ -388,7 +383,9 @@ public:
     }
 
     void advance_trim_index(uint64_t index) {
-        _trim_index = std::max(_trim_index, index);
+        if (_trim_index >= index) return;
+        _trim_index = index;
+        request_trim();
     }
 
     std::string dump_state() {
@@ -425,7 +422,7 @@ public:
             _lowest_index = index + 1;
             _highest_index = index;
         }
-        _trim_index = std::max(_trim_index, index);
+        advance_trim_index(index);
     }
 
     void set_index(uint64_t index, log_op_complete cb_fn, void* arg){
@@ -504,7 +501,11 @@ public:
     }
 private:
     std::unique_ptr<localstore::log_store> _rblob;
-    struct spdk_poller *_raft_log_trim_poller{nullptr};
+    std::function<void()> _notify_trim;
+    std::function<void()> _after_trim;
+    bool _trim_queued{};
+    bool _trim_in_flight{};
+    bool _trim_stopped{};
     uint64_t _polls_count = 0;
     uint64_t _trims_count = 0;
 
@@ -520,6 +521,17 @@ private:
     std::map<uint64_t, log_position> _index_map;
 
 private:
+    bool trim_needed() const {
+        return !_index_map.empty() && _trim_index >= _lowest_index &&
+          (_trim_index - _lowest_index > 1500 || _rblob->should_trim(TRIM_TRIGGER_PERCENTAGE));
+    }
+
+    void request_trim() {
+        if (!_notify_trim || _trim_queued || _trim_in_flight || !trim_needed()) return;
+        _notify_trim();
+        _trim_queued = true;
+    }
+
     void maybe_index(uint64_t index, log_position&& log_pos) {
         _highest_index = std::max(_highest_index, index);
         _index_map.emplace(index, std::move(log_pos));

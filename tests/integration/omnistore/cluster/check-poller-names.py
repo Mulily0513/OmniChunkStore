@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check OSD poller names through its SPDK JSON-RPC socket."""
 import argparse
+from collections import Counter
 import json
 import socket
 
@@ -9,6 +10,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("socket", help="path to the OSD's SPDK Unix socket")
     parser.add_argument("expected", nargs="+", help="required poller names")
+    parser.add_argument("--count", action="append", default=[], metavar="NAME=COUNT",
+                        help="require an exact number of instances across all threads")
     args = parser.parse_args()
 
     request = {"jsonrpc": "2.0", "id": 1, "method": "thread_get_pollers"}
@@ -31,16 +34,22 @@ def main():
 
     if "error" in response:
         raise SystemExit(f"thread_get_pollers failed: {response['error']}")
-    names = {
+    names = Counter(
         poller["name"]
         for thread in response["result"]["threads"]
         for state in ("active_pollers", "timed_pollers", "paused_pollers")
         for poller in thread.get(state, ())
-    }
-    missing = sorted(set(args.expected) - names)
+    )
+    missing = sorted(set(args.expected) - names.keys())
     if missing:
         raise SystemExit(f"Missing pollers: {', '.join(missing)}; observed: {', '.join(sorted(names))}")
-    print("Observed expected pollers:", ", ".join(args.expected))
+    for check in args.count:
+        name, _, count = check.partition("=")
+        if not name or not count.isdecimal():
+            parser.error(f"invalid count check: {check}")
+        if names[name] != int(count):
+            raise SystemExit(f"{name}: expected {count} instances, found {names[name]}")
+    print("Observed expected pollers:", ", ".join(args.expected + args.count))
 
 
 if __name__ == "__main__":
