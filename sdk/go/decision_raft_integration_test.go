@@ -102,6 +102,14 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 			t.Fatalf("ReadChunk after restart: %q, %v", body, err)
 		}
 		return
+	case "delete-existing":
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(body, payload) {
+			t.Fatalf("ReadChunk before Delete: %q, %v", body, err)
+		}
+		if err := sdk.Delete(ctx, ref); err != nil {
+			t.Fatalf("Delete existing chunk: %v", err)
+		}
+		fallthrough
 	case "verify-deleted":
 		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("ReadChunk for recovered tombstone: %v", err)

@@ -129,6 +129,7 @@ message PGInfo {
     uint32 newcoreindex = 6;
     repeated int32 newosdid = 7;
     PoolMode mode = 8;
+    int32 immutable_min_copy = 9;
 }
 
 message PGInfos {

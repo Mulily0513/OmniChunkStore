@@ -21,6 +21,8 @@ message immutable_config {
     repeated int32 members = 1;
     uint64 epoch = 2;
     bool requires_decision_raft = 3;
+    bool decision_bootstrap_pending = 4;
+    int32 immutable_min_copy = 5;
 }
 
 message immutable_record {

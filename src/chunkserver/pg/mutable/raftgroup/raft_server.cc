@@ -1751,13 +1751,14 @@ void raft_server_t::refresh_observability() noexcept
       static_cast<int>(raft_get_identity()));
 }
 
-void raft_server_t::init(
+bool raft_server_t::init(
   std::vector<pg::osd_info_t>&& node_list,
   raft_node_id_t current_node,
   int raft_heartbeat_period_time_msec,
   int raft_lease_time_msec,
   int raft_election_timeout_msec,
-  uint32_t shard_id) {
+  uint32_t shard_id,
+  bool defer_activation) {
     //这里需要加载log 和 kv
 
     raft_set_nodeid(current_node);
@@ -1781,10 +1782,12 @@ void raft_server_t::init(
           static_cast<int>(port_it->second.port));
     }
     _configuration_manager.add_node_configuration(std::move(configuration));
-    save_node_configuration();
+    const bool queued = save_node_configuration();
     update_nodes_stat(_configuration_manager.get_last_node_configuration());
     configure_timeouts(raft_heartbeat_period_time_msec, raft_lease_time_msec, raft_election_timeout_msec);
-    raft_set_op_state(raft_op_state::RAFT_ACTIVE);
+    if (!defer_activation)
+        raft_set_op_state(raft_op_state::RAFT_ACTIVE);
+    return queued;
 }
 
 std::shared_ptr<raft::entry> raft_server_t::raft_get_last_applied_entry()

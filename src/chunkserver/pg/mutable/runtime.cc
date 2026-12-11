@@ -11,6 +11,20 @@
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
 
+#include <csignal>
+#include <cstdlib>
+#include <string_view>
+
+namespace {
+void crash_after_decision_bootstrap_step(std::string_view step) {
+    const auto* requested = std::getenv("OMNISTORE_TEST_DECISION_BOOTSTRAP_CRASH");
+    if (requested && step == requested) {
+        SPDK_ERRLOG("Decision bootstrap test crash at %.*s\n", static_cast<int>(step.size()), step.data());
+        std::raise(SIGKILL);
+    }
+}
+}
+
 mutable_runtime::mutable_runtime(int node, std::shared_ptr<connect_cache> connections,
                                  int heartbeat, int lease, int election)
   : _group(std::make_unique<pg_group_t>(node, connections,
@@ -82,10 +96,15 @@ void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_b
       }, nullptr, std::move(events));
 }
 
+bool mutable_runtime::has_decision_membership(uint32_t shard, uint64_t pool, uint64_t id) {
+    return global_storage(shard).kvs()->get(pg_id_to_name(pool, id) + ".node_cfg").has_value();
+}
+
 void mutable_runtime::create_decision(uint32_t shard, uint64_t pool, uint64_t id,
                                       std::vector<pg::osd_info_t> peers,
                                       std::shared_ptr<immutable::pg> instance,
-                                      utils::complete_fun done, void* arg) {
+                                      utils::complete_fun done, void* arg,
+                                      spdk_blob* bootstrap_log) {
     if (!instance->matches(peers) || find_raft(shard, pool, id)) return done(arg, -EINVAL);
     for (const auto& peer : peers) {
         const auto endpoint = peer.sharded_ports.find(shard);
@@ -95,34 +114,54 @@ void mutable_runtime::create_decision(uint32_t shard, uint64_t pool, uint64_t id
     auto& kv = *global_storage(shard).kvs();
     const auto& config = instance->config();
     const std::span<const int32_t> members(config.members().data(), config.members_size());
-    auto store = immutable::decision_store::create(kv, pool, id, config.epoch(), members, members.size());
+    const auto minimum = config.immutable_min_copy() ? static_cast<size_t>(config.immutable_min_copy()) : members.size();
+    auto store = immutable::decision_store::create(kv, pool, id, config.epoch(), members, minimum);
     if (const auto rc = store->recover(); rc) return done(arg, rc);
-    make_immutable_decision_log(global_blobstore(shard), global_io_channel(shard), pg_id_to_name(pool, id),
-      [this, shard, pool, id, peers = std::move(peers), instance = std::move(instance), store,
+    crash_after_decision_bootstrap_step("config");
+    auto initialize = [this, shard, pool, id, peers = std::move(peers), instance = std::move(instance), store,
        done = std::move(done), &kv](void* arg, disk_log* log, int rc) mutable {
           if (rc) return done(arg, rc);
-          _group->create_pg(std::make_shared<immutable::decision_state_machine>(store), shard, pool, id,
-                            std::move(peers), log, nullptr);
+          crash_after_decision_bootstrap_step("log");
+          const auto init_result = _group->create_pg(std::make_shared<immutable::decision_state_machine>(store),
+                                                    shard, pool, id, std::move(peers), log, nullptr, true);
+          if (init_result) return done(arg, init_result);
           auto raft = find_raft(shard, pool, id);
-          raft->raft_set_op_state(raft_op_state::RAFT_INIT);
           kv.on_pending_commit([raft, instance, store, done = std::move(done), arg](int result) {
               if (result) return done(arg, result);
-              instance->use_decision_raft(store, raft);
-              raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
-                  if (auto partition = weak.lock()) partition->resume_decision_work();
+              crash_after_decision_bootstrap_step("membership");
+              instance->persist_decision_activation([raft, instance, store, done = std::move(done), arg](int result) {
+                  if (result) return done(arg, result);
+                  instance->use_decision_raft(store, raft);
+                  raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
+                      if (auto partition = weak.lock()) partition->resume_decision_work();
+                  });
+                  raft->active_raft();
+                  done(arg, 0);
               });
-              raft->active_raft();
-              done(arg, 0);
           });
-      }, arg, shard);
+      };
+    if (!bootstrap_log) {
+        return make_immutable_decision_log(global_blobstore(shard), global_io_channel(shard),
+                                            pg_id_to_name(pool, id), std::move(initialize), arg, shard);
+    }
+    take_recovered_blob(shard, bootstrap_log);
+    auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), bootstrap_log);
+    log->load([log, initialize = std::move(initialize)](void* arg, int result) mutable {
+        if (!result && log->get_highest_index() == 0) return initialize(arg, log, 0);
+        log->stop([log, result, initialize = std::move(initialize)](void* arg, int) mutable {
+            delete log;
+            initialize(arg, nullptr, result ? result : -EUCLEAN);
+        }, arg);
+    }, arg);
 }
 
 void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,
                                     std::shared_ptr<immutable::pg> instance, utils::complete_fun done, void* arg) {
     const auto& config = instance->config();
     const std::span<const int32_t> members(config.members().data(), config.members_size());
+    const auto minimum = config.immutable_min_copy() ? static_cast<size_t>(config.immutable_min_copy()) : members.size();
     auto store = immutable::decision_store::create(*global_storage(shard).kvs(), pool, id,
-                                                    config.epoch(), members, members.size());
+                                                    config.epoch(), members, minimum);
     if (const auto rc = store->recover(); rc) return done(arg, rc);
     take_recovered_blob(shard, blob);
     auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
@@ -137,11 +176,15 @@ void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, 
           std::sort(expected.begin(), expected.end());
           std::sort(actual.begin(), actual.end());
           if (actual != expected || !membership.get_new_node_ids().empty()) return done(arg, -EUCLEAN);
-          instance->use_decision_raft(std::move(store), raft);
-          raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
-              if (auto partition = weak.lock()) partition->resume_decision_work();
-          });
-          done(arg, 0);
+          instance->persist_decision_activation(
+            [raft, instance, store, done = std::move(done), arg](int result) mutable {
+                if (result) return done(arg, result);
+                instance->use_decision_raft(std::move(store), raft);
+                raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
+                    if (auto partition = weak.lock()) partition->resume_decision_work();
+                });
+                done(arg, 0);
+            });
       }, arg, nullptr);
 }
 

@@ -18,6 +18,8 @@
 #include "observability/metrics.h"
 
 #include <chrono>
+#include <cstdlib>
+#include <string_view>
 #include <type_traits>
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -163,7 +165,7 @@ uint64_t pg_manager::generation(uint64_t pool, uint64_t pg) const {
 
 void pg_manager::create_pg(
         uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds,
-        uint32_t shard_id, int64_t, pm_complete cb_fn, void* arg, bool immutable) {
+        uint32_t shard_id, int64_t, pm_complete cb_fn, void* arg, bool immutable, int32_t min_copy) {
     const auto name = pg_key{pool_id, pg_id};
     auto& registry = _instances[shard_id];
     if (const auto it = registry.find(name); it != registry.end()) {
@@ -175,8 +177,21 @@ void pg_manager::create_pg(
             return cb_fn(arg, -ENOTSUP);
         }
         if (existing && (*existing)->config().requires_decision_raft() &&
-            !(*existing)->uses_decision_raft())
-            return cb_fn(arg, -EIO);
+            !(*existing)->uses_decision_raft()) {
+            if (!it->second.resume_decision_bootstrap) return cb_fn(arg, -EIO);
+            auto instance = *existing;
+            auto* bootstrap_log = it->second.bootstrap_log;
+            it->second.bootstrap_log = nullptr;
+            it->second.resume_decision_bootstrap = false;
+            it->second.pg = std::monostate{};
+            _mutable->create_decision(shard_id, pool_id, pg_id, std::move(osds), instance,
+              [this, shard_id, name, instance, cb_fn = std::move(cb_fn)](void* arg, int result) {
+                  if (result) instance->freeze();
+                  _instances[shard_id].at(name).pg = instance;
+                  cb_fn(arg, result);
+              }, arg, bootstrap_log);
+            return;
+        }
         return cb_fn(arg, 0);
     }
 
@@ -198,7 +213,7 @@ void pg_manager::create_pg(
                     if (result) instance->freeze();
                     complete(result, std::move(instance));
                 }, nullptr);
-          }, true);
+          }, true, min_copy);
     } else {
         _mutable->create(shard_id, pool_id, pg_id, std::move(osds), _events, std::move(complete));
     }
@@ -428,7 +443,7 @@ void pg_manager::partition_op_done(void* arg){
 
 int pg_manager::create_partition(
         uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<pg::osd_info_t>&& osds,
-        int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable){
+        int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable, int32_t min_copy){
     int state = osd_state_is_not_active();
     if(state != 0){
         cb_fn(arg, state);
@@ -468,10 +483,10 @@ int pg_manager::create_partition(
 
     const auto rc = _shard.invoke_on(
       shard_id,
-      [this, pool_id, pg_id, osds = std::move(osds), revision_id, shard_id, ctx, immutable, create_pg_done = std::move(create_pg_done)](){
+      [this, pool_id, pg_id, osds = std::move(osds), revision_id, shard_id, ctx, immutable, min_copy, create_pg_done = std::move(create_pg_done)](){
         SPDK_INFOLOG(osd, "create pg in core %u  shard_id %u pool_id %lu pg_id %lu \n",
             spdk_env_get_current_core(), static_cast<uint32_t>(shard_id), pool_id, pg_id);
-        create_pg(pool_id, pg_id, std::move(osds), shard_id, revision_id, std::move(create_pg_done), ctx, immutable);
+        create_pg(pool_id, pg_id, std::move(osds), shard_id, revision_id, std::move(create_pg_done), ctx, immutable, min_copy);
       });
     if (rc) {
         ctx->perrno = rc;
@@ -493,6 +508,20 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         int rc = immutable::restore(_node_id, shard_id, pool_id, pg_id, blob, std::move(objects),
                                     _connections, std::move(payload_pool), &instance);
         if (rc) return cb_fn(arg, rc);
+        const auto* fault = std::getenv("OMNISTORE_TEST_DECISION_BOOTSTRAP_CRASH");
+        if (fault && std::string_view(fault) == "hide-active-log" && decision_log &&
+            instance->config().requires_decision_raft() && !instance->config().decision_bootstrap_pending()) {
+            SPDK_ERRLOG("Decision bootstrap test hiding active log for PG %lu.%lu\n", pool_id, pg_id);
+            decision_log = nullptr;
+        }
+        if (instance->config().requires_decision_raft() &&
+            instance->config().decision_bootstrap_pending() &&
+            (!decision_log || !_mutable->has_decision_membership(shard_id, pool_id, pg_id))) {
+            instance->freeze();
+            _instances[shard_id].emplace(pg_key{pool_id, pg_id},
+              registry_entry{instance, false, generation(pool_id, pg_id), true, decision_log});
+            return cb_fn(arg, 0);
+        }
         auto publish = [this, shard_id, pool_id, pg_id, instance,
                         cb_fn = std::move(cb_fn)](void* arg, int result) {
             if (result) {
@@ -636,7 +665,9 @@ int pg_manager::delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&&
 }
 
 void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_id, pm_complete cb_fn, void *arg){
-    if (get_immutable_pg(shard_id, pool_id, pg_id)) {
+    if (auto instance = get_immutable_pg(shard_id, pool_id, pg_id)) {
+        if (instance->config().requires_decision_raft() && !instance->uses_decision_raft())
+            return cb_fn(arg, -EAGAIN);
         if (auto raft = find_peer_raft(shard_id, pool_id, pg_id)) raft->active_raft();
         cb_fn(arg, 0);
         return;
@@ -717,6 +748,9 @@ int pg_manager::refresh_pg_peer_endpoints(
                       cb_fn(arg, rc ? rc : -ENOTSUP);
                   }, nullptr);
               }
+              if (instance->config().decision_bootstrap_pending() && !instance->uses_decision_raft())
+                  return create_pg(pool_id, pg_id, std::move(osds), target.shard, 0,
+                                   std::move(cb_fn), arg, true);
               if (raft) raft->refresh_node_endpoints(osds, target.shard);
               cb_fn(arg, 0);
               return;

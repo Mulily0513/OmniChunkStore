@@ -6,6 +6,8 @@
 #include "transport/rpc/rpc_controller.h"
 #include "runtime/core_sharded.h"
 
+#include <cstdlib>
+
 namespace immutable {
 namespace {
 struct rpc_call {
@@ -33,6 +35,23 @@ void pg::send(int node, std::shared_ptr<osd::immutable_replica_request> op, comp
         google::protobuf::NewCallback(call, &rpc_call::complete));
 }
 
+void pg::repair_decision_member(std::shared_ptr<raft_server_t> raft, int64_t term,
+                                std::shared_ptr<osd::immutable_replica_request> request,
+                                decision_identity identity, int target, int source_index, completion done) {
+    if (_frozen || !raft->owns_leader_completion(term)) return done(err::PG_NOT_LEADER);
+    if (const auto result = _decisions->check_committed(request->epoch(), request->object_name(), identity))
+        return done(result);
+    while (source_index < _config.members_size() && _config.members(source_index) == target) ++source_index;
+    if (source_index == _config.members_size()) return done(-ENOENT);
+    const auto source = _config.members(source_index);
+    send(source, request, [self = shared_from_this(), raft, term, request, identity, target, source_index,
+                            done = std::move(done)](int result) mutable {
+        if (!result) return done(0);
+        self->repair_decision_member(std::move(raft), term, std::move(request), identity, target,
+                                     source_index + 1, std::move(done));
+    });
+}
+
 void pg::resume_decision_work() {
     if (!_decisions || _duty_inflight || status()) return;
     const auto now = spdk_get_ticks();
@@ -55,9 +74,16 @@ void pg::resume_decision_work() {
         request.set_expected_size(duty->identity.size);
     }
     _duty_inflight = true;
+    const bool trace_duty = std::getenv("OMNISTORE_TEST_TRACE_DECISION_DUTY") != nullptr;
+    if (trace_duty)
+        SPDK_NOTICELOG("Immutable PG %lu.%lu starting decision duty on member %d remove=%d\n",
+                      _pool, _id, duty->key.second, duty->remove);
     decide(request, _decision_raft.lock(), [self = shared_from_this(), member = duty->key.second,
-                                          remove = duty->remove](int rc) {
+                                          remove = duty->remove, trace_duty](int rc) {
         self->_duty_inflight = false;
+        if (trace_duty && rc)
+            SPDK_NOTICELOG("Immutable PG %lu.%lu decision duty on member %d failed: %d\n",
+                          self->_pool, self->_id, member, rc);
         if (!rc) {
             SPDK_NOTICELOG("Immutable PG %lu.%lu acknowledged %s on member %d\n",
                            self->_pool, self->_id, remove ? "cleanup" : "publication", member);
@@ -107,19 +133,34 @@ void pg::decide(const osd::immutable_replica_request& request,
         verify->clear_member_target();
         const auto operation = removing ? decision_operation::acknowledge_delete
                                         : decision_operation::acknowledge_publish;
-        return send(target, verify, [self = shared_from_this(), raft = std::move(raft), term,
-                                     verify, identity, target, operation, done = std::move(done)](int rc) mutable {
+        auto acknowledge = [self = shared_from_this(), raft, term, verify, identity, target, operation, done = std::move(done)](int rc) mutable {
             if (rc) return done(rc);
             if (self->_frozen || !raft->owns_leader_completion(term)) return done(err::PG_NOT_LEADER);
             decision_command ack{operation, verify->epoch(), verify->object_name(), identity};
             ack.member = target;
             submit_decision(*raft, ack, std::move(done));
+        };
+        return send(target, verify, [self = shared_from_this(), raft, term, verify, identity, target, removing,
+                                     acknowledge = std::move(acknowledge)](int result) mutable {
+            if (result != -ENOENT || removing) return acknowledge(result);
+            auto repair = std::make_shared<osd::immutable_replica_request>(*verify);
+            repair->set_phase(osd::immutable_replica_request::REPAIR_SOURCE);
+            repair->set_repair_target(target);
+            self->repair_decision_member(raft, term, std::move(repair), identity, target, 0,
+              [self, raft, term, verify, identity, target, acknowledge = std::move(acknowledge)](int result) mutable {
+                  if (result) return acknowledge(result);
+                  if (self->_frozen || !raft->owns_leader_completion(term)) return acknowledge(err::PG_NOT_LEADER);
+                  if (const auto rc = self->_decisions->check_committed(verify->epoch(), verify->object_name(), identity))
+                      return acknowledge(rc);
+                  self->send(target, verify, std::move(acknowledge));
+              });
         });
     }
     if (request.phase() != osd::immutable_replica_request::DECISION_COMMIT) return done(-EINVAL);
     auto self = shared_from_this();
     commit_verified(std::move(raft), request.epoch(), request.object_name(), identity,
       {_config.members().begin(), _config.members().end()},
+      _config.immutable_min_copy() ? static_cast<size_t>(_config.immutable_min_copy()) : _config.members_size(),
       [self, verify](int32_t member, completion verified) {
           self->send(member, verify, [self, verified = std::move(verified)](int rc) {
               verified(self->_frozen ? -EAGAIN : rc);

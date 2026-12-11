@@ -11,6 +11,7 @@ namespace immutable {
 namespace {
 bool valid_config(const osd::immutable_config& config, int node) {
     if (!config.epoch() || config.members_size() == 0) return false;
+    if (config.immutable_min_copy() < 0 || config.immutable_min_copy() > config.members_size()) return false;
     std::set<int> seen;
     for (int member : config.members())
         if (member <= 0 || !seen.insert(member).second) return false;
@@ -43,10 +44,12 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete,
-            bool requires_decision_raft) {
+            bool requires_decision_raft, int32_t min_copy) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.
     config.set_requires_decision_raft(requires_decision_raft);
+    config.set_decision_bootstrap_pending(requires_decision_raft);
+    config.set_immutable_min_copy(min_copy);
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }
@@ -77,6 +80,30 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             });
         }, ctx);
     }, ctx);
+}
+
+void pg::persist_decision_activation(std::function<void(int)> complete) {
+    if (!_config.decision_bootstrap_pending()) return complete(0);
+    auto active = _config;
+    active.clear_decision_bootstrap_pending();
+    const auto bytes = active.SerializeAsString();
+    const auto result = spdk_blob_set_xattr(_config_blob, "immutable_config", bytes.data(), bytes.size());
+    if (result) return complete(result);
+    auto* callback = new std::function<void(int)>(
+      [this, active = std::move(active), complete = std::move(complete)](int result) mutable {
+          if (result) return complete(result);
+          storage_flush(_shard, [this, active = std::move(active), complete = std::move(complete)](int result) mutable {
+              if (!result) {
+                  _config = std::move(active);
+                  _frozen = false;
+              }
+              complete(result);
+          });
+      });
+    spdk_blob_sync_md(_config_blob, [](void* arg, int result) {
+        std::unique_ptr<std::function<void(int)>> callback(static_cast<std::function<void(int)>*>(arg));
+        (*callback)(result);
+    }, callback);
 }
 
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,

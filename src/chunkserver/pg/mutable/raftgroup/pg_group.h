@@ -120,7 +120,8 @@ public:
 
 
     int create_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,
-                  std::vector<pg::osd_info_t> &&osds, disk_log *log, std::shared_ptr<const pg_event_handlers> events);
+                  std::vector<pg::osd_info_t> &&osds, disk_log *log, std::shared_ptr<const pg_event_handlers> events,
+                  bool defer_activation = false);
 
     void load_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,
                 disk_log *log, pg_complete cb_fn, void *arg, std::shared_ptr<const pg_event_handlers> events);

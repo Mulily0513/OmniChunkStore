@@ -53,7 +53,7 @@ public:
     void stop(utils::complete_fun fun, void *arg);
 
     int create_partition(uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<pg::osd_info_t>&& osds,
-                        int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable = false);
+                        int64_t revision_id, pm_complete&& cb_fn, void *arg, bool immutable = false, int32_t min_copy = 0);
     int delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     void recover(pg_recovery& recovery, utils::complete_fun done);
     int active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
@@ -130,7 +130,7 @@ private:
     void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
                         spdk_blob* decision_log, object_store::container objects, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
-                        int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
+                        int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false, int32_t min_copy = 0);
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg, bool& irreversible);
     void active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_id, pm_complete cb_fn, void *arg);
 
@@ -141,6 +141,8 @@ private:
         instance pg;
         bool deleting{};
         uint64_t generation{};
+        bool resume_decision_bootstrap{};
+        spdk_blob* bootstrap_log{};
     };
     instance* find_pg(routed_shard shard, uint64_t pool, uint64_t pg);
     std::shared_ptr<raft_server_t> find_peer_raft(routed_shard shard, uint64_t pool, uint64_t pg);

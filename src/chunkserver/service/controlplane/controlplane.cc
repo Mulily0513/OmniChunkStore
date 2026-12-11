@@ -377,7 +377,8 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
         });
     };
     if (!exists) {
-        start_pg_creation(pool, pg, info.coreindex(), 0, std::move(*current), immutable, std::move(done));
+        start_pg_creation(pool, pg, info.coreindex(), 0, std::move(*current), immutable,
+                          info.immutable_min_copy(), std::move(done));
         return;
     }
 
@@ -413,7 +414,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
 }
 
 void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision,
-                                      std::vector<pg::osd_info_t> peers, bool immutable, callback done) {
+                                      std::vector<pg::osd_info_t> peers, bool immutable, int32_t min_copy, callback done) {
     const auto key = std::pair{pool, pg};
     if (!_creating.insert(key).second) return done(-EBUSY);
     _pm->create_partition(pool, pg, shard, std::move(peers), revision,
@@ -422,14 +423,14 @@ void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
             _creating.erase(key);
             done(rc);
         });
-      }, nullptr, immutable);
+      }, nullptr, immutable, min_copy);
 }
 
 void controlplane::create_pg(uint64_t pool, uint64_t pg, int64_t revision, callback done) {
     post([this, pool, pg, revision, done = std::move(done)]() mutable {
         if (_quiescing) return done(-ESHUTDOWN);
         if (_pm->contains(pool, pg)) return done(0);
-        start_pg_creation(pool, pg, 0, revision, {}, false, std::move(done));
+        start_pg_creation(pool, pg, 0, revision, {}, false, 0, std::move(done));
     });
 }
 

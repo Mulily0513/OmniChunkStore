@@ -1,5 +1,7 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "pg/types.h"
+#include <cstdlib>
+
 #include "pg.h"
 #include "decision_store.h"
 #include "pg/mutable/raftgroup/raft.h"
@@ -190,20 +192,32 @@ void pg::repair_source(const osd::immutable_replica_request& request, completion
     if (!value.client_prepared() && value.state() != osd::immutable_record::PUBLISHED) { done(-EINVAL); return; }
     const auto size = request.expected_size();
     if (value.sha256() != request.sha256() || value.size() != size) { done(-EEXIST); return; }
+    decision_identity identity;
+    std::copy(request.sha256().begin(), request.sha256().end(), identity.digest.begin());
+    identity.size = size;
+    if (_decisions) {
+        if (const auto rc = _decisions->check_committed(request.epoch(), name, identity)) return done(rc);
+    }
     const auto read_size = std::max<uint32_t>(size, 1);
     auto payload = _payload_pool ? _payload_pool->allocate(read_size) : runtime::memory::dma_buffer{};
     if (!payload) { done(-ENOMEM); return; }
     auto op = std::make_shared<osd::immutable_replica_request>(request);
-    op->set_phase(osd::immutable_replica_request::CLIENT_PREPARE);
+    op->set_phase(_decisions ? osd::immutable_replica_request::DECISION_PREPARE
+                             : osd::immutable_replica_request::CLIENT_PREPARE);
     op->clear_repair_target();
     ++_readers[name];
     auto* data = payload.data();
     _objects.read(name, 0, data, read_size,
-      [self = shared_from_this(), op, payload = std::move(payload), target, size, done = std::move(done)](void*, int rc) mutable {
+      [self = shared_from_this(), op, payload = std::move(payload), target, size, identity, done = std::move(done)](void*, int rc) mutable {
         auto reader = self->_readers.find(op->object_name());
         if (--reader->second == 0) self->_readers.erase(reader);
         if (!rc && pg::digest(std::string_view(payload.data(), size)) != op->sha256()) rc = -EILSEQ;
         if (rc) { done(rc); return; }
+        if (self->_decisions) {
+            if (self->_frozen) return done(-EAGAIN);
+            if (const auto result = self->_decisions->check_committed(op->epoch(), op->object_name(), identity))
+                return done(result);
+        }
         op->set_data(payload.data(), size);
         self->send(target, op, std::move(done));
       }, nullptr);
@@ -235,6 +249,10 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     }
     const bool decision_prepare = request->phase() == osd::immutable_replica_request::DECISION_PREPARE;
     const bool decision_publish = request->phase() == osd::immutable_replica_request::DECISION_PUBLISH;
+    if (const auto* fault = std::getenv("OMNISTORE_TEST_DEFER_DECISION_PUBLISH");
+        decision_publish && fault && std::string_view(fault) == "1") {
+        return done(-EAGAIN);
+    }
     if (decision_prepare || decision_publish) {
         if (request->sha256().size() != 32 ||
             (decision_publish ? !request->data().empty() : request->expected_size() != request->data().size()))
@@ -322,7 +340,8 @@ int replica_status(bool frozen, const osd::immutable_config& config,
                                 request.phase() == osd::immutable_replica_request::DECISION_PREPARE ||
                                 request.phase() == osd::immutable_replica_request::DECISION_PUBLISH ||
                                 request.phase() == osd::immutable_replica_request::DECISION_REMOVE;
-    if (decision_backed != decision_phase) return -EAGAIN;
+    if (request.phase() != osd::immutable_replica_request::REPAIR_SOURCE &&
+        decision_backed != decision_phase) return -EAGAIN;
     // -ESTALE is exposed as ErrDeleted by the SDK and must only describe a
     // durable per-Chunk tombstone. A frozen PG (e.g. after ENOSPC), outdated
     // epoch or wrong Primary must reject the request without claiming deletion.

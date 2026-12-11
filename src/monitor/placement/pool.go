@@ -760,14 +760,15 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:         ppc.Mode,
-					Pgid:         int32(pgidToi),
-					Version:      pc.Version,
-					State:        int32(pc.PgState),
-					Coreindex:    pc.CoreIndex,
-					Osdid:        osdlist,
-					Newcoreindex: pc.NewCoreIndex,
-					Newosdid:     newOsdlist,
+					Mode:             ppc.Mode,
+					ImmutableMinCopy: int32(ppc.ImmutableMinCopy),
+					Pgid:             int32(pgidToi),
+					Version:          pc.Version,
+					State:            int32(pc.PgState),
+					Coreindex:        pc.CoreIndex,
+					Osdid:            osdlist,
+					Newcoreindex:     pc.NewCoreIndex,
+					Newosdid:         newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 				gpmr.Pgs[int32(pid)] = pginfos
@@ -810,14 +811,15 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:         ppc.Mode,
-					Pgid:         int32(pgidToi),
-					Version:      pc.Version,
-					State:        int32(pc.PgState),
-					Coreindex:    pc.CoreIndex,
-					Osdid:        osdlist,
-					Newcoreindex: pc.NewCoreIndex,
-					Newosdid:     newOsdlist,
+					Mode:             ppc.Mode,
+					ImmutableMinCopy: int32(ppc.ImmutableMinCopy),
+					Pgid:             int32(pgidToi),
+					Version:          pc.Version,
+					State:            int32(pc.PgState),
+					Coreindex:        pc.CoreIndex,
+					Osdid:            osdlist,
+					Newcoreindex:     pc.NewCoreIndex,
+					Newosdid:         newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 			}

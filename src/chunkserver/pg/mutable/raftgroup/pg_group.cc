@@ -25,7 +25,7 @@ SPDK_LOG_REGISTER_COMPONENT(pg_group)
 
 int pg_group_t::create_pg(std::shared_ptr<state_machine> sm_ptr,  uint32_t shard_id, uint64_t pool_id,
             uint64_t pg_id, std::vector<pg::osd_info_t>&& osds, disk_log* log,
-            std::shared_ptr<const pg_event_handlers> events){
+            std::shared_ptr<const pg_event_handlers> events, bool defer_activation){
     SPDK_INFOLOG(pg_group, "create pg %lu.%lu\n", pool_id, pg_id);
     int ret = 0;
     auto raft = raft_new(_client, log, sm_ptr, pool_id, pg_id, global_storage(shard_id).kvs(), events);
@@ -33,9 +33,9 @@ int pg_group_t::create_pg(std::shared_ptr<state_machine> sm_ptr,  uint32_t shard
     raft->raft_set_timer();
     _pg_add(shard_id, raft, pool_id, pg_id);
 
-    raft->init(std::move(osds), get_current_node_id(),
-      _raft_heartbeat_period_time_msec, _raft_lease_time_msec, _raft_election_timeout_msec, shard_id);
-    return 0;
+    const bool queued = raft->init(std::move(osds), get_current_node_id(),
+      _raft_heartbeat_period_time_msec, _raft_lease_time_msec, _raft_election_timeout_msec, shard_id, defer_activation);
+    return defer_activation && !queued ? -EIO : 0;
 }
 
 void pg_group_t::load_pg(std::shared_ptr<state_machine> sm_ptr, uint32_t shard_id, uint64_t pool_id, uint64_t pg_id,

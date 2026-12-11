@@ -17,6 +17,24 @@ operations with readers. Tombstones remain after their payload is reclaimed.
 
 ## Write and visibility
 
+### Decision Raft authority for new PGs
+
+The SDK discovers the authority through `get_leader`. For a Decision Raft
+PG, it reserves the identity at the leader, sends Prepare with payload
+directly to every member, and asks the leader to commit. The leader verifies
+every durable replica before proposing Commit. Raft replicates metadata,
+not the payload. This path requires all payload copies; the legacy pool
+MinCopy setting does not enable partial-copy Decision Raft commits.
+After Commit, a Publish retry uses the same identity, including after a
+leader change. Raft failures never trigger fallback to Monitor CAS.
+
+Read, Stat, and Delete use the leader. A committed delete intent hides
+the object and fences republication. Persisted per-member work is retried
+after failover. List merges leader pages for all-Raft pools; mixed
+authority pools return unavailable rather than an incomplete list.
+
+### Legacy Monitor authority
+
 1. The SDK resolves the authoritative replica set and reserves the identity.
 2. It sends `CLIENT_PREPARE` directly to all members in parallel.
 3. Monitor uses `VERIFY` against each member in the authoritative placement.
@@ -65,15 +83,15 @@ the normal Immutable create path. A new create needs Reserve and Commit,
 and each OSD checks the committed identity before accepting Client Publish.
 The tradeoff is a single authoritative identity even for non-intersecting
 durability sets. This differs from the original requirement to keep Monitor
-off the default write path; the current implementation does not meet it.
+off the default write path; this limitation applies to legacy PGs.
 
 Moving the decision off Monitor requires a separate authority for the
 object identity, not merely a different payload acknowledgement threshold.
 For example, with three replicas and MinCopy=1, two isolated writers can
 each obtain a durable acknowledgement for a different payload. Local
 create-if-absent cannot resolve that case. A metadata-only PG decision
-quorum using the existing Raft implementation is a candidate, not an
-implemented feature. It would have to own the reservation, commit and
+quorum using the existing Raft implementation now serves new PGs.
+It owns the reservation, commit and
 tombstone together, fence stale epochs, and recover decisions after a
 leader change, while leaving direct client payload fanout unchanged.
 
@@ -89,14 +107,10 @@ quiesce legacy writers and repair, transfer reservations, committed records,
 pending work and tombstones, then enable only the new decision authority.
 Dual writing does not provide an atomic cutover.
 
-The candidate integration point is `pg_group` calling `raft_new` with a
-`state_machine`, disk log and shard-local KV store. The existing PG manager
-still routes Raft lifecycle and RPCs through Mutable PGs; Immutable PGs do not
-currently participate. The first integration gate is a three-OSD decision
-group on the existing shard executor: race two reservations with different
-digests, stop the leader after commit, and confirm the successor observes the
-winning identity and rejects the other. The test must not use a Monitor CAS
-as a fallback or carry payload bytes in Raft entries.
+Decision Raft uses `pg_group`, a dedicated decision state machine, a disk
+log, and shard-local KV. It runs on the existing shard executor without
+adding a thread. Existing PGs are not automatically migrated; a fenced
+migration that preserves tombstones and pending work remains open.
 
 The adapter needs separate application and proposal outcomes. In
 `raft_apply.cc`, `finish_apply` treats a nonzero result as an unapplied
@@ -144,6 +158,35 @@ writers before upgrading the OSDs, and use the Heavyweight SDK for subsequent
 mutations. Mixed-version rolling writes are not supported.
 
 ## Delete and recovery
+
+### Decision Raft PG bootstrap
+
+New Immutable PGs persist `requires_decision_raft` before allocating the
+decision log and persisting initial Raft membership. The flag selects the
+authority. A separate `decision_bootstrap_pending` bit proves that the
+PG has not been activated. Creation clears it durably after initial
+membership commits, before activating Raft or acknowledging creation.
+
+A pending PG with durable log and membership uses normal Raft recovery,
+checks membership and persists the activation fence before registration.
+If either is missing, it stays frozen until a matching creation request
+supplies peer endpoints. The retry allocates a missing log or reuses the
+existing log only if its recovered tail is empty. PGs without a pending
+marker are never reset or reopened under legacy authority on missing state.
+Three-replica same-disk restarts passed `TestLiveImmutableDecisionRaftSDK`
+after `SIGKILL` at each of the following points. Evidence is under `../.cache/`.
+
+| Injection point | TCP/AIO | Strict Soft-RoCE/AIO |
+| --- | --- | --- |
+| Config persisted | `bootstrap-config.3U6mEh/result.log` | `bootstrap-rxe-config.XbuJYO/result.log` |
+| Log allocated | `bootstrap-log.x8bSDx/result.log` | `bootstrap-rxe-log.Hz4CVA/result.log` |
+| Membership persisted | `bootstrap-membership.IbI30j/result.log` | `bootstrap-rxe-membership.6FMlIM/result.log` |
+
+The negative control hid an activated PG's log from recovery without altering
+its disk. OSD refused startup with `-EUCLEAN`; removing the injection allowed
+the same disks to boot and pass the SDK test (`bootstrap-membership.IbI30j`).
+
+### Legacy Monitor authority
 
 Monitor persists an epoch-bound delete intent and the pending member set
 before sending any removals. This fences new commit and repair decisions.

@@ -657,8 +657,9 @@ public:
         return _op_state;
     }
 
-    void init(std::vector<pg::osd_info_t>&& node_list, raft_node_id_t current_node,
-      int raft_heartbeat_period_time_msec, int  raft_lease_time_msec, int  raft_election_timeout_msec, uint32_t shard_id);
+    bool init(std::vector<pg::osd_info_t>&& node_list, raft_node_id_t current_node,
+      int raft_heartbeat_period_time_msec, int raft_lease_time_msec, int raft_election_timeout_msec,
+      uint32_t shard_id, bool defer_activation = false);
 
     //添加单个成员
     void add_raft_membership(const raft_node_info& node, utils::context* complete);

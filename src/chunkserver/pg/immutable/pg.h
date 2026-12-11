@@ -17,6 +17,7 @@ class decision_store;
 using completion = std::function<void(int)>;
 
 // Placement/frozen-state rejection is retryable, not a Chunk tombstone.
+struct decision_identity;
 int replica_status(bool frozen, const osd::immutable_config&,
                    const osd::immutable_replica_request&, bool decision_backed = false);
 
@@ -29,6 +30,7 @@ public:
        object_store::container objects, std::shared_ptr<connect_cache> connections,
        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     const osd::immutable_config& config() const { return _config; }
+    void persist_decision_activation(std::function<void(int)> complete);
     int primary() const { return _config.members(0); }
     int status() const;
     bool uses_decision_raft() const { return bool(_decisions); }
@@ -44,6 +46,9 @@ public:
     void decide(const osd::immutable_replica_request&, std::shared_ptr<raft_server_t>, completion);
     void begin_delete(std::string_view object, completion);
     void resume_decision_work();
+    void repair_decision_member(std::shared_ptr<raft_server_t> raft, int64_t term,
+                                std::shared_ptr<osd::immutable_replica_request> request,
+                                decision_identity identity, int target, int source_index, completion done);
     int stat(const std::string&, uint32_t*) const;
     int list(const std::string&, const std::string&, uint32_t,
              std::vector<object_store::object_info>*, bool*) const;
@@ -81,7 +86,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete,
-            bool requires_decision_raft = false);
+            bool requires_decision_raft = false, int32_t min_copy = 0);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
