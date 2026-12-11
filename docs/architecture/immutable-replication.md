@@ -20,10 +20,15 @@ operations with readers. Tombstones remain after their payload is reclaimed.
 1. The SDK resolves the authoritative replica set and reserves the identity.
 2. It sends `CLIENT_PREPARE` directly to all members in parallel.
 3. Monitor uses `VERIFY` against each member in the authoritative placement.
-   Only matching durable records permit the etcd commit. Replica ACKs alone
-   are not a commit decision.
-4. The SDK publishes the committed identity at every member. Success requires
-   all publish acknowledgements; effective MinCopy equals MaxCopy.
+   Only matching durable records count. MaxCopy is the fixed replica count;
+   MinCopy defaults to MaxCopy, or comes from the Monitor pool's
+   `immutable_min_copy` setting. Replica ACKs alone are not a commit decision.
+4. For a pool configured below MaxCopy, the commit CAS records pending work
+   for every member, including those prepared but not yet published. It also
+   records the handoff guarantee exposed by the Monitor decision response.
+5. The SDK attempts to publish on every member. It may return success with
+   fewer publish acknowledgements only if at least one member published and
+   Monitor confirms the same committed identity with durable handoff.
 
 Ordinary read, stat and list still use existing primary routing. Backup reads
 validate the committed identity with Monitor before returning secondary data.
@@ -63,17 +68,18 @@ restored to a pre-write disk image and a second OSD offline.
 The range read repaired the primary, and all three replicas verified the
 committed identity after the offline OSD restarted.
 
-Automatic missing-payload discovery and OSD-to-OSD repair, durable repair
-handoff, Chasing after partial success and online membership changes remain
-unimplemented. A repair design must validate committed digest and size,
-resolve the authoritative epoch and membership, and serialize against
-deletion so it cannot make a tombstoned identity visible. A durable handoff
-must record the missing members in the same transaction as the commit
-decision, not in a second write after acknowledgement. Completion must be
-conditional on the same committed identity and epoch, and must follow
-durable verification of the repaired member. Monitor owns this metadata;
-the payload must move directly between OSDs. Do not enable
-MinCopy below MaxCopy until repair handoff and fencing have been tested.
+The client Chaser owns a payload copy, rechecks the committed identity and
+refreshes routing before each retry. Its one active task has a three-second
+deadline and at most two rounds. Close cancels and joins it before closing
+DataRPC. A busy client or an interrupted task leaves recovery to Monitor.
+
+The leader scans persisted handoffs and first attempts Publish on the target.
+If it has no prepared data, a source OSD checks the committed digest and
+sends bytes directly to the target. Monitor clears a pending member with CAS
+only after successful Publish under the same identity. The Monitor never
+transfers the payload. This worker does not discover replicas lost after a
+handoff completed. Automatic reservation cleanup, interrupted-delete recovery
+and online membership changes remain unimplemented.
 
 See [Heavyweight Client](heavyweight-client.md) for live validation and its
 limits.

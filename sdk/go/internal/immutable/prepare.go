@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
@@ -25,7 +26,7 @@ func Delete(ctx context.Context, routes *routing.Client, dataRPC *transport.Data
 	return routes.DeleteImmutableDecision(ctx, poolID, targets[0].PGID, epoch, object)
 }
 
-func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string, payload []byte) error {
+func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, chaser *Chaser, poolID, epoch uint64, object string, payload []byte) error {
 	if len(payload) > 4<<20 {
 		return fmt.Errorf("immutable payload exceeds 4 MiB")
 	}
@@ -41,15 +42,47 @@ func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC
 		return err
 	}
 	if committed {
-		return replicateWithRepair(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, true)
+		return publishPut(ctx, routes, dataRPC, chaser, targets, epoch, object, payload, digest, size, true)
 	}
-	if err := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PREPARE); err != nil {
+	prepareErr := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PREPARE)
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := routes.CommitImmutable(ctx, poolID, pgID, epoch, object, digest, size); err != nil {
+		if prepareErr != nil {
+			return fmt.Errorf("immutable prepare: %v; commit: %w", prepareErr, err)
+		}
 		return err
 	}
-	return Publish(ctx, dataRPC, targets, epoch, object, digest, size)
+	return publishPut(ctx, routes, dataRPC, chaser, targets, epoch, object, payload, digest, size, false)
+}
+
+func publishPut(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, chaser *Chaser, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, repairMissing bool) error {
+	var repairPayload []byte
+	if repairMissing {
+		repairPayload = payload
+	}
+	published, err := replicateCount(ctx, dataRPC, targets, epoch, object, repairPayload, digest, size,
+		datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, repairMissing)
+	if err == nil || published == 0 {
+		return err
+	}
+	decision, queryErr := routes.QueryImmutableDecision(ctx, targets[0].PoolID, targets[0].PGID, epoch, object)
+	if queryErr != nil {
+		return fmt.Errorf("immutable publish: %v; confirm handoff: %w", err, queryErr)
+	}
+	if !confirmsHandoff(decision, digest, size) {
+		return err
+	}
+	if chaser != nil {
+		chaser.start(routes, dataRPC, targets[0].PoolID, targets[0].PGID, epoch, object, payload, digest, size)
+	}
+	return nil
+}
+
+func confirmsHandoff(decision *monitorpb.ImmutableDecisionResult, digest [32]byte, size uint32) bool {
+	return decision.GetState() == monitorpb.ImmutableDecisionResult_COMMITTED && decision.GetDurableReplicaHandoff() &&
+		decision.GetSize_() == size && bytes.Equal(decision.GetSha256(), digest[:])
 }
 
 func ReserveAndPrepare(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string, payload []byte) error {
@@ -84,6 +117,14 @@ func Publish(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.
 	return replicate(ctx, dataRPC, targets, epoch, object, nil, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH)
 }
 
+func PublishReplica(ctx context.Context, dataRPC *transport.DataRPC, primary int32, target routing.Target, epoch uint64, object string, digest [32]byte, size uint32) error {
+	return callReplica(ctx, dataRPC, target, &datapb.ImmutableReplicaRequest{
+		PoolId: target.PoolID, PgId: target.PGID, ObjectName: []byte(object),
+		Phase: datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, Epoch: epoch, Primary: primary,
+		Sha256: digest[:], ExpectedSize: size,
+	})
+}
+
 func MatchesCommittedRead(payload, digest []byte, size, offset, length uint32, body []byte) bool {
 	if uint64(len(payload)) != uint64(size) {
 		return false
@@ -112,26 +153,32 @@ func replicate(ctx context.Context, dataRPC *transport.DataRPC, targets []routin
 }
 
 func replicateWithRepair(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, phase datapb.ImmutableReplicaRequest_Phase, repairMissing bool) error {
+	_, err := replicateCount(ctx, dataRPC, targets, epoch, object, payload, digest, size, phase, repairMissing)
+	return err
+}
+
+func replicateCount(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, phase datapb.ImmutableReplicaRequest_Phase, repairMissing bool) (int, error) {
 	if epoch == 0 || object == "" || len(targets) == 0 || size > 4<<20 {
-		return fmt.Errorf("invalid immutable replica request")
+		return 0, fmt.Errorf("invalid immutable replica request")
 	}
 	placement := targets[0]
 	members := make(map[int32]struct{}, len(targets))
 	for _, target := range targets {
 		if !target.Immutable || target.PoolID != placement.PoolID || target.PGID != placement.PGID || target.OSDID <= 0 {
-			return fmt.Errorf("invalid immutable target: %+v", target)
+			return 0, fmt.Errorf("invalid immutable target: %+v", target)
 		}
 		if _, duplicate := members[target.OSDID]; duplicate {
-			return fmt.Errorf("duplicate immutable replica %d", target.OSDID)
+			return 0, fmt.Errorf("duplicate immutable replica %d", target.OSDID)
 		}
 		members[target.OSDID] = struct{}{}
-		if !dataRPC.Supports(target.Endpoints) {
-			return fmt.Errorf("immutable replica %d: %w", target.OSDID, transport.ErrNoEndpoint)
-		}
 	}
 	results := make(chan error, len(targets))
 	for _, target := range targets {
 		go func(target routing.Target) {
+			if !dataRPC.Supports(target.Endpoints) {
+				results <- fmt.Errorf("immutable replica %d: %w", target.OSDID, transport.ErrNoEndpoint)
+				return
+			}
 			request := &datapb.ImmutableReplicaRequest{
 				PoolId: target.PoolID, PgId: target.PGID, ObjectName: []byte(object), Data: payload,
 				Phase: phase, Epoch: epoch, Primary: placement.OSDID,
@@ -157,12 +204,15 @@ func replicateWithRepair(ctx context.Context, dataRPC *transport.DataRPC, target
 		}(target)
 	}
 	var firstErr error
+	succeeded := 0
 	for range targets {
-		if err := <-results; err != nil && firstErr == nil {
+		if err := <-results; err == nil {
+			succeeded++
+		} else if firstErr == nil {
 			firstErr = err
 		}
 	}
-	return firstErr
+	return succeeded, firstErr
 }
 
 func callReplica(ctx context.Context, dataRPC *transport.DataRPC, target routing.Target, request *datapb.ImmutableReplicaRequest) error {

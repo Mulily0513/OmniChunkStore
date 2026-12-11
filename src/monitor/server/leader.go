@@ -32,18 +32,24 @@ func LeaderCallback(whoAmI string, ctx context.Context, client *etcdapi.EtcdClie
 	go osdmanager.OsdTaskrun(ctx, client)
 	go osdmanager.UpdateClusterIos(ctx, client)
 	verifier := replicaverify.New(3 * time.Second)
-	go placement.ResumeImmutableRepairs(ctx, client, verifier)
+	serviceCtx, cancel := context.WithCancel(ctx)
+	repairDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(repairDone)
+		placement.ResumeImmutableRepairs(serviceCtx, client, verifier)
+	}()
+	go func() {
+		monitorgrpc.Start(
+			serviceCtx,
+			fmt.Sprintf("%s:%d", config.CONFIG.Address, config.CONFIG.Port),
+			NewMonitorService(func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {
+				return handleRequest(request, requestContext, client, verifier)
+			}),
+		)
+		cancel()
+		<-repairDone
 		verifier.Close()
 	}()
-	go monitorgrpc.Start(
-		ctx,
-		fmt.Sprintf("%s:%d", config.CONFIG.Address, config.CONFIG.Port),
-		NewMonitorService(func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {
-			return handleRequest(request, requestContext, client, verifier)
-		}),
-	)
 }
 
 // FollowerCallback records the current leader when this Monitor is not the

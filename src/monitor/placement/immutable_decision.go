@@ -11,11 +11,12 @@ const (
 )
 
 type immutableDecision struct {
-	Epoch         uint64
-	Size          uint32
-	Digest        [32]byte
-	State         immutableDecisionState
-	PendingRepair []int32 `json:",omitempty"`
+	Epoch                 uint64
+	Size                  uint32
+	Digest                [32]byte
+	State                 immutableDecisionState
+	PendingRepair         []int32 `json:",omitempty"`
+	DurableReplicaHandoff bool    `json:",omitempty"`
 }
 
 func (decision immutableDecision) commit(epoch uint64, members, receipts []int32) (immutableDecision, error) {

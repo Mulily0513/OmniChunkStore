@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"omnistorage/sdk/go/internal/immutable"
+	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/replicaverify"
 )
@@ -42,9 +43,45 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 	}
 	t.Logf("primary OSD: %d", targets[0].OSDID)
 	switch phase {
-	case "write":
+	case "ready":
+		verifier := replicaverify.New(time.Second)
+		defer verifier.Close()
+		for _, target := range targets {
+			err := verifier.Verify(ctx, target.Endpoints, pool, target.PGID, immutablePlacementEpoch, targets[0].OSDID,
+				ref.ChunkID, sha256.Sum256(payload), uint32(len(payload)))
+			if !errors.Is(err, syscall.ENOENT) {
+				t.Fatalf("replica %d did not confirm the object is absent: %v", target.OSDID, err)
+			}
+		}
+	case "write", "write-kill":
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
 			t.Fatal(err)
+		}
+		if phase == "write-kill" {
+			process, err := os.FindProcess(os.Getpid())
+			if err != nil {
+				t.Fatal(err)
+			}
+			fmt.Println("PutChunk acknowledged; killing client")
+			if err := process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	case "offline-access":
+		probe := replicaverify.New(time.Second)
+		defer probe.Close()
+		primary := targets[0]
+		if err := probe.Verify(ctx, primary.Endpoints, pool, primary.PGID, immutablePlacementEpoch, primary.OSDID,
+			ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err == nil {
+			t.Fatal("expected the primary to be unavailable")
+		}
+		info, err := sdk.Stat(ctx, ref)
+		if err != nil || uint64(info.Size) != uint64(len(payload)) {
+			t.Fatalf("stat while primary is offline: %+v, %v", info, err)
+		}
+		body, err := sdk.ReadChunk(ctx, ref, 1, 5)
+		if err != nil || string(body) != string(payload[1:6]) {
+			t.Fatalf("range read while primary is offline: %q, %v", body, err)
 		}
 	case "read":
 		digest := sha256.Sum256(payload)
@@ -61,6 +98,16 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 	case "verify":
 		if err := immutable.Verify(ctx, impl.transport, targets, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
 			t.Fatalf("verify repaired replicas: %v", err)
+		}
+		for _, target := range targets {
+			request := &datapb.ReadRequest{PoolId: pool, PgId: target.PGID, ObjectName: []byte(ref.ChunkID), Length: uint64(len(payload))}
+			reply := &datapb.ReadReply{}
+			if err := impl.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, reply); err != nil {
+				t.Fatalf("read replica %d: %v", target.OSDID, err)
+			}
+			if reply.GetState() != 0 || string(reply.GetData()) != string(payload) {
+				t.Fatalf("replica %d returned state %d and payload %q", target.OSDID, reply.GetState(), reply.GetData())
+			}
 		}
 	case "osd-copy":
 		primary, source := targets[0], targets[1]

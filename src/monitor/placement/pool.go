@@ -53,12 +53,13 @@ type PoolPGsConfig struct {
 // TODO: use OSDID, not string. It requires parse change.
 // type PGConfig []int
 type PGConfig struct {
-	Version      int64   `json:"version,omitempty"`
-	PgState      PGSTATE `json:"pgstate,omitempty"`
-	CoreIndex    uint32  `json:"coreindex,omitempty"`
-	OsdList      []int   `json:"osdlist,omitempty"`
-	NewCoreIndex uint32  `json:"newcoreindex,omitempty"`
-	NewOsdList   []int   `json:"newosdlist,omitempty"`
+	immutableMinCopy int
+	Version          int64   `json:"version,omitempty"`
+	PgState          PGSTATE `json:"pgstate,omitempty"`
+	CoreIndex        uint32  `json:"coreindex,omitempty"`
+	OsdList          []int   `json:"osdlist,omitempty"`
+	NewCoreIndex     uint32  `json:"newcoreindex,omitempty"`
+	NewOsdList       []int   `json:"newosdlist,omitempty"`
 }
 
 // PoolID defines pool ID.
@@ -84,15 +85,16 @@ func (domain FailureDomain) IsValid() bool {
 // PoolConfig for each pool in /config/pools.
 // use string for id too
 type PoolConfig struct {
-	Mode          msg.PoolMode `json:"mode,omitempty"`
-	RwMutex       sync.RWMutex
-	Poolid        int           `json:"poolid,omitempty"`
-	Name          string        `json:"name,omitempty"`
-	PGSize        int           `json:"pg_size,omitempty"`
-	PGCount       int           `json:"pg_count,omitempty"`
-	FailureDomain string        `json:"failure_domain,omitempty"`
-	Root          string        `json:"root,omitempty"`
-	PoolPgMap     PoolPGsConfig `json:"poolpgmap,omitempty"`
+	Mode             msg.PoolMode `json:"mode,omitempty"`
+	RwMutex          sync.RWMutex
+	Poolid           int           `json:"poolid,omitempty"`
+	Name             string        `json:"name,omitempty"`
+	PGSize           int           `json:"pg_size,omitempty"`
+	ImmutableMinCopy int           `json:"immutable_min_copy,omitempty"`
+	PGCount          int           `json:"pg_count,omitempty"`
+	FailureDomain    string        `json:"failure_domain,omitempty"`
+	Root             string        `json:"root,omitempty"`
+	PoolPgMap        PoolPGsConfig `json:"poolpgmap,omitempty"`
 }
 
 type PoolsInfo struct {

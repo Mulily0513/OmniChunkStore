@@ -45,14 +45,14 @@ func TestLiveRepairMissingReplica(t *testing.T) {
 	size := uint32(len(payload))
 	switch phase {
 	case "write":
-		if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err != nil {
+		if err := Put(ctx, routes, dataRPC, nil, pool, epoch, object, payload); err != nil {
 			t.Fatal(err)
 		}
 	case "repair":
 		if err := Publish(ctx, dataRPC, targets, epoch, object, digest, size); !errors.Is(err, syscall.ENOENT) {
 			t.Fatalf("expected a missing replica before repair, got %v", err)
 		}
-		if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err != nil {
+		if err := Put(ctx, routes, dataRPC, nil, pool, epoch, object, payload); err != nil {
 			t.Fatalf("same-content repair: %v", err)
 		}
 		for _, target := range targets {
@@ -180,16 +180,16 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	if err := dataRPC.CallProto(ctx, primary.Endpoints, "osd.rpc_service_osd", "process_put", legacyPut, legacyReply); err != nil || legacyReply.GetState() != 0 {
 		t.Fatalf("legacy put: %+v, %v", legacyReply, err)
 	}
-	if err := Put(ctx, routes, dataRPC, pool, epoch, legacyObject, payload); err != nil {
+	if err := Put(ctx, routes, dataRPC, nil, pool, epoch, legacyObject, payload); err != nil {
 		t.Fatalf("same-content retry of a published legacy object: %v", err)
 	}
 	completeObject := object + "-complete"
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := Put(ctx, routes, dataRPC, pool, epoch, completeObject, payload); err != nil {
+		if err := Put(ctx, routes, dataRPC, nil, pool, epoch, completeObject, payload); err != nil {
 			t.Fatalf("complete put attempt %d: %v", attempt, err)
 		}
 	}
-	if err := Put(ctx, routes, dataRPC, pool, epoch, completeObject, []byte("different")); err == nil {
+	if err := Put(ctx, routes, dataRPC, nil, pool, epoch, completeObject, []byte("different")); err == nil {
 		t.Fatal("complete put accepted a conflicting payload")
 	}
 	if err := Prepare(ctx, dataRPC, targets, epoch+1, object, payload); err == nil {
@@ -223,7 +223,7 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	if err := Publish(ctx, dataRPC, targets, epoch, object, digest, size); err == nil {
 		t.Fatal("late publish resurrected a deleted object")
 	}
-	if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err == nil {
+	if err := Put(ctx, routes, dataRPC, nil, pool, epoch, object, payload); err == nil {
 		t.Fatal("late put resurrected a deleted object")
 	}
 	for _, target := range targets {

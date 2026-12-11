@@ -3,6 +3,7 @@ package immutable
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -26,6 +27,24 @@ func (backend *repairBackend) CallProto(_ context.Context, _, _, _ string, reque
 }
 
 func (*repairBackend) Close() error { return nil }
+
+func TestPrepareAttemptsReachableReplicaDespiteMissingEndpoint(t *testing.T) {
+	backend := &repairBackend{states: []int32{0}}
+	dataRPC := transport.NewDataRPC(backend, nil)
+	defer dataRPC.Close()
+	targets := []routing.Target{
+		{PoolID: 1, PGID: 1, OSDID: 3, Immutable: true},
+		{PoolID: 1, PGID: 1, OSDID: 5, Immutable: true,
+			Endpoints: []transport.Endpoint{{Transport: transport.TCP, Address: "127.0.0.1", Port: 1}}},
+	}
+	err := Prepare(context.Background(), dataRPC, targets, 1, "object", []byte("replica data"))
+	if !errors.Is(err, transport.ErrNoEndpoint) {
+		t.Fatalf("expected the missing endpoint to be reported, got %v", err)
+	}
+	if !reflect.DeepEqual(backend.requests, []datapb.ImmutableReplicaRequest_Phase{datapb.ImmutableReplicaRequest_CLIENT_PREPARE}) {
+		t.Fatalf("reachable replica did not receive prepare: %v", backend.requests)
+	}
+}
 
 func TestMatchesCommittedRead(t *testing.T) {
 	payload := []byte("abcdef")

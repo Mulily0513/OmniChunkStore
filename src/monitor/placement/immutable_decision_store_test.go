@@ -2,7 +2,6 @@ package placement
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"reflect"
@@ -113,12 +112,12 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if _, err := updateImmutableDecision(ctx, store, poolID, 0, "verified", identity, false, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	verified := make([]int32, 0, 3)
+	verified := make(chan int32, 3)
 	verify := func(_ context.Context, member int32, shard uint32, primary int32, reserved immutableDecision) error {
 		if shard != 2 || primary != 3 || reserved.State != immutableReserved || reserved.Digest != identity.Digest {
-			t.Fatalf("verification did not use authoritative placement and reservation: %d %d %+v", shard, primary, reserved)
+			return fmt.Errorf("verification did not use authoritative placement and reservation: %d %d %+v", shard, primary, reserved)
 		}
-		verified = append(verified, member)
+		verified <- member
 		return nil
 	}
 	if _, err := verifyAndCommitImmutable(ctx, store, poolID, 0, "verified", identity,
@@ -128,8 +127,13 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		t.Fatal("commit succeeded without verification")
 	}
 	result, err := verifyAndCommitImmutable(ctx, store, poolID, 0, "verified", identity, verify)
-	if err != nil || result.State != immutableCommitted || len(verified) != 3 || verified[0] != 3 || verified[1] != 5 || verified[2] != 7 {
-		t.Fatalf("commit did not verify every authoritative member: %+v %v %v", result, verified, err)
+	close(verified)
+	seen := make(map[int32]bool)
+	for member := range verified {
+		seen[member] = true
+	}
+	if err != nil || result.State != immutableCommitted || len(seen) != 3 || !seen[3] || !seen[5] || !seen[7] {
+		t.Fatalf("commit did not verify every authoritative member: %+v %v %v", result, seen, err)
 	}
 
 	if _, err := updateImmutableDecision(ctx, store, poolID, 0, "deleted-during-verify", identity, false, nil, nil); err != nil {
@@ -138,9 +142,7 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	_, err = verifyAndCommitImmutable(ctx, store, poolID, 0, "deleted-during-verify", identity,
 		func(ctx context.Context, member int32, _ uint32, _ int32, _ immutableDecision) error {
 			if member == 7 {
-				if err := deleteImmutableDecision(ctx, store, poolID, 0, "deleted-during-verify", identity.Epoch); err != nil {
-					t.Fatal(err)
-				}
+				return deleteImmutableDecision(ctx, store, poolID, 0, "deleted-during-verify", identity.Epoch)
 			}
 			return nil
 		})
@@ -153,16 +155,27 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	}
 
 	const repairObject = "repair-deleted-during-verification"
-	pending, err := (immutableDecision{Epoch: 1, State: immutableReserved}).commitWithMinimum(1, []int32{3, 5, 7}, []int32{3}, 1)
+	repairIdentity := immutableDecision{Epoch: 1}
+	if _, err := updateImmutableDecision(ctx, store, poolID, 0, repairObject, repairIdentity, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	pool := AllPools.pools[poolID]
+	pool.RwMutex.Lock()
+	pool.ImmutableMinCopy = 1
+	pool.RwMutex.Unlock()
+	pending, err := verifyAndCommitImmutable(ctx, store, poolID, 0, repairObject, repairIdentity,
+		func(_ context.Context, member int32, _ uint32, _ int32, _ immutableDecision) error {
+			if member != 3 {
+				return fmt.Errorf("replica %d unavailable", member)
+			}
+			return nil
+		})
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := json.Marshal(pending)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if stored, err := store.CompareAndPut(ctx, immutableDecisionKey(poolID, 0, repairObject), 0, string(encoded)); err != nil || !stored {
-		t.Fatalf("seed pending repair: %t, %v", stored, err)
+	persisted, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, repairIdentity.Epoch)
+	if err != nil || !found || persisted.State != immutableCommitted || !reflect.DeepEqual(persisted.PendingRepair, []int32{3, 5, 7}) {
+		t.Fatalf("commit did not atomically hand off publish and repair: %+v, %t, %v", persisted, found, err)
 	}
 	const decisionPrefix = "/immutable-decisions/99/0/"
 	var scanned int
@@ -187,6 +200,9 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		return fmt.Errorf("repair not durable")
 	}); err == nil {
 		t.Fatal("accepted unverified repair")
+	}
+	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 3, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
 	}
 	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 5, func(context.Context) error { return nil }); err != nil {
 		t.Fatal(err)

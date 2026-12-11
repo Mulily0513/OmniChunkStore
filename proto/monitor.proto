@@ -375,6 +375,7 @@ message ImmutableDecisionResult {
     uint64 placement_epoch = 2;
     bytes sha256 = 3;
     uint32 size = 4;
+    bool durable_replica_handoff = 5;
 }
 
 message ImmutableReserveRequest {

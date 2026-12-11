@@ -60,6 +60,13 @@ func immutablePlacement(poolID, pgID, epoch uint64) (PGConfig, error) {
 	if !exists || len(pg.OsdList) == 0 || len(pg.NewOsdList) != 0 {
 		return PGConfig{}, errors.New("immutable PG has no fixed placement")
 	}
+	pg.immutableMinCopy = pool.ImmutableMinCopy
+	if pg.immutableMinCopy == 0 {
+		pg.immutableMinCopy = len(pg.OsdList)
+	}
+	if pg.immutableMinCopy < 1 || pg.immutableMinCopy > len(pg.OsdList) {
+		return PGConfig{}, errors.New("invalid immutable minimum copy count")
+	}
 	pg.OsdList = append([]int(nil), pg.OsdList...)
 	return pg, nil
 }
@@ -81,17 +88,36 @@ func verifyAndCommitImmutable(ctx context.Context, store *metadata.EtcdClient, p
 		return existing, nil
 	}
 	members := make([]int32, 0, len(placement.OsdList))
+	receipts := make([]int32, 0, len(placement.OsdList))
 	for _, member := range placement.OsdList {
-		if err := verify(ctx, int32(member), placement.CoreIndex, int32(placement.OsdList[0]), existing); err != nil {
-			return immutableDecision{}, fmt.Errorf("verify immutable replica %d: %w", member, err)
-		}
 		members = append(members, int32(member))
+	}
+	results := make([]chan error, len(members))
+	for index, member := range members {
+		results[index] = make(chan error, 1)
+		go func(member int32, result chan<- error) {
+			result <- verify(ctx, member, placement.CoreIndex, members[0], existing)
+		}(member, results[index])
+	}
+	var firstErr error
+	for index, result := range results {
+		if err := <-result; err == nil {
+			receipts = append(receipts, members[index])
+		} else if firstErr == nil {
+			firstErr = fmt.Errorf("verify immutable replica %d: %w", members[index], err)
+		}
+	}
+	if len(receipts) < placement.immutableMinCopy {
+		return immutableDecision{}, firstErr
+	}
+	if err := ctx.Err(); err != nil {
+		return immutableDecision{}, err
 	}
 	current, err := immutablePlacement(pool, pg, identity.Epoch)
 	if err != nil {
 		return immutableDecision{}, err
 	}
-	if current.CoreIndex != placement.CoreIndex || len(current.OsdList) != len(placement.OsdList) {
+	if current.CoreIndex != placement.CoreIndex || current.immutableMinCopy != placement.immutableMinCopy || len(current.OsdList) != len(placement.OsdList) {
 		return immutableDecision{}, errors.New("immutable placement changed during verification")
 	}
 	for index, member := range current.OsdList {
@@ -99,7 +125,7 @@ func verifyAndCommitImmutable(ctx context.Context, store *metadata.EtcdClient, p
 			return immutableDecision{}, errors.New("immutable placement changed during verification")
 		}
 	}
-	return updateImmutableDecision(ctx, store, pool, pg, object, existing, true, members, members)
+	return persistImmutableDecision(ctx, store, pool, pg, object, existing, true, members, receipts, placement.immutableMinCopy)
 }
 
 func ReserveImmutableDecision(ctx context.Context, store *metadata.EtcdClient, request *msg.ImmutableReserveRequest) (*msg.ImmutableDecisionResult, error) {
@@ -140,6 +166,7 @@ func immutableDecisionResult(decision immutableDecision) *msg.ImmutableDecisionR
 		result.State = msg.ImmutableDecisionResult_RESERVED
 	case immutableCommitted:
 		result.State = msg.ImmutableDecisionResult_COMMITTED
+		result.DurableReplicaHandoff = decision.DurableReplicaHandoff
 	case immutableDeleted:
 		result.State = msg.ImmutableDecisionResult_DELETED
 	}
@@ -228,6 +255,11 @@ func completeImmutableRepair(ctx context.Context, store *metadata.EtcdClient, po
 
 func updateImmutableDecision(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string,
 	identity immutableDecision, commit bool, members, receipts []int32) (immutableDecision, error) {
+	return persistImmutableDecision(ctx, store, pool, pg, object, identity, commit, members, receipts, len(members))
+}
+
+func persistImmutableDecision(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string,
+	identity immutableDecision, commit bool, members, receipts []int32, minimum int) (immutableDecision, error) {
 	if pool == 0 || object == "" || identity.Epoch == 0 || identity.Size > 4<<20 {
 		return immutableDecision{}, errors.New("invalid immutable identity")
 	}
@@ -260,9 +292,13 @@ func updateImmutableDecision(ctx context.Context, store *metadata.EtcdClient, po
 			if !commit || existing.State == immutableCommitted {
 				return existing, nil
 			}
-			next, err = existing.commit(identity.Epoch, members, receipts)
+			next, err = existing.commitWithMinimum(identity.Epoch, members, receipts, minimum)
 			if err != nil {
 				return immutableDecision{}, err
+			}
+			if minimum < len(members) {
+				next.PendingRepair = append([]int32(nil), members...)
+				next.DurableReplicaHandoff = true
 			}
 		}
 		value, err := json.Marshal(next)

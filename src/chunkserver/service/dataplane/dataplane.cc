@@ -18,7 +18,8 @@
 void dataplane::process_immutable_replica(google::protobuf::RpcController*,
     const osd::immutable_replica_request* request, osd::write_reply* response,
     google::protobuf::Closure* done) {
-    if (request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH) {
+    if (request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH ||
+        request->phase() == osd::immutable_replica_request::REPAIR_SOURCE) {
         if (!request->data().empty() || request->object_name().empty() ||
             request->object_name().size() > 4096 || request->sha256().size() != 32 || !request->epoch()) {
             response->set_state(-EINVAL); done->Run(); return;

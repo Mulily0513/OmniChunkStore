@@ -232,11 +232,16 @@ func LoadOSDMapFromEtcd(ctx context.Context, client *etcdapi.EtcdClient) (err er
 
 	//since all osd info is loaded, we can start heart beat
 	AllHeartBeatInfo = make(map[OSDID]*HeartBeatInfo)
+	restoredAt := time.Now()
 	for _, info := range AllOSDInfo.Osdinfo {
 		if placement.OSDCoreNum == 0 {
 			placement.OSDCoreNum = info.CoreNum
 		}
-		AllHeartBeatInfo[OSDID(info.Osdid)] = &HeartBeatInfo{osdid: OSDID(info.Osdid), successCounter: 0}
+		heartbeat := &HeartBeatInfo{osdid: OSDID(info.Osdid)}
+		if info.IsUp {
+			heartbeat.lastHeartBeat = restoredAt
+		}
+		AllHeartBeatInfo[OSDID(info.Osdid)] = heartbeat
 	}
 	AllOSDInfo.RwMutex.Unlock()
 

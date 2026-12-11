@@ -26,10 +26,11 @@ verification call to the Monitor module. The Monitor never handles payloads.
 
 ## Current Semantics
 
-- `PutChunk` on Immutable pools uses fixed placement and waits for every replica
-  to durably prepare and publish. Monitor confirms the same identity on every
-  member before committing. Retrying an already committed identity resumes
-  publication without rewriting the payload.
+- `PutChunk` on Immutable pools uses fixed placement. By default it requires
+  every replica to durably prepare and publish. An explicit Monitor pool
+  `immutable_min_copy` below the replica count permits partial confirmation
+  only with durable server-side handoff. Retrying an already committed identity
+  resumes publication and can refill replicas missing its payload.
 - Immutable `Delete` waits for durable local tombstones on every fixed replica
   before recording the Monitor tombstone. Local tombstones reject delayed
   prepare and publish even while the Monitor still has a commit decision.
@@ -41,8 +42,9 @@ verification call to the Monitor module. The Monitor never handles payloads.
   from returning stale data. If every replica is prepared but not published,
   a reader can use the committed identity to retry publication without the
   original payload or writer. Mutable reads and writes retain Raft semantics.
-- Partial-copy commit, dynamic Immutable membership, and automatic Chasing are
-  not enabled. The current effective MinCopy equals MaxCopy.
+- After partial confirmation, the SDK can chase missing replicas with one
+  bounded task per client. Monitor owns restart recovery. Dynamic Immutable
+  membership is not supported; the default MinCopy still equals MaxCopy.
 
 Pangu's published design motivates client-side payload fanout and separating
 placement from data transfer. The fixed-placement, SHA-256 identity and etcd
@@ -50,6 +52,19 @@ decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
 
 ## Live Validation
+
+Isolated three-OSD AIO clusters in WSL exercised `MinCopy=2`,
+`MaxCopy=3` with the actual primary offline. `PutChunk` returned success
+and the test client immediately received SIGKILL. A separate SDK process
+read the expected range and returned the expected size from `Stat` before
+the primary returned. After SIGKILL and restart of Monitor, the persisted
+handoff still contained the missing primary. When that OSD restarted,
+Monitor completed repair and direct reads from each OSD matched the payload.
+The test used `TestLiveImmutablePrimaryReadRepair` phases `ready`,
+`write-kill`, `offline-access`, and `verify`. This exercises server handoff,
+not successful completion by the client Chasing worker. The same scenario
+passed on TCP, Soft-RoCE, and mixed TCP/Soft-RoCE (`auto`, two dual-transport
+OSDs and one TCP-only OSD). This is not a physical RDMA/NVMe result.
 
 The server and SDK baseline is `7954328a`. These runs used fresh three-replica
 clusters with AIO disks in WSL; RDMA runs used Soft-RoCE, not physical hardware.
