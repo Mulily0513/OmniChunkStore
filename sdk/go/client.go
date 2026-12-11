@@ -206,7 +206,7 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operationName string
 				return fmt.Errorf("%w: %v", ErrUnavailable, err)
 			}
 		}
-		if target.OSDID > 0 && mutable.ShouldExcludeOSD(err) {
+		if !target.Immutable && target.OSDID > 0 && mutable.ShouldExcludeOSD(err) {
 			excludedOSDs[target.OSDID] = struct{}{}
 		}
 		return err
@@ -261,7 +261,7 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 	if length == 0 {
 		return nil, nil
 	}
-	read := func(ctx context.Context, target routing.Target) ([]byte, error) {
+	read := func(ctx context.Context, target routing.Target, buffer []byte) ([]byte, error) {
 		request := &datapb.ReadRequest{
 			PoolId:      ref.PoolID,
 			PgId:        target.PGID,
@@ -272,8 +272,8 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		}
 		response := &datapb.ReadReply{}
 		var message gogoproto.Message = response
-		if destination != nil {
-			into := &readReplyInto{destination: destination[:0]}
+		if buffer != nil {
+			into := &readReplyInto{destination: buffer[:0]}
 			response = &into.ReadReply
 			message = into
 		}
@@ -285,10 +285,17 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		}
 		return response.GetData(), nil
 	}
-	body, err := c.execute(ctx, ref, "read", uint64(length), read)
+	body, err := c.execute(ctx, ref, "read", uint64(length), func(ctx context.Context, target routing.Target) ([]byte, error) {
+		return read(ctx, target, destination)
+	})
 	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrCorrupt) ||
 		errors.Is(err, ErrNotFound) || errors.Is(err, transportretry.ErrUnknownOutcome) {
-		body, err = c.backupImmutableRead(ctx, ref, off, length, read, err)
+		body, err = c.backupImmutableRead(ctx, ref, off, length, func(ctx context.Context, target routing.Target) ([]byte, error) {
+			return read(ctx, target, nil)
+		}, err)
+		if err == nil && destination != nil && len(body) <= int(length) && len(body) <= cap(destination) {
+			body = append(destination[:0], body...)
+		}
 	}
 	if err != nil {
 		return nil, err

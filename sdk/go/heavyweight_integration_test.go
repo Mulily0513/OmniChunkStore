@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"omnistorage/sdk/go/internal/routing"
 	"os"
+	"os/exec"
 	"strconv"
 	"syscall"
 	"testing"
@@ -19,10 +19,61 @@ import (
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datatcp"
 	"omnistorage/sdk/go/replicaverify"
 )
+
+func TestLiveImmutableWriterCrashMatrix(t *testing.T) {
+	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR") == "" {
+		t.Skip("requires an isolated three-replica Immutable cluster")
+	}
+	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL") == "" {
+		t.Fatal("set OMNISTORE_IMMUTABLE_TEST_POOL to the isolated pool ID")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scenario := range []struct {
+		name, crash, resume, count, marker string
+	}{
+		{"reserved", "prepare-kill", "resume-prepare", "0", "Reservation acknowledged before prepare; killing client"},
+		{"prepared-one", "prepare-kill", "resume-prepare", "1", "Prepare acknowledged before commit; killing client"},
+		{"prepared-two", "prepare-kill", "resume-prepare", "2", "Prepare acknowledged before commit; killing client"},
+		{"prepared-all", "prepare-kill", "resume-prepare", "", "Prepare acknowledged before commit; killing client"},
+		{"committed", "commit-kill", "resume-commit", "", "Commit acknowledged before publish; killing client"},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			object := fmt.Sprintf("writer-crash-%s-%d", scenario.name, time.Now().UnixNano())
+			run := func(phase string) ([]byte, error) {
+				child := exec.CommandContext(ctx, executable, "-test.v", "-test.run=^TestLiveImmutablePrimaryReadRepair$")
+				child.Env = append(os.Environ(),
+					"OMNISTORE_IMMUTABLE_READ_REPAIR_PHASE="+phase,
+					"OMNISTORE_IMMUTABLE_TEST_OBJECT="+object,
+					"OMNISTORE_IMMUTABLE_TEST_PREPARE_COUNT="+scenario.count)
+				return child.CombinedOutput()
+			}
+			output, err := run(scenario.crash)
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) {
+				t.Fatalf("expected the writer to be killed: %v\n%s", err, output)
+			}
+			status, ok := exit.Sys().(syscall.WaitStatus)
+			if !ok || !status.Signaled() || status.Signal() != syscall.SIGKILL || ctx.Err() != nil ||
+				!bytes.Contains(output, []byte(scenario.marker)) {
+				t.Fatalf("writer did not reach the crash point: %v\n%s", err, output)
+			}
+			output, err = run(scenario.resume)
+			if err != nil || !bytes.Contains(output, []byte("--- PASS: TestLiveImmutablePrimaryReadRepair")) {
+				t.Fatalf("fresh client failed to recover: %v\n%s", err, output)
+			}
+		})
+	}
+}
 
 func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 	phase := os.Getenv("OMNISTORE_IMMUTABLE_READ_REPAIR_PHASE")
@@ -42,6 +93,9 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ref := ChunkRef{PoolID: pool, ChunkID: "primary-read-repair-live"}
+	if object := os.Getenv("OMNISTORE_IMMUTABLE_TEST_OBJECT"); object != "" {
+		ref.ChunkID = object
+	}
 	payload := []byte("restore primary from a verified secondary")
 	impl := sdk.(*client)
 	targets, err := impl.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
@@ -101,13 +155,15 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
 			t.Fatalf("lost reply did not leave a committed identity: %v, %v", decision, err)
 		}
-		page, err := impl.routing.ListImmutablePage(ctx, pool, ref.ChunkID, "", 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), page != nil)
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
 			t.Fatalf("retry after losing the commit reply: %v", err)
+		}
+		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
+			t.Fatalf("retry replaced the committed identity: %v", err)
+		}
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(body, payload) {
+			t.Fatalf("read after the same-identity retry: %q, %v", body, err)
 		}
 	case "ready":
 		verifier := replicaverify.New(time.Second)
@@ -188,6 +244,9 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("prepared object visible after client exit: %v", err)
 		}
+		if _, err := sdk.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("prepared object visible to Stat after client exit: %v", err)
+		}
 		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
 		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
 			t.Fatalf("different payload replaced reserved identity: %v", err)
@@ -198,16 +257,16 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
 			t.Fatalf("resumed payload: %q, %v", body, err)
 		}
+		if err := immutable.Verify(ctx, impl.transport, targets, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
+			t.Fatalf("resumed write did not persist the original data on every replica: %v", err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
 	case "resume-commit":
 		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
 		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
 			t.Fatalf("expected committed identity after client exit: %v, %v", decision, err)
 		}
-		page, err := impl.routing.ListImmutablePage(ctx, pool, ref.ChunkID, "", 1)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), page != nil)
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
 		if info, err := sdk.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) {
 			t.Fatalf("stat committed object before publication: %+v, %v", info, err)
 		}
@@ -229,6 +288,11 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
+	case "prepare-only":
+		if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+			t.Fatal(err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
 	case "offline-access":
 		probe := replicaverify.New(time.Second)
 		defer probe.Close()
@@ -315,12 +379,66 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err := publish(); err == nil {
 			t.Fatal("late repair publish succeeded after deletion")
 		}
+		for _, target := range targets {
+			request := &datapb.ImmutableReplicaRequest{
+				PoolId: pool, PgId: target.PGID, Epoch: immutablePlacementEpoch, Primary: primary.OSDID,
+				ObjectName: []byte(ref.ChunkID), Sha256: digest[:], ExpectedSize: size,
+				Phase: datapb.ImmutableReplicaRequest_CLIENT_PREPARE, Data: payload,
+			}
+			reply := &datapb.WriteReply{}
+			if err := impl.transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil {
+				t.Fatalf("late prepare to OSD %d: %v", target.OSDID, err)
+			}
+			if reply.GetState() != -int32(syscall.ESTALE) {
+				t.Fatalf("OSD %d did not fence late prepare: state %d", target.OSDID, reply.GetState())
+			}
+		}
 		if body, err := sdk.ReadChunk(ctx, ref, 0, size); !errors.Is(err, ErrNotFound) || len(body) != 0 {
 			t.Fatalf("read after late publish: %q, %v", body, err)
 		}
-	case "delete":
-		if err := sdk.Delete(ctx, ref); err != nil {
-			t.Fatalf("delete repaired object: %v", err)
+		if _, err := sdk.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("stat after late repair: %v", err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+	case "pending-delete-visible", "pending-delete-fallback", "pending-delete-uncommitted":
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if !errors.Is(mapWireError(err), ErrUnavailable) || decision != nil {
+			t.Fatalf("expected a persisted pending delete: %+v, %v", decision, err)
+		}
+		body, readErr := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+		info, statErr := sdk.Stat(ctx, ref)
+		if phase == "pending-delete-visible" {
+			if readErr != nil || !bytes.Equal(body, payload) {
+				t.Fatalf("read from preferred replica before tombstone: %q, %v", body, readErr)
+			}
+			if statErr != nil || info.Size != uint32(len(payload)) {
+				t.Fatalf("stat from preferred replica before tombstone: %+v, %v", info, statErr)
+			}
+		} else {
+			if !errors.Is(readErr, ErrUnavailable) || len(body) != 0 {
+				t.Fatalf("fallback read during pending delete: %q, %v", body, readErr)
+			}
+			if !errors.Is(statErr, ErrUnavailable) {
+				t.Fatalf("fallback stat during pending delete: %+v, %v", info, statErr)
+			}
+		}
+		if phase == "pending-delete-uncommitted" {
+			checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		} else {
+			checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
+		}
+		if err := sdk.PutChunk(ctx, ref, payload); !errors.Is(err, ErrDeleted) {
+			t.Fatalf("Put was not fenced by the pending delete: %v", err)
+		}
+	case "delete", "verify-deleted":
+		if phase == "delete" {
+			if err := sdk.Delete(ctx, ref); err != nil {
+				t.Fatalf("delete repaired object: %v", err)
+			}
+		}
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_DELETED {
+			t.Fatalf("expected a durable delete decision: %+v, %v", decision, err)
 		}
 		if err := immutable.RepairPrimary(ctx, impl.transport, targets[0], immutablePlacementEpoch, ref.ChunkID, payload); err == nil {
 			t.Fatal("late repair succeeded after durable deletion")
@@ -328,6 +446,10 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) || len(body) != 0 {
 			t.Fatalf("read after late repair: %q, %v", body, err)
 		}
+		if _, err := sdk.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("stat after durable deletion: %v", err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
 	default:
 		t.Fatalf("unknown read repair phase: %q", phase)
 	}
@@ -706,7 +828,11 @@ func (fault *corruptBackupBackend) CallProto(ctx context.Context, address, servi
 	if err := fault.Backend.CallProto(ctx, address, service, method, request, response); err != nil {
 		return err
 	}
-	if reply, ok := response.(*datapb.ReadReply); ok && (fault.corruptAll || address == fault.corrupt) && len(reply.Data) > 0 {
+	reply, _ := response.(*datapb.ReadReply)
+	if into, ok := response.(*readReplyInto); ok {
+		reply = &into.ReadReply
+	}
+	if reply != nil && (fault.corruptAll || address == fault.corrupt) && len(reply.Data) > 0 {
 		reply.Data[0] ^= 0xff
 		fault.modified++
 	}
@@ -758,14 +884,19 @@ func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, mon
 	if info, err := reader.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) || !fault.statUnknown {
 		t.Fatalf("stat after injected unknown outcome: %+v, injected=%t, %v", info, fault.statUnknown, err)
 	}
-	body, err := reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
-	if err != nil || string(body) != string(payload) || fault.modified == 0 {
+	buffer := bytes.Repeat([]byte{0xa5}, len(payload))
+	body, err := reader.ReadChunkInto(ctx, ref, 0, uint32(len(payload)), buffer)
+	if err != nil || !bytes.Equal(body, payload) || fault.modified == 0 || &body[0] != &buffer[0] {
 		t.Fatalf("backup read after %d corrupt replies: %q, %v", fault.modified, body, err)
 	}
 	fault.corruptAll = true
-	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+	before := bytes.Clone(buffer)
+	body, err = reader.ReadChunkInto(ctx, ref, 0, uint32(len(payload)), buffer)
 	if !errors.Is(err, ErrCorrupt) || len(body) != 0 {
 		t.Fatalf("backup read with no valid replica: %q, %v", body, err)
+	}
+	if !bytes.Equal(buffer, before) {
+		t.Fatal("unverified backup data reached the caller's buffer")
 	}
 	fault.missing = true
 	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))

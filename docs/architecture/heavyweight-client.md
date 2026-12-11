@@ -65,6 +65,7 @@ Monitor (`heavyweight-pool-id-race.nvALKo/result.log`).
 | Rebuilt native Monitor and SDK: forced Soft-RoCE and mixed Auto public API and automatic interrupted-delete recovery | `heavyweight-election-native.IFfO82/{rdma,auto}/result.log` |
 | Latest Monitor with existing JuiceFS test binaries: Object, encrypted Object, cancellation, and foreground memkv filesystem over TCP and forced Soft-RoCE | `heavyweight-election-juicefs.S7KBnT/{tcp,rdma}/result.log` |
 | Three-replica TCP: real OSD copy, Delete before Publish, and late payload Prepare rejected by every replica | `heavyweight-repair-tombstones.FBcUhR/result.log` |
+| Three-replica TCP: gated Delete on preferred and non-preferred replicas, with separate checks for pending visibility and durable terminal absence | `heavyweight-terminal-preferred.hJs2xp/result.log`, `heavyweight-terminal-fallback.N0uIy3/result.log` |
 | Three-replica TCP: Delete completes while Monitor-issued repair is held before target Prepare | `heavyweight-live-repair-gate.eh3CSW/{run.sh,gate.py,result.log,held-decision.json,deleted-decision.json,reply}` |
 
 The copy-before-Publish case checks Read, Stat, and List after a test-issued
@@ -242,9 +243,27 @@ The JuiceFS runs do not establish FUSE behavior or background slice
 reclamation (both logged an unsupported slice deletion message). The WSL
 native runs do not establish physical RDMA, NVMe, or power-loss durability.
 The final SDK module split has not yet been rerun through every historical
-crash, repair, and migration fixture. Mutable operations still share the
-public client's request dispatch and Raft-aware retry path; only list-page
-merging is extracted into the Mutable package at this checkpoint.
+crash, repair, and migration fixture. The public client owns request dispatch
+and the shared execution loop. The Mutable package owns write/delete RPC
+construction, Raft retry classification, and list-page merging.
+
+Additional validation on `bc481c04` with the current integration assertions:
+
+| Check | Evidence under `../.cache/` |
+| --- | --- |
+| TCP: previously prepared but uncommitted payload remains hidden throughout a gated delete | `heavyweight-uncommitted-delete.AMchHF/result.log` |
+| TCP: rebuilt Monitor and SDK verify both pool payloads and an Immutable tombstone after all three OSD processes are killed and restarted on their original disks | `heavyweight-bc481c04-restart.fv9Gm5/result.log` |
+| Go race runs: `go test -race -count=1 ./...` from `sdk/go` and `go test -race -count=1 ./placement` from `src/monitor` | `heavyweight-bc481c04-race.walR7s/{sdk,placement}.log` |
+| TCP: retry policy boundary, dual-pool API, Prepare verification, and automatic interrupted-delete recovery | `heavyweight-retry-boundary-recovery.I5w401/result.log` |
+| TCP: verified backup data reuses caller storage; all-corrupt replies leave it untouched. The same test fails with the pre-fix SDK client supplied through an overlay. | `heavyweight-verified-buffer.dIJhNo/result.log`, `heavyweight-buffer-negative.v05PTT/result.log` |
+| Three-replica forced Soft-RoCE and mixed Auto: current SDK public API and interrupted-delete recovery | `heavyweight-buffer-native.vMt9gz/{rdma,auto}/result.log` |
+| JuiceFS Object, encrypted Object, cancellation, and memkv Filesystem with a `DeleteSlice` test callback, rebuilt against the current SDK for TCP and forced Soft-RoCE | `heavyweight-buffer-juicefs.Ivaku3/{tcp,rdma}/result.log` |
+| Mixed Auto: pool created with `--immutable-min-copy 2`; writer killed after acknowledgement; Monitor restart preserves the repair handoff and original-disk rejoin converges | `heavyweight-mincopy-official-mixed.2VEKMD/{result.log,committed.json,restarted.json,repaired.json}` |
+| TCP: client Chasing, interrupted publication and Delete fencing | `heavyweight-buffer-chasing-delete.U6KhOw/result.log` |
+| TCP: the same Mutable client recovers reads and new writes after its cached Leader is killed | `heavyweight-buffer-mutable-failover.9pQXC9/result.log` |
+
+The JuiceFS overlay checks logical slice disappearance, not FUSE behavior or
+physical space reclamation. The native cluster replay does not inject corruption.
 
 | Requirement | Evidence and limits |
 | --- | --- |

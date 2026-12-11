@@ -178,6 +178,9 @@ func (c *Client) CallProto(
 
 	responseReadStarted := time.Now()
 	if _, err := io.ReadFull(conn, header); err != nil {
+		if err == io.EOF {
+			pool.discardIdle()
+		}
 		c.observeStage(operation, "response_header_read", objectBytes, time.Since(responseReadStarted), err)
 		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
 		return &transport.UnknownOutcomeError{Cause: err}

@@ -15,6 +15,75 @@ import (
 	"omnistorage/sdk/go/internal/transport"
 )
 
+func TestResponseHeaderEOFDiscardsOtherIdleConnections(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	client := New(time.Second, time.Second, 2)
+	defer client.Close()
+	address := listener.Addr().String()
+	pool, err := client.protoPool(address)
+	if err != nil {
+		t.Fatal(err)
+	}
+	acquire := func() (net.Conn, net.Conn) {
+		t.Helper()
+		lease, err := pool.acquire(ctx, net.Dialer{}, address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := listener.Accept()
+		if err != nil {
+			pool.release(lease.conn, false)
+			t.Fatal(err)
+		}
+		return lease.conn, peer
+	}
+	older, olderPeer := acquire()
+	defer olderPeer.Close()
+	newer, newerPeer := acquire()
+	defer newerPeer.Close()
+	pool.release(older, true)
+	pool.release(newer, true)
+	serverDone := make(chan error, 1)
+	go func() {
+		_, _, _, _, err := readProtoFrameForTest(newerPeer)
+		_ = newerPeer.Close()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		fresh, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer fresh.Close()
+		seq, _, _, _, err := readProtoFrameForTest(fresh)
+		if err == nil {
+			err = writeProtoFrameForTest(fresh, seq, &datapb.ReadReply{Data: []byte("fresh")})
+		}
+		serverDone <- err
+	}()
+	call := func(reply *datapb.ReadReply) error {
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "process_read", &datapb.ReadRequest{}, reply)
+	}
+	if err := call(&datapb.ReadReply{}); !errors.Is(err, transport.ErrUnknownOutcome) || !errors.Is(err, io.EOF) {
+		t.Fatalf("first failure must still be ambiguous: %v", err)
+	}
+	reply := &datapb.ReadReply{}
+	if err := call(reply); err != nil || string(reply.Data) != "fresh" {
+		t.Fatalf("next independent call did not dial afresh: %q, %v", reply.Data, err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestConfiguredPoolIsBoundedAndCancelable(t *testing.T) {
 	for _, size := range []int{0, 1, 4, 16, 64} {
 		client := New(time.Second, time.Second, size)

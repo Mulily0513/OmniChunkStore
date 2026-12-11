@@ -35,7 +35,17 @@ func (client *Client) Close() error {
 }
 
 func (client *Client) Verify(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32) error {
-	return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_VERIFY, 0)
+	verify := func(ctx context.Context) error {
+		return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_VERIFY, 0)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	err := verify(ctx)
+	if errors.Is(err, transport.ErrUnknownOutcome) && ctx.Err() == nil {
+		return verify(ctx)
+	}
+	return err
 }
 
 func (client *Client) PublishRepair(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32) error {

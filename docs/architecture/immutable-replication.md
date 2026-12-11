@@ -61,6 +61,21 @@ commit adds the name, and the final durable delete acknowledgement atomically
 removes it. Merely prepared objects are omitted. Existing pools use the
 primary-published view until
 `omnistorectl pool backfill-list-index` succeeds for that pool.
+
+Delete intent fences creation, publication, and repair immediately, but it
+does not mean all replicas have installed their tombstones. A successful local
+Read or Stat can still observe an already-published record until its replica
+installs the tombstone. If the preferred replica has already installed it,
+the fallback decision query returns `Unavailable` while the delete is pending;
+the SDK neither republishes data nor returns a definitive `NotFound` based
+on that response. Indexed List retains a previously committed entry during
+this interval. Thus List can return the name while a point query is temporarily
+unavailable. The intent itself is not evidence that the object ever committed:
+Delete can also fence an uncommitted reservation. After the final tombstone
+acknowledgement, Read and Stat return `NotFound` and indexed List omits the
+entry. This contract does not promise that independently issued calls during
+an in-flight Delete observe an identical availability state.
+
 A reader can resume publication of a committed identity if its prepared
 payloads still exist; that procedure does not copy or reconstruct missing
 payload. Existing published legacy objects can be retried with identical

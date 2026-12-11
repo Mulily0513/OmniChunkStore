@@ -85,6 +85,16 @@ func (p *protoConnPool) release(conn net.Conn, reusable bool) {
 	<-p.tokens
 }
 
+func (p *protoConnPool) discardIdle() {
+	p.mu.Lock()
+	idle := p.idle
+	p.idle = nil
+	p.mu.Unlock()
+	for _, conn := range idle {
+		_ = conn.Close()
+	}
+}
+
 func (p *protoConnPool) close() {
 	p.mu.Lock()
 	p.closed = true
