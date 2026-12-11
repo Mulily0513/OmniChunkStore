@@ -6,6 +6,7 @@
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_recovery.h"
 #include "pg/immutable/decision_state_machine.h"
+#include "pg/immutable/pg.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
@@ -82,16 +83,17 @@ void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_b
 }
 
 void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,
-                                    const osd::immutable_config& config, utils::complete_fun done, void* arg) {
+                                    std::shared_ptr<immutable::pg> instance, utils::complete_fun done, void* arg) {
+    const auto& config = instance->config();
     const std::span<const int32_t> members(config.members().data(), config.members_size());
     auto store = immutable::decision_store::create(*global_storage(shard).kvs(), pool, id,
                                                     config.epoch(), members, members.size());
     if (const auto rc = store->recover(); rc) return done(arg, rc);
     take_recovered_blob(shard, blob);
     auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
-    _group->load_pg(std::make_shared<immutable::decision_state_machine>(std::move(store)), shard, pool, id,
+    _group->load_pg(std::make_shared<immutable::decision_state_machine>(store), shard, pool, id,
       log, [this, shard, pool, id, expected = std::vector<int32_t>(members.begin(), members.end()),
-            done = std::move(done)](void* arg, int rc) mutable {
+            instance = std::move(instance), store, done = std::move(done)](void* arg, int rc) mutable {
           if (rc) return done(arg, rc);
           auto raft = find_raft(shard, pool, id);
           if (!raft) return done(arg, -ENOENT);
@@ -99,7 +101,12 @@ void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, 
           auto actual = membership.get_node_ids();
           std::sort(expected.begin(), expected.end());
           std::sort(actual.begin(), actual.end());
-          done(arg, actual == expected && membership.get_new_node_ids().empty() ? 0 : -EUCLEAN);
+          if (actual != expected || !membership.get_new_node_ids().empty()) return done(arg, -EUCLEAN);
+          instance->use_decision_raft(std::move(store), raft);
+          raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
+              if (auto partition = weak.lock()) partition->resume_decision_work();
+          });
+          done(arg, 0);
       }, arg, nullptr);
 }
 

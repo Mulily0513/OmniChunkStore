@@ -94,10 +94,20 @@ struct decision_raft_test {
     bool waiting{};
     bool restarting{};
     bool paired{};
+    bool checked_stale_verification{};
+    raft_term_t verification_term{};
+    std::vector<std::function<void(int)>> delayed_verifications;
     spdk_poller* poller{};
 
     static int poll(void* arg) {
         auto& test = *static_cast<decision_raft_test*>(arg);
+        if (!test.delayed_verifications.empty() && test.raft->raft_is_leader() &&
+            test.raft->raft_get_current_term() > test.verification_term) {
+            auto callbacks = std::move(test.delayed_verifications);
+            test.delayed_verifications.clear();
+            for (auto& callback : callbacks) callback(0);
+            return SPDK_POLLER_BUSY;
+        }
         if (test.restarting && test.submitted == 3 && !test.waiting) {
             spdk_poller_unregister(&test.poller);
             test.group.stop(0, [](void* arg, int stop_rc) {
@@ -149,6 +159,20 @@ struct decision_raft_test {
             test.waiting = false;
         };
         if (step == 3) {
+            if (!test.checked_stale_verification) {
+                test.verification_term = test.raft->raft_get_current_term();
+                immutable::commit_verified(test.raft, command.epoch, std::string(command.object), identity,
+                  members, [&test](int32_t, auto done) { test.delayed_verifications.push_back(std::move(done)); },
+                  [&test](int rc) {
+                      if (rc != err::PG_NOT_LEADER) return spdk_app_stop(-EIO);
+                      test.checked_stale_verification = true;
+                      --test.submitted;
+                      test.waiting = false;
+                      std::fprintf(stderr, "New Raft term rejected stale replica verification\n");
+                  });
+                test.raft->raft_become_follower();
+                return SPDK_POLLER_BUSY;
+            }
             immutable::commit_verified(test.raft, command.epoch, std::string(command.object), identity,
               members, [](int32_t member, auto done) { done(member == 3 ? -EAGAIN : 0); },
               [raft = test.raft, epoch = command.epoch, object = std::string(command.object), identity,

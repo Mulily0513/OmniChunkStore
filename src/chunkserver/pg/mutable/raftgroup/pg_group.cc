@@ -105,8 +105,10 @@ std::shared_ptr<const shard_manager::driver_list> shard_manager::driver_batch()
 void shard_manager::tick()
 {
     const auto drivers = driver_batch();
-    for (const auto& raft : *drivers)
+    for (const auto& raft : *drivers) {
         raft->raft_periodic();
+        raft->run_background_work();
+    }
     dispatch_heartbeats();
 }
 

@@ -495,8 +495,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
             cb_fn(arg, 0);
         };
         if (!decision_log) return publish(arg, 0);
-        instance->freeze();
-        return _mutable->load_decision(shard_id, pool_id, pg_id, decision_log, instance->config(),
+        return _mutable->load_decision(shard_id, pool_id, pg_id, decision_log, instance,
                                       std::move(publish), arg);
     }
     if (decision_log) return cb_fn(arg, -EUCLEAN);
@@ -843,6 +842,11 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
             auto immutable = *immutable_ptr;
             if constexpr (std::is_same_v<request_type, osd::read_request>) {
                 immutable->read(request, response, done, controller);
+            } else if constexpr (std::is_same_v<request_type, osd::delete_request>) {
+                immutable->begin_delete(request->object_name(), [response, done, observe_dispatch](int rc) {
+                    response->set_state(rc); observe_dispatch(rc); done->Run();
+                });
+                return;
             } else {
                 response->set_state(-ENOTSUP);
                 observe_dispatch(-ENOTSUP);
@@ -1007,9 +1011,17 @@ void pg_manager::process(const osd::immutable_replica_request* request,
     int rc = _shard.invoke_on(shard, [this, request, response, done, shard]() {
         auto instance = get_immutable_pg(shard, request->pool_id(), request->pg_id());
         if (!instance) { response->set_state(-ENOTSUP); done->Run(); return; }
-        instance->replica(request, [instance, response, done](int rc) {
+        auto complete = [instance, response, done](int rc) {
             response->set_state(rc); done->Run();
-        });
+        };
+        if (request->phase() == osd::immutable_replica_request::DECISION_COMMIT ||
+            request->phase() == osd::immutable_replica_request::DECISION_RESERVE ||
+            request->phase() == osd::immutable_replica_request::DECISION_PUBLISH_MEMBER ||
+            request->phase() == osd::immutable_replica_request::DECISION_REMOVE_MEMBER) {
+            auto raft = find_peer_raft(shard, request->pool_id(), request->pg_id());
+            return instance->decide(*request, std::move(raft), std::move(complete));
+        }
+        instance->replica(request, std::move(complete));
     });
     if (rc) { response->set_state(rc); done->Run(); }
 }
@@ -1092,6 +1104,12 @@ void pg_manager::locate_leader(uint64_t pool_id, uint64_t pg_id,
         auto* entry = find_pg(shard, pool_id, pg_id);
         if (!entry) return done({err::PG_NOT_FOUND});
         if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(entry)) {
+            if ((*pg)->uses_decision_raft()) {
+                const auto raft = find_peer_raft(shard, pool_id, pg_id);
+                const auto leader = raft ? raft->raft_get_current_leader() : -1;
+                if (leader <= 0) return done({err::PG_LEADER_UNAVAILABLE});
+                return done({0, leader, shard, true});
+            }
             auto state = (*pg)->status();
             if (state == err::PG_NOT_LEADER) state = 0;
             return done({state, (*pg)->primary(), shard, true});

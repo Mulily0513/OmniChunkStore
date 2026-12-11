@@ -114,6 +114,8 @@ public:
     }
 
     std::span<const int32_t> pending_publish() const { return _pending_publish; }
+    std::span<const int32_t> pending_delete() const { return _pending_delete; }
+    const decision_identity& identity() const { return _identity; }
 
     int acknowledge_publish(uint64_t epoch, const decision_identity& identity, int32_t member,
                             std::span<const int32_t> members) {
@@ -168,6 +170,12 @@ struct decision_command {
     int32_t member{};
 };
 
+struct decision_duty {
+    std::pair<std::string, int32_t> key;
+    decision_identity identity;
+    bool remove;
+};
+
 class decision_table {
 public:
     decision_table(uint64_t epoch, std::span<const int32_t> members, size_t minimum)
@@ -176,6 +184,27 @@ public:
     decision::state status(std::string_view object) const {
         const auto record = _objects.find(std::string(object));
         return record == _objects.end() ? decision::state::absent : record->second.status();
+    }
+
+    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor) const {
+        using key_ref = std::pair<std::string_view, int32_t>;
+        std::optional<key_ref> first, next;
+        const key_ref after{cursor.first, cursor.second};
+        for (const auto& [object, record] : _objects) {
+            const auto members = record.status() == decision::state::deleting
+              ? record.pending_delete() : record.pending_publish();
+            for (const auto member : members) {
+                const key_ref key{object, member};
+                if (!first || key < *first) first = key;
+                if (key > after && (!next || key < *next)) next = key;
+            }
+        }
+        if (!next) next = first;
+        if (!next) return std::nullopt;
+        std::string object(next->first);
+        const auto& record = _objects.at(object);
+        return decision_duty{{std::move(object), next->second}, record.identity(),
+                             record.status() == decision::state::deleting};
     }
 
     template <typename Accept>

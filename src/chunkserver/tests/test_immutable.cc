@@ -14,8 +14,15 @@ int main() {
         std::fputs("frozen PG must report retryable unavailability, never deletion\n", stderr);
         return 1;
     }
+    request.set_phase(osd::immutable_replica_request::VERIFY);
+    if (immutable::replica_status(false, config, request, true) != -EAGAIN) return 1;
+    request.set_phase(osd::immutable_replica_request::DECISION_VERIFY);
+    if (immutable::replica_status(false, config, request) != -EAGAIN ||
+        immutable::replica_status(true, config, request, true) != -EAGAIN ||
+        immutable::replica_status(false, config, request, true) != 0) return 1;
     request.set_epoch(6);
-    if (immutable::replica_status(false, config, request) != -EAGAIN) return 1;
+    if (immutable::replica_status(false, config, request, true) != -EAGAIN) return 1;
+    request.set_phase(osd::immutable_replica_request::VERIFY);
     request.set_epoch(7);
     request.set_primary(1);
     if (immutable::replica_status(false, config, request) != -EAGAIN) return 1;

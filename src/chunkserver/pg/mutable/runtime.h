@@ -8,6 +8,7 @@
 
 class pg_group_t;
 struct spdk_blob;
+namespace immutable { class pg; }
 
 // Shared Mutable PG execution resources, including the Shard heartbeat pollers.
 class mutable_runtime {
@@ -24,7 +25,7 @@ public:
     void restore(uint32_t shard, uint64_t pool, uint64_t pg, spdk_blob*, object_store::container,
                  std::shared_ptr<const pg_event_handlers>, created);
     void load_decision(uint32_t shard, uint64_t pool, uint64_t pg, spdk_blob*,
-                       const osd::immutable_config&, utils::complete_fun, void*);
+                       std::shared_ptr<immutable::pg>, utils::complete_fun, void*);
     void erase(uint32_t shard, uint64_t pool, uint64_t pg, std::shared_ptr<mutable_pg>,
                utils::complete_fun, void*);
 

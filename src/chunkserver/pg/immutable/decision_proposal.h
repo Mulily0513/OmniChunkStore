@@ -26,8 +26,12 @@ void commit_verified(std::shared_ptr<raft_server_t> raft, uint64_t epoch, std::s
                      decision_identity identity, std::vector<int32_t> members, Verify&& verify,
                      std::function<void(int)> done) {
     if (members.empty()) return done(-EINVAL);
+    if (const auto rc = raft_state_to_errno(raft->raft_get_op_state()); rc) return done(rc);
+    const auto term = raft->raft_get_current_term();
+    if (!raft->owns_leader_completion(term)) return done(err::PG_NOT_LEADER);
     struct verification {
         std::shared_ptr<raft_server_t> raft;
+        raft_term_t term;
         uint64_t epoch;
         std::string object;
         decision_identity identity;
@@ -38,12 +42,13 @@ void commit_verified(std::shared_ptr<raft_server_t> raft, uint64_t epoch, std::s
     };
     const auto count = members.size();
     auto state = std::make_shared<verification>(verification{
-      std::move(raft), epoch, std::move(object), identity, std::move(members), std::move(done), count});
+      std::move(raft), term, epoch, std::move(object), identity, std::move(members), std::move(done), count});
     for (const auto member : state->members) {
         verify(member, [state](int rc) {
             if (rc && !state->error) state->error = rc;
             if (--state->pending) return;
             if (state->error) return state->done(state->error);
+            if (!state->raft->owns_leader_completion(state->term)) return state->done(err::PG_NOT_LEADER);
             decision_command command{decision_operation::commit, state->epoch, state->object, state->identity};
             command.verified = state->members;
             submit_decision(*state->raft, command, std::move(state->done));

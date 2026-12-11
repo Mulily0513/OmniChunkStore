@@ -10,13 +10,15 @@
 #include <string_view>
 
 class connect_cache;
+class raft_server_t;
 namespace utils { struct osd_info_t; }
 namespace immutable {
+class decision_store;
 using completion = std::function<void(int)>;
 
 // Placement/frozen-state rejection is retryable, not a Chunk tombstone.
 int replica_status(bool frozen, const osd::immutable_config&,
-                   const osd::immutable_replica_request&);
+                   const osd::immutable_replica_request&, bool decision_backed = false);
 
 // Fixed-membership create-only PG. No Raft state, log, election or timer.
 // Every method runs on the owning SPDK thread.
@@ -29,11 +31,19 @@ public:
     const osd::immutable_config& config() const { return _config; }
     int primary() const { return _config.members(0); }
     int status() const;
+    bool uses_decision_raft() const { return bool(_decisions); }
     void freeze() { _frozen = true; }
+    void use_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft) {
+        _decisions = std::move(store);
+        _decision_raft = std::move(raft);
+    }
     bool matches(const std::vector<::pg::osd_info_t>& members) const;
     void read(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,
               google::protobuf::RpcController* = nullptr);
     void replica(const osd::immutable_replica_request*, completion);
+    void decide(const osd::immutable_replica_request&, std::shared_ptr<raft_server_t>, completion);
+    void begin_delete(std::string_view object, completion);
+    void resume_decision_work();
     int stat(const std::string&, uint32_t*) const;
     int list(const std::string&, const std::string&, uint32_t,
              std::vector<object_store::object_info>*, bool*) const;
@@ -42,6 +52,7 @@ public:
 private:
     void send(int, std::shared_ptr<osd::immutable_replica_request>, completion);
     int record(const std::string&, osd::immutable_record*) const;
+    int verify_prepared(const osd::immutable_replica_request&) const;
     void persist(const std::string&, osd::immutable_record, completion);
     void reclaim(const std::string&, completion);
     void prepare(const osd::immutable_replica_request&, completion);
@@ -58,6 +69,11 @@ private:
     // Async read pins prevent reclamation without serializing immutable readers.
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};
+    std::shared_ptr<const decision_store> _decisions;
+    std::weak_ptr<raft_server_t> _decision_raft;
+    std::pair<std::string, int32_t> _duty_cursor;
+    uint64_t _next_duty_at{};
+    bool _duty_inflight{};
 };
 
 using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;

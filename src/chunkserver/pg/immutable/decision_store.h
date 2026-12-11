@@ -92,6 +92,38 @@ public:
 
     auto snapshot_records() const { return _table.snapshot_records(); }
 
+    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor) const {
+        return _ready && !_pending ? _table.next_duty(cursor) : std::nullopt;
+    }
+
+    int check_reservation(uint64_t epoch, std::string_view object, decision_identity identity) const {
+        if (!_ready || _pending || _table.status(object) == decision::state::absent) return -EAGAIN;
+        return _table.stage({decision_operation::reserve, epoch, object, identity},
+                            [](auto&&, auto&&) {});
+    }
+
+    int check_committed(uint64_t epoch, std::string_view object, decision_identity identity) const {
+        if (const auto rc = check_reservation(epoch, object, identity)) return rc;
+        return _table.status(object) == decision::state::committed ? 0 : -EAGAIN;
+    }
+
+    bool has_delete_intent(std::string_view object) const {
+        if (!_ready || _pending) return false;
+        const auto state = _table.status(object);
+        return state == decision::state::deleting || state == decision::state::deleted;
+    }
+
+    int read_status(std::string_view object) const {
+        if (!_ready || _pending) return -EAGAIN;
+        switch (_table.status(object)) {
+        case decision::state::absent:
+        case decision::state::deleting:
+        case decision::state::deleted: return -ENOENT;
+        case decision::state::reserved: return -EAGAIN;
+        case decision::state::committed: return 0;
+        }
+        return -EIO;
+    }
     void apply(const raft::entry& entry, state_machine_apply* complete) {
         if (!_ready || _pending) {
             complete->complete(-EBUSY);

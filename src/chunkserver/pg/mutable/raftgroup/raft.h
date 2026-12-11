@@ -406,6 +406,10 @@ public:
      *  0 on success;
      *  -1 on failure; */
     int raft_periodic();
+    void set_background_work(std::function<void()> work) { _background_work = std::move(work); }
+    void run_background_work() {
+        if (_background_work) _background_work();
+    }
     bool poll_ready(bool flush_proposals);
 
     void refresh_observability() noexcept;
@@ -785,6 +789,7 @@ public:
     void send_pg_member_change_finished_notify(int result, std::function<void(bool)> cb = {});
 
 private:
+    std::function<void()> _background_work;
     bool save_node_configuration() {
         return _configuration_manager.save_node_configuration(*_kv, persistent_key("node_cfg"));
     }

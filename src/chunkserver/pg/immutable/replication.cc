@@ -1,5 +1,7 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "pg.h"
+#include "decision_proposal.h"
+#include "decision_store.h"
 #include "transport/rpc/connect_cache.h"
 #include "transport/rpc/rpc_controller.h"
 #include "runtime/core_sharded.h"
@@ -29,5 +31,92 @@ void pg::send(int node, std::shared_ptr<osd::immutable_replica_request> op, comp
     osd::internal_rpc_service_osd_Stub stub(call->connection.get());
     stub.process_immutable_replica(&call->controller, call->request.get(), &call->response,
         google::protobuf::NewCallback(call, &rpc_call::complete));
+}
+
+void pg::resume_decision_work() {
+    if (!_decisions || _duty_inflight || status()) return;
+    const auto now = spdk_get_ticks();
+    if (now < _next_duty_at) return;
+    _next_duty_at = now + spdk_get_ticks_hz();
+    const auto duty = _decisions->next_duty(_duty_cursor);
+    if (!duty) return;
+    _duty_cursor = duty->key;
+    osd::immutable_replica_request request;
+    request.set_pool_id(_pool);
+    request.set_pg_id(_id);
+    request.set_epoch(_config.epoch());
+    request.set_primary(primary());
+    request.set_object_name(duty->key.first);
+    request.set_member_target(duty->key.second);
+    request.set_phase(duty->remove ? osd::immutable_replica_request::DECISION_REMOVE_MEMBER
+                                   : osd::immutable_replica_request::DECISION_PUBLISH_MEMBER);
+    if (!duty->remove) {
+        request.set_sha256(duty->identity.digest.data(), duty->identity.digest.size());
+        request.set_expected_size(duty->identity.size);
+    }
+    _duty_inflight = true;
+    decide(request, _decision_raft.lock(), [self = shared_from_this()](int) { self->_duty_inflight = false; });
+}
+
+void pg::begin_delete(std::string_view object, completion done) {
+    if (!_decisions) return done(-ENOTSUP);
+    if (_frozen) return done(-EAGAIN);
+    const auto raft = _decision_raft.lock();
+    if (!raft || !raft->raft_is_leader()) return done(err::PG_NOT_LEADER);
+    submit_decision(*raft, {decision_operation::begin_delete, _config.epoch(), object}, std::move(done));
+}
+
+void pg::decide(const osd::immutable_replica_request& request,
+                std::shared_ptr<raft_server_t> raft, completion done) {
+    if (!raft || !_decisions || _frozen) return done(-EAGAIN);
+    const bool removing = request.phase() == osd::immutable_replica_request::DECISION_REMOVE_MEMBER;
+    if (request.object_name().empty() || request.object_name().size() > 4096 ||
+        !request.data().empty() || (removing ? !request.sha256().empty() : request.sha256().size() != 32) ||
+        request.expected_size() > object_store::blob_size) return done(-EINVAL);
+    auto verify = std::make_shared<osd::immutable_replica_request>(request);
+    verify->set_phase(osd::immutable_replica_request::DECISION_VERIFY);
+    if (const auto rc = replica_status(_frozen, _config, *verify, true)) return done(rc);
+    decision_identity identity;
+    std::copy(request.sha256().begin(), request.sha256().end(), identity.digest.begin());
+    identity.size = request.expected_size();
+    if (request.phase() == osd::immutable_replica_request::DECISION_RESERVE) {
+        return submit_decision(*raft, {decision_operation::reserve, request.epoch(),
+                                       request.object_name(), identity}, std::move(done));
+    }
+    if (removing || request.phase() == osd::immutable_replica_request::DECISION_PUBLISH_MEMBER) {
+        const auto target = request.member_target();
+        if (std::ranges::find(_config.members(), target) == _config.members().end()) return done(-EINVAL);
+        if (const auto rc = raft_state_to_errno(raft->raft_get_op_state()); rc) return done(rc);
+        const auto term = raft->raft_get_current_term();
+        if (!raft->owns_leader_completion(term)) return done(err::PG_NOT_LEADER);
+        if (removing) {
+            if (!_decisions->has_delete_intent(request.object_name())) return done(-EAGAIN);
+            verify->set_phase(osd::immutable_replica_request::DECISION_REMOVE);
+        } else {
+            if (const auto rc = _decisions->check_committed(request.epoch(), request.object_name(), identity))
+                return done(rc);
+            verify->set_phase(osd::immutable_replica_request::DECISION_PUBLISH);
+        }
+        verify->clear_member_target();
+        const auto operation = removing ? decision_operation::acknowledge_delete
+                                        : decision_operation::acknowledge_publish;
+        return send(target, verify, [self = shared_from_this(), raft = std::move(raft), term,
+                                     verify, identity, target, operation, done = std::move(done)](int rc) mutable {
+            if (rc) return done(rc);
+            if (self->_frozen || !raft->owns_leader_completion(term)) return done(err::PG_NOT_LEADER);
+            decision_command ack{operation, verify->epoch(), verify->object_name(), identity};
+            ack.member = target;
+            submit_decision(*raft, ack, std::move(done));
+        });
+    }
+    if (request.phase() != osd::immutable_replica_request::DECISION_COMMIT) return done(-EINVAL);
+    auto self = shared_from_this();
+    commit_verified(std::move(raft), request.epoch(), request.object_name(), identity,
+      {_config.members().begin(), _config.members().end()},
+      [self, verify](int32_t member, completion verified) {
+          self->send(member, verify, [self, verified = std::move(verified)](int rc) {
+              verified(self->_frozen ? -EAGAIN : rc);
+          });
+      }, std::move(done));
 }
 }
