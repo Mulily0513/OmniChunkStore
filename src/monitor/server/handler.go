@@ -20,9 +20,10 @@ import (
 	"monitor/transport/protocol/generated"
 
 	"github.com/google/uuid"
+	"omnistorage/sdk/go/replicaverify"
 )
 
-func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.EtcdClient) (*msg.Response, error) {
+func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.EtcdClient, verifier *replicaverify.Client) (*msg.Response, error) {
 	switch payload := request.Union.(type) {
 	case *msg.Request_CreatePoolRequest:
 		// Access the fields of the CreatePoolRequest
@@ -437,6 +438,24 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 	case *msg.Request_ImmutableReserveRequest:
 		result, err := placement.ReserveImmutableDecision(ctx, client, payload.ImmutableReserveRequest)
+		if err != nil {
+			return nil, err
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableDecisionResult{
+			ImmutableDecisionResult: result,
+		}}, nil
+
+	case *msg.Request_ImmutableCommitRequest:
+		result, err := placement.CommitImmutableDecision(ctx, client, verifier, payload.ImmutableCommitRequest)
+		if err != nil {
+			return nil, err
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableDecisionResult{
+			ImmutableDecisionResult: result,
+		}}, nil
+
+	case *msg.Request_ImmutableDeleteRequest:
+		result, err := placement.DeleteImmutableDecision(ctx, client, payload.ImmutableDeleteRequest)
 		if err != nil {
 			return nil, err
 		}

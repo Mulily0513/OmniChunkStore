@@ -149,4 +149,28 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if err != nil || !found || tombstone.State != immutableDeleted {
 		t.Fatalf("late commit failed to preserve tombstone: %+v, %t, %v", tombstone, found, err)
 	}
+
+	const changedObject = "placement-changed-during-verify"
+	if _, err := updateImmutableDecision(ctx, store, poolID, 0, changedObject, identity, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	_, err = verifyAndCommitImmutable(ctx, store, poolID, 0, changedObject, identity,
+		func(_ context.Context, member int32, _ uint32, _ int32, _ immutableDecision) error {
+			if member == 7 {
+				AllPools.RwMutex.Lock()
+				pgs := AllPools.pools[poolID].PoolPgMap.PgMap
+				placement := pgs["0"]
+				placement.OsdList = []int{3, 5, 8}
+				pgs["0"] = placement
+				AllPools.RwMutex.Unlock()
+			}
+			return nil
+		})
+	if err == nil {
+		t.Fatal("commit succeeded using a stale replica set")
+	}
+	reservation, found, err := getImmutableDecision(ctx, store, poolID, 0, changedObject, identity.Epoch)
+	if err != nil || !found || reservation.State != immutableReserved {
+		t.Fatalf("expected unchanged reservation: %+v, %t, %v", reservation, found, err)
+	}
 }

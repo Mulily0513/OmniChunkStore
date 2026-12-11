@@ -41,10 +41,25 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	if err != nil || len(targets) != 3 {
 		t.Fatalf("expected three replicas: %+v, %v", targets, err)
 	}
+	partialObject := object + "-partial"
+	digest := sha256.Sum256(payload)
+	size := uint32(len(payload))
+	pgID := targets[0].PGID
+	if committed, err := routes.ReserveImmutable(ctx, pool, pgID, epoch, partialObject, digest, size); err != nil || committed {
+		t.Fatalf("expected new reservation: %t, %v", committed, err)
+	}
+	if err := Prepare(ctx, dataRPC, targets[:2], epoch, partialObject, payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := routes.CommitImmutable(ctx, pool, pgID, epoch, partialObject, digest, size); err == nil {
+		t.Fatal("monitor committed an object missing a durable replica")
+	}
+	if decision, err := routes.QueryImmutableDecision(ctx, pool, pgID, epoch, partialObject); err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_RESERVED {
+		t.Fatalf("partial object is not reserved: %+v, %v", decision, err)
+	}
 	if err := ReserveAndPrepare(ctx, routes, dataRPC, pool, epoch, object, payload); err != nil {
 		t.Fatal(err)
 	}
-	digest := sha256.Sum256(payload)
 	if err := Verify(ctx, dataRPC, targets, epoch, object, digest, uint32(len(payload))); err != nil {
 		t.Fatal(err)
 	}
@@ -81,5 +96,56 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	}
 	if err := ReserveAndPrepare(ctx, routes, dataRPC, pool, epoch, object, []byte("different")); err == nil {
 		t.Fatal("conflicting identity was reserved")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := routes.CommitImmutable(ctx, pool, primary.PGID, epoch, object, digest, uint32(len(payload))); err != nil {
+			t.Fatalf("commit attempt %d: %v", attempt, err)
+		}
+		if err := Publish(ctx, dataRPC, targets, epoch, object, digest, uint32(len(payload))); err != nil {
+			t.Fatalf("publish attempt %d: %v", attempt, err)
+		}
+	}
+	for _, target := range targets {
+		readReply.Reset()
+		err := dataRPC.CallProto(ctx, target.Endpoints, "osd.rpc_service_osd", "process_read", read, readReply)
+		if err != nil || readReply.GetState() != 0 || string(readReply.GetData()) != string(payload) {
+			t.Fatalf("replica %d returned %+v, %v", target.OSDID, readReply, err)
+		}
+	}
+	legacyObject := object + "-legacy"
+	legacyPut := &datapb.PutRequest{PoolId: pool, PgId: primary.PGID, ObjectName: []byte(legacyObject), Data: payload}
+	legacyReply := &datapb.WriteReply{}
+	if err := dataRPC.CallProto(ctx, primary.Endpoints, "osd.rpc_service_osd", "process_put", legacyPut, legacyReply); err != nil || legacyReply.GetState() != 0 {
+		t.Fatalf("legacy put: %+v, %v", legacyReply, err)
+	}
+	if err := Put(ctx, routes, dataRPC, pool, epoch, legacyObject, payload); err != nil {
+		t.Fatalf("same-content retry of a published legacy object: %v", err)
+	}
+	completeObject := object + "-complete"
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := Put(ctx, routes, dataRPC, pool, epoch, completeObject, payload); err != nil {
+			t.Fatalf("complete put attempt %d: %v", attempt, err)
+		}
+	}
+	if err := Put(ctx, routes, dataRPC, pool, epoch, completeObject, []byte("different")); err == nil {
+		t.Fatal("complete put accepted a conflicting payload")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := Delete(ctx, routes, dataRPC, pool, epoch, object); err != nil {
+			t.Fatalf("delete attempt %d: %v", attempt, err)
+		}
+	}
+	if err := Publish(ctx, dataRPC, targets, epoch, object, digest, size); err == nil {
+		t.Fatal("late publish resurrected a deleted object")
+	}
+	if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err == nil {
+		t.Fatal("late put resurrected a deleted object")
+	}
+	for _, target := range targets {
+		readReply.Reset()
+		err := dataRPC.CallProto(ctx, target.Endpoints, "osd.rpc_service_osd", "process_read", read, readReply)
+		if err != nil || readReply.GetState() != -2 || len(readReply.GetData()) != 0 {
+			t.Fatalf("deleted object on replica %d: %+v, %v", target.OSDID, readReply, err)
+		}
 	}
 }

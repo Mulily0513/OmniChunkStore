@@ -11,6 +11,43 @@ import (
 	"omnistorage/sdk/go/internal/transport"
 )
 
+func Delete(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string) error {
+	targets, err := routes.ResolveImmutableReplicas(ctx, poolID, object)
+	if err != nil {
+		return err
+	}
+	if err := replicate(ctx, dataRPC, targets, epoch, object, nil, [32]byte{}, 0, datapb.ImmutableReplicaRequest_REMOVE); err != nil {
+		return err
+	}
+	return routes.DeleteImmutableDecision(ctx, poolID, targets[0].PGID, epoch, object)
+}
+
+func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string, payload []byte) error {
+	if len(payload) > 4<<20 {
+		return fmt.Errorf("immutable payload exceeds 4 MiB")
+	}
+	targets, err := routes.ResolveImmutableReplicas(ctx, poolID, object)
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(payload)
+	size := uint32(len(payload))
+	pgID := targets[0].PGID
+	committed, err := routes.ReserveImmutable(ctx, poolID, pgID, epoch, object, digest, size)
+	if err != nil {
+		return err
+	}
+	if !committed {
+		if err := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PREPARE); err != nil {
+			return err
+		}
+		if err := routes.CommitImmutable(ctx, poolID, pgID, epoch, object, digest, size); err != nil {
+			return err
+		}
+	}
+	return Publish(ctx, dataRPC, targets, epoch, object, digest, size)
+}
+
 func ReserveAndPrepare(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string, payload []byte) error {
 	if len(payload) > 4<<20 {
 		return fmt.Errorf("immutable payload exceeds 4 MiB")
@@ -37,6 +74,10 @@ func Prepare(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.
 
 func Verify(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, digest [32]byte, size uint32) error {
 	return replicate(ctx, dataRPC, targets, epoch, object, nil, digest, size, datapb.ImmutableReplicaRequest_VERIFY)
+}
+
+func Publish(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, digest [32]byte, size uint32) error {
+	return replicate(ctx, dataRPC, targets, epoch, object, nil, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH)
 }
 
 func replicate(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, phase datapb.ImmutableReplicaRequest_Phase) error {

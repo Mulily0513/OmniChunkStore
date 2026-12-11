@@ -97,7 +97,10 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
     int rc = record(request.object_name(), &value);
     if (rc == 0) {
         if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
-        if (value.client_prepared() != client_prepared) { done(-EINVAL); return; }
+        if (value.client_prepared() != client_prepared &&
+            !(client_prepared && value.state() == osd::immutable_record::PUBLISHED)) {
+            done(-EINVAL); return;
+        }
         done(value.sha256() == request.sha256() && value.size() == request.data().size()
              ? 0 : -EEXIST);
         return;
@@ -175,7 +178,9 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
         osd::immutable_record value;
         if (const int rc = record(name, &value)) { done(rc); return; }
         if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
-        if (!value.client_prepared()) { done(-EINVAL); return; }
+        if (!value.client_prepared() && value.state() != osd::immutable_record::PUBLISHED) {
+            done(-EINVAL); return;
+        }
         if (value.sha256() != request->sha256() || value.size() != request->expected_size()) {
             done(-EEXIST); return;
         }
@@ -200,7 +205,9 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     if (request->phase() == osd::immutable_replica_request::PUBLISH || client_publish) {
         if (rc) { finish(rc); return; }
         if (value.state() == osd::immutable_record::DELETED) { finish(-ESTALE); return; }
-        if (value.client_prepared() != client_publish || (client_publish && value.size() != request->expected_size())) {
+        const bool legacy_published = client_publish && value.state() == osd::immutable_record::PUBLISHED;
+        if ((value.client_prepared() != client_publish && !legacy_published) ||
+            (client_publish && value.size() != request->expected_size())) {
             finish(-EINVAL); return;
         }
         if (value.sha256() != request->sha256()) { finish(-EEXIST); return; }
@@ -302,11 +309,12 @@ void pg::remove(const osd::delete_request* request, osd::delete_reply* response,
 }
 
 int pg::stat(const std::string& name, uint32_t* size) const {
-    int rc = status();
-    if (rc) return rc;
+    if (_frozen) return -EAGAIN;
+    const bool secondary = _node != primary();
     if (_busy.contains(name) || _replica_busy.contains(name)) return -EAGAIN;
     osd::immutable_record value;
-    rc = record(name, &value);
+    const int rc = record(name, &value);
+    if (secondary && (rc || !value.client_prepared())) return err::PG_NOT_LEADER;
     if (rc) return rc;
     if (value.state() == osd::immutable_record::DELETED) return -ENOENT;
     if (value.state() != osd::immutable_record::PUBLISHED) return -EAGAIN;

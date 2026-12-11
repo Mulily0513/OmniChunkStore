@@ -127,6 +127,18 @@ func (c *Client) ResolveWithExcludedOSDs(
 	return c.resolvePG(ctx, cluster, poolID, pg, excludedOSDs)
 }
 
+func (c *Client) IsImmutable(ctx context.Context, poolID uint64, objectID string) (bool, error) {
+	cluster, err := c.clusterMap(ctx, poolID)
+	if err != nil {
+		return false, err
+	}
+	pg, err := selectPG(cluster.PGs, poolID, objectID)
+	if err != nil {
+		return false, err
+	}
+	return pg.Immutable, nil
+}
+
 func (c *Client) ResolveImmutableReplicas(ctx context.Context, poolID uint64, objectID string) ([]Target, error) {
 	if objectID == "" {
 		return nil, fmt.Errorf("object id is empty")

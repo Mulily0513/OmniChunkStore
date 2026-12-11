@@ -13,6 +13,9 @@ import (
 	"monitor/placement"
 	monitorgrpc "monitor/transport/grpc"
 	"monitor/transport/protocol/generated"
+	"time"
+
+	"omnistorage/sdk/go/replicaverify"
 )
 
 // LeaderCallback restores the monitor state and starts leader-only services
@@ -28,11 +31,16 @@ func LeaderCallback(whoAmI string, ctx context.Context, client *etcdapi.EtcdClie
 	go osdmanager.CheckOsdHeartbeat(ctx, client)
 	go osdmanager.OsdTaskrun(ctx, client)
 	go osdmanager.UpdateClusterIos(ctx, client)
+	verifier := replicaverify.New(3 * time.Second)
+	go func() {
+		<-ctx.Done()
+		verifier.Close()
+	}()
 	go monitorgrpc.Start(
 		ctx,
 		fmt.Sprintf("%s:%d", config.CONFIG.Address, config.CONFIG.Port),
 		NewMonitorService(func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {
-			return handleRequest(request, requestContext, client)
+			return handleRequest(request, requestContext, client, verifier)
 		}),
 	)
 }

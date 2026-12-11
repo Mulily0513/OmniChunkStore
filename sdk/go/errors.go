@@ -1,8 +1,12 @@
 package omnistore
 
 import (
+	"context"
 	"errors"
 	"fmt"
+
+	"google.golang.org/grpc/codes"
+	grpcstatus "google.golang.org/grpc/status"
 
 	"omnistorage/sdk/go/internal/status"
 )
@@ -30,6 +34,21 @@ func mapWireError(err error) error {
 		ErrConflict, ErrDeleted, ErrCorrupt, ErrUnsupported, ErrOutOfRange} {
 		if errors.Is(err, known) {
 			return err
+		}
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	if wire, ok := grpcstatus.FromError(err); ok {
+		switch wire.Code() {
+		case codes.AlreadyExists:
+			return fmt.Errorf("%w: %v", ErrConflict, err)
+		case codes.FailedPrecondition:
+			return fmt.Errorf("%w: %v", ErrDeleted, err)
+		case codes.Canceled:
+			return context.Canceled
+		case codes.DeadlineExceeded:
+			return context.DeadlineExceeded
 		}
 	}
 	var statusErr *status.StatusError

@@ -407,6 +407,8 @@ message Request {
         GetPgOsdInfoRequest  pg_osd_info_request=24;
         ImmutableDecisionQuery immutable_decision_query = 25;
         ImmutableReserveRequest immutable_reserve_request = 26;
+        ImmutableReserveRequest immutable_commit_request = 27;
+        ImmutableDecisionQuery immutable_delete_request = 28;
     }
 }
 

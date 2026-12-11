@@ -10,6 +10,9 @@ import (
 
 	"monitor/metadata"
 	msg "monitor/transport/protocol/generated"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func immutableDecisionKey(pool, pg uint64, object string) string {
@@ -83,6 +86,18 @@ func verifyAndCommitImmutable(ctx context.Context, store *metadata.EtcdClient, p
 			return immutableDecision{}, fmt.Errorf("verify immutable replica %d: %w", member, err)
 		}
 		members = append(members, int32(member))
+	}
+	current, err := immutablePlacement(pool, pg, identity.Epoch)
+	if err != nil {
+		return immutableDecision{}, err
+	}
+	if current.CoreIndex != placement.CoreIndex || len(current.OsdList) != len(placement.OsdList) {
+		return immutableDecision{}, errors.New("immutable placement changed during verification")
+	}
+	for index, member := range current.OsdList {
+		if member != placement.OsdList[index] {
+			return immutableDecision{}, errors.New("immutable placement changed during verification")
+		}
 	}
 	return updateImmutableDecision(ctx, store, pool, pg, object, existing, true, members, members)
 }
@@ -186,11 +201,14 @@ func updateImmutableDecision(ctx context.Context, store *metadata.EtcdClient, po
 			if err := json.Unmarshal([]byte(encoded), &existing); err != nil {
 				return immutableDecision{}, err
 			}
+			if existing.State == immutableDeleted {
+				return immutableDecision{}, status.Error(codes.FailedPrecondition, "immutable object was deleted")
+			}
 			if existing.State != immutableReserved && existing.State != immutableCommitted {
 				return immutableDecision{}, errors.New("immutable decision is not writable")
 			}
 			if existing.Epoch != identity.Epoch || existing.Digest != identity.Digest || existing.Size != identity.Size {
-				return immutableDecision{}, errors.New("immutable identity conflicts with existing decision")
+				return immutableDecision{}, status.Error(codes.AlreadyExists, "immutable identity conflicts with existing decision")
 			}
 			if !commit || existing.State == immutableCommitted {
 				return existing, nil
