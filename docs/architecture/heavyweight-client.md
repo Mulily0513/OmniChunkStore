@@ -653,6 +653,34 @@ from every member. Both scenarios passed.
 
 ### After removal of legacy writer fanout
 
+With durable publication work recorded even for full-copy commits, a fresh
+three-replica TCP/AIO run killed the writer after one replica published and
+restarted Monitor using its original data directory. No SDK Put retry or
+read repair ran. The verifier read the exact payload directly from all
+three OSDs. See `../.cache/heavyweight-autonomous-publish.vQTHnV/result.log`.
+The default full-copy acknowledgement policy is unchanged.
+Separately, the existing Immutable robustness validator checked 297
+operations after an OSD was killed and rejoined on its original disk;
+see `../.cache/heavyweight-robustness-final.sk2hdX/result.log`.
+
+A separate TCP/AIO crash run published to one non-preferred replica, then
+required the writer to exit from `SIGKILL` (status 137). A fresh SDK verified
+the committed decision, List, Stat, and exact Read bytes without replaying
+Put. This does not assert that every replica had already published.
+See `../.cache/heavyweight-publish-crash.4VEUqw/{run.sh,result.log}`.
+The combined protocol and dual-pool API replay, including 0-byte and 4 MiB
+objects, is in `../.cache/heavyweight-final-public-tcp.chIw7D/result.log`.
+
+`TestLiveReservePrepareVerify` also passed a deterministic partial-Publish
+check on three TCP/AIO replicas in WSL. After committing with all replicas
+prepared, the test sends Publish to only one member. That member returns the
+exact payload; the other two return `EAGAIN` without a payload. Replaying
+Commit and publishing to all members then yields the exact payload on each
+replica. This verifies recovery by retry, not autonomous repair of missing data.
+See `../.cache/heavyweight-partial-publish.4Y9d3W/{run.sh,result.log}`. The
+test binary was built from `d34052c9` plus these assertions; the OSD binary
+was reused from the `aafd27e0` build.
+
 The `omnistore-chunkserver` and `test_immutable` targets built successfully.
 The C++ Immutable test and the live TCP `TestLiveReservePrepareVerify` and
 `TestLiveHeavyweightPublicAPI` passed. The two `legacy-seed` / `legacy-upgrade`

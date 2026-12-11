@@ -241,7 +241,7 @@ public:
                _core.owns_leader_completion(term);
     }
 
-    void finish_apply(raft::apply_task task, int result);
+    void finish_apply(raft::apply_task task, int result, int proposal_result = 0);
 
     /**
      * @return index of last applied entry */

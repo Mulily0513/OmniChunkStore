@@ -166,6 +166,26 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	if err := ReserveAndPrepare(ctx, routes, dataRPC, pool, epoch, object, []byte("different")); err == nil {
 		t.Fatal("conflicting identity was reserved")
 	}
+	if len(targets) < 2 {
+		t.Fatal("partial publish requires at least two replicas")
+	}
+	if err := routes.CommitImmutable(ctx, pool, primary.PGID, epoch, object, digest, size); err != nil {
+		t.Fatalf("commit before partial publish: %v", err)
+	}
+	if err := Publish(ctx, dataRPC, targets[:1], epoch, object, digest, size); err != nil {
+		t.Fatalf("publish to one replica: %v", err)
+	}
+	for index, target := range targets {
+		readReply.Reset()
+		err := dataRPC.CallProto(ctx, target.Endpoints, "osd.rpc_service_osd", "process_read", read, readReply)
+		if index == 0 || readReply.GetState() == 0 {
+			if err != nil || readReply.GetState() != 0 || string(readReply.GetData()) != string(payload) {
+				t.Fatalf("published replica %d: %+v, %v", target.OSDID, readReply, err)
+			}
+		} else if err != nil || readReply.GetState() != -11 || len(readReply.GetData()) != 0 {
+			t.Fatalf("unpublished replica %d: %+v, %v", target.OSDID, readReply, err)
+		}
+	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := routes.CommitImmutable(ctx, pool, primary.PGID, epoch, object, digest, uint32(len(payload))); err != nil {
 			t.Fatalf("commit attempt %d: %v", attempt, err)

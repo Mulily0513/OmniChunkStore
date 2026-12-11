@@ -200,7 +200,7 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
 			t.Fatalf("different payload replaced committed identity: %v", err)
 		}
-	case "prepare-kill", "commit-kill":
+	case "prepare-kill", "commit-kill", "partial-publish-kill":
 		prepareCount := os.Getenv("OMNISTORE_IMMUTABLE_TEST_PREPARE_COUNT")
 		if phase == "prepare-kill" && prepareCount != "" {
 			count, err := strconv.Atoi(prepareCount)
@@ -224,8 +224,14 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		} else if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
 			t.Fatal(err)
 		}
-		if phase == "commit-kill" {
+		if phase != "prepare-kill" {
 			if err := impl.routing.CommitImmutable(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if phase == "partial-publish-kill" {
+			if err := immutable.PublishReplica(ctx, impl.transport, targets[0].OSDID, targets[1], immutablePlacementEpoch,
+				ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -233,7 +239,9 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if phase == "commit-kill" {
+		if phase == "partial-publish-kill" {
+			fmt.Println("One replica acknowledged publish; killing client")
+		} else if phase == "commit-kill" {
 			fmt.Println("Commit acknowledged before publish; killing client")
 		} else if prepareCount == "0" {
 			fmt.Println("Reservation acknowledged before prepare; killing client")

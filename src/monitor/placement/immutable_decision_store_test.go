@@ -136,6 +136,19 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		}); err == nil {
 		t.Fatal("commit succeeded without verification")
 	}
+	if _, err := verifyAndCommitImmutable(ctx, store, poolID, 0, "verified", identity,
+		func(_ context.Context, member int32, _ uint32, _ int32, _ immutableDecision) error {
+			if member == 7 {
+				return fmt.Errorf("replica %d unavailable", member)
+			}
+			return nil
+		}); err == nil {
+		t.Fatal("default full-copy policy committed with only two of three durable replicas")
+	}
+	reserved, found, err := getImmutableDecision(ctx, store, poolID, 0, "verified", identity.Epoch)
+	if err != nil || !found || reserved.State != immutableReserved {
+		t.Fatalf("failed full-copy admission changed the reservation: %+v, %t, %v", reserved, found, err)
+	}
 	result, err := verifyAndCommitImmutable(ctx, store, poolID, 0, "verified", identity, verify)
 	close(verified)
 	seen := make(map[int32]bool)
@@ -144,6 +157,10 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	}
 	if err != nil || result.State != immutableCommitted || len(seen) != 3 || !seen[3] || !seen[5] || !seen[7] {
 		t.Fatalf("commit did not verify every authoritative member: %+v %v %v", result, seen, err)
+	}
+	fullCopy, found, err := getImmutableDecision(ctx, store, poolID, 0, "verified", identity.Epoch)
+	if err != nil || !found || !reflect.DeepEqual(fullCopy.PendingRepair, []int32{3, 5, 7}) || fullCopy.DurableReplicaHandoff {
+		t.Fatalf("full-copy commit must persist pending publish without partial acknowledgement: %+v, %t, %v", fullCopy, found, err)
 	}
 
 	if _, err := updateImmutableDecision(ctx, store, poolID, 0, "deleted-during-verify", identity, false, nil, nil); err != nil {

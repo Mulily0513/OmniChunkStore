@@ -19,11 +19,23 @@
 
 using stm_complete = std::function<void (void *, int)>;
 
+class state_machine_apply : public utils::context {
+public:
+    void complete_applied(int proposal_result) {
+        _proposal_result = proposal_result;
+        complete(0);
+    }
+    int proposal_result() const { return _proposal_result; }
+
+private:
+    int _proposal_result{};
+};
+
 class state_machine{
 public:
     virtual ~state_machine() = default;
 
-    virtual void apply(std::shared_ptr<const raft::entry> entry, utils::context *complete) = 0;
+    virtual void apply(std::shared_ptr<const raft::entry> entry, state_machine_apply *complete) = 0;
 
     virtual bool has_snapshot() const = 0;
     virtual void create_snapshot(stm_complete, void*) = 0;

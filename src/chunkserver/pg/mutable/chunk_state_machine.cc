@@ -31,7 +31,7 @@ chunk_state_machine::chunk_state_machine()
     _sockid = spdk_env_get_socket_id(lcore);
 }
 
-void chunk_state_machine::apply(std::shared_ptr<const raft::entry> entry, utils::context *complete){
+void chunk_state_machine::apply(std::shared_ptr<const raft::entry> entry, state_machine_apply *complete){
     if(entry->type == RAFT_LOGTYPE_WRITE){
         osd::write_cmd write;
         write.ParseFromString(entry->metadata);

@@ -222,7 +222,7 @@ class chunk_state_machine : public state_machine, public std::enable_shared_from
 public:
     chunk_state_machine();
 
-    void apply(std::shared_ptr<const raft::entry> entry, utils::context *complete) override;
+    void apply(std::shared_ptr<const raft::entry> entry, state_machine_apply *complete) override;
 
     bool has_snapshot() const override { return bool(_snapshot); }
     void create_snapshot(stm_complete, void*) override;

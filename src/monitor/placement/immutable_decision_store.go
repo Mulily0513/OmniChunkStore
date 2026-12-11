@@ -272,10 +272,8 @@ func persistImmutableDecision(ctx context.Context, store *metadata.EtcdClient, p
 			if err != nil {
 				return immutableDecision{}, err
 			}
-			if minimum < len(members) {
-				next.PendingRepair = append([]int32(nil), members...)
-				next.DurableReplicaHandoff = true
-			}
+			next.PendingRepair = append([]int32(nil), members...)
+			next.DurableReplicaHandoff = minimum < len(members)
 		}
 		value, err := json.Marshal(next)
 		if err != nil {

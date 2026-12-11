@@ -60,6 +60,51 @@ exist at admission, not which value wins. Setting it to one permits one
 durable copy at admission and therefore does not tolerate loss of that copy
 before repair; use the default unless that availability tradeoff is intended.
 
+This design keeps payload bytes off Monitor, but does not keep Monitor off
+the normal Immutable create path. A new create needs Reserve and Commit,
+and each OSD checks the committed identity before accepting Client Publish.
+The tradeoff is a single authoritative identity even for non-intersecting
+durability sets. This differs from the original requirement to keep Monitor
+off the default write path; the current implementation does not meet it.
+
+Moving the decision off Monitor requires a separate authority for the
+object identity, not merely a different payload acknowledgement threshold.
+For example, with three replicas and MinCopy=1, two isolated writers can
+each obtain a durable acknowledgement for a different payload. Local
+create-if-absent cannot resolve that case. A metadata-only PG decision
+quorum using the existing Raft implementation is a candidate, not an
+implemented feature. It would have to own the reservation, commit and
+tombstone together, fence stale epochs, and recover decisions after a
+leader change, while leaving direct client payload fanout unchanged.
+
+The cutover must preserve two existing transaction boundaries. Commit
+makes both the identity and the List entry visible in the same transaction;
+the final delete acknowledgement removes the List entry in the same
+transaction that records the terminal tombstone. A PG decision state
+machine can derive its local listing from those same applied decisions
+instead of updating a second authority over RPC. A pool-wide List would
+then merge the ordered PG results and fail explicitly on an unavailable
+PG, rather than silently omit keys. Existing pools need a fenced migration:
+quiesce legacy writers and repair, transfer reservations, committed records,
+pending work and tombstones, then enable only the new decision authority.
+Dual writing does not provide an atomic cutover.
+
+The candidate integration point is `pg_group` calling `raft_new` with a
+`state_machine`, disk log and shard-local KV store. The existing PG manager
+still routes Raft lifecycle and RPCs through Mutable PGs; Immutable PGs do not
+currently participate. The first integration gate is a three-OSD decision
+group on the existing shard executor: race two reservations with different
+digests, stop the leader after commit, and confirm the successor observes the
+winning identity and rejects the other. The test must not use a Monitor CAS
+as a fallback or carry payload bytes in Raft entries.
+
+The adapter needs separate application and proposal outcomes. In
+`raft_apply.cc`, `finish_apply` treats a nonzero result as an unapplied
+entry; returning `EEXIST` for a losing reservation through that callback
+would stall replay. A rejected business command is an applied no-op with
+a deterministic proposal error. Only inability to apply or persist it
+should report failure to Raft; do not advance the checkpoint in that case.
+
 Read and Stat try the first member from the placement map without a Raft
 leader lookup. If the read falls back to another replica, it validates the
 committed identity with Monitor and verifies the payload before returning it.

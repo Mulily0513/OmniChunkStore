@@ -17,7 +17,7 @@
 
 #include <chrono>
 
-struct apply_complete : public utils::context{
+struct apply_complete : public state_machine_apply {
     apply_complete(raft::apply_task _task, raft_server_t* _raft, const char* _operation)
     : task(_task)
     , raft(_raft)
@@ -34,7 +34,7 @@ struct apply_complete : public utils::context{
           std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - started_at).count(),
           r);
-        raft->finish_apply(task, r);
+        raft->finish_apply(task, r, proposal_result());
     }
     raft::apply_task task;
     raft_server_t* raft;
@@ -42,14 +42,14 @@ struct apply_complete : public utils::context{
     std::chrono::steady_clock::time_point started_at;
 };
 
-void raft_server_t::finish_apply(raft::apply_task task, int result)
+void raft_server_t::finish_apply(raft::apply_task task, int result, int proposal_result)
 {
     const auto previous = _core.applied_index();
     switch (_core.applied(task, result == err::E_SUCCESS)) {
     case raft::apply_result::stale:
         return;
     case raft::apply_result::advanced:
-        _log->raft_write_entry_finish(task.index, task.index, result);
+        _log->raft_write_entry_finish(task.index, task.index, proposal_result);
         _log->set_applied_index(previous, task.index);
         break;
     case raft::apply_result::failed:
