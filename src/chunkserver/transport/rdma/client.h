@@ -251,7 +251,7 @@ public:
     private:
 
         bool is_reach_max_send_wr(const size_t send_count) noexcept {
-            return _onflight_send_wr + send_count >= _sock->max_slient_wr() - 1;
+            return _unsignaled_posted_wr + send_count >= _sock->max_slient_wr() - 1;
         }
 
         void set_failed_msg(google::protobuf::RpcController* ctrlr) {
@@ -282,11 +282,18 @@ public:
                 _should_signal = is_reach_max_send_wr(n_wrs);
 
                 head_wr = make_wr(_should_signal);
-                _onflight_send_wr += n_wrs;
-
             }
 
-            return _sock->send(head_wr);
+            auto result = _sock->send(head_wr);
+            if (!_opts->ep->qp_sig_all) {
+                const auto posted = result ? socket::posted_prefix(head_wr, result->bad_wr, n_wrs) : n_wrs;
+                if (posted && (head_wr->send_flags & IBV_SEND_SIGNALED)) {
+                    _unsignaled_posted_wr = posted - 1;
+                } else {
+                    _unsignaled_posted_wr += posted;
+                }
+            }
+            return result;
         }
 
         auto send_finish_request(const uint32_t req_key) {
@@ -314,7 +321,9 @@ public:
                 }, should_signal);
             }, trans_data->meatdata_capacity());
 
-            if (ret) { trans_data->mark_bad_send(ret->bad_wr); }
+            if (ret && !trans_data->mark_bad_send(ret->bad_wr)) {
+                ret->err = std::error_code{EIO, std::system_category()};
+            }
 
             return ret;
         }
@@ -327,7 +336,9 @@ public:
                 }, should_signal);
             }, trans_data->data_capacity());
 
-            if (ret) { trans_data->mark_bad_read(ret->bad_wr); }
+            if (ret && !trans_data->mark_bad_read(ret->bad_wr)) {
+                ret->err = std::error_code{EIO, std::system_category()};
+            }
 
             return ret;
         }
@@ -335,11 +346,12 @@ public:
         int process_request_once(std::unique_ptr<rpc_request>& req) {
             if (_state != state::running) { return -ENOLINK; }
             if (is_timeout(req.get())) {
+                if (!req->request_data->has_partial_send()) return -EINVAL;
                 fail_after_disconnect(*req, "timeout");
                 return -EAGAIN;
             }
 
-            if (not req->request_data->is_ready()) {
+            if (not req->request_data->is_ready(true)) {
                 SPDK_DEBUGLOG(
                   msg,
                   "not enough chunks for request %d, which needs %ld bytes\n",
@@ -379,8 +391,8 @@ public:
             auto err = send_metadata_request(req_ptr->request_data.get());
             if (err and err->err.value() == ENOMEM) {
                 SPDK_NOTICELOG(
-                  "Post the metadata of request %d return enomem, onflight_send_wr: %d\n",
-                  req_ptr->request_key, _onflight_send_wr);
+                  "Post the metadata of request %d return enomem, unsignaled_posted_wr: %d\n",
+                  req_ptr->request_key, _unsignaled_posted_wr);
                 return -EAGAIN;
             }
 
@@ -441,7 +453,7 @@ public:
         }
 
         void check_response_timeout() {
-            if (_state != state::running || (_unresponsed_requests.empty() && _send_read_requests.empty())) return;
+            if (_state != state::running || _unresponsed_requests.empty()) return;
             const auto now = std::chrono::system_clock::now();
             if (now < _next_timeout_check) return;
             _next_timeout_check = now + std::chrono::milliseconds(10);
@@ -451,9 +463,6 @@ public:
                     fail_after_disconnect(*request, "timeout");
                     return;
                 }
-            }
-            if (!_send_read_requests.empty() && _send_read_requests.front()->start_at < oldest) {
-                fail_after_disconnect(*_send_read_requests.front(), "timeout");
             }
         }
 
@@ -649,6 +658,7 @@ public:
             auto rc = process_request_once(*it);
 
             if (rc == -EAGAIN) {
+                _busy_list->splice(_busy_list->end(), *_busy_list, busy_it);
                 return false;
             }
 
@@ -725,11 +735,12 @@ public:
             }
 
             if (rc == -EAGAIN) {
+                const bool progressed = erase_it_end != _priority_onflight_requests.begin();
                 _priority_onflight_requests.erase(
                   _priority_onflight_requests.begin(),
                   erase_it_end);
-
-                return true;
+                _busy_priority_list->splice(_busy_priority_list->end(), *_busy_priority_list, busy_it);
+                return progressed;
             }
 
             _priority_onflight_requests.clear();
@@ -752,8 +763,8 @@ public:
             if (err) {
                 if (err->err.value() == ENOMEM) {
                     SPDK_NOTICELOG(
-                      "Post free wr of request %u return enomem, onflight_send_wr: %d\n",
-                      head, _onflight_send_wr);
+                      "Post free wr of request %u return enomem, unsignaled_posted_wr: %d\n",
+                      head, _unsignaled_posted_wr);
                     return false;
                 }
 
@@ -773,20 +784,28 @@ public:
             }
 
             auto& req = _send_read_requests.front();
-            if (!req->reply_data->is_ready()) return false;
+            if (is_timeout(req.get())) {
+                fail_after_disconnect(*req, "timeout");
+                return true;
+            }
+            if (!req->reply_data->is_ready()) {
+                _send_read_requests.splice(_send_read_requests.end(), _send_read_requests,
+                                           _send_read_requests.begin());
+                return false;
+            }
             auto err = send_read_request(req->reply_data.get());
             if (err) {
                 if (err->err.value() == ENOMEM) {
                     SPDK_NOTICELOG(
                       "enomem for post read wr of request %d, on_flight_send_wr: %d\n",
-                      req->request_key, _onflight_send_wr);
+                      req->request_key, _unsignaled_posted_wr);
                     return true;
                 }
 
                 SPDK_ERRLOG(
                   "ERROR: Post send work request error '%s'\n",
                   err->err.message().c_str());
-                _ctrl_ops.push_back(std::make_unique<control_operation>(state::shutdown));
+                fail_after_disconnect(*req, err->err.message());
                 return true;
             }
 
@@ -817,6 +836,7 @@ public:
             }
 
             if (not stack_ptr->reply_data->is_rdma_read_complete()) {
+                _wait_read_requests.splice(_wait_read_requests.end(), _wait_read_requests, _wait_read_requests.begin());
                 return false;
             }
 
@@ -872,11 +892,6 @@ public:
 
             switch (cqe->opcode) {
             case ::IBV_WC_SEND: {
-                auto max_wr = _sock->max_slient_wr();
-                _onflight_send_wr -= max_wr;
-                if (static_cast<uint32_t>(_onflight_send_wr) < max_wr) {
-                    _should_signal = false;
-                }
                 break;
             }
             case ::IBV_WC_RECV: {
@@ -1074,7 +1089,7 @@ public:
                 if (_shutdown_timeout < std::chrono::system_clock::now() &&
                     !shutdown_drained()) {
                     SPDK_WARNLOG(
-                      "shutdown timeout with pending state: conn id %lu, dispatch id %lu, onflight=%lu priority_onflight=%lu wait_read=%lu send_read=%lu unresponsed=%lu external_send=%lu cqes=%lu onflight_send_wr=%d\n",
+                      "shutdown timeout with pending state: conn id %lu, dispatch id %lu, onflight=%lu priority_onflight=%lu wait_read=%lu send_read=%lu unresponsed=%lu external_send=%lu cqes=%lu unsignaled_posted_wr=%d\n",
                       conn_id.value(),
                       dispatch_id,
                       _onflight_requests.size(),
@@ -1084,7 +1099,7 @@ public:
                       _unresponsed_requests.size(),
                       _external_send_ctx.size(),
                       cqe_list.size(),
-                      _onflight_send_wr);
+                      _unsignaled_posted_wr);
                 }
                 free_resources();
                 _state = state::termianted;
@@ -1137,7 +1152,7 @@ public:
                 _recv_pool->put_bulk(std::move(_recv_ctx), _opts->per_post_recv_num);
             }
             if (_recv_pool) {
-                _recv_pool->free();
+                _recv_pool->close();
                 _recv_pool.reset();
             }
 
@@ -1254,7 +1269,7 @@ public:
         spdk_thread* const _owner;
 
         bool _should_signal{false};
-        int32_t _onflight_send_wr{0};
+        int32_t _unsignaled_posted_wr{0};
         int64_t _onflight_rpc_task_size{0};
         int _sock_id{SPDK_ENV_SOCKET_ID_ANY};
         std::chrono::system_clock::time_point _shutdown_timeout{};
@@ -1399,11 +1414,11 @@ private:
         _busy_priority_connections->clear();
 
         if (_meta_pool) {
-            _meta_pool->free();
+            _meta_pool->close();
             _meta_pool.reset();
         }
         if (_data_pool) {
-            _data_pool->free();
+            _data_pool->close();
             _data_pool.reset();
         }
         _wcs.reset();

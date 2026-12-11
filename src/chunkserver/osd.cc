@@ -38,6 +38,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <unistd.h>
 
@@ -199,17 +200,25 @@ int osd_app::run(int argc, char** argv, int ready_fd) {
     const auto rc = spdk_app_start(&opts, [](void* arg) { static_cast<osd_app*>(arg)->start(); }, this);
     active_app = nullptr;
     remove_bdev_config();
+    for (const auto& pool : _payload_pools) pool->close();
+    const auto registered_payload_regions = msg::rdma::shared_payload_mr_count.load(std::memory_order_acquire);
+    if (registered_payload_regions != 0) {
+        SPDK_ERRLOG("Cannot finalize SPDK: %zu shared DMA registrations are still active\n",
+                    registered_payload_regions);
+        std::_Exit(EXIT_FAILURE);
+    }
     for (const auto& pool : _payload_pools) {
-        const auto stats = pool->stats();
-        if (stats.blocks_in_use != 0) {
-            SPDK_ERRLOG("DMA payload pool shard %u still has %zu/%zu blocks in use at shutdown\n",
-                        pool->owner_shard(), stats.blocks_in_use, pool->block_count());
-            if (!_exit_code) _exit_code = -EBUSY;
+        if (pool.use_count() != 1 || !pool->drained()) {
+            SPDK_ERRLOG("Cannot finalize SPDK: DMA pool shard %u still has %ld owners and %zu/%zu blocks in use\n",
+                        pool->owner_shard(), pool.use_count(), pool->stats().blocks_in_use, pool->block_count());
+            std::_Exit(EXIT_FAILURE);
         }
-        pool->close();
     }
     _payload_pools.clear();
-    if (!buffer_pool_fini() && !_exit_code) _exit_code = -EBUSY;
+    if (!buffer_pool_fini()) {
+        SPDK_ERRLOG("Cannot finalize SPDK: record buffer leases are still active\n");
+        std::_Exit(EXIT_FAILURE);
+    }
     spdk_app_fini();
     utils::unclaim_cores();
     return _exit_code ? _exit_code : rc;

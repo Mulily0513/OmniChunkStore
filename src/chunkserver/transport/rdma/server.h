@@ -64,7 +64,7 @@ private:
         std::unordered_map<work_request_id::value_type, memory_pool<::ibv_recv_wr>::net_context*> recv_ctx_map{};
         std::unordered_map<transport_data::correlation_index_type, active_rpc> rpc_tasks{};
         bool should_signal{false};
-        int32_t onflight_send_wr{0};
+        int32_t unsignaled_posted_wr{0};
     };
 
     struct rpc_task {
@@ -83,12 +83,8 @@ private:
         std::optional<status> reply_status{};
         bool reply_serialized{};
         std::chrono::system_clock::time_point start_at{std::chrono::system_clock::now()};
+        std::optional<std::chrono::steady_clock::time_point> payload_wait_until;
         server* this_server{nullptr};
-    };
-
-    struct timed_out_read {
-        std::shared_ptr<connection_record> connection;
-        std::unique_ptr<transport_data> data;
     };
 
 public:
@@ -274,8 +270,8 @@ public:
     server& operator=(server&&) = delete;
 
     ~server() noexcept {
-        for (auto& conn : _connections) {
-            conn.second->sock->close();
+        for (auto& [id, conn] : _connections) {
+            release_connection_buffers(*conn);
         }
     }
 
@@ -306,14 +302,17 @@ private:
         _reply_task_list.push_back(std::move(task));
     }
 
+    void release_connection_buffers(connection_record& conn) noexcept {
+        conn.sock->close();
+        conn.recv_ctx_map.clear();
+        if (conn.recv_ctx) conn.recv_pool->put_bulk(std::move(conn.recv_ctx), _opts->per_post_recv_num);
+        conn.rpc_tasks.clear();
+    }
+
     void close_connection(connection_record* conn) {
         if (conn->sock->is_closed()) return;
         auto* sock_cm_id = conn->sock->id();
-
-        conn->sock->close();
-        conn->recv_ctx_map.clear();
-        conn->recv_pool->put_bulk(std::move(conn->recv_ctx), _opts->per_post_recv_num);
-        conn->rpc_tasks.clear();
+        release_connection_buffers(*conn);
         _cqe_dispatch_map.erase(conn->dispatch_id.dispatch_id());
         _cm_records.erase(sock_cm_id);
         _connections.erase(sock_cm_id);
@@ -469,7 +468,7 @@ private:
 
     [[gnu::always_inline]] bool
     is_reach_max_send_wr(connection_record* conn, const size_t send_count) noexcept {
-        return conn->onflight_send_wr + send_count >= conn->sock->max_slient_wr() - 1;
+        return conn->unsignaled_posted_wr + send_count >= conn->sock->max_slient_wr() - 1;
     }
 
     auto send_request(std::function<::ibv_send_wr*(bool)> make_wr, connection_record* conn, const size_t n_wrs) {
@@ -479,10 +478,18 @@ private:
         } else {
             conn->should_signal = is_reach_max_send_wr(conn, n_wrs);
             head_wr = make_wr(conn->should_signal);
-            conn->onflight_send_wr += n_wrs;
         }
 
-        return conn->sock->send(head_wr);
+        auto result = conn->sock->send(head_wr);
+        if (!_opts->ep->qp_sig_all) {
+            const auto posted = result ? socket::posted_prefix(head_wr, result->bad_wr, n_wrs) : n_wrs;
+            if (posted && (head_wr->send_flags & IBV_SEND_SIGNALED)) {
+                conn->unsignaled_posted_wr = posted - 1;
+            } else {
+                conn->unsignaled_posted_wr += posted;
+            }
+        }
+        return result;
     }
 
     auto send_metadata_request(connection_record* conn, transport_data* request_data) {
@@ -493,7 +500,9 @@ private:
             }, should_signal);
         }, conn, request_data->meatdata_capacity());
 
-        if (ret) { request_data->mark_bad_send(ret->bad_wr); }
+        if (ret && !request_data->mark_bad_send(ret->bad_wr)) {
+            ret->err = std::error_code{EIO, std::system_category()};
+        }
 
         return ret;
     }
@@ -506,7 +515,9 @@ private:
             }, should_signal);
         }, conn, request_data->data_capacity());
 
-        if (ret) { request_data->mark_bad_read(ret->bad_wr); }
+        if (ret && !request_data->mark_bad_read(ret->bad_wr)) {
+            ret->err = std::error_code{EIO, std::system_category()};
+        }
 
         return ret;
     }
@@ -552,9 +563,7 @@ private:
             make_response_data(task, status::server_error);
             return;
         }
-        // A response waiting for an encoding slot must not hold a DMA slot
-        // that another pending response needs in order to make progress.
-        if (!task->response_data->is_ready()) {
+        if (!_reply_task_list.empty() || !task->response_data->is_ready()) {
             if (auto bytes = task->rpc_ctrlr->take_response_bytes()) {
                 // At most eight staged payloads of up to 4 MiB per Shard.
                 constexpr size_t max_staged_replies = 8;
@@ -739,11 +748,10 @@ private:
         }
         const bool read_complete = task->request_data->is_rdma_read_complete();
         if (is_timeout(task.get())) {
-            // The timeout response may be sent before the NIC has finished
-            // writing. Keep the registered destination out of the pool.
             if (!read_complete)
-                _timed_out_reads.push_back({task->conn, std::move(task->request_data)});
-            handle_timeout_task(std::move(task));
+                close_connection(task->conn.get());
+            else
+                handle_timeout_task(std::move(task));
             _read_task_list.pop_front();
             return SPDK_POLLER_BUSY;
         }
@@ -796,6 +804,23 @@ private:
         }
 
         if (not task->request_data->is_ready()) {
+            if (!task->request_data->has_partial_read() &&
+                !task->request_data->payload_capacity_available()) {
+                constexpr auto payload_wait_budget = std::chrono::milliseconds{10};
+                const auto now = std::chrono::steady_clock::now();
+                if (!task->payload_wait_until)
+                    task->payload_wait_until = now + payload_wait_budget;
+                if (now < *task->payload_wait_until)
+                    return SPDK_POLLER_IDLE;
+                SPDK_WARNLOG("Reject RDMA request %u: payload capacity wait expired, bytes=%zu\n",
+                             task->id, task->request_data->serilaized_size());
+                task->request_data.reset();
+                make_response_data(task.get(), status::server_error);
+                if (!try_send_reply(*task))
+                    _reply_task_list.push_back(std::move(task));
+                _task_list.pop_front();
+                return SPDK_POLLER_BUSY;
+            }
             SPDK_DEBUGLOG(msg, "rpc task %d, transport data is not complete\n", task->id);
             return SPDK_POLLER_IDLE;
         }
@@ -827,11 +852,6 @@ private:
 
         switch (cqe->opcode) {
         case ::IBV_WC_SEND: {
-            auto max_wr = conn->sock->max_slient_wr();
-            conn->onflight_send_wr -= max_wr;
-            if (static_cast<uint32_t>(conn->onflight_send_wr) < max_wr) {
-                conn->should_signal = false;
-            }
             return false;
         }
         case ::IBV_WC_RECV: {
@@ -962,12 +982,10 @@ private:
         }
 
         for (auto& [id, connection] : _connections) {
-            connection->sock->close();
-            connection->rpc_tasks.clear();
+            release_connection_buffers(*connection);
         }
         _task_list.clear();
         _read_task_list.clear();
-        _timed_out_reads.clear();
         _reply_task_list.clear();
         _connections.clear();
         _cqe_dispatch_map.clear();
@@ -979,8 +997,8 @@ private:
         _rdma_server_drain_poller.unregister_poller();
         SPDK_NOTICELOG("RDMA server CM, I/O and drain pollers unregistered\n");
 
-        _meta_pool->free();
-        _data_pool->free();
+        _meta_pool->close();
+        _data_pool->close();
         _stop_finished = true;
 
         if (_stop_ctx->on_stop_cb) {
@@ -1048,18 +1066,6 @@ public:
         advance(self->_task_list, &server::handle_rpc_task);
         advance(self->_read_task_list, &server::handle_rdma_read_task);
         advance(self->_reply_task_list, &server::handle_rpc_reply);
-        auto& reads = self->_timed_out_reads;
-        constexpr size_t reap_budget = 8;
-        const auto count = std::min(reap_budget, reads.size());
-        for (size_t i = 0; i < count; ++i) {
-            const auto& read = reads.front();
-            if (read.connection->sock->is_closed() || read.data->is_rdma_read_complete()) {
-                reads.pop_front();
-                busy = true;
-            } else {
-                reads.splice(reads.end(), reads, reads.begin());
-            }
-        }
         return busy ? SPDK_POLLER_BUSY : SPDK_POLLER_IDLE;
     }
 
@@ -1131,7 +1137,8 @@ public:
 
         auto completed = std::move(it->second);
         _on_fligh_tasks.erase(it);
-        if (!_reply_task_list.empty() || !try_send_reply(*completed))
+        if ((!_reply_task_list.empty() && !completed->response_data->is_inlined()) ||
+            !try_send_reply(*completed))
             _reply_task_list.push_back(std::move(completed));
     }
 
@@ -1373,7 +1380,6 @@ private:
     std::shared_ptr<memory_pool<::ibv_recv_wr>> _recv_pool{nullptr};
     std::list<std::unique_ptr<rpc_task>> _task_list{};
     std::list<std::unique_ptr<rpc_task>> _read_task_list{};
-    std::list<timed_out_read> _timed_out_reads;
     std::unordered_map<rpc_task::server_id_type, std::unique_ptr<rpc_task>> _on_fligh_tasks{};
     std::list<std::unique_ptr<rpc_task>> _reply_task_list{};
 

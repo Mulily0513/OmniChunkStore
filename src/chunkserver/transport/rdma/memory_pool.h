@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -68,7 +69,6 @@ public:
                 if (!region || region_size < _element_size ||
                     _payload_pool->block_size() < _element_size)
                     throw std::invalid_argument("Runtime DMA payload pool is smaller than RDMA element size");
-                _mr_backing = std::make_unique<decltype(_payload_pool)>(_payload_pool);
                 _shared_mr = ::ibv_reg_mr(
                     pd, region, region_size,
                     IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
@@ -110,7 +110,7 @@ public:
                 }
             }
         } catch (...) {
-            (void)release_storage();
+            if (!release_storage()) std::_Exit(EXIT_FAILURE);
             throw;
         }
     }
@@ -120,10 +120,7 @@ public:
     memory_pool& operator=(const memory_pool&) = delete;
     memory_pool& operator=(memory_pool&&) = delete;
 
-    ~memory_pool() noexcept {
-        // If the provider still owns the MR, keep its backing alive until process exit.
-        if (!free() && _mr_backing) (void)_mr_backing.release();
-    }
+    ~memory_pool() noexcept { close(); }
 
     net_context* get() noexcept {
         if (_closing || _available.empty()) return nullptr;
@@ -238,11 +235,13 @@ public:
             required_payload_blocks(bytes) <= _payload_pool->block_count());
     }
     size_t element_size() const noexcept { return _element_size; }
-    bool has_payload_capacity(size_t bytes) const noexcept {
+    bool has_payload_capacity(size_t bytes, bool preserve_receive_slot = false) const noexcept {
         if (_closing) return false;
         if (!_payload_pool) return true;
         if (!_payload_pool->accepting()) return false;
-        return required_payload_blocks(bytes) <= _payload_pool->available_blocks();
+        const auto demand = required_payload_blocks(bytes);
+        const auto reserve = preserve_receive_slot && demand < _payload_pool->block_count();
+        return demand + reserve <= _payload_pool->available_blocks();
     }
 
 private:
@@ -253,6 +252,10 @@ private:
     }
 
 public:
+
+    void close() noexcept {
+        if (!free()) std::_Exit(EXIT_FAILURE);
+    }
 
     // Keep registered memory alive when a caller failed to drain posted WRs.
     bool free() noexcept {
@@ -280,7 +283,10 @@ private:
         } else if (_net_ctx_ptr) {
             for (size_t i = 0; i < _registered_count; ++i) {
                 if (_net_ctx_ptr[i].mr) {
-                    if (::ibv_dereg_mr(_net_ctx_ptr[i].mr) != 0) return false;
+                    if (::ibv_dereg_mr(_net_ctx_ptr[i].mr) != 0) {
+                        SPDK_ERRLOG("Cannot deregister DMA MR %zu for pool %s\n", i, _name.c_str());
+                        return false;
+                    }
                     _net_ctx_ptr[i].mr = nullptr;
                 }
             }
@@ -299,7 +305,6 @@ private:
         _constructed_count = 0;
         _available.clear();
         _payload_pool.reset();
-        _mr_backing.reset();
         return true;
     }
 
@@ -314,7 +319,6 @@ private:
     net_context* _net_ctx_ptr{};
     ibv_mr* _shared_mr{};
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
-    std::unique_ptr<decltype(_payload_pool)> _mr_backing;
     std::vector<net_context*> _available;
 };
 

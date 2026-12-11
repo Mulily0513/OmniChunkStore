@@ -9,6 +9,41 @@
 #include <latch>
 #include <vector>
 
+namespace {
+bool test_shared_replica_payload() {
+    runtime::memory::dma_buffer_pool pool({.block_size = 4096, .block_count = 1,
+                                          .name = "replica_payload"});
+    if (!pool.init()) return false;
+    auto application = pool.allocate(4096, true);
+    if (!application) return false;
+    application.data()[0] = 'P';
+    const auto* address = application.data();
+    auto first = application;
+    auto second = application;
+    auto third = application;
+    auto late_device_access = third;
+    if (first.data() != address || second.data() != address || third.data() != address ||
+        late_device_access.data() != address || pool.stats().blocks_in_use != 1) return false;
+
+    first = {};
+    second = {};
+    application = {};
+    if (pool.allocate(1) || third.data()[0] != 'P') return false;
+    auto retry = third;
+    third = {};
+    if (pool.allocate(1) || retry.data() != address) return false;
+    retry = {};
+    if (pool.allocate(1) || late_device_access.data()[0] != 'P') return false;
+    late_device_access = {};
+    auto recycled = pool.allocate(4096, true);
+    if (!recycled || recycled.data() != address || recycled.data()[0] != 0) return false;
+    pool.close();
+    if (pool.drained() || pool.allocate(1)) return false;
+    recycled = {};
+    return pool.drained();
+}
+}
+
 struct spdk_mempool {
     size_t element_size{};
     std::vector<void*> allocated;
@@ -165,6 +200,10 @@ int main() {
     orphan = {};
     if (dma_frees != frees_before_orphan + 1) return 1;
 
+    if (!test_shared_replica_payload()) {
+        std::fputs("shared replica DMA payload was not retained until final device completion\n", stderr);
+        return 1;
+    }
     std::puts("bounded DMA pool ownership, alignment, exhaustion, reuse and cross-thread release passed");
     return 0;
 }

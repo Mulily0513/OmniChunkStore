@@ -1,12 +1,15 @@
 // Copyright (c) 2026 OmniStore contributors. Licensed under Mulan PSL v2.
 #include "transport/rdma/memory_pool.h"
 #include "transport/rdma/transport_data.h"
+#include "transport/rdma/socket.h"
 #include <google/protobuf/wrappers.pb.h>
 #undef ibv_reg_mr
 
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <vector>
 
 struct spdk_mempool {
@@ -21,6 +24,7 @@ size_t register_calls = 0;
 int last_registration_access = 0;
 size_t deregister_calls = 0;
 bool fail_deregistration = false;
+bool unexpected_dma_free = false;
 size_t fail_registration_call = 0;
 size_t dma_frees = 0;
 size_t mempool_frees = 0;
@@ -45,6 +49,7 @@ void* spdk_malloc(size_t size, size_t align, uint64_t*, int, uint32_t) {
 }
 void spdk_free(void* value) {
     if (value) {
+        if (unexpected_dma_free) std::_Exit(90);
         ++dma_frees;
         std::free(value);
     }
@@ -100,6 +105,29 @@ void spdk_log(spdk_log_level, const char*, int, const char*, const char*, ...) {
 int main() {
     using pool_type = msg::rdma::memory_pool<ibv_send_wr>;
     auto* pd = reinterpret_cast<ibv_pd*>(uintptr_t{0x1000});
+    for (bool fail_registration_rollback : {false, true}) {
+        const auto child = fork();
+        if (child < 0) return 1;
+        if (child == 0) {
+            try {
+                if (fail_registration_rollback) {
+                    fail_registration_call = 2;
+                    fail_deregistration = true;
+                    unexpected_dma_free = true;
+                }
+                pool_type pool(pd, "fail-closed", 3, 4096);
+                fail_deregistration = true;
+                unexpected_dma_free = true;
+                pool.close();
+            } catch (...) {
+                std::_Exit(91);
+            }
+            std::_Exit(92);
+        }
+        int status{};
+        if (waitpid(child, &status, 0) != child || !WIFEXITED(status) ||
+            WEXITSTATUS(status) != EXIT_FAILURE) return 1;
+    }
     {
         pool_type pool(pd, "pool", 3, 4096, 0, 0);
         auto bulk = pool.get_bulk(2);
@@ -257,12 +285,28 @@ int main() {
             waiting.serialize_data(nullptr, 0, &staged);
         }
         const google::protobuf::BytesValue empty;
+        {
+            const auto full_pool_payload = 4 * (dma->block_size() - dma->block_size() % data->element_size());
+            if (!data->has_payload_capacity(full_pool_payload, true)) return 1;
+            auto first = dma->allocate(1);
+            auto second = dma->allocate(1);
+            auto third = dma->allocate(1);
+            if (!first || !second || !third) return 1;
+            transport_data pending(3, input.ByteSizeLong(), meta, data);
+            if (pending.is_ready(true) || dma->available_blocks() != 1) return 1;
+            if (!pending.is_ready() || dma->available_blocks() != 0) return 1;
+        }
         for (const size_t payload_size : {4U * 1024 * 1024, 8U * 1024 * 1024}) {
         input.set_value(std::string(payload_size, char(0x5a)));
         const auto owned = std::make_shared<const std::string>(input.value());
         const msg::response_bytes attached{1, std::shared_ptr<const char>(owned, owned->data()), owned->size()};
         for (const auto* external : {static_cast<const msg::response_bytes*>(nullptr), &attached}) {
+            const auto payload_slots = dma->available_blocks();
+            const auto metadata_contexts = meta->size();
+            const auto data_contexts = data->size();
             transport_data sender(1, external ? external->encoded_size() : input.ByteSizeLong(), meta, data);
+            if (dma->available_blocks() != payload_slots || meta->size() != metadata_contexts ||
+                data->size() != data_contexts) return 1;
             transport_data receiver(data);
             if (!sender.is_ready() || sender.is_inlined()) return 1;
             sender.serialize_data(nullptr, 0, external ? &empty : &input, external);
@@ -270,20 +314,57 @@ int main() {
             while (auto slot = dma->allocate(1)) held_slots.push_back(std::move(slot));
             if (held_slots.empty()) return 1;
             auto* ctx = recv.get();
-            for (auto* wr = sender.make_send_request([] { return 1; }); wr; wr = wr->next) {
+            auto* first_send = sender.make_send_request([] { return 1; });
+            if (!first_send || !first_send->next) return 1;
+            auto* unposted_send = first_send->next;
+            ibv_send_wr unrelated_send{};
+            const auto send_count = sender.meatdata_capacity();
+            if (msg::rdma::socket::posted_prefix(first_send, first_send, send_count) != 0 ||
+                msg::rdma::socket::posted_prefix(first_send, unposted_send, send_count) != 1 ||
+                msg::rdma::socket::posted_prefix(first_send, nullptr, send_count) != 0 ||
+                msg::rdma::socket::posted_prefix(first_send, &unrelated_send, send_count) != 0) return 1;
+            if (!sender.mark_bad_send(unposted_send) ||
+                sender.make_send_request([] { return 2; }, true) != unposted_send ||
+                !(unposted_send->send_flags & IBV_SEND_SIGNALED) ||
+                (first_send->send_flags & IBV_SEND_SIGNALED)) return 1;
+            for (unsigned attempt = 0; attempt < 3; ++attempt) {
+                if (sender.meatdata_capacity() != send_count - 1 ||
+                    msg::rdma::socket::posted_prefix(unposted_send, unposted_send,
+                                                     sender.meatdata_capacity()) != 0 ||
+                    !sender.mark_bad_send(unposted_send) ||
+                    sender.make_send_request([] { return 2; }, true) != unposted_send) return 1;
+            }
+            for (auto* wr = first_send; wr; wr = wr->next) {
                 std::memcpy(ctx->data, reinterpret_cast<const void*>(wr->sg_list->addr), 1024);
                 receiver.from_net_context(ctx);
             }
             recv.put(ctx);
-            if (!receiver.is_metadata_complete() || receiver.is_ready()) return 1;
+            const auto failures_before_probe = dma->stats().allocations_failed;
+            if (!receiver.is_metadata_complete() || !receiver.fits_pool_capacity() ||
+                receiver.payload_capacity_available() || receiver.is_ready() ||
+                dma->stats().allocations_failed != failures_before_probe) return 1;
             held_slots.clear();
-            if (!receiver.is_ready()) return 1;
+            if (!receiver.payload_capacity_available() || !receiver.is_ready()) return 1;
             size_t read_bytes = 0;
-            for (auto* wr = receiver.make_read_request([] { return 2; }); wr; wr = wr->next) {
+            auto* first_wr = receiver.make_read_request([] { return 2; });
+            ibv_send_wr unrelated{};
+            if (receiver.mark_bad_read(&unrelated) || receiver.has_partial_read()) return 1;
+            for (auto* wr = first_wr; wr; wr = wr->next) {
                 read_bytes += wr->sg_list->length;
                 std::memcpy(reinterpret_cast<void*>(wr->sg_list->addr),
                             reinterpret_cast<const void*>(wr->wr.rdma.remote_addr), wr->sg_list->length);
+                if (wr->next) {
+                    if (receiver.is_rdma_read_complete() || !receiver.mark_bad_read(wr->next) ||
+                        !receiver.has_partial_read() ||
+                        receiver.make_read_request([] { return 3; }) != wr->next ||
+                        receiver.mark_bad_read(&unrelated) ||
+                        !receiver.mark_bad_read(wr->next) ||
+                        receiver.make_read_request([] { return 4; }, true) != wr->next ||
+                        !(wr->next->send_flags & IBV_SEND_SIGNALED) ||
+                        (first_wr->send_flags & IBV_SEND_SIGNALED)) return 1;
+                }
             }
+            if (receiver.has_partial_read() != (payload_size > data->element_size())) return 1;
             if (read_bytes != sender.serilaized_size() || !receiver.is_rdma_read_complete() || !receiver.unserialize_data(&output) ||
                 output.value() != input.value()) return 1;
         }

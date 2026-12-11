@@ -74,9 +74,13 @@ ControlPlane and PG work, drains outbound connections, then stops LocalStore.
 RDMA server/client owners release their MRs while the SPDK DMA region is still
 alive. After spdk_app_start returns, OSD closes payload-pool allocation,
 checks for outstanding blocks, and then finalizes the legacy pool before SPDK
-environment teardown. If a pool still has outstanding handles, its shared
-state deliberately keeps the DMA region alive rather than freeing memory that
-may still be referenced.
+environment teardown. A shutdown-time pool check requires both the last
+pool owner and the last pool-state owner to remain with the OSD; the block
+counter is diagnostic and by itself does not prove that the final slot return
+has finished. Data-server receive contexts are returned after QP destruction
+on both disconnect and drain. If QP destruction, MR deregistration, or the
+final pool checks fail, the process exits without continuing user-space DMA or
+SPDK teardown. The same rule applies if MR rollback fails during construction.
 
 ## Known copies and validation boundary
 
@@ -99,6 +103,32 @@ real RNIC/NVMe DMA, NUMA placement, IOMMU behavior, or performance. No
 real-hardware zero-copy claim is made.
 
 ## Integration verification
+
+### Latest TCP/AIO and JuiceFS validation
+
+`tcp-aio-reserve.Lmk6qJYl` passed the two-OSD TCP/AIO launcher test,
+including SDK persistence across restart and startup rollback.
+`juicefs-aio-libs.q1X2u2Qp` ran `tests/integration/juicefs/run.sh` against
+three OSDs and a three-replica Immutable PG. The isolated Compose
+overlay selected AMD64, mounted the current binaries and their build
+libraries read-only, and used AIO and a non-overlapping test subnet.
+The object, chunk, fs, vfs, and gateway suites, `TestCompact`, and command
+`TestIntegration` passed. This does not validate io_uring, physical NVMe,
+or the Immutable data path over RDMA.
+
+### Shutdown changes: 2026-12-11
+
+The isolated Linux/amd64 build with OCF disabled completed. All 22 C++
+binaries listed by the `make unit` recipe ran successfully, including
+`test_raft_log_trim`; its Go suites also passed. The two-OSD TCP/AIO
+node-launcher test passed write, graceful shutdown, restart, read-back and
+startup rollback in a network-isolated container using `docker run --init`.
+A separate default-container `uring` mkfs probe failed with `EPERM` creating
+the I/O channel and subsequently exited with SIGSEGV. This AIO pass does not
+validate the io_uring backend or the RDMA shutdown path. The earlier RDMA
+results below predate these shutdown changes.
+
+### Earlier baseline
 
 AMD64 C++ build and the Runtime/RDMA pool regressions passed. The two-OSD
 TCP/AIO launcher scenario passed SDK write, shutdown, restart, read-back, and
@@ -182,16 +212,85 @@ and shutdown passed. This does not exercise online binary replacement.
 
 ## Build and regression checks
 
-The full C++ build and all 21 C++ test targets listed in tests/Makefile
-passed. The Go CLI, Monitor packages listed in the unit-test target, SDK
-and robustness unit tests also passed. The TCP/AIO two-OSD integration
-covered write, graceful shutdown, restart readback and startup rollback.
+The full C++ build passed. The current worktree passed all 22 C++ test
+targets listed in tests/Makefile, including test_raft_log_trim. Go CLI,
+Monitor, SDK and robustness unit tests passed with `-count=1` in an offline
+container using the existing module cache. The current TCP/AIO two-OSD
+node launcher test passed write, graceful shutdown, restart readback and
+startup rollback. A current three-OSD Soft-RoCE/AIO run also passed two
+concurrent writers, Leader SIGKILL, failover readback and clean shutdown
+after restarting the old Leader. These runs do not establish physical
+RNIC/NVMe performance or DMA behavior.
 The reference Docker CI integration still has an environment failure:
 io_uring initialization returns EPERM, leaving the Monitor with no registered
 OSDs. The AIO run exercises cluster behavior with a different backend.
 
-## Next steps for end-to-end zero-copy
+## Shared-pool admission and progress
 
+Constructing a queued transport descriptor does not acquire DMA slots or
+WR contexts. Allocation follows scheduling. A blocked client connection
+rotates to the tail of its normal or priority queue without reordering
+requests on that connection.
+
+A new non-inline client send leaves one available payload slot when its
+full slot demand is smaller than the pool. Receive paths do not apply
+that reserve. A request that needs the entire pool, including a one-slot
+configuration, must be able to use it; it has no receive-slot guarantee.
+The reserve is a local send admission check, not a separate pool or an
+exclusive receive lease. Existing owners, other allocation paths and
+large receive requests can still exhaust available capacity.
+
+On receive-side exhaustion, an RPC with no posted READ can wait up to
+10 ms for a payload slot, then return an inline server error. This uses
+the existing wire status; the RDMA warning log distinguishes capacity
+rejection from other server errors. The precheck does not increment the
+DMA allocator's failure count. The one-slot Soft-RoCE/AIO concurrent
+write run still encountered rejection and did not reach readback.
+A separate one-slot run verified 128 KiB write/readback from a new client
+after offered load stopped, without restarting an OSD; the Raft Leader
+changed, so this is not evidence of same-connection or steady-state progress.
+A timeout with an incomplete posted READ closes the QP instead of
+replying while the peer's advertised source may still be accessed.
+
+The three-OSD Soft-RoCE/AIO run with a two-slot payload pool per Shard
+covered concurrent writes, Leader SIGKILL, failover readback, restart,
+and clean shutdown. The Leader reached 8,396,800 bytes of pool occupancy
+with zero allocation failures. This verifies full occupancy, not recovery
+from rejected allocation or execution of the queued-reply fallback.
+
+With send reservation enabled, `rxe-reserve-two.U6V8GNjH` passed two
+concurrent 128-write streams, Leader SIGKILL, eight concurrent reads per
+object, old Leader restart and clean shutdown. Before reservation, the
+two-slot run `rxe-lazy-two.svhAYhr2` saw a capacity rejection. In the
+one-slot `rxe-same-conn-recovery.WtHG8XK8` run, one client completed 128
+writes after four confirmed rejections, but the pressure peer aborted
+and the run did not reach readback. The one-slot run with both clients
+retrying exhausted the bounded retry budget. None of these runs proves
+sustained bidirectional fairness or physical RNIC/NVMe behavior.
+In `rxe-recovery-readback.sdzsDAL8`, the Leader rejected request 11 on
+Payload capacity and the recovery client logged the same request failure.
+It retried on its original connection, finished all 128 writes, and a
+separate client verified the final 128 KiB object byte-for-byte. The
+pressure client exited with status 5 after its own capacity rejection;
+this verifies recovery after finite pressure, not successful completion
+of both write streams under sustained load.
+
+RDMA READ readiness is determined by the head and tail tags, not by a
+tail CQE. On a partial post the retry starts at the first unposted WR;
+server timeout destroys the QP before releasing partially posted READ
+destinations. Selective signaling counts successfully posted WRs after
+the last signaled head and does not subtract a batch on SEND completion.
+It is not a count of outstanding WRs and does not drive DMA reclamation.
+`rxe-cadence-two.Xj6FeIQQ` passed the two-slot concurrent-write and
+failover scenario with selective signaling enabled. The newer
+`rxe-sq-errno.3n5lJZz2` run used three Soft-RoCE/AIO replicas, one Payload
+Slot per Shard and an 8-WR send queue. After normalizing the sign of verbs
+send errors, a 128 KiB write and eight concurrent byte-verified reads
+passed and all three OSDs exited cleanly. The client read log recorded
+53 ENOMEM notices. That count does not distinguish partial posts from
+zero-progress posts. This run does not cover sustained bidirectional
+traffic, recovery from Payload admission rejection on the same connection,
+or physical hardware completion ordering.
 The receive path needs an owning payload representation that can survive
 protobuf decoding and retain an aligned view through BlobStore completion.
 The send path needs a framing design that can advertise application-owned

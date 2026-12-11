@@ -195,6 +195,10 @@ void dma_buffer_pool::close() noexcept {
     if (_state) _state->accepting.store(false, std::memory_order_release);
 }
 
+bool dma_buffer_pool::drained() const noexcept {
+    return !_state || (!accepting() && _state.use_count() == 1);
+}
+
 dma_buffer_pool::statistics dma_buffer_pool::stats() const noexcept {
     if (!_state) return {};
     const auto used = _state->in_use.load(std::memory_order_relaxed);

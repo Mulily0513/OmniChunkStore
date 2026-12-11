@@ -18,6 +18,7 @@
 #include "transport/rdma/provider.h"
 #include "runtime/fmt.h"
 
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -377,14 +378,22 @@ public:
         _closed = true;
     }
 
+    static size_t posted_prefix(const ::ibv_send_wr* head, const ::ibv_send_wr* bad,
+                                size_t count) noexcept {
+        if (!bad) return 0;
+        for (size_t posted = 0; head && posted < count; ++posted, head = head->next) {
+            if (head == bad) return posted;
+        }
+        return 0;
+    }
+
     std::unique_ptr<post_send_result> send(::ibv_send_wr* wr) noexcept {
-        ::ibv_send_wr* bad;
+        ::ibv_send_wr* bad{nullptr};
         auto rc = ::ibv_post_send(_id->qp, wr, &bad);
 
         if (rc) [[unlikely]] {
-            errno = rc;
             return std::make_unique<post_send_result>(
-              std::error_code{errno, std::system_category()},
+              std::error_code{rc < 0 ? -rc : rc, std::system_category()},
               bad);
         }
 
@@ -708,9 +717,11 @@ public:
                 ret = ::ibv_destroy_qp(_id->qp);
                 if (ret) {
                     SPDK_ERRLOG(
-                      "ERROR: Destroy qp(%s => %s)  failed, error: %s\n",
-                      local_addr.c_str(), peer_addr.c_str(), strerror(errno));
+                      "Cannot release RDMA buffers: destroy QP (%s => %s) failed: %d\n",
+                      local_addr.c_str(), peer_addr.c_str(), ret);
+                    std::_Exit(EXIT_FAILURE);
                 }
+                _id->qp = nullptr;
                 SPDK_INFOLOG(msg, 
                   "destroy qp(%s => %s) success\n",
                   local_addr.c_str(), peer_addr.c_str());

@@ -40,6 +40,7 @@ public:
     bool init() noexcept;
     dma_buffer allocate(size_t logical_size, bool clear = false) noexcept;
     void close() noexcept;
+    bool drained() const noexcept;
     statistics stats() const noexcept;
     size_t block_size() const noexcept;
     size_t block_count() const noexcept;

@@ -189,7 +189,11 @@ public:
             (_is_inlined || _data_pool->supports_payload(_data_count, _transport_size));
     }
 
-    bool is_ready() noexcept {
+    bool payload_capacity_available() const noexcept {
+        return _is_inlined || _data_pool->has_payload_capacity(_transport_size);
+    }
+
+    bool is_ready(bool preserve_receive_slot = false) noexcept {
         bool is_ready{false};
 
         if (not _is_inlined) {
@@ -202,7 +206,7 @@ public:
             return true;
         }
 
-        if (not has_enough_memory()) {
+        if (not has_enough_memory(preserve_receive_slot)) {
             SPDK_DEBUGLOG(
               msg,
               "no enough memory, _data_count: %ld, _data_pool size: %ld, _meta_count: %ld, _meta_pool size: %ld\n",
@@ -223,11 +227,11 @@ public:
     }
 
     [[gnu::always_inline]] auto meatdata_capacity() noexcept {
-        return _meta_count;
+        return _meta_count - _meta_start_offset;
     }
 
     [[gnu::always_inline]] auto data_capacity() noexcept {
-        return _data_count;
+        return _data_count - _data_start_offset;
     }
 
     [[gnu::always_inline]] bool is_metadata_complete() noexcept {
@@ -338,6 +342,10 @@ public:
         return m->ParseFromZeroCopyStream(&stream);
     }
 
+    bool has_partial_send() const noexcept {
+        return _meta_start_offset != 0;
+    }
+
     bool has_partial_read() const noexcept {
         return _data_start_offset != 0;
     }
@@ -364,7 +372,9 @@ public:
           _data_start_offset, _data_count);
 
         if (_data_start_offset != 0) {
-            return &(_datas[_data_start_offset]->wr);
+            auto& first = _datas[_data_start_offset]->wr;
+            if (should_signal) first.send_flags |= IBV_SEND_SIGNALED;
+            return &first;
         }
 
         auto* rm_infos = _rm_infos.get();
@@ -400,7 +410,9 @@ public:
           _meta_start_offset, _meta_count);
 
         if (_meta_start_offset != 0) {
-            return &(_metas[_meta_start_offset]->wr);
+            auto& first = _metas[_meta_start_offset]->wr;
+            if (should_signal) first.send_flags |= IBV_SEND_SIGNALED;
+            return &first;
         }
 
         for (auto* m : _metas) {
@@ -509,26 +521,12 @@ private:
     }
 
     bool mark_bad_post(::ibv_send_wr* bad, size_t& offset_marker, ::ibv_send_wr* wrs, const size_t wrs_length) noexcept {
-        if (wrs_length == 1) {
-            return true;
-        }
-
-        if (offset_marker == wrs_length - 1) {
-            return true;
-        }
-
-        auto* curr_wr = wrs;
-        while (true) {
+        auto offset = offset_marker;
+        for (auto* curr_wr = wrs; curr_wr && offset < wrs_length; curr_wr = curr_wr->next, ++offset) {
             if (curr_wr == bad) {
+                offset_marker = offset;
                 return true;
             }
-
-            if (not curr_wr) {
-                return false;
-            }
-
-            curr_wr = curr_wr->next;
-            ++offset_marker;
         }
 
         return false;
@@ -549,10 +547,10 @@ private:
         return sizeof(remote_info) * _data_count + metadata_header_size;
     }
 
-    bool has_enough_memory() noexcept {
+    bool has_enough_memory(bool preserve_receive_slot = false) noexcept {
         if (not _is_inlined) {
             auto ret = _data_count <= _data_pool->size() &&
-                       _data_pool->has_payload_capacity(_transport_size);
+                       _data_pool->has_payload_capacity(_transport_size, preserve_receive_slot);
             if (_meta_pool) {
                 ret &= _meta_count <= _meta_pool->size();
             }
@@ -794,15 +792,6 @@ private:
           msg,
           "transport size: %ld, _is_inlined: %d, _meta_count: %ld, _data_count: %ld\n",
           _transport_size, _is_inlined, _meta_count, _data_count);
-
-        if (not has_enough_memory()) {
-            SPDK_NOTICELOG(
-              "Not enough memory for transport, need meta element is %ld, but has %ld; need data element is %ld, but has %ld\n",
-              _meta_count, _meta_pool ? _meta_pool->size() : 0, _data_count, _data_pool->size());
-            return;
-        }
-
-        alloc_request_data();
     }
 
 private:

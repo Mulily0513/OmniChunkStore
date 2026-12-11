@@ -27,6 +27,7 @@ static std::string g_object_name{"snapshot_pg_obj"};
 static std::string g_payload{};
 static uint32_t g_op_type = SNAP_WRITE;
 static uint32_t g_write_count = 64;
+static uint32_t g_read_count = 1;
 static uint32_t g_object_count = 1;
 static uint32_t g_done_count = 0;
 static std::unique_ptr<osd_client> g_client;
@@ -53,6 +54,7 @@ static void usage()
     printf(" Environment variables:\n");
     printf("   OMNISTORE_PG_OBJECT            target object name, default snapshot_pg_obj\n");
     printf("   OMNISTORE_PG_WRITES            number of writes in write mode, default 64\n");
+    printf("   OMNISTORE_PG_READS             concurrent reads in read mode, default 1\n");
     printf("   OMNISTORE_PG_OBJECT_COUNT      distinct suffixed objects in write mode, default 1\n");
     printf("   OMNISTORE_PG_IO_SIZE           payload size in bytes, default 4096\n");
     printf("   OMNISTORE_PG_EXTERNAL_BYTES   use a separate request payload buffer when set\n");
@@ -102,20 +104,37 @@ static void on_read_finished(int state, const std::string& data)
         return;
     }
 
-    SPDK_NOTICELOG("snapshot_pg_stress read verify success, object=%s size=%lu\n",
-      g_object_name.c_str(), data.size());
+    if (++g_done_count != g_read_count) return;
+    SPDK_NOTICELOG("snapshot_pg_stress read verify success, object=%s size=%lu reads=%u\n",
+      g_object_name.c_str(), data.size(), g_done_count);
     stop_app(0);
 }
 
 static void on_write_finished(osd_client* cli, server_t* server, int state)
 {
+    static unsigned rejected_writes = 0;
+    const bool verify_recovery = std::getenv("OMNISTORE_PG_VERIFY_RECOVERY") != nullptr;
+    const bool retry_rejected = verify_recovery || std::getenv("OMNISTORE_PG_RETRY_REJECTED") != nullptr;
     if (state != err::E_SUCCESS) {
+        if (retry_rejected && state == err::PEER_NOT_CONNECTED && rejected_writes++ < 16) {
+            SPDK_NOTICELOG("snapshot_pg_stress retry after transport error, completed=%u\n", g_done_count);
+            issue_next_write(cli, server);
+            return;
+        }
         SPDK_ERRLOG("write object failed: %s(%d)\n", err::string_status(state), state);
         stop_app(EIO);
         return;
     }
 
     g_done_count++;
+    if (verify_recovery && g_done_count == g_write_count) {
+        if (rejected_writes == 0) {
+            SPDK_ERRLOG("snapshot_pg_stress recovery test did not encounter a transport error\n");
+            stop_app(EIO);
+            return;
+        }
+        SPDK_NOTICELOG("snapshot_pg_stress write recovered after %u transport errors\n", rejected_writes);
+    }
     if (g_done_count % 10 == 0 || g_done_count == g_write_count) {
         SPDK_NOTICELOG("snapshot_pg_stress write progress %u/%u object=%s pg=%lu.%lu\n",
           g_done_count, g_write_count, g_object_name.c_str(), server->pool_id, server->pg_id);
@@ -178,7 +197,7 @@ static void snapshot_pg_stress(void* arg1)
         auto op = [cli, server]() {
             if (g_op_type == SNAP_WRITE) {
                 issue_next_write(cli, server);
-            } else {
+            } else for (uint32_t read = 0; read < g_read_count && !g_stopping; ++read) {
                 auto rc = cli->read_object(
                   server->pool_id,
                   server->pg_id,
@@ -238,6 +257,11 @@ int main(int argc, char* argv[])
     }
     if (const char* writes = std::getenv("OMNISTORE_PG_WRITES")) {
         g_write_count = spdk_strtol(writes, 10);
+    }
+    if (const char* reads = std::getenv("OMNISTORE_PG_READS")) {
+        const auto parsed = spdk_strtol(reads, 10);
+        if (parsed < 1 || parsed > 64) return -EINVAL;
+        g_read_count = static_cast<uint32_t>(parsed);
     }
     if (const char* count = std::getenv("OMNISTORE_PG_OBJECT_COUNT")) {
         const auto parsed = spdk_strtol(count, 10);

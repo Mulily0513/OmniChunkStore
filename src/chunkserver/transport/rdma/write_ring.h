@@ -35,6 +35,7 @@ public:
 
     private:
         friend class write_ring_registry;
+        void release() noexcept;
         void* data{nullptr};
         ibv_mr* mr{nullptr};
         uint32_t size{0};

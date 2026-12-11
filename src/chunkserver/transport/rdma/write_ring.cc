@@ -7,6 +7,7 @@
 #include <google/protobuf/message_lite.h>
 #include <cerrno>
 #include <climits>
+#include <cstdlib>
 #include <new>
 #include <spdk/env.h>
 #include <spdk/log.h>
@@ -46,12 +47,7 @@ auto write_ring_registry::slot::operator=(slot&& other) noexcept -> slot& {
         return *this;
     }
 
-    if (mr) {
-        ::ibv_dereg_mr(mr);
-    }
-    if (data) {
-        ::spdk_free(data);
-    }
+    release();
 
     data = other.data;
     mr = other.mr;
@@ -62,13 +58,14 @@ auto write_ring_registry::slot::operator=(slot&& other) noexcept -> slot& {
     return *this;
 }
 
-write_ring_registry::slot::~slot() noexcept {
-    if (mr) {
-        ::ibv_dereg_mr(mr);
+write_ring_registry::slot::~slot() noexcept { release(); }
+
+void write_ring_registry::slot::release() noexcept {
+    if (mr && ::ibv_dereg_mr(mr) != 0) {
+        SPDK_ERRLOG("Cannot deregister RDMA write-ring slot before DMA release\n");
+        std::_Exit(EXIT_FAILURE);
     }
-    if (data) {
-        ::spdk_free(data);
-    }
+    if (data) ::spdk_free(data);
 }
 
 std::shared_ptr<write_ring_registry::queue> write_ring_registry::create_write_ring(
