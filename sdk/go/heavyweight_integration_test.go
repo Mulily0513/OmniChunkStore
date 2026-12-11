@@ -5,11 +5,14 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/gogo/protobuf/proto"
 
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -53,8 +56,11 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_RESERVED {
 			t.Fatalf("expected reserved identity with a missing replica: %v, %v", decision, err)
 		}
-		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("uncommitted write became readable: %v", err)
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) || len(body) != 0 {
+			t.Fatalf("uncommitted write became readable: %q, %v", body, err)
+		}
+		if _, err := sdk.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("uncommitted write was visible to Stat with primary offline: %v", err)
 		}
 	case "legacy-seed":
 		request := &datapb.PutRequest{PoolId: pool, PgId: targets[0].PGID, ObjectName: []byte(ref.ChunkID), Data: payload}
@@ -230,6 +236,7 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 				t.Fatalf("replica %d returned state %d and payload %q", target.OSDID, reply.GetState(), reply.GetData())
 			}
 		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
 	case "osd-copy":
 		primary, source := targets[0], targets[1]
 		digest := sha256.Sum256(payload)
@@ -340,6 +347,9 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 		t.Fatalf("put after deletion: %v", err)
 	}
 	testLiveRecoverPublication(t, ctx, client, monitor, ref, payload)
+	if liveHeavyweightTransport() == "tcp" {
+		testLiveCorruptBackup(t, ctx, client, monitor, ref, payload)
+	}
 	testLiveConflictingPuts(t, ctx, client, monitor, ref)
 	testLiveStaleEpoch(t, ctx, client, ref, payload)
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_KILL_PRIMARY") == "1" {
@@ -526,6 +536,9 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 		t.Fatal(err)
 	}
 	checkLiveListVisibility(t, ctx, public, ref, 0, false)
+	if _, err := public.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted prepared object is visible to Stat: %v", err)
+	}
 	if _, err := public.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("uncommitted prepared object is readable: %v", err)
 	}
@@ -541,6 +554,70 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 		t.Fatalf("read recovery of committed, unpublished object: %q, %v", body, err)
 	}
 	checkLiveListVisibility(t, ctx, recovery, ref, uint32(len(payload)), true)
+}
+
+type corruptBackupBackend struct {
+	transport.Backend
+	primary    string
+	corrupt    string
+	corruptAll bool
+	modified   int
+}
+
+func (fault *corruptBackupBackend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	if method == "process_read" && address == fault.primary {
+		return transport.ErrConnect
+	}
+	if err := fault.Backend.CallProto(ctx, address, service, method, request, response); err != nil {
+		return err
+	}
+	if reply, ok := response.(*datapb.ReadReply); ok && (fault.corruptAll || address == fault.corrupt) && len(reply.Data) > 0 {
+		reply.Data[0] ^= 0xff
+		fault.modified++
+	}
+	return nil
+}
+
+func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, monitor string, ref ChunkRef, payload []byte) {
+	t.Helper()
+	ref.ChunkID += "-corrupt-backup"
+	if err := writer.PutChunk(ctx, ref, payload); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := New(Config{Monitors: []string{monitor}, DataTransport: "tcp", MaxRetries: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	sdk := reader.(*client)
+	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("expected three replicas: %+v, %v", targets, err)
+	}
+	address := func(endpoints []transport.Endpoint) string {
+		for _, endpoint := range endpoints {
+			if endpoint.Transport == transport.TCP {
+				return net.JoinHostPort(endpoint.Address, strconv.Itoa(int(endpoint.Port)))
+			}
+		}
+		t.Fatal("replica has no TCP endpoint")
+		return ""
+	}
+	fault := &corruptBackupBackend{Backend: datatcp.New(time.Second, time.Second, 0),
+		primary: address(targets[0].Endpoints), corrupt: address(targets[1].Endpoints)}
+	if err := sdk.transport.Close(); err != nil {
+		t.Fatal(err)
+	}
+	sdk.transport = transport.NewDataRPC(fault, nil)
+	body, err := reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+	if err != nil || string(body) != string(payload) || fault.modified == 0 {
+		t.Fatalf("backup read after %d corrupt replies: %q, %v", fault.modified, body, err)
+	}
+	fault.corruptAll = true
+	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+	if !errors.Is(err, ErrCorrupt) || len(body) != 0 {
+		t.Fatalf("backup read with no valid replica: %q, %v", body, err)
+	}
 }
 
 func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {

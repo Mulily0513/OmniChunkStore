@@ -76,3 +76,22 @@ func TestDataRPCEndpointCooldownAndProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestDataRPCEndpointReplacementDoesNotInheritCooldown(t *testing.T) {
+	backend := &policyBackend{}
+	rpc := NewDataRPC(nil, backend)
+	old := Endpoint{RDMA, "127.0.0.1", 14000}
+	replacement := Endpoint{RDMA, "127.0.0.1", 14001}
+	now := time.Now()
+	rpc.recordConnectFailure(old, now)
+	if err := rpc.CallProto(context.Background(), []Endpoint{replacement}, "service", "method", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(backend.addresses) != 1 || backend.addresses[0] != "127.0.0.1:14001" {
+		t.Fatalf("replacement was not contacted directly: %v", backend.addresses)
+	}
+	rpc.recordConnectFailure(replacement, now.Add(endpointCooldown))
+	if _, exists := rpc.retryAt[old]; exists {
+		t.Fatal("expired health state was not pruned")
+	}
+}

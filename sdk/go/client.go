@@ -321,6 +321,7 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 	if err != nil || len(targets) == 0 {
 		return nil, original
 	}
+	var sawCorrupt bool
 	for _, target := range targets[1:] {
 		if !c.transport.Supports(target.Endpoints) {
 			continue
@@ -336,10 +337,16 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 		switch decision.GetState() {
 		case monitorpb.ImmutableDecisionResult_COMMITTED:
 			if errors.Is(original, ErrNotFound) {
-				return c.repairMissingImmutableRead(ctx, ref, targets[0], target, decision, offset, length, body)
+				body, err := c.repairMissingImmutableRead(ctx, ref, targets[0], target, decision, offset, length, body)
+				if errors.Is(err, ErrCorrupt) {
+					sawCorrupt = true
+					continue
+				}
+				return body, err
 			}
 			if _, err := c.verifyImmutableRange(ctx, ref, target, decision, offset, length, body); err != nil {
-				return nil, err
+				sawCorrupt = sawCorrupt || errors.Is(err, ErrCorrupt)
+				continue
 			}
 			return body, nil
 		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
@@ -350,6 +357,9 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 	primary := targets[0]
 	decision, err := c.routing.QueryImmutableDecision(ctx, ref.PoolID, primary.PGID, immutablePlacementEpoch, ref.ChunkID)
 	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
+		if err != nil && sawCorrupt {
+			return nil, ErrCorrupt
+		}
 		if err == nil {
 			switch decision.GetState() {
 			case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
@@ -372,6 +382,7 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 		}
 		if err == nil {
 			_, err = c.verifyImmutableRange(attemptCtx, ref, target, decision, offset, length, body)
+			sawCorrupt = sawCorrupt || errors.Is(err, ErrCorrupt)
 		}
 		cancel()
 		if err != nil {
@@ -385,6 +396,9 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 			return nil, ErrNotFound
 		}
 		return body, nil
+	}
+	if sawCorrupt {
+		return nil, ErrCorrupt
 	}
 	return nil, original
 }
@@ -520,7 +534,7 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 		ctx = context.Background()
 	}
 	targets, resolveErr := c.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-	if resolveErr != nil || len(targets) < 2 {
+	if resolveErr != nil || len(targets) == 0 {
 		return ChunkInfo{}, err
 	}
 	for _, target := range targets[1:] {
@@ -542,6 +556,13 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 		}
 		if size := decodeSize(body); uint64(size) == uint64(decision.GetSize_()) {
 			return ChunkInfo{Size: size}, nil
+		}
+	}
+	decision, queryErr := c.routing.QueryImmutableDecision(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+	if queryErr == nil {
+		switch decision.GetState() {
+		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
+			return ChunkInfo{}, ErrNotFound
 		}
 	}
 	return ChunkInfo{}, err

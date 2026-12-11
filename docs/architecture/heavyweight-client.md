@@ -85,6 +85,22 @@ placement from data transfer. The fixed-placement, SHA-256 identity and etcd
 decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
 
+## Acceptance boundaries
+
+| Requirement | Evidence and limits |
+| --- | --- |
+| Unified SDK and unchanged Mutable Raft | `TestLiveHeavyweightPublicAPI` uses one client for both pools; `TestLiveMutableCachedLeaderFailover` stops the cached leader; the all-OSD restart probe verifies both payloads and an Immutable tombstone. |
+| Immutable durability and publication | Direct Prepare, independent Monitor verification, and the decision CAS are exercised in the protocol, writer-exit, reply-loss, and mixed repair labs below. Missing replicas are not counted toward MinCopy. |
+| Visibility and integrity | TCP public API covers Read, Stat and List before commit and after publication. The mixed repair lab checks List after rejoin. The corruption lab checks both fallback to good bytes and `ErrCorrupt` with no bytes when all reachable replies are corrupt. |
+| Transport and routing | TCP, forced Soft-RoCE and mixed Auto have live evidence. The relocation lab checks one SDK instance across Monitor-published TCP port changes. `TestDataRPCEndpointReplacementDoesNotInheritCooldown` separately checks cooldown isolation and expiry. |
+| Compatibility | The upgrade lab opens legacy disks and retains access to published records. It does not establish support for mixed-version writers, dynamic Immutable membership, or reservation expiry. |
+
+A successful List page uses the primary-published view, so it does not expose
+merely prepared records. This does not establish a complete listing while a
+primary is offline, nor immediate listing of a partially acknowledged object
+before primary publication. Returning a page from just one secondary would
+silently omit objects that have not reached that secondary.
+
 ## Live Validation
 
 The delete-intent worktree on top of `367bffc9` was exercised in WSL/AIO:
@@ -127,6 +143,70 @@ The test used `TestLiveImmutablePrimaryReadRepair` phases `ready`,
 not successful completion by the client Chasing worker. The same scenario
 passed on TCP, Soft-RoCE, and mixed TCP/Soft-RoCE (`auto`, two dual-transport
 OSDs and one TCP-only OSD). This is not a physical RDMA/NVMe result.
+
+### Regression checkpoint: `1c4a4fda`
+
+The following WSL labs used the same SDK test binary, including the routing
+invalidation fix. Each lab retains its command script and `run.log` under
+the repository's sibling `.cache` directory.
+
+| Scenario | Test | Lab |
+| --- | --- | --- |
+| Three-replica TCP protocol and public API | `TestLiveReservePrepareVerify`, `TestLiveHeavyweightPublicAPI` | `heavyweight-final-tcp.eZQjG2k0` |
+| Mixed TCP/Soft-RoCE, offline primary, writer killed after acknowledgement, Monitor restart and replica repair | `TestLiveImmutablePrimaryReadRepair` | `heavyweight-final-auto.jsQcQiNc` |
+| TCP cached Mutable leader killed, same SDK recovered on its second read call | `TestLiveMutableCachedLeaderFailover` | `heavyweight-final-failover.ZDhAtGrN` |
+
+These are AIO labs, not measurements of physical NVMe or RDMA hardware.
+
+### Stat visibility follow-up
+
+When no replica can answer Stat, the SDK consults the Monitor decision.
+Reserved and deleted objects return NotFound, as with Read; an unknown
+decision or failed lookup does not turn a replica error into NotFound.
+
+- `heavyweight-stat-fixed.e7NgqWP5`: three-replica TCP protocol and public API
+  passed, including Read, Stat and List before commit and publication recovery.
+- `heavyweight-offline-stat.HzJmhNsO`: with default all-replica confirmation
+  and the primary offline, a failed write stayed Reserved, Read returned no
+  data and Stat returned NotFound. A same-content retry after rejoin passed
+  per-replica readback.
+- `GOPROXY=off go test -race ./...` passed in `sdk/go` (`sdk-race.log` in the
+  first lab). This does not replace native RDMA integration.
+
+### Backup-read and JuiceFS follow-up
+
+- `heavyweight-corrupt-backup.PKZcDkaG`: three TCP replicas with the race
+  detector on the SDK API test. The test backend refuses reads to the primary
+  and corrupts a successful reply from the first secondary. The SDK rejects
+  that reply and returns the original bytes from the other secondary. This
+  injects response corruption, not on-disk corruption.
+- `heavyweight-all-corrupt-backup.LoXdy5jB`: the expanded TCP test also
+  corrupts both secondaries' responses and verifies `ErrCorrupt` with no
+  returned payload. The SDK test ran with the race detector enabled.
+- `heavyweight-stat-juicefs-tcp.rNzkFXKU` and
+  `heavyweight-stat-juicefs-rdma.gOJoxrpl`: the JuiceFS Object, encrypted Object,
+  cancellation, and `memkv` Filesystem cases passed after the Stat change and
+  before the backup-read fallback change. The Soft-RoCE build explicitly sets
+  the transport via the test overlay; neither run covers FUSE or background
+  slice reclamation.
+
+### Recovery and transport follow-up
+
+| Current SDK scenario | Result | Lab |
+| --- | --- | --- |
+| Single-replica Immutable plus three-replica Mutable public API | Prepared objects stayed invisible to Read, Stat and List; read recovered publication after commit | `heavyweight-single-stat.eN03hJAT` |
+| Delete before late publication, with the primary restored from a pre-write disk image | Late publication rejected; deleted object remained unreadable | `heavyweight-final-delete-interleave.efqHZK8f` |
+| SIGKILL and restart of all three OSDs on their original lab disks | Both pool payloads and the tombstone survived; the first probe hit an unavailable Raft leader, then recovered | `heavyweight-sdk-all-restart.91v9FL1D` |
+| Forced native RDMA public API on three RDMA-only OSDs | Both pool APIs passed `TestLiveHeavyweightPublicAPI` without a TCP data path | `heavyweight-sdk-forced-rdma.aS0VsaBT` |
+| Mixed TCP/Soft-RoCE repair using the same native SDK binary | `MinCopy=2` write acknowledged with primary offline; fresh reader survived writer SIGKILL; Monitor restart preserved pending work; rejoin cleared it and replica readback passed | `heavyweight-sdk-mixed-recovery.kgncnhVd` |
+| Three-replica TCP writer killed after Prepare, before Commit | The reserved object stayed invisible; retry completed with the same identity | `sdk-heavyweight-before-commit.ZLQZ9vfK` |
+| Three-replica TCP writer killed after Commit, before Publish | A fresh reader completed publication and verified the content and List entry | `sdk-heavyweight-after-commit.iF5ciATW` |
+| Mixed TCP/Soft-RoCE repair with a List assertion | After rejoin and repair, all replicas returned the correct bytes and List returned the object with the correct size | `heavyweight-repair-list.R6QZTAqc` |
+| TCP endpoint relocation without recreating the SDK | Same OSD identities and disks, old ports refused connections, new ports accepted them, original SDK read the exact payload. Does not distinguish TTL refresh from failure-triggered invalidation. | `heavyweight-same-sdk-relocation.QE0BpIZx` |
+
+The original restart probe source and the lab commands are retained with the
+logs. These runs cover process crashes and Soft-RoCE, not machine power loss
+or physical RDMA hardware. The corrupt-reply injection above is TCP-only.
 
 ### Regression checkpoint: `b66e720c`
 

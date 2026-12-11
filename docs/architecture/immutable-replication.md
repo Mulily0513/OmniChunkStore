@@ -43,8 +43,13 @@ lower it. An explicit setting of two out of three tolerates one unavailable
 member at commit; it does not guarantee survival of two further losses before
 repair. Existing pools are not changed by this command.
 
-Ordinary read, stat and list still use existing primary routing. Backup reads
-validate the committed identity with Monitor before returning secondary data.
+Read and Stat try the primary first and can fall back to another replica.
+Fallback validates the committed identity with Monitor before returning
+secondary data. List is served by each PG's primary and enumerates its
+published records; it never lists a merely prepared object. With partial-copy
+commit, a readable object may not appear in List until the primary publishes
+it. If the primary is unavailable, List fails rather than returning an
+incomplete page from a secondary.
 A reader can resume publication of a committed identity if its prepared
 payloads still exist; that procedure does not copy or reconstruct missing
 payload. Existing published legacy objects can be retried with identical
