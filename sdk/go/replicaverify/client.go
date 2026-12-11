@@ -2,6 +2,7 @@ package replicaverify
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"syscall"
 	"time"
@@ -39,6 +40,20 @@ func (client *Client) Verify(ctx context.Context, endpoints []Endpoint, pool, pg
 
 func (client *Client) PublishRepair(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32) error {
 	return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, 0)
+}
+
+func (client *Client) RemoveReplica(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string) error {
+	replay := true
+	return transport.Do(ctx, 3, func(ctx context.Context) error {
+		err := client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, [32]byte{}, 0, datapb.ImmutableReplicaRequest_REMOVE, 0)
+		if replay && errors.Is(err, transport.ErrUnknownOutcome) {
+			replay = false
+			if ctx.Err() == nil {
+				return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, [32]byte{}, 0, datapb.ImmutableReplicaRequest_REMOVE, 0)
+			}
+		}
+		return err
+	})
 }
 
 func (client *Client) CopyRepair(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32, target int32) error {

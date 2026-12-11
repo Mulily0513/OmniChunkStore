@@ -15,12 +15,9 @@ import (
 	"omnistorage/sdk/go/internal/transport"
 )
 
-func Delete(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, poolID, epoch uint64, object string) error {
+func Delete(ctx context.Context, routes *routing.Client, poolID, epoch uint64, object string) error {
 	targets, err := routes.ResolveImmutableReplicas(ctx, poolID, object)
 	if err != nil {
-		return err
-	}
-	if err := replicate(ctx, dataRPC, targets, epoch, object, nil, [32]byte{}, 0, datapb.ImmutableReplicaRequest_REMOVE); err != nil {
 		return err
 	}
 	return routes.DeleteImmutableDecision(ctx, poolID, targets[0].PGID, epoch, object)

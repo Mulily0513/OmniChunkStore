@@ -13,6 +13,15 @@ import (
 	msg "monitor/transport/protocol/generated"
 )
 
+func deleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string, epoch uint64) error {
+	const replica = 1
+	if _, err := beginImmutableDelete(ctx, store, pool, pg, object, epoch, []int32{replica}); err != nil {
+		return err
+	}
+	_, err := acknowledgeImmutableDelete(ctx, store, pool, pg, object, epoch, replica)
+	return err
+}
+
 func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	config := embed.NewConfig()
 	config.Dir = t.TempDir()

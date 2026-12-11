@@ -31,11 +31,10 @@ verification call to the Monitor module. The Monitor never handles payloads.
   `immutable_min_copy` below the replica count permits partial confirmation
   only with durable server-side handoff. Retrying an already committed identity
   resumes publication and can refill replicas missing its payload.
-- Immutable `Delete` waits for durable local tombstones on every fixed replica
-  before recording the Monitor tombstone. Local tombstones reject delayed
-  prepare and publish even while the Monitor still has a commit decision.
-  A failed or interrupted delete can leave some replicas pending; a retry must
-  complete fanout. There is no background repair handoff yet.
+- Immutable `Delete` hands the operation to Monitor, which persists the intent
+  before sending replica removals. Success requires durable local tombstones
+  on every fixed replica. Monitor resumes pending removals after client or
+  Monitor restart; a failed response does not imply the delete was rolled back.
 - Normal SDK reads, stat and list use the existing routing. After a retryable
   read failure, the SDK can read an eligible Immutable secondary and verifies
   the Monitor decision before returning data. A tombstone prevents the fallback
@@ -46,12 +45,51 @@ verification call to the Monitor module. The Monitor never handles payloads.
   bounded task per client. Monitor owns restart recovery. Dynamic Immutable
   membership is not supported; the default MinCopy still equals MaxCopy.
 
+### Routing and transport
+
+Mutable requests map an object to its PG, then use the cached Raft leader
+or discover a replacement. Writes complete through Multi-Raft, not the
+Immutable decision store. Immutable puts resolve the PG's fixed replica set
+from the same cache and send payloads directly to its members; the nominal
+primary is not a payload relay. DataRPC temporarily suppresses an endpoint
+after a connection failure before submission. The next eligible request
+probes it after cooldown. An unknown outcome is not a connection failure
+and does not authorize generic retry or cross-transport replay.
+
 Pangu's published design motivates client-side payload fanout and separating
 placement from data transfer. The fixed-placement, SHA-256 identity and etcd
 decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
 
 ## Live Validation
+
+The delete-intent worktree on top of `367bffc9` was exercised in WSL/AIO:
+
+| Case | Topology | Lab directory under `../.cache/` |
+| --- | --- | --- |
+| Mutable and Immutable public API in one SDK | TCP | `heavyweight-public-final-tcp.TrIQouP9` |
+| Client killed after partial-copy write; Monitor restart and full replica readback | Soft-RoCE | `heavyweight-final-rdma-forced.HuxKQapY` |
+| Same partial-copy recovery | two dual-transport OSDs, one TCP-only | `heavyweight-final-mixed.pVocLtLL` |
+| Interrupted delete, Monitor restart, offline member rejoin, no client retry | TCP | `heavyweight-auto-delete-tcp.xnG63626` |
+| Client-only Chasing, direct primary readback | TCP | `heavyweight-chasing-tcp.bnA4QYxS` |
+| Delete completes while client Chasing is paused before Publish | TCP | `heavyweight-chasing-fenced-tcp.U7OwAkBd` |
+| JuiceFS Object, encrypted Object, cancellation, and in-memory-metadata Filesystem | TCP | `heavyweight-juicefs-current-tcp.UioT717h` |
+| Same JuiceFS cases, including parallel reads without SDK retry | Soft-RoCE | `heavyweight-juicefs-rdma-explicit.4wSqIW9l` |
+| Mutable cached leader killed; same client reads acknowledged bytes on its third call | TCP | `heavyweight-mutable-failover-tcp.Enkrjy79` |
+| All three OSDs killed and restarted on original disks; both payloads and the tombstone survive | TCP | `heavyweight-final-all-restart.s77nj5oU` |
+
+The Chasing labs use a Go build overlay to disable Monitor background repair
+only for the lab. JuiceFS Filesystem does not cover FUSE or background slice
+reclamation. The unmodified JuiceFS test adapter leaves `DataTransport` unset
+and thus uses TCP. The pure RDMA lab sets `DataTransport: "rdma"` on both the
+adapter and the standalone parallel-reader fixture via a build overlay. The
+all-OSD restart probe first observed Mutable unavailable during its election,
+then verified persistence on its second invocation.
+
+These labs do not establish online Immutable membership transitions: placement
+epoch remains fixed in V1. Uncommitted reservations are not automatically
+expired or reused. The fallback read is sequential, not a hedged read. Software
+RDMA/AIO results do not establish physical RDMA/NVMe behavior.
 
 Isolated three-OSD AIO clusters in WSL exercised `MinCopy=2`,
 `MaxCopy=3` with the actual primary offline. `PutChunk` returned success

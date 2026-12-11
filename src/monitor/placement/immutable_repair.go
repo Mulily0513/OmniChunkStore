@@ -37,7 +37,8 @@ func ResumeImmutableRepairs(ctx context.Context, store *metadata.EtcdClient, ver
 		}
 		for _, entry := range entries {
 			var decision immutableDecision
-			if json.Unmarshal([]byte(entry.Value), &decision) != nil || decision.State != immutableCommitted || len(decision.PendingRepair) == 0 {
+			if json.Unmarshal([]byte(entry.Value), &decision) != nil ||
+				(decision.State != immutableDeleting && (decision.State != immutableCommitted || len(decision.PendingRepair) == 0)) {
 				continue
 			}
 			parts := strings.Split(strings.TrimPrefix(entry.Key, prefix), "/")
@@ -48,6 +49,12 @@ func ResumeImmutableRepairs(ctx context.Context, store *metadata.EtcdClient, ver
 			pg, pgErr := strconv.ParseUint(parts[1], 10, 64)
 			object, objectErr := base64.RawURLEncoding.DecodeString(parts[2])
 			if poolErr != nil || pgErr != nil || objectErr != nil {
+				continue
+			}
+			if decision.State == immutableDeleting {
+				deleteCtx, cancelDelete := context.WithTimeout(ctx, 3*time.Second)
+				_ = resumeImmutableDelete(deleteCtx, store, verifier, pool, pg, string(object), decision)
+				cancelDelete()
 				continue
 			}
 			request := &msg.ImmutableReserveRequest{Query: &msg.ImmutableDecisionQuery{PoolId: pool, PgId: pg,

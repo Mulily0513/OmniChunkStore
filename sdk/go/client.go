@@ -342,7 +342,7 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 				return nil, err
 			}
 			return body, nil
-		case monitorpb.ImmutableDecisionResult_DELETED:
+		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
 			return nil, ErrNotFound
 		}
 		return nil, original
@@ -350,8 +350,11 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 	primary := targets[0]
 	decision, err := c.routing.QueryImmutableDecision(ctx, ref.PoolID, primary.PGID, immutablePlacementEpoch, ref.ChunkID)
 	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
-		if decision.GetState() == monitorpb.ImmutableDecisionResult_DELETED {
-			return nil, ErrNotFound
+		if err == nil {
+			switch decision.GetState() {
+			case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
+				return nil, ErrNotFound
+			}
 		}
 		return nil, original
 	}
@@ -669,7 +672,7 @@ func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 		return mapWireError(err)
 	}
 	if isImmutable {
-		return mapWireError(immutable.Delete(ctx, c.routing, c.transport, ref.PoolID, immutablePlacementEpoch, ref.ChunkID))
+		return mapWireError(immutable.Delete(ctx, c.routing, ref.PoolID, immutablePlacementEpoch, ref.ChunkID))
 	}
 	_, err = c.execute(ctx, ref, "delete", 0, func(ctx context.Context, target routing.Target) ([]byte, error) {
 		request := &datapb.DeleteRequest{

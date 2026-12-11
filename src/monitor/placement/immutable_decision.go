@@ -8,6 +8,7 @@ const (
 	immutableReserved immutableDecisionState = iota + 1
 	immutableCommitted
 	immutableDeleted
+	immutableDeleting
 )
 
 type immutableDecision struct {
@@ -16,7 +17,45 @@ type immutableDecision struct {
 	Digest                [32]byte
 	State                 immutableDecisionState
 	PendingRepair         []int32 `json:",omitempty"`
+	PendingDelete         []int32 `json:",omitempty"`
 	DurableReplicaHandoff bool    `json:",omitempty"`
+}
+
+func (decision immutableDecision) beginDelete(members []int32) (immutableDecision, error) {
+	if decision.State == immutableDeleting || decision.State == immutableDeleted {
+		return decision, nil
+	}
+	if decision.Epoch == 0 || len(members) == 0 {
+		return decision, errors.New("immutable deletion requires a placement")
+	}
+	seen := make(map[int32]bool, len(members))
+	for _, member := range members {
+		if member <= 0 || seen[member] {
+			return decision, errors.New("invalid immutable deletion member")
+		}
+		seen[member] = true
+	}
+	decision.State = immutableDeleting
+	decision.PendingRepair = nil
+	decision.DurableReplicaHandoff = false
+	decision.PendingDelete = append([]int32(nil), members...)
+	return decision, nil
+}
+
+func (decision immutableDecision) acknowledgeDelete(member int32) immutableDecision {
+	if decision.State != immutableDeleting {
+		return decision
+	}
+	for index, pending := range decision.PendingDelete {
+		if member == pending {
+			decision.PendingDelete = append(append([]int32(nil), decision.PendingDelete[:index]...), decision.PendingDelete[index+1:]...)
+			if len(decision.PendingDelete) == 0 {
+				decision.State = immutableDeleted
+			}
+			break
+		}
+	}
+	return decision
 }
 
 func (decision immutableDecision) commit(epoch uint64, members, receipts []int32) (immutableDecision, error) {

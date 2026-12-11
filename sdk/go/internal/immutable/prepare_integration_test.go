@@ -216,7 +216,7 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 		t.Fatal("the still-committed Monitor decision overrode local tombstones")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
-		if err := Delete(ctx, routes, dataRPC, pool, epoch, object); err != nil {
+		if err := Delete(ctx, routes, pool, epoch, object); err != nil {
 			t.Fatalf("delete attempt %d: %v", attempt, err)
 		}
 	}

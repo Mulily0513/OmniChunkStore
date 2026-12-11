@@ -34,7 +34,7 @@ func getImmutableDecision(ctx context.Context, store *metadata.EtcdClient, pool,
 	if decision.Epoch != epoch {
 		return immutableDecision{}, false, errors.New("stale immutable placement epoch")
 	}
-	if decision.State < immutableReserved || decision.State > immutableDeleted {
+	if decision.State < immutableReserved || decision.State > immutableDeleting {
 		return immutableDecision{}, false, errors.New("unknown immutable decision state")
 	}
 	return decision, true, nil
@@ -173,40 +173,6 @@ func immutableDecisionResult(decision immutableDecision) *msg.ImmutableDecisionR
 	return result
 }
 
-func deleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string, epoch uint64) error {
-	if pool == 0 || object == "" || epoch == 0 {
-		return errors.New("invalid immutable deletion identity")
-	}
-	key := immutableDecisionKey(pool, pg, object)
-	for {
-		encoded, revision, err := store.GetVersioned(ctx, key)
-		if err != nil {
-			return err
-		}
-		decision := immutableDecision{Epoch: epoch}
-		if revision != 0 {
-			if err := json.Unmarshal([]byte(encoded), &decision); err != nil {
-				return err
-			}
-			if decision.Epoch != epoch {
-				return errors.New("stale immutable placement epoch")
-			}
-			if decision.State == immutableDeleted {
-				return nil
-			}
-		}
-		decision.State = immutableDeleted
-		decision.PendingRepair = nil
-		value, err := json.Marshal(decision)
-		if err != nil {
-			return err
-		}
-		if stored, err := store.CompareAndPut(ctx, key, revision, string(value)); stored || err != nil {
-			return err
-		}
-	}
-}
-
 func completeImmutableRepair(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string,
 	identity immutableDecision, member int32, verify func(context.Context) error) error {
 	if pool == 0 || object == "" || identity.Epoch == 0 || member <= 0 || verify == nil {
@@ -280,7 +246,7 @@ func persistImmutableDecision(ctx context.Context, store *metadata.EtcdClient, p
 			if err := json.Unmarshal([]byte(encoded), &existing); err != nil {
 				return immutableDecision{}, err
 			}
-			if existing.State == immutableDeleted {
+			if existing.State == immutableDeleted || existing.State == immutableDeleting {
 				return immutableDecision{}, status.Error(codes.FailedPrecondition, "immutable object was deleted")
 			}
 			if existing.State != immutableReserved && existing.State != immutableCommitted {

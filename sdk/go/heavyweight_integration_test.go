@@ -53,6 +53,55 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 				t.Fatalf("replica %d did not confirm the object is absent: %v", target.OSDID, err)
 			}
 		}
+	case "prepare-kill", "commit-kill":
+		if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+			t.Fatal(err)
+		}
+		if phase == "commit-kill" {
+			if err := impl.routing.CommitImmutable(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
+				t.Fatal(err)
+			}
+		}
+		process, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if phase == "commit-kill" {
+			fmt.Println("Commit acknowledged before publish; killing client")
+		} else {
+			fmt.Println("Prepare acknowledged before commit; killing client")
+		}
+		if err := process.Kill(); err != nil {
+			t.Fatal(err)
+		}
+	case "resume-prepare":
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_RESERVED {
+			t.Fatalf("expected reserved identity after client exit: %v, %v", decision, err)
+		}
+		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("prepared object visible after client exit: %v", err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
+			t.Fatalf("different payload replaced reserved identity: %v", err)
+		}
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatal(err)
+		}
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
+			t.Fatalf("resumed payload: %q, %v", body, err)
+		}
+	case "resume-commit":
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
+			t.Fatalf("expected committed identity after client exit: %v, %v", decision, err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
+			t.Fatalf("read recovery without the original client: %q, %v", body, err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
 	case "write", "write-kill":
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
 			t.Fatal(err)
@@ -220,6 +269,7 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	}
 	testLiveRecoverPublication(t, ctx, client, monitor, ref, payload)
 	testLiveConflictingPuts(t, ctx, client, monitor, ref)
+	testLiveStaleEpoch(t, ctx, client, ref, payload)
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_KILL_PRIMARY") == "1" {
 		testLiveBackupRead(t, ctx, client, ref, payload)
 	}
@@ -364,6 +414,34 @@ func testLiveConflictingPuts(t *testing.T, ctx context.Context, first Client, mo
 	}
 }
 
+func testLiveStaleEpoch(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
+	t.Helper()
+	sdk := public.(*client)
+	ref.ChunkID += "-stale-epoch"
+	if err := public.PutChunk(ctx, ref, payload); err != nil {
+		t.Fatal(err)
+	}
+	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleEpoch := uint64(immutablePlacementEpoch - 1)
+	if err := sdk.routing.DeleteImmutableDecision(ctx, ref.PoolID, targets[0].PGID, staleEpoch, ref.ChunkID); err == nil {
+		t.Fatal("Monitor accepted a stale-epoch delete")
+	}
+	for _, target := range targets {
+		request := &datapb.ImmutableReplicaRequest{PoolId: ref.PoolID, PgId: target.PGID,
+			ObjectName: []byte(ref.ChunkID), Epoch: staleEpoch, Primary: targets[0].OSDID, Phase: datapb.ImmutableReplicaRequest_REMOVE}
+		reply := &datapb.WriteReply{}
+		if err := sdk.transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil || reply.GetState() != -int32(syscall.EAGAIN) {
+			t.Fatalf("OSD %d stale-epoch removal: state=%d, %v", target.OSDID, reply.GetState(), err)
+		}
+	}
+	if body, err := public.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
+		t.Fatalf("stale-epoch request changed object: data=%q, %v", body, err)
+	}
+}
+
 func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client, monitor string, ref ChunkRef, payload []byte) {
 	t.Helper()
 	sdk := public.(*client)
@@ -376,6 +454,9 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 		t.Fatal(err)
 	}
 	checkLiveListVisibility(t, ctx, public, ref, 0, false)
+	if _, err := public.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("uncommitted prepared object is readable: %v", err)
+	}
 	if err := sdk.routing.CommitImmutable(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
 		t.Fatal(err)
 	}

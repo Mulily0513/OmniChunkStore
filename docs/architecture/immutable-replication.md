@@ -39,11 +39,14 @@ content; unfinished legacy records are not adopted by the SDK protocol.
 
 ## Delete and recovery
 
-Delete first persists a local tombstone on every member, including those
-where the object is absent, and only then records deletion in Monitor. This
-is not an atomic multi-replica operation: an interruption can leave partial
-tombstones and the caller must retry. Local tombstones reject late prepares
-and publications even before the Monitor tombstone is recorded.
+Monitor persists an epoch-bound delete intent and the pending member set
+before sending any removals. This fences new commit and repair decisions.
+Each member persists a local tombstone even if the object is absent. Monitor
+records each acknowledgement with CAS and marks the decision deleted only
+after every member acknowledges. Its leader worker resumes pending removals
+without a client retry. While deletion is pending, local read/list visibility
+can differ by member; successful deletion waits for all local fences. Local
+tombstones still reject late prepares and publications.
 
 Before commit, an interrupted create leaves a reservation and possibly
 prepared replicas. They are not readable; the same payload can resume the

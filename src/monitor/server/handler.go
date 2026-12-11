@@ -455,7 +455,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 		}}, nil
 
 	case *msg.Request_ImmutableDeleteRequest:
-		result, err := placement.DeleteImmutableDecision(ctx, client, payload.ImmutableDeleteRequest)
+		result, err := placement.DeleteImmutableDecision(ctx, client, verifier, payload.ImmutableDeleteRequest)
 		if err != nil {
 			return nil, err
 		}

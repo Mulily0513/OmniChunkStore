@@ -70,17 +70,50 @@ func VerifyImmutableRepair(ctx context.Context, store *metadata.EtcdClient, veri
 	})
 }
 
-func DeleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, query *msg.ImmutableDecisionQuery) (*msg.ImmutableDecisionResult, error) {
-	if len(query.GetObjectId()) == 0 || len(query.GetObjectId()) > 4096 {
+func DeleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, verifier *replicaverify.Client, query *msg.ImmutableDecisionQuery) (*msg.ImmutableDecisionResult, error) {
+	if verifier == nil || len(query.GetObjectId()) == 0 || len(query.GetObjectId()) > 4096 {
 		return nil, errors.New("invalid immutable deletion identity")
 	}
-	if _, err := immutablePlacement(query.GetPoolId(), query.GetPgId(), query.GetPlacementEpoch()); err != nil {
+	pool, pg, epoch, object := query.GetPoolId(), query.GetPgId(), query.GetPlacementEpoch(), string(query.GetObjectId())
+	placement, err := immutablePlacement(pool, pg, epoch)
+	if err != nil {
 		return nil, err
 	}
-	if err := deleteImmutableDecision(ctx, store, query.GetPoolId(), query.GetPgId(), string(query.GetObjectId()), query.GetPlacementEpoch()); err != nil {
+	members := make([]int32, 0, len(placement.OsdList))
+	for _, member := range placement.OsdList {
+		members = append(members, int32(member))
+	}
+	decision, err := beginImmutableDelete(ctx, store, pool, pg, object, epoch, members)
+	if err != nil {
 		return nil, err
 	}
-	return &msg.ImmutableDecisionResult{State: msg.ImmutableDecisionResult_DELETED, PlacementEpoch: query.GetPlacementEpoch()}, nil
+	if err := resumeImmutableDelete(ctx, store, verifier, pool, pg, object, decision); err != nil {
+		return nil, err
+	}
+	return &msg.ImmutableDecisionResult{State: msg.ImmutableDecisionResult_DELETED, PlacementEpoch: epoch}, nil
+}
+
+func resumeImmutableDelete(ctx context.Context, store *metadata.EtcdClient, verifier *replicaverify.Client,
+	pool, pg uint64, object string, decision immutableDecision) error {
+	if decision.State == immutableDeleted {
+		return nil
+	}
+	placement, err := immutablePlacement(pool, pg, decision.Epoch)
+	if err != nil {
+		return err
+	}
+	var firstError error
+	for _, member := range decision.PendingDelete {
+		endpoints := immutableVerificationEndpoints(member, placement.CoreIndex)
+		err := verifier.RemoveReplica(ctx, endpoints, pool, pg, decision.Epoch, int32(placement.OsdList[0]), object)
+		if err == nil {
+			_, err = acknowledgeImmutableDelete(ctx, store, pool, pg, object, decision.Epoch, member)
+		}
+		if err != nil && firstError == nil {
+			firstError = err
+		}
+	}
+	return firstError
 }
 
 func immutableVerificationEndpoints(member int32, shard uint32) []replicaverify.Endpoint {
