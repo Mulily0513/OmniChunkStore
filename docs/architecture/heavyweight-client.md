@@ -78,4 +78,10 @@ first Mutable probe exhausted four retries while the PG lacked a Raft leader;
 the next invocation succeeded. A Monitor PG state of `active` is not proof
 that the Raft election has completed. The retry budget is caller-configured;
 this experiment does not establish transparent single-call recovery during
-election or cached-leader failover with a long-lived client.
+election.
+
+`TestLiveMutableCachedLeaderFailover` separately killed the actual cached
+leader in a three-replica TCP/AIO cluster. The same client recovered the
+acknowledged contents on its second read call. Read and Stat may retry an
+ambiguous transport outcome after refreshing Mutable routing; writes and
+deletes still do not replay ambiguous operations.

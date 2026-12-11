@@ -2,6 +2,7 @@
 package omnistore
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -193,6 +194,10 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operationName string
 		response, err = operation(dataCtx, target)
 		c.metrics.observeStage(operationName, "data_rpc", dataStarted, err)
 		endSpan(dataSpan, &err)()
+		if !target.Immutable && (operationName == "read" || operationName == "stat") &&
+			errors.Is(err, transportretry.ErrUnknownOutcome) {
+			err = fmt.Errorf("%w: %v", transportretry.ErrConnect, err)
+		}
 		if transportretry.ShouldRetry(err) {
 			c.routing.Invalidate(ref.PoolID)
 		}
@@ -290,8 +295,8 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		return response.GetData(), nil
 	}
 	body, err := c.execute(ctx, ref, "read", uint64(length), read)
-	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrCorrupt) {
-		body, err = c.backupImmutableRead(ctx, ref, read, err)
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFound) {
+		body, err = c.backupImmutableRead(ctx, ref, off, length, read, err)
 	}
 	if err != nil {
 		return nil, err
@@ -302,7 +307,7 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 	return body, nil
 }
 
-func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef,
+func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, length uint32,
 	read func(context.Context, routing.Target) ([]byte, error), original error) ([]byte, error) {
 	if c.checkOpen() != nil {
 		return nil, original
@@ -328,6 +333,9 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef,
 		}
 		switch decision.GetState() {
 		case monitorpb.ImmutableDecisionResult_COMMITTED:
+			if errors.Is(original, ErrNotFound) {
+				return c.repairMissingImmutableRead(ctx, ref, targets[0], target, decision, offset, length, body)
+			}
 			return body, nil
 		case monitorpb.ImmutableDecisionResult_DELETED:
 			return nil, ErrNotFound
@@ -352,6 +360,44 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef,
 	}
 	body, err := read(ctx, primary)
 	return body, mapWireError(err)
+}
+
+func (c *client) repairMissingImmutableRead(ctx context.Context, ref ChunkRef, primary, source routing.Target,
+	decision *monitorpb.ImmutableDecisionResult, offset, length uint32, body []byte) ([]byte, error) {
+	size := decision.GetSize_()
+	if size > MaxChunkSize {
+		return nil, ErrCorrupt
+	}
+	request := &datapb.ReadRequest{PoolId: ref.PoolID, PgId: source.PGID,
+		ObjectName: []byte(ref.ChunkID), Length: uint64(size)}
+	reply := &datapb.ReadReply{}
+	if err := c.transport.CallProto(ctx, source.Endpoints, dataRPCService, "process_read", request, reply); err != nil {
+		return nil, mapWireError(err)
+	}
+	if err := dataStateError("read", reply.GetState()); err != nil {
+		return nil, mapWireError(err)
+	}
+	payload := reply.GetData()
+	if !immutable.MatchesCommittedRead(payload, decision.GetSha256(), size, offset, length, body) {
+		return nil, ErrCorrupt
+	}
+	repairCtx, cancel := context.WithTimeout(ctx, time.Second)
+	err := immutable.RepairPrimary(repairCtx, c.transport, primary, immutablePlacementEpoch, ref.ChunkID, payload)
+	cancel()
+	if err != nil {
+		current, queryErr := c.routing.QueryImmutableDecision(ctx, ref.PoolID, primary.PGID, immutablePlacementEpoch, ref.ChunkID)
+		if queryErr != nil {
+			return nil, mapWireError(queryErr)
+		}
+		if current.GetState() == monitorpb.ImmutableDecisionResult_DELETED {
+			return nil, ErrNotFound
+		}
+		if current.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED ||
+			current.GetSize_() != size || !bytes.Equal(current.GetSha256(), decision.GetSha256()) {
+			return nil, mapWireError(err)
+		}
+	}
+	return body, nil
 }
 
 func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {

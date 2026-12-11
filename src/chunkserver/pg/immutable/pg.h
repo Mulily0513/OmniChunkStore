@@ -47,6 +47,7 @@ private:
     void persist(const std::string&, osd::immutable_record, completion);
     void reclaim(const std::string&, completion);
     void prepare(const osd::immutable_replica_request&, completion);
+    void repair_source(const osd::immutable_replica_request&, completion);
     int _node;
     uint32_t _shard;
     uint64_t _pool, _id;

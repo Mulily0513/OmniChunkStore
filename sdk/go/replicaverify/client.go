@@ -3,9 +3,11 @@ package replicaverify
 import (
 	"context"
 	"fmt"
+	"syscall"
 	"time"
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datardma"
 	"omnistorage/sdk/go/internal/transport/datatcp"
@@ -32,16 +34,37 @@ func (client *Client) Close() error {
 }
 
 func (client *Client) Verify(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32) error {
+	return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_VERIFY, 0)
+}
+
+func (client *Client) PublishRepair(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32) error {
+	return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, 0)
+}
+
+func (client *Client) CopyRepair(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string, digest [32]byte, size uint32, target int32) error {
+	return transport.Do(ctx, 5, func(ctx context.Context) error {
+		return client.replicaOperation(ctx, endpoints, pool, pg, epoch, primary, object, digest, size, datapb.ImmutableReplicaRequest_REPAIR_SOURCE, target)
+	})
+}
+
+func (client *Client) replicaOperation(ctx context.Context, endpoints []Endpoint, pool, pg, epoch uint64, primary int32, object string,
+	digest [32]byte, size uint32, phase datapb.ImmutableReplicaRequest_Phase, target int32) error {
 	request := &datapb.ImmutableReplicaRequest{
 		PoolId: pool, PgId: pg, Epoch: epoch, Primary: primary,
 		ObjectName: []byte(object), Sha256: digest[:], ExpectedSize: size,
-		Phase: datapb.ImmutableReplicaRequest_VERIFY,
+		Phase: phase, RepairTarget: target,
 	}
 	reply := &datapb.WriteReply{}
 	if err := client.data.CallProto(ctx, endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil {
 		return err
 	}
 	if state := reply.GetState(); state != 0 {
+		if state == -int32(syscall.ENOENT) {
+			return syscall.ENOENT
+		}
+		if state == -int32(syscall.EAGAIN) || state == -int32(syscall.EBUSY) {
+			return &status.StatusError{Service: status.ServiceOSD, Status: status.StatusRetryLater}
+		}
 		return fmt.Errorf("immutable verification rejected: state %d", state)
 	}
 	return nil

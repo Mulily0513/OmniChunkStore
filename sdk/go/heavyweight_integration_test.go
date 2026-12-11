@@ -7,12 +7,116 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
 	"omnistorage/sdk/go/internal/immutable"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/replicaverify"
 )
+
+func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
+	phase := os.Getenv("OMNISTORE_IMMUTABLE_READ_REPAIR_PHASE")
+	if phase == "" {
+		t.Skip("requires an isolated cluster and a restored pre-write primary disk")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if err != nil || pool == 0 {
+		t.Fatal("requires a dedicated Immutable pool ID")
+	}
+	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
+	sdk, err := New(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ref := ChunkRef{PoolID: pool, ChunkID: "primary-read-repair-live"}
+	payload := []byte("restore primary from a verified secondary")
+	impl := sdk.(*client)
+	targets, err := impl.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("expected three replicas: %+v, %v", targets, err)
+	}
+	t.Logf("primary OSD: %d", targets[0].OSDID)
+	switch phase {
+	case "write":
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatal(err)
+		}
+	case "read":
+		digest := sha256.Sum256(payload)
+		size := uint32(len(payload))
+		if err := immutable.Publish(ctx, impl.transport, targets[:1], immutablePlacementEpoch, ref.ChunkID, digest, size); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("expected primary to be missing before repair: %v", err)
+		}
+		if body, err := sdk.ReadChunkInto(ctx, ref, 1, 5, nil); err != nil || string(body) != string(payload[1:6]) {
+			t.Fatalf("backup range read: %q, %v", body, err)
+		}
+		if err := immutable.Verify(ctx, impl.transport, targets[:1], immutablePlacementEpoch, ref.ChunkID, digest, size); err != nil {
+			t.Fatalf("verify repaired primary: %v", err)
+		}
+	case "verify":
+		if err := immutable.Verify(ctx, impl.transport, targets, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
+			t.Fatalf("verify repaired replicas: %v", err)
+		}
+	case "osd-copy":
+		primary, source := targets[0], targets[1]
+		digest := sha256.Sum256(payload)
+		size := uint32(len(payload))
+		verifier := replicaverify.New(3 * time.Second)
+		defer verifier.Close()
+		if err := verifier.PublishRepair(ctx, primary.Endpoints, pool, primary.PGID, immutablePlacementEpoch, primary.OSDID, ref.ChunkID, digest, size); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("expected primary to be missing before OSD copy: %v", err)
+		}
+		if err := verifier.CopyRepair(ctx, source.Endpoints, pool, source.PGID, immutablePlacementEpoch, primary.OSDID, ref.ChunkID, digest, size, primary.OSDID); err != nil {
+			t.Fatalf("OSD %d to OSD %d copy: %v", source.OSDID, primary.OSDID, err)
+		}
+		if err := verifier.PublishRepair(ctx, primary.Endpoints, pool, primary.PGID, immutablePlacementEpoch, primary.OSDID, ref.ChunkID, digest, size); err != nil {
+			t.Fatalf("publish OSD repair: %v", err)
+		}
+		if err := immutable.Verify(ctx, impl.transport, targets, immutablePlacementEpoch, ref.ChunkID, digest, size); err != nil {
+			t.Fatalf("verify replicas after OSD copy: %v", err)
+		}
+		info, err := sdk.Stat(ctx, ref)
+		if err != nil || uint64(info.Size) != uint64(size) {
+			t.Fatalf("stat repaired primary: %+v, %v", info, err)
+		}
+	case "delete-before-publish":
+		primary := targets[:1]
+		digest := sha256.Sum256(payload)
+		size := uint32(len(payload))
+		if err := immutable.Publish(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, digest, size); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("expected primary to be missing before repair: %v", err)
+		}
+		if err := immutable.Prepare(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+			t.Fatalf("persist repair before delete: %v", err)
+		}
+		if err := sdk.Delete(ctx, ref); err != nil {
+			t.Fatalf("delete between repair prepare and publish: %v", err)
+		}
+		if err := immutable.Publish(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, digest, size); err == nil {
+			t.Fatal("late publish succeeded after deletion")
+		}
+		if body, err := sdk.ReadChunk(ctx, ref, 0, size); !errors.Is(err, ErrNotFound) || len(body) != 0 {
+			t.Fatalf("read after late publish: %q, %v", body, err)
+		}
+	case "delete":
+		if err := sdk.Delete(ctx, ref); err != nil {
+			t.Fatalf("delete repaired object: %v", err)
+		}
+		if err := immutable.RepairPrimary(ctx, impl.transport, targets[0], immutablePlacementEpoch, ref.ChunkID, payload); err == nil {
+			t.Fatal("late repair succeeded after durable deletion")
+		}
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) || len(body) != 0 {
+			t.Fatalf("read after late repair: %q, %v", body, err)
+		}
+	default:
+		t.Fatalf("unknown read repair phase: %q", phase)
+	}
+}
 
 func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
@@ -91,6 +195,59 @@ func checkLiveListVisibility(t *testing.T, ctx context.Context, client Client, r
 	}
 	if visible {
 		t.Fatalf("list did not include %q", ref.ChunkID)
+	}
+}
+
+func TestLiveMutableCachedLeaderFailover(t *testing.T) {
+	if os.Getenv("OMNISTORE_MUTABLE_TEST_KILL_LEADER") != "1" {
+		t.Skip("requires an isolated three-replica Mutable cluster")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_MUTABLE_TEST_POOL"), 10, 64)
+	if err != nil || pool == 0 {
+		t.Fatal("requires a dedicated Mutable pool ID")
+	}
+	sdk, err := New(Config{Monitors: []string{os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")}, DataTransport: liveHeavyweightTransport(), MaxRetries: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ref := ChunkRef{PoolID: pool, ChunkID: "mutable-cached-leader-failover"}
+	payload := []byte("acknowledged before leader exit")
+	if count, err := sdk.WriteAt(ctx, ref, 0, payload); err != nil || count != len(payload) {
+		t.Fatalf("initial write: %d, %v", count, err)
+	}
+	routes := sdk.(*client).routing
+	leader, err := routes.ResolveWithExcludedOSDs(ctx, pool, ref.ChunkID, nil)
+	if err != nil || leader.Immutable || leader.OSDID <= 0 {
+		t.Fatalf("resolve cached leader: %+v, %v", leader, err)
+	}
+	key := fmt.Sprintf("OMNISTORE_IMMUTABLE_TEST_OSD_%d_PID", leader.OSDID)
+	pid, err := strconv.Atoi(os.Getenv(key))
+	if err != nil || pid <= 1 {
+		t.Fatalf("set %s to the isolated leader process ID", key)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := 1; ; attempt++ {
+		body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+		if err == nil {
+			if string(body) != string(payload) {
+				t.Fatalf("read after leader exit: %q", body)
+			}
+			t.Logf("read recovered after %d SDK call(s), killed OSD %d", attempt, leader.OSDID)
+			return
+		}
+		if ctx.Err() != nil || (!errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrNotLeader)) {
+			t.Fatalf("read after leader exit: %v", err)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
 

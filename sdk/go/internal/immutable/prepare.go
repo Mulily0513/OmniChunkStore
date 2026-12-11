@@ -1,6 +1,7 @@
 package immutable
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -81,6 +82,29 @@ func Verify(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.T
 
 func Publish(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, digest [32]byte, size uint32) error {
 	return replicate(ctx, dataRPC, targets, epoch, object, nil, digest, size, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH)
+}
+
+func MatchesCommittedRead(payload, digest []byte, size, offset, length uint32, body []byte) bool {
+	if uint64(len(payload)) != uint64(size) {
+		return false
+	}
+	actual := sha256.Sum256(payload)
+	if !bytes.Equal(actual[:], digest) {
+		return false
+	}
+	start, end := uint64(offset), uint64(offset)+uint64(length)
+	if start > uint64(size) {
+		start = uint64(size)
+	}
+	if end > uint64(size) {
+		end = uint64(size)
+	}
+	return bytes.Equal(payload[start:end], body)
+}
+
+func RepairPrimary(ctx context.Context, dataRPC *transport.DataRPC, primary routing.Target, epoch uint64, object string, payload []byte) error {
+	return replicateWithRepair(ctx, dataRPC, []routing.Target{primary}, epoch, object, payload,
+		sha256.Sum256(payload), uint32(len(payload)), datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, true)
 }
 
 func replicate(ctx context.Context, dataRPC *transport.DataRPC, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, phase datapb.ImmutableReplicaRequest_Phase) error {

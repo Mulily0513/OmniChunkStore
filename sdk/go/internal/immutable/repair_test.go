@@ -27,6 +27,54 @@ func (backend *repairBackend) CallProto(_ context.Context, _, _, _ string, reque
 
 func (*repairBackend) Close() error { return nil }
 
+func TestMatchesCommittedRead(t *testing.T) {
+	payload := []byte("abcdef")
+	digest := sha256.Sum256(payload)
+	for _, test := range []struct {
+		offset, length uint32
+		body           string
+		want           bool
+	}{
+		{1, 3, "bcd", true},
+		{1, 3, "bc", false},
+		{1, 3, "", false},
+		{4, 8, "ef", true},
+		{6, 8, "", true},
+		{^uint32(0), ^uint32(0), "", true},
+	} {
+		if got := MatchesCommittedRead(payload, digest[:], uint32(len(payload)), test.offset, test.length, []byte(test.body)); got != test.want {
+			t.Errorf("offset=%d length=%d body=%q: got %t, want %t", test.offset, test.length, test.body, got, test.want)
+		}
+	}
+	if MatchesCommittedRead([]byte("ABCDEF"), digest[:], 6, 0, 3, []byte("ABC")) {
+		t.Fatal("accepted a different committed digest")
+	}
+}
+
+func TestRepairPrimaryStopsAtDeletionFence(t *testing.T) {
+	for _, states := range [][]int32{{-2, -116}, {-2, 0, -22}} {
+		backend := &repairBackend{states: states}
+		dataRPC := transport.NewDataRPC(backend, nil)
+		primary := routing.Target{PoolID: 1, PGID: 1, OSDID: 3, Immutable: true,
+			Endpoints: []transport.Endpoint{{Transport: transport.TCP, Address: "127.0.0.1", Port: 1}}}
+		err := RepairPrimary(context.Background(), dataRPC, primary, 1, "object", []byte("verified data"))
+		dataRPC.Close()
+		if err == nil {
+			t.Fatalf("repair succeeded despite the deletion fence: %v", states)
+		}
+		want := []datapb.ImmutableReplicaRequest_Phase{
+			datapb.ImmutableReplicaRequest_CLIENT_PUBLISH,
+			datapb.ImmutableReplicaRequest_CLIENT_PREPARE,
+		}
+		if len(states) == 3 {
+			want = append(want, datapb.ImmutableReplicaRequest_CLIENT_PUBLISH)
+		}
+		if !reflect.DeepEqual(backend.requests, want) {
+			t.Fatalf("repair phases = %v; want %v", backend.requests, want)
+		}
+	}
+}
+
 func TestRepairOnlyOnMissingCommittedReplica(t *testing.T) {
 	publish, prepare := datapb.ImmutableReplicaRequest_CLIENT_PUBLISH, datapb.ImmutableReplicaRequest_CLIENT_PREPARE
 	for _, test := range []struct {

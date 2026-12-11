@@ -166,11 +166,49 @@ void pg::reclaim(const std::string& name, completion done) {
     });
 }
 
+void pg::repair_source(const osd::immutable_replica_request& request, completion done) {
+    const auto target = request.repair_target();
+    bool member = false;
+    for (int node : _config.members()) {
+        if (node == target) member = true;
+    }
+    if (!member || target == _node || !request.data().empty() || request.sha256().size() != 32 ||
+        request.expected_size() > object_store::blob_size) { done(-EINVAL); return; }
+    const auto& name = request.object_name();
+    if (_replica_busy.contains(name)) { done(-EBUSY); return; }
+    osd::immutable_record value;
+    if (const int rc = record(name, &value)) { done(rc); return; }
+    if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
+    if (!value.client_prepared() && value.state() != osd::immutable_record::PUBLISHED) { done(-EINVAL); return; }
+    const auto size = request.expected_size();
+    if (value.sha256() != request.sha256() || value.size() != size) { done(-EEXIST); return; }
+    const auto read_size = std::max<uint32_t>(size, 1);
+    auto payload = _payload_pool ? _payload_pool->allocate(read_size) : runtime::memory::dma_buffer{};
+    if (!payload) { done(-ENOMEM); return; }
+    auto op = std::make_shared<osd::immutable_replica_request>(request);
+    op->set_phase(osd::immutable_replica_request::CLIENT_PREPARE);
+    op->clear_repair_target();
+    ++_readers[name];
+    auto* data = payload.data();
+    _objects.read(name, 0, data, read_size,
+      [self = shared_from_this(), op, payload = std::move(payload), target, size, done = std::move(done)](void*, int rc) mutable {
+        auto reader = self->_readers.find(op->object_name());
+        if (--reader->second == 0) self->_readers.erase(reader);
+        if (!rc && pg::digest(std::string_view(payload.data(), size)) != op->sha256()) rc = -EILSEQ;
+        if (rc) { done(rc); return; }
+        op->set_data(payload.data(), size);
+        self->send(target, op, std::move(done));
+      }, nullptr);
+}
+
 void pg::replica(const osd::immutable_replica_request* request, completion done) {
     if (const int rc = replica_status(_frozen, _config, *request)) { done(rc); return; }
     if (request->object_name().empty() || request->object_name().size() > 4096 ||
         !osd::immutable_replica_request_Phase_IsValid(request->phase())) { done(-EINVAL); return; }
     auto name = request->object_name();
+    if (request->phase() == osd::immutable_replica_request::REPAIR_SOURCE) {
+        repair_source(*request, std::move(done)); return;
+    }
     if (request->phase() == osd::immutable_replica_request::VERIFY) {
         if (_replica_busy.contains(name)) { done(-EBUSY); return; }
         if (!request->data().empty() || request->sha256().size() != 32 ||

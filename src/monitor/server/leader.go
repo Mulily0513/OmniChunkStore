@@ -32,6 +32,7 @@ func LeaderCallback(whoAmI string, ctx context.Context, client *etcdapi.EtcdClie
 	go osdmanager.OsdTaskrun(ctx, client)
 	go osdmanager.UpdateClusterIos(ctx, client)
 	verifier := replicaverify.New(3 * time.Second)
+	go placement.ResumeImmutableRepairs(ctx, client, verifier)
 	go func() {
 		<-ctx.Done()
 		verifier.Close()

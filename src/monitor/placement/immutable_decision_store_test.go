@@ -2,8 +2,10 @@ package placement
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"reflect"
 	"testing"
 	"time"
 
@@ -61,7 +63,7 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if first.err != nil {
 		winner = second.decision
 	}
-	if decision, found, err := getImmutableDecision(ctx, store, 1, 0, "object", 5); err != nil || !found || decision != winner {
+	if decision, found, err := getImmutableDecision(ctx, store, 1, 0, "object", 5); err != nil || !found || !reflect.DeepEqual(decision, winner) {
 		t.Fatalf("expected reserved identity, got %+v, %t, %v", decision, found, err)
 	}
 	members := []int32{1, 2, 3}
@@ -72,11 +74,11 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if err != nil || committed.State != immutableCommitted || committed.Digest != winner.Digest {
 		t.Fatalf("failed to commit winning identity: %+v, %v", committed, err)
 	}
-	if decision, found, err := getImmutableDecision(ctx, store, 1, 0, "object", 5); err != nil || !found || decision != committed {
+	if decision, found, err := getImmutableDecision(ctx, store, 1, 0, "object", 5); err != nil || !found || !reflect.DeepEqual(decision, committed) {
 		t.Fatalf("expected committed identity, got %+v, %t, %v", decision, found, err)
 	}
 	retry, err := updateImmutableDecision(ctx, store, 1, 0, "object", winner, true, members, nil)
-	if err != nil || retry != committed {
+	if err != nil || !reflect.DeepEqual(retry, committed) {
 		t.Fatalf("retry did not observe persisted decision: %+v, %v", retry, err)
 	}
 	if err := deleteImmutableDecision(ctx, store, 1, 0, "object", 4); err == nil {
@@ -148,6 +150,62 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	tombstone, found, err := getImmutableDecision(ctx, store, poolID, 0, "deleted-during-verify", identity.Epoch)
 	if err != nil || !found || tombstone.State != immutableDeleted {
 		t.Fatalf("late commit failed to preserve tombstone: %+v, %t, %v", tombstone, found, err)
+	}
+
+	const repairObject = "repair-deleted-during-verification"
+	pending, err := (immutableDecision{Epoch: 1, State: immutableReserved}).commitWithMinimum(1, []int32{3, 5, 7}, []int32{3}, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored, err := store.CompareAndPut(ctx, immutableDecisionKey(poolID, 0, repairObject), 0, string(encoded)); err != nil || !stored {
+		t.Fatalf("seed pending repair: %t, %v", stored, err)
+	}
+	const decisionPrefix = "/immutable-decisions/99/0/"
+	var scanned int
+	for after := ""; ; {
+		page, err := store.GetPrefixPage(ctx, decisionPrefix, after, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page) == 0 {
+			break
+		}
+		if len(page) != 1 || page[0].Key <= after {
+			t.Fatalf("repair scan did not advance: %+v after %q", page, after)
+		}
+		after = page[0].Key
+		scanned++
+	}
+	if scanned != 3 {
+		t.Fatalf("expected three decision records, scanned %d", scanned)
+	}
+	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 5, func(context.Context) error {
+		return fmt.Errorf("repair not durable")
+	}); err == nil {
+		t.Fatal("accepted unverified repair")
+	}
+	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 5, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	remaining, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
+	if err != nil || !found || !reflect.DeepEqual(remaining.PendingRepair, []int32{7}) {
+		t.Fatalf("unexpected remaining repairs: %+v, %t, %v", remaining, found, err)
+	}
+	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 7, func(ctx context.Context) error {
+		if err := deleteImmutableDecision(ctx, store, poolID, 0, repairObject, 1); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}); err == nil {
+		t.Fatal("late repair completion overwrote deletion")
+	}
+	deletedRepair, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
+	if err != nil || !found || deletedRepair.State != immutableDeleted || len(deletedRepair.PendingRepair) != 0 {
+		t.Fatalf("repair tombstone not preserved: %+v, %t, %v", deletedRepair, found, err)
 	}
 
 	const changedObject = "placement-changed-during-verify"

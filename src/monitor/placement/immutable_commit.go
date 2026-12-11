@@ -3,6 +3,7 @@ package placement
 import (
 	"context"
 	"errors"
+	"syscall"
 
 	"monitor/metadata"
 	msg "monitor/transport/protocol/generated"
@@ -26,6 +27,47 @@ func CommitImmutableDecision(ctx context.Context, store *metadata.EtcdClient, ve
 		return nil, err
 	}
 	return immutableDecisionResult(decision), nil
+}
+
+func VerifyImmutableRepair(ctx context.Context, store *metadata.EtcdClient, verifier *replicaverify.Client,
+	request *msg.ImmutableReserveRequest, member int32) error {
+	query := request.GetQuery()
+	if verifier == nil || len(request.GetSha256()) != 32 || len(query.GetObjectId()) == 0 || len(query.GetObjectId()) > 4096 || request.GetSize_() > 4<<20 {
+		return errors.New("invalid immutable repair verification request")
+	}
+	pool, pg, object := query.GetPoolId(), query.GetPgId(), string(query.GetObjectId())
+	identity := immutableDecision{Epoch: query.GetPlacementEpoch(), Size: request.GetSize_()}
+	copy(identity.Digest[:], request.GetSha256())
+	return completeImmutableRepair(ctx, store, pool, pg, object, identity, member, func(ctx context.Context) error {
+		placement, err := immutablePlacement(pool, pg, identity.Epoch)
+		if err != nil {
+			return err
+		}
+		for _, current := range placement.OsdList {
+			if int32(current) != member {
+				continue
+			}
+			primary := int32(placement.OsdList[0])
+			endpoints := immutableVerificationEndpoints(member, placement.CoreIndex)
+			publish := func() error {
+				return verifier.PublishRepair(ctx, endpoints, pool, pg, identity.Epoch, primary, object, identity.Digest, identity.Size)
+			}
+			if err := publish(); !errors.Is(err, syscall.ENOENT) {
+				return err
+			}
+			for _, source := range placement.OsdList {
+				if int32(source) == member {
+					continue
+				}
+				sourceEndpoints := immutableVerificationEndpoints(int32(source), placement.CoreIndex)
+				if err := verifier.CopyRepair(ctx, sourceEndpoints, pool, pg, identity.Epoch, primary, object, identity.Digest, identity.Size, member); err == nil {
+					return publish()
+				}
+			}
+			return errors.New("no immutable replica could supply repair data")
+		}
+		return errors.New("immutable repair target is not a placement member")
+	})
 }
 
 func DeleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, query *msg.ImmutableDecisionQuery) (*msg.ImmutableDecisionResult, error) {

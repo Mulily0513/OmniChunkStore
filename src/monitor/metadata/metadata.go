@@ -183,6 +183,23 @@ func (c *EtcdClient) GetWithPrefix(ctx context.Context, prefix string) ([]KeyVal
 	return kvs, nil
 }
 
+func (c *EtcdClient) GetPrefixPage(ctx context.Context, prefix, after string, limit int64) ([]KeyValue, error) {
+	start := prefix
+	if after != "" {
+		start = after + "\x00"
+	}
+	response, err := c.client.Get(ctx, start, clientv3.WithRange(clientv3.GetPrefixRangeEnd(prefix)),
+		clientv3.WithSort(clientv3.SortByKey, clientv3.SortAscend), clientv3.WithLimit(limit))
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]KeyValue, 0, len(response.Kvs))
+	for _, entry := range response.Kvs {
+		entries = append(entries, KeyValue{Key: string(entry.Key), Value: string(entry.Value)})
+	}
+	return entries, nil
+}
+
 func (c *EtcdClient) CompareAndPut(ctx context.Context, key string, expectedRevision int64, value string) (bool, error) {
 	result, err := c.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedRevision)).

@@ -47,11 +47,32 @@ After commit, publication can be retried with the same identity without
 rewriting payload. A lost response is not proof of failure; the transport
 does not blindly replay a request whose outcome is unknown.
 
+For an already committed identity, a same-content `PutChunk` retry can
+restore a missing replica without creating a new commit decision. If the
+primary returns NotFound and a secondary can serve the range, the SDK
+checks the committed decision, reads the secondary's complete payload,
+and verifies its SHA-256, size and requested range. It then repairs only
+the primary using the existing durable Prepare/Publish operations, which
+retain the local tombstone fence. The repair attempt has a one-second
+deadline. If it fails, the verified data can still be returned after Monitor
+confirms that the same identity remains committed.
+
+`TestLiveImmutablePrimaryReadRepair` passed on three AIO OSDs in TCP,
+Soft-RoCE, and mixed TCP/Soft-RoCE configurations with the actual primary
+restored to a pre-write disk image and a second OSD offline.
+The range read repaired the primary, and all three replicas verified the
+committed identity after the offline OSD restarted.
+
 Automatic missing-payload discovery and OSD-to-OSD repair, durable repair
 handoff, Chasing after partial success and online membership changes remain
 unimplemented. A repair design must validate committed digest and size,
 resolve the authoritative epoch and membership, and serialize against
-deletion so it cannot make a tombstoned identity visible. Do not enable
+deletion so it cannot make a tombstoned identity visible. A durable handoff
+must record the missing members in the same transaction as the commit
+decision, not in a second write after acknowledgement. Completion must be
+conditional on the same committed identity and epoch, and must follow
+durable verification of the repaired member. Monitor owns this metadata;
+the payload must move directly between OSDs. Do not enable
 MinCopy below MaxCopy until repair handoff and fencing have been tested.
 
 See [Heavyweight Client](heavyweight-client.md) for live validation and its

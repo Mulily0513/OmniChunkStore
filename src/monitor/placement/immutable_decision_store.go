@@ -169,7 +169,54 @@ func deleteImmutableDecision(ctx context.Context, store *metadata.EtcdClient, po
 			}
 		}
 		decision.State = immutableDeleted
+		decision.PendingRepair = nil
 		value, err := json.Marshal(decision)
+		if err != nil {
+			return err
+		}
+		if stored, err := store.CompareAndPut(ctx, key, revision, string(value)); stored || err != nil {
+			return err
+		}
+	}
+}
+
+func completeImmutableRepair(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, object string,
+	identity immutableDecision, member int32, verify func(context.Context) error) error {
+	if pool == 0 || object == "" || identity.Epoch == 0 || member <= 0 || verify == nil {
+		return errors.New("invalid immutable repair completion")
+	}
+	key := immutableDecisionKey(pool, pg, object)
+	for {
+		encoded, revision, err := store.GetVersioned(ctx, key)
+		if err != nil {
+			return err
+		}
+		if revision == 0 {
+			return errors.New("immutable repair decision is missing")
+		}
+		var current immutableDecision
+		if err := json.Unmarshal([]byte(encoded), &current); err != nil {
+			return err
+		}
+		if current.State != immutableCommitted || current.Epoch != identity.Epoch ||
+			current.Digest != identity.Digest || current.Size != identity.Size {
+			return errors.New("immutable repair identity is no longer committed")
+		}
+		index := -1
+		for pendingIndex, pending := range current.PendingRepair {
+			if pending == member {
+				index = pendingIndex
+				break
+			}
+		}
+		if index < 0 {
+			return nil
+		}
+		if err := verify(ctx); err != nil {
+			return err
+		}
+		current.PendingRepair = append(current.PendingRepair[:index], current.PendingRepair[index+1:]...)
+		value, err := json.Marshal(current)
 		if err != nil {
 			return err
 		}
