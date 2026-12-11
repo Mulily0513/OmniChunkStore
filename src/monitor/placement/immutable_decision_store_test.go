@@ -238,6 +238,13 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if err != nil || !found || !reflect.DeepEqual(remaining.PendingRepair, []int32{7}) {
 		t.Fatalf("unexpected remaining repairs: %+v, %t, %v", remaining, found, err)
 	}
+	key := immutableDecisionKey(poolID, 0, repairObject)
+	_, auditRevision, err := store.GetVersioned(ctx, key)
+	if err != nil || auditRevision == 0 {
+		t.Fatalf("read repair audit revision: %d, %v", auditRevision, err)
+	}
+	audit := remaining
+	audit.PendingRepair = []int32{3}
 	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 7, func(ctx context.Context) error {
 		if _, err := beginImmutableDelete(ctx, store, poolID, 0, repairObject, 1, []int32{3, 5, 7}); err != nil {
 			t.Fatal(err)
@@ -245,6 +252,9 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		return nil
 	}); err == nil {
 		t.Fatal("late repair completion overwrote the pending delete")
+	}
+	if stored, err := persistImmutableRepairAudit(ctx, store, key, auditRevision, audit); err != nil || stored {
+		t.Fatalf("stale repair audit CAS: stored=%t, err=%v", stored, err)
 	}
 	deletingRepair, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
 	if err != nil || !found || deletingRepair.State != immutableDeleting || len(deletingRepair.PendingRepair) != 0 ||

@@ -150,9 +150,13 @@ The leader scans persisted handoffs and first attempts Publish on the target.
 If it has no prepared data, a source OSD checks the committed digest and
 sends bytes directly to the target. Monitor clears a pending member with CAS
 only after successful Publish under the same identity. The Monitor never
-transfers the payload. This worker does not discover replicas lost after a
-handoff completed. Automatic reservation cleanup and online membership
-changes remain unimplemented.
+transfers the payload. A separate cursor in the leader worker probes one
+decision per tick, with a one-second deadline. For a committed identity
+without pending repair, only an explicit replica `ENOENT` adds repair work
+using the decision revision as a CAS fence. Transport failures and digest
+conflicts do not schedule replacement. This is bounded discovery, not a
+guaranteed detection deadline or a full corruption scrub. Automatic
+reservation cleanup and online membership changes remain unimplemented.
 
 See [Heavyweight Client](heavyweight-client.md) for live validation and its
 limits.

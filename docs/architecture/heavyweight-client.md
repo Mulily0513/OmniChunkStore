@@ -28,6 +28,75 @@ verification call to the Monitor module. The Monitor never handles payloads.
 
 ## Current Worktree Regression
 
+### Transport reconnect checkpoint: `aafd27e0`
+
+Rebuilt the Monitor and `sdk/go` test binary with `-tags omnistore_rdma`
+from this revision. In fresh three-replica WSL/AIO labs, both forced
+Soft-RoCE and mixed TCP/Soft-RoCE Auto passed `TestLiveHeavyweightPublicAPI`
+and `TestLiveHeavyweightResumeDelete`. The runner required both named
+PASS lines, not merely a successful test-binary exit. The latter case
+resumes deletion after a Monitor restart and restart of the killed OSD on
+its original disk. Logs: `heavyweight-native-rerun.tEzJGi/{rdma,auto}/result.log`.
+RDMA disconnects and rejected connections occurred during the injected
+outage; the API assertions still passed. These runs do not establish
+physical RDMA behavior or exercise the isolated TCP idle-pool EOF trigger;
+the latter is covered by `TestResponseHeaderEOFDiscardsOtherIdleConnections`.
+
+Fresh isolated three-replica TCP/AIO labs with the same Monitor revision
+and freshly built Go test binaries also passed:
+
+| Check | Evidence |
+| --- | --- |
+| `TestLiveImmutableWriterCrashMatrix`: SIGKILL after 0/1/2/all Prepare acknowledgments or after Commit before Publish, followed by a fresh process checking visibility and replica records | `heavyweight-crash-aafd27e0.jCqNPr/result.log` |
+| `TestDockerImmutablePool`, `TestDockerImmutableUnavailable`, and `TestDockerImmutableRestart`: normal operations, follower outage, then all OSD processes killed and restarted on their original disks | `heavyweight-restart-aafd27e0.MIavK5/result.log` |
+
+These labs reused the existing native OSD binary; they do not represent
+a fresh C++ build or a machine power-loss test.
+
+The following replays used the freshly built `aafd27e0` OSD and native
+RDMA library as well as the rebuilt Go binaries:
+
+| Check | Evidence |
+| --- | --- |
+| Release C++ build, 15 directly executed test binaries, and separate `test_immutable` run (CTest registers no tests) | `heavyweight-cpp-aafd27e0.OWL9xi/{build,unit}.log`, `heavyweight-fresh-osd.4ERadg/result.log` |
+| TCP: normal Immutable API, follower outage, and original-disk recovery after all OSD processes were killed | `heavyweight-fresh-osd.kElrok/result.log` |
+| Forced Soft-RoCE and mixed Auto: both pool APIs and interrupted-delete recovery | `heavyweight-fresh-native.klNWTx/{rdma,auto}/result.log` |
+| Three-replica TCP: public API, conflicting creates, and stale-epoch delete rejected by the Monitor and all OSDs without changing readable bytes | `heavyweight-epoch-aafd27e0.PUN4VJ/result.log` |
+| Legacy same-disk upgrade: offline backfill refused without setting the ready key; online retry, read/List, same-content adoption, conflicting Put and Delete verified | `heavyweight-legacy-aafd27e0.UqwRJo/result.log` and `legacy-binary-sha256` |
+| Mixed Auto, explicit MinCopy=2 of 3: writer SIGKILL after acknowledgment, fresh read while one OSD is offline, durable handoff across Monitor restart, and verified original-disk repair | `heavyweight-mincopy-aafd27e0.mCoHQF/result.log` and `{committed,restarted,repaired}.json` |
+| Three-replica TCP: real repair held until Delete completes, late target reply `ESTALE`, and Read/Stat/List remain absent | `heavyweight-delete-repair-aafd27e0.SBECDN/result.log` |
+| Three-replica TCP: lost Commit reply and lost replies from all Prepare targets | `heavyweight-lost-outcome-aafd27e0.XMp9Oq/result.log` |
+
+**Post-publication replica discovery follow-up (uncommitted Monitor change):**
+after a full-copy successful write, the TCP lab rolls the primary back to its
+pre-write disk image. The baseline Monitor leaves the replica missing; with
+the discovery cursor, direct replica VERIFY and Read confirm that all copies
+are restored without an SDK read-repair or write retry. Evidence:
+`heavyweight-autonomous-repair.YXL3yA/{baseline,audit}/result.log`. This is a
+missing-copy test, not corruption remediation or a scan-latency guarantee.
+The same missing-copy check passed on forced Soft-RoCE and mixed Auto
+(`heavyweight-discovery-native.Oglz7K/{rdma,auto}/result.log`), using the
+Monitor patch saved in `heavyweight-audit-native.fpPRmB/monitor.diff`.
+That Monitor also passed the public API and resume-delete tests on both
+native topologies. The TCP late-repair interleave still returned `ESTALE`
+(`heavyweight-delete-repair-audit.XF2wyS/result.log`); the embedded-etcd
+decision-store test independently rejects a stale audit CAS after delete intent.
+The follow-up that splits the probe budget among replica RPCs and reserves
+time for the decision CAS replayed the same disk rollback successfully on
+TCP (`heavyweight-discovery-deadline.NtGPXg/result.log`) and on forced
+Soft-RoCE and mixed Auto (`heavyweight-native-deadline.bC9pP5/{rdma,auto}/result.log`).
+These replays did not separately inject a stalled verification endpoint.
+The native paused-peer `Close` race test passed in `heavyweight-close-current.2gu8ov/result.log`.
+
+JuiceFS Object and filesystem tests were rebuilt against this SDK. Both
+three-replica labs passed object I/O, canceled requests, encrypted object
+I/O, and the foreground `memkv` filesystem test with the `DeleteSlice`
+test callback. TCP: `heavyweight-juicefs-aafd27e0.kZcP9F/tcp/result.log`.
+Forced Soft-RoCE (`OMNISTORE_SDK_DATA_TRANSPORT=rdma`):
+`heavyweight-juicefs-rdma-aafd27e0.U0XjRd/result.log`. The earlier RDMA
+run omitted that setting and failed endpoint selection. The successful
+runs do not cover FUSE or physical space reclamation.
+
 The build under test includes both the Immutable remap guard and pool ID
 reservation under the pool-map lock. The public API cases enable cross-PG
 pagination, and the interrupted-delete cases require the fixture object and

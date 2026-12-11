@@ -321,11 +321,15 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err := immutable.Verify(ctx, impl.transport, targets[:1], immutablePlacementEpoch, ref.ChunkID, digest, size); err != nil {
 			t.Fatalf("verify repaired primary: %v", err)
 		}
-	case "verify":
-		if err := immutable.Verify(ctx, impl.transport, targets, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
+	case "verify", "verify-primary":
+		verifiedTargets := targets
+		if phase == "verify-primary" {
+			verifiedTargets = targets[:1]
+		}
+		if err := immutable.Verify(ctx, impl.transport, verifiedTargets, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
 			t.Fatalf("verify repaired replicas: %v", err)
 		}
-		for _, target := range targets {
+		for _, target := range verifiedTargets {
 			request := &datapb.ReadRequest{PoolId: pool, PgId: target.PGID, ObjectName: []byte(ref.ChunkID), Length: uint64(len(payload))}
 			reply := &datapb.ReadReply{}
 			if err := impl.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, reply); err != nil {
