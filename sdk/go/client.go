@@ -401,6 +401,9 @@ func (c *client) backupImmutableRead(ctx context.Context, ref ChunkRef, offset, 
 	if sawCorrupt {
 		return nil, ErrCorrupt
 	}
+	if errors.Is(original, ErrNotFound) {
+		return nil, fmt.Errorf("%w: committed immutable payload is not readable from any replica", ErrUnavailable)
+	}
 	return nil, original
 }
 
@@ -528,7 +531,8 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 	if err == nil {
 		return ChunkInfo{Size: decodeSize(body)}, nil
 	}
-	if !(errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader)) || c.checkOpen() != nil {
+	if !(errors.Is(err, ErrNotFound) || errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) ||
+		errors.Is(err, ErrUnknownOutcome)) || c.checkOpen() != nil {
 		return ChunkInfo{}, err
 	}
 	if ctx == nil {
@@ -562,6 +566,8 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 	decision, queryErr := c.routing.QueryImmutableDecision(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
 	if queryErr == nil {
 		switch decision.GetState() {
+		case monitorpb.ImmutableDecisionResult_COMMITTED:
+			return ChunkInfo{Size: decision.GetSize_()}, nil
 		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_DELETED:
 			return ChunkInfo{}, ErrNotFound
 		}

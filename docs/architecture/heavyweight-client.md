@@ -117,6 +117,50 @@ explicit error on primary outage instead of returning an incomplete page.
 | Commit response lost, indexed visibility, same-content retry | `heavyweight-indexed-lost-reply.2mTGRc` |
 | JuiceFS Object and memkv Filesystem using the indexed SDK | `heavyweight-indexed-juicefs.d4Q73m/tcp` |
 
+The same JuiceFS Object, encrypted Object, cancellation, and `memkv` Filesystem
+tests passed with the explicit Soft-RoCE test overlay; see
+`heavyweight-indexed-juicefs.d4Q73m/rdma/result.log`. These runs predate the
+Monitor's 2 MiB list-response budget. `go test -race ./placement` (from
+`src/monitor`) separately covers the budget with 40 long names in embedded
+etcd, checking exclusive continuation and ordered results without omissions.
+The integration runs do not cover FUSE, slice reclamation, or physical RDMA.
+
+#### Replay against `07398406`
+
+Each row passed with a rebuilt Monitor, including the list-response budget,
+and existing OSD binaries. SDK tests were rebuilt from this revision; JuiceFS
+reused the indexed client test binaries from the preceding runs.
+
+| Three-replica scenario | Evidence under `../.cache/` |
+| --- | --- |
+| TCP: client killed after Commit, before Publish | `heavyweight-07398406-crash.hfTUZd/result.log` |
+| TCP: lost Commit response and same-content retry | `heavyweight-07398406-lost-reply.uDlF0X/result.log` |
+| TCP: primary outage, indexed delete visibility, Monitor restart and autonomous delete completion | `heavyweight-07398406-list-delete-explicit.K3Yz9d/result.log` |
+| Native SDK: forced Soft-RoCE and mixed TCP/RDMA Auto, both pool types | `heavyweight-07398406-native-explicit.u2bpzk/{rdma,auto}/result.log` |
+| JuiceFS Object, encrypted Object, cancellation and memkv Filesystem | `heavyweight-07398406-juicefs.DPCTIH/{tcp,rdma}/result.log` |
+| Mixed Auto: MinCopy=2 write acknowledged, writer and Monitor killed, original disk rejoins and repaired data verified | `heavyweight-07398406-mixed-repair.WLYHwL/result.log` |
+
+The subsequent working-tree build (including backfill validation) passed the
+legacy disk upgrade and retry in `heavyweight-legacy-validation.MqCnJ9/result.log`
+and the all-OSD TCP process crash in
+`heavyweight-current-all-restart.IzyxSZ/result.log`. The latter reused OSD
+binaries and original lab disks; it verifies both acknowledged payloads and a
+tombstone after restart, not durability across machine power loss.
+
+#### Additional working-tree checks
+
+| Scenario | Evidence under `../.cache/` |
+| --- | --- |
+| Cross-PG pagination explicitly enabled | `heavyweight-current-cross-pg.kPtsMk/result.log` (TCP); `heavyweight-native-cross-pg.QK816q/{rdma,auto}/result.log` (`07398406`) |
+| Writer killed after zero, one, or two durable prepares, before Commit | `heavyweight-zero-prepare.VMeUOw/result.log`; `heavyweight-partial-prepare-matrix.Gyk1Su/{1,2}/result.log` |
+| Client Chasing completes publication; Delete fences delayed Chasing | `heavyweight-current-chasing.0Lr2AW/result.log`; `heavyweight-current-chasing-delete.oIgSXZ/result.log` |
+| Delete fences a delayed read-repair publish | `heavyweight-current-delete-repair.WarwK3/result.log` |
+| Mutable cached leader loss; the same SDK recovers on its second read call | `heavyweight-mutable-failover-loopback.H1cjEY/result.log` |
+| Stat after Commit but before Publish | `heavyweight-stat-before-publish.7pYErz/result.log` |
+| Injected Stat unknown outcome and missing payload reads | `heavyweight-committed-unavailable.XbNL7G/result.log` |
+
+
+
 On top of `ec9ec112`, `heavyweight-delete-auto-monitor-restart.6lzpsI`
 (`run.sh`, `result.log`) passed on three isolated TCP OSDs with a race-enabled
 SDK. `TestLiveHeavyweightPublicAPI` exercised two Immutable PGs with page size

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -315,6 +316,9 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		if size, revision, err := store.GetVersioned(ctx, key); err != nil || revision == 0 || size != "42" {
 			t.Fatalf("committed index was not backfilled: size=%q revision=%d error=%v", size, revision, err)
 		}
+		if err := backfillPublishedImmutable(ctx, store, poolID, 0, ImmutableListEntry{Name: strings.Repeat("x", 65536), Size: 7}); err == nil {
+			t.Fatal("backfill accepted a name that cannot be used as a list marker")
+		}
 		for _, entry := range []ImmutableListEntry{{Name: objects[2], Size: 42}, {Name: "legacy-only", Size: 7}} {
 			if err := backfillPublishedImmutable(ctx, store, poolID, 0, entry); err != nil {
 				t.Fatal(err)
@@ -339,6 +343,34 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		}
 		if entries, next, err := ListImmutablePage(ctx, store, poolID, prefix, "z", 2); err != nil || len(entries) != 0 || next != "" {
 			t.Fatalf("marker after prefix returned data: %+v, %q, %v", entries, next, err)
+		}
+		longNames := make([]string, 40)
+		for idx := range longNames {
+			longNames[idx] = fmt.Sprintf("large/%03d/%s", idx, strings.Repeat("x", 60000))
+			if err := store.Put(ctx, immutableListKey(poolID, longNames[idx]), "42"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var listed []string
+		largeMarker := ""
+		for pageNumber := 0; pageNumber < 2; pageNumber++ {
+			page, next, err := ListImmutablePage(ctx, store, poolID, "large/", largeMarker, maxImmutableListPage)
+			if err != nil || len(page) == 0 {
+				t.Fatalf("long-name page %d: entries=%d error=%v", pageNumber, len(page), err)
+			}
+			if pageNumber == 0 && (next != page[len(page)-1].Name || len(page) >= len(longNames)) {
+				t.Fatal("byte-limited page did not return an exclusive continuation marker")
+			}
+			if pageNumber == 1 && next != "" {
+				t.Fatal("final long-name page unexpectedly has a continuation marker")
+			}
+			for _, entry := range page {
+				listed = append(listed, entry.Name)
+			}
+			largeMarker = next
+		}
+		if !reflect.DeepEqual(listed, longNames) {
+			t.Fatalf("long-name pagination changed ordering or membership: got %d names, want %d", len(listed), len(longNames))
 		}
 		marker := ""
 		for _, object := range []string{objects[0], objects[1], objects[3]} {

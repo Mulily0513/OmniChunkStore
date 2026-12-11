@@ -30,6 +30,15 @@ operations with readers. Tombstones remain after their payload is reclaimed.
    fewer publish acknowledgements only if at least one member published and
    Monitor confirms the same committed identity with durable handoff.
 
+In `sdk/go/internal/immutable/prepare.go`, `replicateCount` creates one
+payload-bearing `CLIENT_PREPARE` per distinct OSD and calls `callReplica`
+with that OSD's endpoints. The Primary field identifies the placement; it
+does not select the transport destination. `TestLiveReservePrepareVerify`
+verifies the resulting prepared records independently at each OSD, checks
+that the default full-copy commit rejects a missing replica, and checks that
+an uncommitted record cannot be published or read. The three-replica TCP
+replay against `07398406` is recorded in the Heavyweight Client test matrix.
+
 Configure MinCopy at Immutable pool creation. For example:
 
 ```bash
@@ -70,8 +79,12 @@ before sending any removals. This fences new commit and repair decisions.
 Each member persists a local tombstone even if the object is absent. Monitor
 records each acknowledgement with CAS and marks the decision deleted only
 after every member acknowledges. Its leader worker resumes pending removals
-without a client retry. While deletion is pending, local read/list visibility
-can differ by member; successful deletion waits for all local fences. Local
+without a client retry. Indexed List stops returning the name at the intent
+transaction. A published replica that has not yet applied its local tombstone
+can still serve Read or Stat while deletion is pending; ordinary reads do not
+consult Monitor on each request. The legacy list fallback is also subject to
+local visibility. An incomplete Delete is not a successful deletion. Successful
+deletion waits for all local fences. Local
 tombstones still reject late prepares and publications.
 
 Before commit, an interrupted create leaves a reservation and possibly

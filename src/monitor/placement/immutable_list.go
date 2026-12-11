@@ -92,7 +92,7 @@ func backfillImmutableDecisions(ctx context.Context, store *metadata.EtcdClient,
 			pg, encodedName, ok := strings.Cut(strings.TrimPrefix(row.Key, prefix), "/")
 			_, pgErr := strconv.ParseUint(pg, 10, 64)
 			name, decodeErr := base64.RawURLEncoding.DecodeString(encodedName)
-			if !ok || pgErr != nil || decodeErr != nil || len(name) == 0 {
+			if !ok || pgErr != nil || decodeErr != nil || len(name) == 0 || len(name) > 65535 {
 				return fmt.Errorf("invalid immutable decision key %q", row.Key)
 			}
 			for {
@@ -110,6 +110,9 @@ func backfillImmutableDecisions(ctx context.Context, store *metadata.EtcdClient,
 				if decision.State != immutableCommitted {
 					break
 				}
+				if decision.Size > 4<<20 {
+					return fmt.Errorf("invalid committed immutable size for key %q", row.Key)
+				}
 				size := strconv.FormatUint(uint64(decision.Size), 10)
 				stored, err := store.CompareAndPutDerived(ctx, row.Key, revision, immutableListKey(pool, string(name)), size)
 				if err != nil {
@@ -125,7 +128,7 @@ func backfillImmutableDecisions(ctx context.Context, store *metadata.EtcdClient,
 }
 
 func backfillPublishedImmutable(ctx context.Context, store *metadata.EtcdClient, pool, pg uint64, entry ImmutableListEntry) error {
-	if entry.Name == "" || entry.Size > 4<<20 {
+	if entry.Name == "" || len(entry.Name) > 65535 || entry.Size > 4<<20 {
 		return fmt.Errorf("invalid published immutable list entry")
 	}
 	key := immutableDecisionKey(pool, pg, entry.Name)
@@ -149,6 +152,9 @@ func backfillPublishedImmutable(ctx context.Context, store *metadata.EtcdClient,
 			default:
 				return fmt.Errorf("unknown immutable decision state for published object")
 			}
+		}
+		if size > 4<<20 {
+			return fmt.Errorf("invalid committed immutable size")
 		}
 		stored, err := store.CompareAndPutDerived(ctx, key, revision, immutableListKey(pool, entry.Name), strconv.FormatUint(uint64(size), 10))
 		if stored || err != nil {

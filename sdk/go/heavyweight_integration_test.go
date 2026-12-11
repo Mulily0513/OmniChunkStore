@@ -136,7 +136,27 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 			t.Fatalf("different payload replaced committed identity: %v", err)
 		}
 	case "prepare-kill", "commit-kill":
-		if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+		prepareCount := os.Getenv("OMNISTORE_IMMUTABLE_TEST_PREPARE_COUNT")
+		if phase == "prepare-kill" && prepareCount != "" {
+			count, err := strconv.Atoi(prepareCount)
+			if err != nil || count < 0 || count >= len(targets) {
+				t.Fatalf("expected a partial Prepare count, got %q", prepareCount)
+			}
+			digest := sha256.Sum256(payload)
+			size := uint32(len(payload))
+			committed, err := impl.routing.ReserveImmutable(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID, digest, size)
+			if err != nil || committed {
+				t.Fatalf("expected a fresh reservation: committed=%t, %v", committed, err)
+			}
+			if count > 0 {
+				if err := immutable.Prepare(ctx, impl.transport, targets[:count], immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+					t.Fatal(err)
+				}
+				if err := immutable.Verify(ctx, impl.transport, targets[:count], immutablePlacementEpoch, ref.ChunkID, digest, size); err != nil {
+					t.Fatalf("selected replicas did not persist Prepare: %v", err)
+				}
+			}
+		} else if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
 			t.Fatal(err)
 		}
 		if phase == "commit-kill" {
@@ -150,6 +170,8 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		}
 		if phase == "commit-kill" {
 			fmt.Println("Commit acknowledged before publish; killing client")
+		} else if prepareCount == "0" {
+			fmt.Println("Reservation acknowledged before prepare; killing client")
 		} else {
 			fmt.Println("Prepare acknowledged before commit; killing client")
 		}
@@ -184,6 +206,9 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), page != nil)
+		if info, err := sdk.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) {
+			t.Fatalf("stat committed object before publication: %+v, %v", info, err)
+		}
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
 			t.Fatalf("read recovery without the original client: %q, %v", body, err)
 		}
@@ -624,13 +649,29 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 
 type corruptBackupBackend struct {
 	transport.Backend
-	primary    string
-	corrupt    string
-	corruptAll bool
-	modified   int
+	primary     string
+	corrupt     string
+	corruptAll  bool
+	modified    int
+	statUnknown bool
+	missing     bool
 }
 
 func (fault *corruptBackupBackend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	if fault.missing {
+		switch reply := response.(type) {
+		case *datapb.ReadReply:
+			reply.State = -int32(syscall.ENOENT)
+			return nil
+		case *datapb.WriteReply:
+			reply.State = -int32(syscall.ENOENT)
+			return nil
+		}
+	}
+	if method == "process_stat" && !fault.statUnknown {
+		fault.statUnknown = true
+		return transport.ErrUnknownOutcome
+	}
 	if method == "process_read" && address == fault.primary {
 		return transport.ErrConnect
 	}
@@ -675,6 +716,9 @@ func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, mon
 		t.Fatal(err)
 	}
 	sdk.transport = transport.NewDataRPC(fault, nil)
+	if info, err := reader.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) || !fault.statUnknown {
+		t.Fatalf("stat after injected unknown outcome: %+v, injected=%t, %v", info, fault.statUnknown, err)
+	}
 	body, err := reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
 	if err != nil || string(body) != string(payload) || fault.modified == 0 {
 		t.Fatalf("backup read after %d corrupt replies: %q, %v", fault.modified, body, err)
@@ -683,6 +727,11 @@ func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, mon
 	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
 	if !errors.Is(err, ErrCorrupt) || len(body) != 0 {
 		t.Fatalf("backup read with no valid replica: %q, %v", body, err)
+	}
+	fault.missing = true
+	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+	if !errors.Is(err, ErrUnavailable) || len(body) != 0 {
+		t.Fatalf("read of committed object with missing replicas: %q, %v", body, err)
 	}
 }
 
@@ -718,6 +767,9 @@ func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref Ch
 		t.Fatalf("backup read after primary exit: %q, %v", body, err)
 	}
 	checkLiveListVisibility(t, ctx, public, interrupted, uint32(len(payload)), true)
+	if info, err := public.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) {
+		t.Fatalf("stat after primary exit: %+v, %v", info, err)
+	}
 	if err := sdk.Delete(ctx, interrupted); err == nil {
 		t.Fatal("delete succeeded without every replica")
 	}
@@ -733,6 +785,12 @@ func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref Ch
 		t.Fatalf("put must be fenced while deletion is incomplete: %v", err)
 	}
 	checkLiveListVisibility(t, ctx, public, interrupted, 0, false)
+	if body, err := public.ReadChunk(ctx, interrupted, 0, uint32(len(payload))); err == nil || len(body) != 0 {
+		t.Fatalf("read exposed data after durable delete intent: %q, %v", body, err)
+	}
+	if _, err := public.Stat(ctx, interrupted); err == nil {
+		t.Fatal("stat exposed an object after durable delete intent")
+	}
 }
 
 func TestLiveHeavyweightResumeDelete(t *testing.T) {
@@ -774,6 +832,10 @@ func TestLiveHeavyweightResumeDelete(t *testing.T) {
 	if _, err := public.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stat after resumed delete: %v", err)
 	}
+	if body, err := public.ReadChunk(ctx, ref, 0, 1); !errors.Is(err, ErrNotFound) || len(body) != 0 {
+		t.Fatalf("read after resumed delete: %q, %v", body, err)
+	}
+	checkLiveListVisibility(t, ctx, public, ref, 0, false)
 	if err := public.PutChunk(ctx, ref, []byte("public heavyweight client")); !errors.Is(err, ErrDeleted) {
 		t.Fatalf("put after resumed delete: %v", err)
 	}
