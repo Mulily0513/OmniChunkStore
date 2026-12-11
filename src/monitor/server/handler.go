@@ -426,6 +426,24 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 		return response, nil
 
+	case *msg.Request_ImmutableDecisionQuery:
+		result, err := placement.QueryImmutableDecision(ctx, client, payload.ImmutableDecisionQuery)
+		if err != nil {
+			return nil, err
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableDecisionResult{
+			ImmutableDecisionResult: result,
+		}}, nil
+
+	case *msg.Request_ImmutableReserveRequest:
+		result, err := placement.ReserveImmutableDecision(ctx, client, payload.ImmutableReserveRequest)
+		if err != nil {
+			return nil, err
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableDecisionResult{
+			ImmutableDecisionResult: result,
+		}}, nil
+
 	default:
 		observability.Info(ctx, "Unknown payload type")
 		return nil, fmt.Errorf("unknown payload type")

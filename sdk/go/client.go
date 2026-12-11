@@ -304,6 +304,9 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 		return 0, nil
 	}
 	_, err := c.execute(ctx, ref, "write", uint64(len(p)), func(ctx context.Context, target routing.Target) ([]byte, error) {
+		if target.Immutable {
+			return nil, ErrUnsupported
+		}
 		request := &datapb.WriteRequest{
 			PoolId:      ref.PoolID,
 			PgId:        target.PGID,
@@ -329,6 +332,9 @@ func (c *client) PutChunk(ctx context.Context, ref ChunkRef, data []byte) error 
 		return err
 	}
 	_, err := c.execute(ctx, ref, "put", uint64(len(data)), func(ctx context.Context, target routing.Target) ([]byte, error) {
+		if !target.Immutable {
+			return nil, ErrUnsupported
+		}
 		request := &datapb.PutRequest{PoolId: ref.PoolID, PgId: target.PGID,
 			ObjectName: []byte(ref.ChunkID), Data: data, Traceparent: traceparent(ctx)}
 		response := &datapb.WriteReply{}

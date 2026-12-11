@@ -10,6 +10,7 @@ import (
 	"time"
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
 	transportgrpc "omnistorage/sdk/go/internal/transport/monitorgrpc"
@@ -21,6 +22,7 @@ type Target struct {
 	PGID      uint64
 	OSDID     int32
 	Endpoints []Endpoint
+	Immutable bool
 }
 
 // Client discovers the cluster map through the Monitor protobuf RPC and then
@@ -123,6 +125,34 @@ func (c *Client) ResolveWithExcludedOSDs(
 		return Target{}, err
 	}
 	return c.resolvePG(ctx, cluster, poolID, pg, excludedOSDs)
+}
+
+func (c *Client) ResolveImmutableReplicas(ctx context.Context, poolID uint64, objectID string) ([]Target, error) {
+	if objectID == "" {
+		return nil, fmt.Errorf("object id is empty")
+	}
+	cluster, err := c.clusterMap(ctx, poolID)
+	if err != nil {
+		return nil, err
+	}
+	pg, err := selectPG(cluster.PGs, poolID, objectID)
+	if err != nil {
+		return nil, err
+	}
+	if !pg.Immutable || len(pg.Replicas) == 0 {
+		return nil, fmt.Errorf("pool %d PG %d has no immutable placement", poolID, pg.ID)
+	}
+	targets := make([]Target, 0, len(pg.Replicas))
+	for _, osdID := range pg.Replicas {
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true}
+		if osd, ok := cluster.OSDs[osdID]; ok && osd.Up && osd.In {
+			if shard, ok := osd.Shards[pg.PrimaryShard]; ok {
+				target.Endpoints = shard.endpoints(osd.Address)
+			}
+		}
+		targets = append(targets, target)
+	}
+	return targets, nil
 }
 
 func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Target, error) {
@@ -243,7 +273,7 @@ func (c *Client) resolvePG(
 			lastErr = fmt.Errorf("pool %d PG %d: leader %d: %w", poolID, pg.ID, leaderID, transport.ErrNoEndpoint)
 			continue
 		}
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints}
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints, Immutable: pg.Immutable}
 		c.mu.Lock()
 		if generation == c.generation {
 			if c.leaders == nil {
@@ -301,10 +331,15 @@ func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, err
 	}
 	c.mu.Lock()
 	if generation == c.generation {
-		if c.maps == nil {
-			c.maps = make(map[uint64]cachedMap)
+		current, exists := c.maps[poolID]
+		if exists && (cluster.PGMapEpoch < current.cluster.PGMapEpoch || cluster.OSDMapEpoch < current.cluster.OSDMapEpoch) {
+			cluster = current.cluster
+		} else {
+			if c.maps == nil {
+				c.maps = make(map[uint64]cachedMap)
+			}
+			c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
 		}
-		c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
 	}
 	c.mu.Unlock()
 	return cluster, nil
@@ -315,7 +350,46 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 	if err != nil {
 		return ClusterMap{}, err
 	}
+	result, err := queryMonitor(ctx, c, request, func(response *monitorpb.Response) (interface{}, error) {
+		return DecodeGetClusterMapResponse(response, poolID)
+	})
+	if err != nil {
+		return ClusterMap{}, err
+	}
+	return result.(ClusterMap), nil
+}
 
+func (c *Client) QueryImmutableDecision(ctx context.Context, poolID, pgID, epoch uint64, objectID string) (*monitorpb.ImmutableDecisionResult, error) {
+	if poolID == 0 || epoch == 0 || objectID == "" {
+		return nil, fmt.Errorf("invalid immutable decision query")
+	}
+	request := &monitorpb.Request{Union: &monitorpb.Request_ImmutableDecisionQuery{
+		ImmutableDecisionQuery: &monitorpb.ImmutableDecisionQuery{
+			PoolId: poolID, PgId: pgID, PlacementEpoch: epoch, ObjectId: []byte(objectID),
+		},
+	}}
+	result, err := queryMonitor(ctx, c, request, func(response *monitorpb.Response) (interface{}, error) {
+		decision := response.GetImmutableDecisionResult()
+		if decision == nil {
+			return nil, fmt.Errorf("monitor did not return an immutable decision")
+		}
+		switch decision.GetState() {
+		case monitorpb.ImmutableDecisionResult_MISSING:
+			return decision, nil
+		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_COMMITTED, monitorpb.ImmutableDecisionResult_DELETED:
+			if decision.GetPlacementEpoch() == epoch && len(decision.GetSha256()) == 32 {
+				return decision, nil
+			}
+		}
+		return nil, fmt.Errorf("invalid immutable decision for placement epoch %d", epoch)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result.(*monitorpb.ImmutableDecisionResult), nil
+}
+
+func queryMonitor(ctx context.Context, c *Client, request *monitorpb.Request, decode func(*monitorpb.Response) (interface{}, error)) (interface{}, error) {
 	// Monitor gRPC is leader-only.  A follower deliberately has no serving
 	// endpoint, so trying the configured addresses serially can spend one dial
 	// timeout per follower before reaching the leader.  That is especially
@@ -328,7 +402,7 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 	defer cancel()
 
 	type result struct {
-		cluster ClusterMap
+		value   interface{}
 		err     error
 	}
 	results := make(chan result, len(c.monitors))
@@ -340,8 +414,8 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 				results <- result{err: callErr}
 				return
 			}
-			cluster, decodeErr := DecodeGetClusterMapResponse(response, poolID)
-			results <- result{cluster: cluster, err: decodeErr}
+			value, decodeErr := decode(response)
+			results <- result{value: value, err: decodeErr}
 		}()
 	}
 
@@ -350,12 +424,12 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 		select {
 		case <-ctx.Done():
 			if lastErr != nil {
-				return ClusterMap{}, lastErr
+				return nil, lastErr
 			}
-			return ClusterMap{}, ctx.Err()
+			return nil, ctx.Err()
 		case current := <-results:
 			if current.err == nil {
-				return current.cluster, nil
+				return current.value, nil
 			}
 			lastErr = current.err
 		}
@@ -363,7 +437,7 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 	if lastErr == nil {
 		lastErr = fmt.Errorf("all monitors failed")
 	}
-	return ClusterMap{}, lastErr
+	return nil, lastErr
 }
 
 func normalizeMonitorAddress(address string) string {

@@ -135,8 +135,13 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 		if info == nil {
 			continue
 		}
+		mode := info.GetMode()
+		if mode != monitorpb.PoolMode_MUTABLE && mode != monitorpb.PoolMode_IMMUTABLE {
+			return ClusterMap{}, fmt.Errorf("pool %d PG %d has unsupported mode %d", poolKey, info.GetPgid(), mode)
+		}
 		replicas := append([]int32(nil), info.GetOsdid()...)
 		result.PGs = append(result.PGs, PG{
+			Immutable:    mode == monitorpb.PoolMode_IMMUTABLE,
 			PoolID:       poolKey,
 			ID:           info.GetPgid(),
 			State:        uint32(info.GetState()),

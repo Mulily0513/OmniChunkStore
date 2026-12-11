@@ -108,6 +108,8 @@ func requestOperation(request *msg.Request) string {
 		return "osd_config"
 	case *msg.Request_PgOsdInfoRequest:
 		return "pg_osd_info"
+	case *msg.Request_ImmutableDecisionQuery:
+		return "immutable_decision_query"
 	default:
 		return "unknown"
 	}

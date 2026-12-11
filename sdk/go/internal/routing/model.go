@@ -64,4 +64,5 @@ type PG struct {
 	State        uint32
 	PrimaryShard uint32
 	Replicas     []int32
+	Immutable    bool
 }

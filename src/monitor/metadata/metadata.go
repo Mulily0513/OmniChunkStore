@@ -183,6 +183,24 @@ func (c *EtcdClient) GetWithPrefix(ctx context.Context, prefix string) ([]KeyVal
 	return kvs, nil
 }
 
+func (c *EtcdClient) CompareAndPut(ctx context.Context, key string, expectedRevision int64, value string) (bool, error) {
+	result, err := c.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedRevision)).
+		Then(clientv3.OpPut(key, value)).Commit()
+	if err != nil {
+		return false, err
+	}
+	return result.Succeeded, nil
+}
+
+func (c *EtcdClient) GetVersioned(ctx context.Context, key string) (string, int64, error) {
+	result, err := c.client.Get(ctx, key)
+	if err != nil || len(result.Kvs) == 0 {
+		return "", 0, err
+	}
+	return string(result.Kvs[0].Value), result.Kvs[0].ModRevision, nil
+}
+
 func (c *EtcdClient) NewTxn() *TxnBuilder {
 	return &TxnBuilder{
 		client: c.client,

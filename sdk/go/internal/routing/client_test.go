@@ -131,6 +131,31 @@ func (s *placementMonitorServer) Handle(_ context.Context, request *monitorpb.Re
 	}}, nil
 }
 
+func TestClusterMapRefreshDoesNotReplaceNewerTopology(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	fixture := &placementMonitorServer{osdPort: 14000}
+	monitorpb.RegisterMonitorServiceServer(server, fixture)
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	tcp := datatcp.New(time.Second, time.Second, 0)
+	t.Cleanup(func() { tcp.Close() })
+	client, err := New([]string{listener.Addr().String()}, datapolicy.NewDataRPC(tcp, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newer := ClusterMap{PGMapEpoch: 5, OSDMapEpoch: 7}
+	client.maps = map[uint64]cachedMap{1: {cluster: newer}}
+	result, err := client.clusterMap(context.Background(), 1)
+	if err != nil || atomic.LoadInt32(&fixture.calls) != 1 || !reflect.DeepEqual(result, newer) ||
+		!reflect.DeepEqual(client.maps[1].cluster, newer) || !client.maps[1].expires.IsZero() {
+		t.Fatalf("older response replaced or renewed newer topology: %+v, %v", result, err)
+	}
+}
+
 func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

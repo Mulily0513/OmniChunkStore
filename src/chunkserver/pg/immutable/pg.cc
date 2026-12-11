@@ -92,10 +92,12 @@ void pg::persist(const std::string& name, osd::immutable_record value, completio
 }
 
 void pg::prepare(const osd::immutable_replica_request& request, completion done) {
+    const bool client_prepared = request.phase() == osd::immutable_replica_request::CLIENT_PREPARE;
     osd::immutable_record value;
     int rc = record(request.object_name(), &value);
     if (rc == 0) {
         if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
+        if (value.client_prepared() != client_prepared) { done(-EINVAL); return; }
         done(value.sha256() == request.sha256() && value.size() == request.data().size()
              ? 0 : -EEXIST);
         return;
@@ -124,6 +126,7 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
     observability::observe_stage("immutable_prepare", "buffer_copy", elapsed_us(buffer_started), 0);
 
     value.set_state(osd::immutable_record::PREPARED);
+    value.set_client_prepared(client_prepared);
     value.set_sha256(request.sha256());
     value.set_size(request.data().size());
     value.set_epoch(_config.epoch());
@@ -165,6 +168,20 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     if (request->object_name().empty() || request->object_name().size() > 4096 ||
         !osd::immutable_replica_request_Phase_IsValid(request->phase())) { done(-EINVAL); return; }
     auto name = request->object_name();
+    if (request->phase() == osd::immutable_replica_request::VERIFY) {
+        if (_replica_busy.contains(name)) { done(-EBUSY); return; }
+        if (!request->data().empty() || request->sha256().size() != 32 ||
+            request->expected_size() > object_store::blob_size) { done(-EINVAL); return; }
+        osd::immutable_record value;
+        if (const int rc = record(name, &value)) { done(rc); return; }
+        if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
+        if (!value.client_prepared()) { done(-EINVAL); return; }
+        if (value.sha256() != request->sha256() || value.size() != request->expected_size()) {
+            done(-EEXIST); return;
+        }
+        done(0);
+        return;
+    }
     if (_readers.contains(name)) { done(-EBUSY); return; }
     if (!_replica_busy.insert(name).second) { done(-EBUSY); return; }
     auto finish = [self = shared_from_this(), name, done = std::move(done)](int rc) {
@@ -173,14 +190,19 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
             self->freeze(); // A failed metadata sync can leave dirty in-memory state.
         done(rc);
     };
-    if (request->phase() == osd::immutable_replica_request::PREPARE) {
+    if (request->phase() == osd::immutable_replica_request::PREPARE ||
+        request->phase() == osd::immutable_replica_request::CLIENT_PREPARE) {
         prepare(*request, std::move(finish)); return;
     }
     osd::immutable_record value;
     auto rc = record(name, &value);
-    if (request->phase() == osd::immutable_replica_request::PUBLISH) {
+    const bool client_publish = request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH;
+    if (request->phase() == osd::immutable_replica_request::PUBLISH || client_publish) {
         if (rc) { finish(rc); return; }
         if (value.state() == osd::immutable_record::DELETED) { finish(-ESTALE); return; }
+        if (value.client_prepared() != client_publish || (client_publish && value.size() != request->expected_size())) {
+            finish(-EINVAL); return;
+        }
         if (value.sha256() != request->sha256()) { finish(-EEXIST); return; }
         if (value.state() == osd::immutable_record::PUBLISHED) { finish(0); return; }
         value.set_state(osd::immutable_record::PUBLISHED);

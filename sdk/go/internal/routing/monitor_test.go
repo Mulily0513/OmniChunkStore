@@ -62,6 +62,14 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	if clusterMap.PGs[0].PrimaryShard != 2 || len(clusterMap.PGs[0].Replicas) != 1 {
 		t.Fatalf("unexpected PG: %+v", clusterMap.PGs[0])
 	}
+	if clusterMap.PGs[0].Immutable {
+		t.Fatal("omitted mode must default to mutable")
+	}
+	response.GetGetClusterMapResponse().GetGpmResponse().GetPgs()[7].GetPi()[0].Mode = monitorpb.PoolMode_IMMUTABLE
+	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
+	if err != nil || len(clusterMap.PGs) != 1 || !clusterMap.PGs[0].Immutable {
+		t.Fatalf("immutable mode not preserved: %+v, %v", clusterMap, err)
+	}
 	wireShard := response.GetGetClusterMapResponse().GetGomResponse().GetOsds()[0].GetShardedPorts()[2]
 	rdma := &monitorpb.ShardEndpoint{
 		Transport: monitorpb.EndpointTransport_ENDPOINT_TRANSPORT_RDMA,
@@ -88,6 +96,10 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	}
 	if shard := clusterMap.OSDs[3].Shards[2]; len(shard.Endpoints) != 1 || shard.endpoint(TransportTCP, "10.0.0.3").Port != 0 {
 		t.Fatalf("RDMA-only shard incorrectly inherited the legacy port: %+v", shard)
+	}
+	response.GetGetClusterMapResponse().GetGpmResponse().GetPgs()[7].GetPi()[0].Mode = monitorpb.PoolMode(99)
+	if _, err := DecodeGetClusterMapResponse(response, 7); err == nil {
+		t.Fatal("unknown pool mode must not be routed as mutable")
 	}
 }
 

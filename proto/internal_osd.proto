@@ -28,19 +28,7 @@ message immutable_record {
     bytes sha256 = 2;
     uint32 size = 3;
     uint64 epoch = 4;
-}
-
-message immutable_replica_request {
-    enum Phase { PREPARE = 0; PUBLISH = 1; REMOVE = 2; }
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    bytes object_name = 3;
-    bytes data = 4;
-    Phase phase = 5;
-    uint64 epoch = 6;
-    int32 primary = 7;
-    bytes sha256 = 8;
-    string traceparent = 9;
+    bool client_prepared = 5;
 }
 
 message write_cmd {

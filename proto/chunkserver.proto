@@ -33,6 +33,20 @@ message write_request {
     string traceparent = 6;
 }
 
+message immutable_replica_request {
+    enum Phase { PREPARE = 0; PUBLISH = 1; REMOVE = 2; VERIFY = 3; CLIENT_PREPARE = 4; CLIENT_PUBLISH = 5; }
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    bytes object_name = 3;
+    bytes data = 4;
+    Phase phase = 5;
+    uint64 epoch = 6;
+    int32 primary = 7;
+    bytes sha256 = 8;
+    string traceparent = 9;
+    uint32 expected_size = 10;
+}
+
 message write_reply {
     int32 state = 1;
 }
