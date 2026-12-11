@@ -1,0 +1,54 @@
+#pragma once
+
+#include "decision_entry.h"
+#include "pg/mutable/raftgroup/raft.h"
+
+namespace immutable {
+
+inline void submit_decision(raft_server_t& raft, const decision_command& command,
+                            std::function<void(int)> done) {
+    auto encoded = encode_decision(command);
+    if (!encoded) return done(-EINVAL);
+    if (const auto rc = raft_state_to_errno(raft.raft_get_op_state()); rc) return done(rc);
+
+    struct proposal_complete final : utils::context {
+        explicit proposal_complete(std::function<void(int)> callback) : done(std::move(callback)) {}
+        void finish(int rc) override { done(rc); }
+        std::function<void(int)> done;
+    };
+    auto entry = std::make_shared<raft::entry>();
+    entry->metadata = std::move(*encoded);
+    raft.raft_write_entry(std::move(entry), new proposal_complete(std::move(done)));
+}
+
+template <typename Verify>
+void commit_verified(std::shared_ptr<raft_server_t> raft, uint64_t epoch, std::string object,
+                     decision_identity identity, std::vector<int32_t> members, Verify&& verify,
+                     std::function<void(int)> done) {
+    if (members.empty()) return done(-EINVAL);
+    struct verification {
+        std::shared_ptr<raft_server_t> raft;
+        uint64_t epoch;
+        std::string object;
+        decision_identity identity;
+        std::vector<int32_t> members;
+        std::function<void(int)> done;
+        size_t pending;
+        int error{};
+    };
+    const auto count = members.size();
+    auto state = std::make_shared<verification>(verification{
+      std::move(raft), epoch, std::move(object), identity, std::move(members), std::move(done), count});
+    for (const auto member : state->members) {
+        verify(member, [state](int rc) {
+            if (rc && !state->error) state->error = rc;
+            if (--state->pending) return;
+            if (state->error) return state->done(state->error);
+            decision_command command{decision_operation::commit, state->epoch, state->object, state->identity};
+            command.verified = state->members;
+            submit_decision(*state->raft, command, std::move(state->done));
+        });
+    }
+}
+
+}

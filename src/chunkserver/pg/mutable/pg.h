@@ -30,7 +30,6 @@ public:
     void destroy(utils::complete_fun, void*);
     void refresh_endpoints(const std::vector<pg::osd_info_t>&);
     void change_membership(const std::vector<pg::osd_info_t>&, utils::context*);
-    int peer_status() const;
     pg::pg_info_type recovery_info() const;
     int request_status() const;
     int leader_id() const;
@@ -43,13 +42,6 @@ public:
     void process(const osd::add_node_request*, osd::add_node_response*, google::protobuf::Closure*);
     void process(const osd::remove_node_request*, osd::remove_node_response*, google::protobuf::Closure*);
     void process(const osd::change_nodes_request*, osd::change_nodes_response*, google::protobuf::Closure*);
-    void handle(const msg_appendentries_t*, msg_appendentries_response_t*, google::protobuf::Closure*);
-    void handle(const msg_requestvote_t*, msg_requestvote_response_t*, google::protobuf::Closure*);
-    void handle(const snapshot_check_request*, snapshot_check_response*, google::protobuf::Closure*);
-    void handle(const installsnapshot_request*, installsnapshot_response*, google::protobuf::Closure*);
-    void handle(const timeout_now_request*, timeout_now_response*, google::protobuf::Closure*);
-    void handle_heartbeat(const heartbeat_metadata&, msg_appendentries_t&,
-                          msg_appendentries_response_t*, utils::context*);
 private:
     uint32_t _shard;
     std::shared_ptr<connect_cache> _connections;

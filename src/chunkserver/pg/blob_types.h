@@ -20,9 +20,9 @@
 struct log_xattr {
     constexpr static char *xattr_names[] = {"type", "shard", "pg"};
     constexpr static size_t xattr_count = SPDK_COUNTOF(xattr_names);
-    constexpr static blob_type type = blob_type::log; // note: 如果不加constexpr，.h文件中初始化的static成员变量只声明不定义
     uint32_t shard_id;
     std::string pg;
+    blob_type type = blob_type::log;
 
     static std::optional<log_xattr> parse_xattr(struct spdk_blob *blob) {
         const void *shard_value = nullptr;

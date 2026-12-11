@@ -27,7 +27,6 @@ void mutable_pg::destroy(utils::complete_fun done, void* arg) {
         _machine->stop(std::move(done), arg);
     }, arg);
 }
-int mutable_pg::peer_status() const { return raft_state_to_errno(_raft->raft_get_op_state()); }
 pg::pg_info_type mutable_pg::recovery_info() const {
     return {.pg_id = _raft->raft_get_pg_id(), .active = false, .osds = _raft->get_nodes_stat().get_node_ids()};
 }
@@ -212,58 +211,4 @@ void mutable_pg::change_membership(const std::vector<pg::osd_info_t>& peers, uti
         if(complete)
             complete->complete(0);
     }
-}
-
-namespace {
-struct snapshot_done final : utils::context {
-    explicit snapshot_done(google::protobuf::Closure* done) : done(done) {}
-    google::protobuf::Closure* done;
-    void finish(int) override { done->Run(); }
-};
-}
-
-void mutable_pg::handle(const msg_appendentries_t* request, msg_appendentries_response_t* response,
-                        google::protobuf::Closure* done) {
-    struct completion final : utils::context {
-        explicit completion(google::protobuf::Closure* done) : done(done) {}
-        google::protobuf::Closure* done;
-        void finish(int) override { done->Run(); }
-    };
-    _raft->append_entries_to_buffer(request, response, new completion(done));
-}
-
-void mutable_pg::handle(const msg_requestvote_t* request, msg_requestvote_response_t* response,
-                        google::protobuf::Closure* done) {
-    _raft->receive_vote(request, response, [done] { done->Run(); });
-}
-
-void mutable_pg::handle(const snapshot_check_request* request, snapshot_check_response* response,
-                        google::protobuf::Closure* done) {
-    _raft->raft_recv_snapshot_check(request->node_id(), request, response, new snapshot_done(done));
-}
-
-void mutable_pg::handle(const installsnapshot_request* request, installsnapshot_response* response,
-                        google::protobuf::Closure* done) {
-    _raft->raft_recv_installsnapshot(request->node_id(), request, response, new snapshot_done(done));
-}
-
-void mutable_pg::handle(const timeout_now_request* request, timeout_now_response* response,
-                        google::protobuf::Closure* done) {
-    const auto rc = _raft->receive_timeout_now(request->node_id(), request->term());
-    response->set_node_id(_raft->raft_get_nodeid());
-    response->set_term(_raft->raft_get_current_term());
-    response->set_success(rc);
-    done->Run();
-}
-
-void mutable_pg::handle_heartbeat(const heartbeat_metadata& meta, msg_appendentries_t& request,
-                                  msg_appendentries_response_t* response, utils::context* done) {
-    request.set_node_id(meta.node_id());
-    request.set_pool_id(meta.pool_id());
-    request.set_pg_id(meta.pg_id());
-    request.set_term(meta.term());
-    request.set_prev_log_idx(meta.prev_log_idx());
-    request.set_prev_log_term(meta.prev_log_term());
-    request.set_leader_commit(meta.leader_commit());
-    _raft->append_entries_to_buffer(&request, response, done);
 }

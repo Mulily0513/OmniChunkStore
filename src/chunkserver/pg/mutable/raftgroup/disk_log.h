@@ -561,5 +561,8 @@ using make_disklog_complete = std::function<void (void *arg, struct disk_log* dl
 void make_disk_log(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
     std::string pg, make_disklog_complete cb_fn, void* arg, uint32_t shard_id);
 
+void make_immutable_decision_log(spdk_blob_store* bs, spdk_io_channel* channel,
+    std::string pg, make_disklog_complete done, void* arg, uint32_t shard_id);
+
 disk_log* make_disk_log(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
                     struct spdk_blob* blob);

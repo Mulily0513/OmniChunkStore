@@ -15,5 +15,6 @@ private:
     friend class pg_manager;
     using partition_index = std::map<std::string, spdk_blob*>;
     std::vector<partition_index> _partitions;
+    std::vector<partition_index> _decision_logs;
     std::vector<localstore::object_blob_index> _objects;
 };

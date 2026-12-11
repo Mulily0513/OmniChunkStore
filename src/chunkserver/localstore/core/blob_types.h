@@ -48,6 +48,7 @@ enum class blob_type : uint32_t {
   super_blob = 7,
   free = 8,
   immutable_pg = 9,
+  immutable_decision_log = 10,
 };
 
 inline std::string type_string(const blob_type& type) {
@@ -72,6 +73,8 @@ inline std::string type_string(const blob_type& type) {
       return "blob_type::free";
     case blob_type::immutable_pg:
       return "blob_type::immutable_pg";
+    case blob_type::immutable_decision_log:
+      return "blob_type::immutable_decision_log";
     default:
       return "blob_type::unknown";
   }

@@ -15,9 +15,10 @@
 
 SPDK_LOG_REGISTER_COMPONENT(disk_log)
 
-void make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg,
-                   make_disklog_complete done, void* arg, uint32_t shard_id) {
-    auto attrs = std::make_shared<log_xattr>(log_xattr{.shard_id = shard_id, .pg = std::move(pg)});
+static void create_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg,
+                            make_disklog_complete done, void* arg, uint32_t shard_id, blob_type type) {
+    auto attrs = std::make_shared<log_xattr>(
+        log_xattr{.shard_id = shard_id, .pg = std::move(pg), .type = type});
     spdk_blob_xattr_opts opts{};
     opts.names = (char**)log_xattr::xattr_names;
     opts.count = log_xattr::xattr_count;
@@ -29,6 +30,16 @@ void make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg
             auto* result = new disk_log(std::move(log));
             done(arg, result, 0);
         });
+}
+
+void make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg,
+                   make_disklog_complete done, void* arg, uint32_t shard_id) {
+    create_disk_log(bs, channel, std::move(pg), std::move(done), arg, shard_id, blob_type::log);
+}
+
+void make_immutable_decision_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg,
+                                 make_disklog_complete done, void* arg, uint32_t shard_id) {
+    create_disk_log(bs, channel, std::move(pg), std::move(done), arg, shard_id, blob_type::immutable_decision_log);
 }
 
 disk_log* make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, spdk_blob* blob) {

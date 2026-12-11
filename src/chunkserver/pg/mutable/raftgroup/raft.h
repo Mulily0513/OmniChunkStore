@@ -556,6 +556,13 @@ public:
 
     int raft_election_start();
 
+    void handle(const msg_appendentries_t*, msg_appendentries_response_t*, google::protobuf::Closure*);
+    void handle(const msg_requestvote_t*, msg_requestvote_response_t*, google::protobuf::Closure*);
+    void handle(const snapshot_check_request*, snapshot_check_response*, google::protobuf::Closure*);
+    void handle(const installsnapshot_request*, installsnapshot_response*, google::protobuf::Closure*);
+    void handle(const timeout_now_request*, timeout_now_response*, google::protobuf::Closure*);
+    void handle_heartbeat(const heartbeat_metadata&, msg_appendentries_t&,
+                          msg_appendentries_response_t*, utils::context*);
     void append_entries_to_buffer(const msg_appendentries_t* request,
                 msg_appendentries_response_t* response,
                 utils::context* complete){

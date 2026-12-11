@@ -33,6 +33,7 @@ class connect_cache;
 class pg_recovery;
 class mutable_pg;
 class mutable_runtime;
+class raft_server_t;
 namespace immutable { class pg; }
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager : public std::enable_shared_from_this<pg_manager> {
@@ -123,10 +124,10 @@ private:
 
     struct recovery_shard;
     int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                        object_store::container objects, pm_complete&& func, void *arg);
+                        spdk_blob* decision_log, object_store::container objects, pm_complete&& func, void *arg);
     static void partition_op_done(void* arg);
     void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                        object_store::container objects, pm_complete cb_fn, void *arg);
+                        spdk_blob* decision_log, object_store::container objects, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
                         int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg, bool& irreversible);
@@ -141,6 +142,7 @@ private:
         uint64_t generation{};
     };
     instance* find_pg(routed_shard shard, uint64_t pool, uint64_t pg);
+    std::shared_ptr<raft_server_t> find_peer_raft(routed_shard shard, uint64_t pool, uint64_t pg);
     std::unique_ptr<mutable_runtime> _mutable;
     std::shared_ptr<connect_cache> _connections;
     std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;

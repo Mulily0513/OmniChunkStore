@@ -21,6 +21,10 @@
 #include "localstore/core/blob_manager.h"
 #include "localstore/storage_manager.h"
 #include "pg/mutable/raftgroup/disk_log.h"
+#include "pg/mutable/raftgroup/pg_group.h"
+#include "pg/immutable/decision_proposal.h"
+#include "pg/immutable/pg.h"
+#include "runtime/memory/dma_buffer_pool.h"
 #include "pg/blob_types.h"
 #include "pg/immutable/decision_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
@@ -80,29 +84,23 @@ private:
     std::function<void(int, int)> _done;
 };
 
-class decision_proposal_complete final : public utils::context {
-public:
-    explicit decision_proposal_complete(std::function<void(int)> done) : _done(std::move(done)) {}
-    void finish(int rc) override { _done(rc); }
-private:
-    std::function<void(int)> _done;
-};
-
 static spdk_blob* g_decision_raft_log{};
 
 struct decision_raft_test {
-    raft_client_protocol client{nullptr};
+    explicit decision_raft_test(int node) : group(node, nullptr, 20, 100, 150) {}
+    pg_group_t group;
     std::shared_ptr<raft_server_t> raft;
     unsigned submitted{};
     bool waiting{};
     bool restarting{};
+    bool paired{};
     spdk_poller* poller{};
 
     static int poll(void* arg) {
         auto& test = *static_cast<decision_raft_test*>(arg);
         if (test.restarting && test.submitted == 3 && !test.waiting) {
             spdk_poller_unregister(&test.poller);
-            test.raft->stop([](void* arg, int stop_rc) {
+            test.group.stop(0, [](void* arg, int stop_rc) {
                 if (stop_rc) return spdk_app_stop(stop_rc);
                 const auto queued = spdk_thread_send_msg(spdk_get_thread(), [](void* data) {
                     auto* fixture = static_cast<decision_raft_test*>(data);
@@ -116,28 +114,28 @@ struct decision_raft_test {
             }, &test);
             return SPDK_POLLER_BUSY;
         }
-        test.raft->raft_periodic();
-        test.raft->poll_ready(true);
         const unsigned limit = test.restarting ? 3 : 5;
         if (!test.raft->raft_is_leader() || test.waiting || test.submitted == limit) return SPDK_POLLER_IDLE;
         const auto step = test.submitted++;
         test.waiting = true;
-        auto entry = std::make_shared<raft::entry>();
         const immutable::decision_identity identity{{static_cast<uint8_t>(step == 1 ? 2 : 1)}, 41};
         using operation = immutable::decision_operation;
-        const std::array<int32_t, 2> receipts{1, 2};
-        immutable::decision_command command{operation::reserve, 7,
+        const std::vector<int32_t> members{1, 2, 3};
+        immutable::decision_command command{operation::reserve, test.paired ? uint64_t{1} : uint64_t{7},
                                             step == 2 ? (test.restarting ? "third" : "second") : "first", identity};
         if (step == 3) {
             command.operation = operation::commit;
-            command.verified = receipts;
         } else if (step == 4) {
             command.operation = operation::acknowledge_publish;
             command.member = 1;
         }
-        entry->metadata = *immutable::encode_decision(command);
-        test.raft->raft_write_entry(std::move(entry), new decision_proposal_complete([&test, step](int rc) {
+        auto completed = [&test, step](int rc) {
             if (rc != (step == 1 ? -EEXIST : 0)) return spdk_app_stop(-EIO);
+            if (test.paired) {
+                std::fprintf(stderr, "Paired Immutable partition and decision reserve are durable\n");
+                if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
+                return;
+            }
             if (step == 2 && test.restarting) {
                 std::fprintf(stderr, "reopened Raft rejected the old conflict and committed a new decision\n");
                 test.waiting = false;
@@ -149,14 +147,46 @@ struct decision_raft_test {
                 return;
             }
             test.waiting = false;
-        }));
+        };
+        if (step == 3) {
+            immutable::commit_verified(test.raft, command.epoch, std::string(command.object), identity,
+              members, [](int32_t member, auto done) { done(member == 3 ? -EAGAIN : 0); },
+              [raft = test.raft, epoch = command.epoch, object = std::string(command.object), identity,
+               members, completed = std::move(completed)](int rc) mutable {
+                  if (rc != -EAGAIN) return spdk_app_stop(-EIO);
+                  immutable::commit_verified(raft, epoch, std::move(object), identity, std::move(members),
+                    [](int32_t, auto done) { done(0); }, std::move(completed));
+              });
+        } else {
+            immutable::submit_decision(*test.raft, command, std::move(completed));
+        }
         return SPDK_POLLER_BUSY;
     }
 };
 
 static void test_decision_raft(kvstore& kv) {
-    const std::array<int32_t, 3> members{1, 2, 3};
-    auto store = immutable::decision_store::create(kv, 1, 2, 7, members, 2);
+    const auto* seed_node = std::getenv("OMNISTORE_DECISION_SEED_NODE");
+    if (seed_node && (seed_node[0] < '1' || seed_node[0] > '3' || seed_node[1]))
+        return spdk_app_stop(-EINVAL);
+    const int node = seed_node ? seed_node[0] - '0' : 1;
+    const bool paired = seed_node || std::getenv("OMNISTORE_DECISION_PAIRED");
+    if (paired && !g_mkfs) return spdk_app_stop(-EINVAL);
+    std::vector<int32_t> members = paired && !seed_node ? std::vector<int32_t>{1} : std::vector<int32_t>{1, 2, 3};
+    if (const auto* order = std::getenv("OMNISTORE_DECISION_SEED_ORDER")) {
+        const std::string_view placement(order);
+        if (!seed_node || placement.size() != members.size() ||
+            !std::ranges::is_permutation(placement, std::string_view("123"))) return spdk_app_stop(-EINVAL);
+        std::ranges::transform(placement, members.begin(), [](char member) { return member - '0'; });
+    }
+    std::vector<pg::osd_info_t> peers;
+    for (const auto member : members) {
+        pg::osd_info_t peer{};
+        peer.node_id = member;
+        peer.address = "127.0.0.1";
+        peer.sharded_ports[0].port = seed_node ? 35500 + member : 12345;
+        peers.push_back(std::move(peer));
+    }
+    auto store = immutable::decision_store::create(kv, 1, 2, paired ? 1 : 7, members, paired ? members.size() : 2);
     const auto rc = store->recover();
     if (rc) return spdk_app_stop(rc);
     if (!g_mkfs) {
@@ -168,33 +198,56 @@ static void test_decision_raft(kvstore& kv) {
             !std::ranges::equal(record->pending_publish(), remaining)) return spdk_app_stop(-EIO);
         std::fprintf(stderr, "recovered exactly the two pending publish duties\n");
     }
-    auto start = [store, &kv](void*, disk_log* log, int result) {
+    auto start = [store, paired, seed_node, node, peers](void*, disk_log* log, int result) mutable {
           if (result) return spdk_app_stop(result);
-          auto* test = new decision_raft_test;
+          auto* test = new decision_raft_test(node);
+          test->paired = paired;
           auto machine = std::make_shared<immutable::decision_state_machine>(store);
-          test->raft = raft_new(test->client, log, std::move(machine), 1, 2, &kv, nullptr);
-          pg::osd_info_t self{};
-          self.node_id = 1;
-          self.address = "127.0.0.1";
-          self.sharded_ports[0].port = 12345;
-          test->raft->raft_set_timer();
+          if (!seed_node) peers.resize(1);
           auto poll_ready = [test](void*, int rc) {
               if (rc) return spdk_app_stop(rc);
+              test->raft = test->group.get_pg(0, 1, 2);
+              if (!test->raft) return spdk_app_stop(-ENOENT);
+              test->raft->active_raft();
               test->poller = spdk_poller_register(decision_raft_test::poll, test, 1000);
               if (!test->poller) spdk_app_stop(-ENOMEM);
-              test->raft->raft_set_op_state(raft_op_state::RAFT_ACTIVE);
           };
-          if (!g_mkfs) {
-              test->restarting = true;
-              test->submitted = 1;
-              test->raft->load(1, std::move(poll_ready), nullptr, 20, 100, 150);
-              return;
-          }
-          poll_ready(nullptr, 0);
-          test->raft->init({std::move(self)}, 1, 20, 100, 150, 0);
+          test->group.start([test, log, machine = std::move(machine), peers = std::move(peers), seed_node,
+                             poll_ready = std::move(poll_ready)](void*, int rc) mutable {
+              if (rc) return spdk_app_stop(rc);
+              if (!g_mkfs) {
+                  test->restarting = true;
+                  test->submitted = 1;
+                  test->group.load_pg(machine, 0, 1, 2, log, std::move(poll_ready), nullptr, nullptr);
+                  return;
+              }
+              rc = test->group.create_pg(machine, 0, 1, 2, std::move(peers), log, nullptr);
+              if (!seed_node || rc) return poll_ready(nullptr, rc);
+              test->group.get_pg(0, 1, 2)->raft_set_op_state(raft_op_state::RAFT_INIT);
+              global_storage(0).kvs()->on_pending_commit([](int rc) {
+                  if (rc) return spdk_app_stop(rc);
+                  std::fprintf(stderr, "Paired three-member decision group seed is durable\n");
+                  if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
+              });
+          }, nullptr);
     };
     if (g_mkfs) {
-        make_disk_log(global_blobstore(0), global_io_channel(0), "1.2", std::move(start), nullptr, 0);
+        if (paired) {
+            auto payload = std::make_shared<runtime::memory::dma_buffer_pool>(
+              runtime::memory::dma_buffer_pool::config{.owner_shard = 0, .numa_node = -1,
+                .block_size = 4096, .block_count = 1, .alignment = 4096, .name = "decision_fixture"});
+            if (!payload->init()) return spdk_app_stop(-ENOMEM);
+            immutable::create(node, 0, 1, 2, peers, nullptr, std::move(payload),
+              [start = std::move(start)](int rc, std::shared_ptr<immutable::pg> partition) mutable {
+                  if (rc) return spdk_app_stop(rc);
+                  auto keep_alive = [start = std::move(start), partition = std::move(partition)](
+                      void* arg, disk_log* log, int rc) mutable { start(arg, log, rc); };
+                  make_immutable_decision_log(global_blobstore(0), global_io_channel(0), "1.2",
+                                              std::move(keep_alive), nullptr, 0);
+              });
+            return;
+        }
+        make_immutable_decision_log(global_blobstore(0), global_io_channel(0), "1.2", std::move(start), nullptr, 0);
     } else {
         if (!g_decision_raft_log) return spdk_app_stop(-ENOENT);
         take_recovered_blob(0, g_decision_raft_log);
@@ -446,14 +499,19 @@ hello_start(void *arg)
             });
         };
         if (g_mkfs) {
-            storage_init(server->bdev_disk, "immutable-decision-test", true, ready, nullptr);
+            std::string uuid = "ec772227-86b8-43db-a3dd-2d42aae57375";
+            if (const auto* node = std::getenv("OMNISTORE_DECISION_SEED_NODE")) {
+                if (node[0] < '1' || node[0] > '3' || node[1]) return spdk_app_stop(-EINVAL);
+                uuid.back() = node[0];
+            }
+            storage_init(server->bdev_disk, uuid, true, ready, nullptr);
         } else {
             auto* bdev = spdk_bdev_get_by_name(server->bdev_disk.c_str());
             if (!bdev) return spdk_app_stop(-ENODEV);
             g_bs_space = {{0, spdk_bdev_get_num_blocks(bdev) * spdk_bdev_get_block_size(bdev)}};
             blob_scan_handlers handlers;
             if (std::getenv("OMNISTORE_DECISION_RAFT")) {
-                handlers.emplace(blob_type::log, blob_scan_handler{true, [](uint32_t shard, spdk_blob* blob) {
+                handlers.emplace(blob_type::immutable_decision_log, blob_scan_handler{true, [](uint32_t shard, spdk_blob* blob) {
                     const auto attributes = log_xattr::parse_xattr(blob);
                     if (shard != 0 || !attributes || attributes->pg != "1.2" || g_decision_raft_log) return -EINVAL;
                     g_decision_raft_log = blob;

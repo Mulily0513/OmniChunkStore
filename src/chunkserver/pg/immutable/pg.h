@@ -26,6 +26,7 @@ public:
        spdk_blob* config_blob, osd::immutable_config config,
        object_store::container objects, std::shared_ptr<connect_cache> connections,
        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
+    const osd::immutable_config& config() const { return _config; }
     int primary() const { return _config.members(0); }
     int status() const;
     void freeze() { _frozen = true; }

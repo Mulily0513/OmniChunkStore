@@ -5,6 +5,7 @@
 #include "localstore/storage_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_recovery.h"
+#include "pg/immutable/decision_state_machine.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
@@ -18,6 +19,10 @@ mutable_runtime::mutable_runtime(int node, std::shared_ptr<connect_cache> connec
   , _connections(std::move(connections)) {}
 
 mutable_runtime::~mutable_runtime() = default;
+
+std::shared_ptr<raft_server_t> mutable_runtime::find_raft(uint32_t shard, uint64_t pool, uint64_t pg) {
+    return _group->get_pg(shard, pool, pg);
+}
 
 void mutable_runtime::start(utils::complete_fun done, void* arg) { _group->start(std::move(done), arg); }
 void mutable_runtime::stop(uint32_t shard, utils::complete_fun done, void* arg) {
@@ -74,6 +79,28 @@ void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_b
         machine->load_object(std::move(objects));
         done(0, std::make_shared<mutable_pg>(shard, _connections, _group->get_pg(shard, pool, id), machine));
       }, nullptr, std::move(events));
+}
+
+void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,
+                                    const osd::immutable_config& config, utils::complete_fun done, void* arg) {
+    const std::span<const int32_t> members(config.members().data(), config.members_size());
+    auto store = immutable::decision_store::create(*global_storage(shard).kvs(), pool, id,
+                                                    config.epoch(), members, members.size());
+    if (const auto rc = store->recover(); rc) return done(arg, rc);
+    take_recovered_blob(shard, blob);
+    auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
+    _group->load_pg(std::make_shared<immutable::decision_state_machine>(std::move(store)), shard, pool, id,
+      log, [this, shard, pool, id, expected = std::vector<int32_t>(members.begin(), members.end()),
+            done = std::move(done)](void* arg, int rc) mutable {
+          if (rc) return done(arg, rc);
+          auto raft = find_raft(shard, pool, id);
+          if (!raft) return done(arg, -ENOENT);
+          auto& membership = raft->get_nodes_stat();
+          auto actual = membership.get_node_ids();
+          std::sort(expected.begin(), expected.end());
+          std::sort(actual.begin(), actual.end());
+          done(arg, actual == expected && membership.get_new_node_ids().empty() ? 0 : -EUCLEAN);
+      }, arg, nullptr);
 }
 
 void mutable_runtime::erase(uint32_t shard, uint64_t pool, uint64_t id, std::shared_ptr<mutable_pg> instance,
