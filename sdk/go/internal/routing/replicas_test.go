@@ -9,7 +9,7 @@ import (
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
-func TestResolveImmutableReadUsesPlacementWithoutLeaderRPC(t *testing.T) {
+func TestResolveImmutableReadUsesPlacementForLegacyMode(t *testing.T) {
 	cluster := ClusterMap{
 		PGs: []PG{{PoolID: 1, Immutable: true, PrimaryShard: 2, Replicas: []int32{3, 4, 5}}},
 		OSDs: map[int32]OSD{
@@ -23,6 +23,9 @@ func TestResolveImmutableReadUsesPlacementWithoutLeaderRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	client.maps = map[uint64]cachedMap{1: {cluster: cluster, expires: time.Now().Add(time.Hour)}}
+	client.leaders = map[pgKey]cachedTarget{{1, 0}: {
+		target: Target{PoolID: 1, OSDID: 3, Immutable: true}, expires: time.Now().Add(time.Hour),
+	}}
 	ctx := context.Background()
 	for _, test := range []struct {
 		name     string

@@ -80,7 +80,8 @@ using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections,
-            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete);
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete,
+            bool requires_decision_raft = false);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,

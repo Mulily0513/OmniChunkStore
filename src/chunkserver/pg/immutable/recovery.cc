@@ -42,9 +42,11 @@ struct create_context {
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections,
-            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete) {
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete,
+            bool requires_decision_raft) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.
+    config.set_requires_decision_raft(requires_decision_raft);
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }

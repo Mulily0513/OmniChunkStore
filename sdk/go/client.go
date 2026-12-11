@@ -450,6 +450,24 @@ func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker s
 		return nil, false, "", requestErr
 	}
 	if immutablePool {
+		targets, err := c.routing.ListPGs(traceCtx, poolID)
+		if err != nil {
+			requestErr = mapWireError(err)
+			return nil, false, "", requestErr
+		}
+		raftPGs := 0
+		for _, target := range targets {
+			if target.ImmutableDecisionRaft {
+				raftPGs++
+			}
+		}
+		if raftPGs != 0 && raftPGs != len(targets) {
+			requestErr = fmt.Errorf("%w: immutable list spans mixed decision authorities", ErrUnavailable)
+			return nil, false, "", requestErr
+		}
+		immutablePool = raftPGs == 0
+	}
+	if immutablePool {
 		attemptsMade++
 		page, err := c.routing.ListImmutablePage(traceCtx, poolID, prefix, marker, limit)
 		if err != nil {
@@ -547,9 +565,18 @@ func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 		return mapWireError(err)
 	}
 	if isImmutable {
-		return mapWireError(immutable.Delete(ctx, c.routing, ref.PoolID, immutablePlacementEpoch, ref.ChunkID))
+		leader, err := c.routing.Resolve(ctx, ref.PoolID, ref.ChunkID)
+		if err != nil {
+			return mapWireError(err)
+		}
+		if !leader.ImmutableDecisionRaft {
+			return mapWireError(immutable.Delete(ctx, c.routing, ref.PoolID, immutablePlacementEpoch, ref.ChunkID))
+		}
 	}
 	_, err = c.execute(ctx, ref, "delete", 0, func(ctx context.Context, target routing.Target) ([]byte, error) {
+		if isImmutable && !target.ImmutableDecisionRaft {
+			return nil, ErrUnavailable
+		}
 		state, err := mutable.Delete(ctx, c.transport, target, ref.ChunkID, traceparent(ctx))
 		if err != nil {
 			return nil, err

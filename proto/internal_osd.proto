@@ -20,6 +20,7 @@ import "chunkserver.proto";
 message immutable_config {
     repeated int32 members = 1;
     uint64 epoch = 2;
+    bool requires_decision_raft = 3;
 }
 
 message immutable_record {

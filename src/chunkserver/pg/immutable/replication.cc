@@ -55,7 +55,14 @@ void pg::resume_decision_work() {
         request.set_expected_size(duty->identity.size);
     }
     _duty_inflight = true;
-    decide(request, _decision_raft.lock(), [self = shared_from_this()](int) { self->_duty_inflight = false; });
+    decide(request, _decision_raft.lock(), [self = shared_from_this(), member = duty->key.second,
+                                          remove = duty->remove](int rc) {
+        self->_duty_inflight = false;
+        if (!rc) {
+            SPDK_NOTICELOG("Immutable PG %lu.%lu acknowledged %s on member %d\n",
+                           self->_pool, self->_id, remove ? "cleanup" : "publication", member);
+        }
+    });
 }
 
 void pg::begin_delete(std::string_view object, completion done) {

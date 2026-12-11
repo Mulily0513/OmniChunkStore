@@ -81,6 +81,7 @@ public:
         int32_t id{-1};
         uint32_t shard{};
         bool retry_missing_address{};
+        bool immutable_decision_raft{};
     };
     void locate_leader(uint64_t pool_id, uint64_t pg_id,
                        std::function<void(leader_location)> done);

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
@@ -40,6 +41,12 @@ func mapWireError(err error) error {
 	}
 	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return err
+	}
+	if errors.Is(err, syscall.EEXIST) {
+		return fmt.Errorf("%w: %v", ErrConflict, err)
+	}
+	if errors.Is(err, syscall.ESTALE) {
+		return fmt.Errorf("%w: %v", ErrDeleted, err)
 	}
 	if wire, ok := grpcstatus.FromError(err); ok {
 		switch wire.Code() {

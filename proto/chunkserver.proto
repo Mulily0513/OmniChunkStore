@@ -123,6 +123,7 @@ message get_leader_reply {
     int32 leader_id = 2;
     bytes leader_addr = 3;
     int32 leader_port = 4;
+    bool immutable_decision_raft = 5;
 }
 
 service rpc_service_osd {

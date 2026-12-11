@@ -79,6 +79,8 @@ void dataplane::reply_leader(uint64_t pool, uint64_t pg, Reply* response,
                 response->set_leader_id(location.id);
                 response->set_leader_addr(std::move(address));
                 response->set_leader_port(port);
+                if constexpr (requires { response->set_immutable_decision_raft(true); })
+                    response->set_immutable_decision_raft(location.immutable_decision_raft);
             }
         }
         response->set_state(state);

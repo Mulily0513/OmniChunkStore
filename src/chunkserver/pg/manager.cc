@@ -174,6 +174,9 @@ void pg_manager::create_pg(
             (*existing)->freeze();
             return cb_fn(arg, -ENOTSUP);
         }
+        if (existing && (*existing)->config().requires_decision_raft() &&
+            !(*existing)->uses_decision_raft())
+            return cb_fn(arg, -EIO);
         return cb_fn(arg, 0);
     }
 
@@ -187,7 +190,15 @@ void pg_manager::create_pg(
     if (immutable) {
         auto payload_pool = shard_id < _payload_pools.size() ? _payload_pools[shard_id] : nullptr;
         immutable::create(_node_id, shard_id, pool_id, pg_id, osds, _connections,
-                          std::move(payload_pool), std::move(complete));
+          std::move(payload_pool), [this, shard_id, pool_id, pg_id, peers = osds,
+                                   complete = std::move(complete)](int rc, std::shared_ptr<immutable::pg> instance) mutable {
+              if (rc) return complete(rc, std::move(instance));
+              _mutable->create_decision(shard_id, pool_id, pg_id, std::move(peers), instance,
+                [instance, complete = std::move(complete)](void*, int result) mutable {
+                    if (result) instance->freeze();
+                    complete(result, std::move(instance));
+                }, nullptr);
+          }, true);
     } else {
         _mutable->create(shard_id, pool_id, pg_id, std::move(osds), _events, std::move(complete));
     }
@@ -494,7 +505,8 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
               registry_entry{instance, false, generation(pool_id, pg_id)});
             cb_fn(arg, 0);
         };
-        if (!decision_log) return publish(arg, 0);
+        if (!decision_log)
+            return publish(arg, instance->config().requires_decision_raft() ? -EUCLEAN : 0);
         return _mutable->load_decision(shard_id, pool_id, pg_id, decision_log, instance,
                                       std::move(publish), arg);
     }
@@ -1108,7 +1120,7 @@ void pg_manager::locate_leader(uint64_t pool_id, uint64_t pg_id,
                 const auto raft = find_peer_raft(shard, pool_id, pg_id);
                 const auto leader = raft ? raft->raft_get_current_leader() : -1;
                 if (leader <= 0) return done({err::PG_LEADER_UNAVAILABLE});
-                return done({0, leader, shard, true});
+                return done({0, leader, shard, true, true});
             }
             auto state = (*pg)->status();
             if (state == err::PG_NOT_LEADER) state = 0;

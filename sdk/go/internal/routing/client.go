@@ -18,11 +18,12 @@ import (
 
 // Target is the resolved Protobuf data endpoint for one PG request.
 type Target struct {
-	PoolID    uint64
-	PGID      uint64
-	OSDID     int32
-	Endpoints []Endpoint
-	Immutable bool
+	PoolID                uint64
+	PGID                  uint64
+	OSDID                 int32
+	Endpoints             []Endpoint
+	Immutable             bool
+	ImmutableDecisionRaft bool
 }
 
 // Client discovers the cluster map through the Monitor protobuf RPC and then
@@ -141,6 +142,10 @@ func (c *Client) resolveObject(
 		return Target{}, err
 	}
 	if allowImmutableReplica && pg.Immutable {
+		leader, err := c.resolvePG(ctx, cluster, poolID, pg, nil)
+		if err != nil || leader.ImmutableDecisionRaft {
+			return leader, err
+		}
 		for _, target := range immutableReplicaTargets(cluster, poolID, pg) {
 			if _, excluded := excludedOSDs[target.OSDID]; excluded {
 				continue
@@ -316,7 +321,8 @@ func (c *Client) resolvePG(
 			lastErr = fmt.Errorf("pool %d PG %d: leader %d: %w", poolID, pg.ID, leaderID, transport.ErrNoEndpoint)
 			continue
 		}
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints, Immutable: pg.Immutable}
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints,
+			Immutable: pg.Immutable, ImmutableDecisionRaft: pg.Immutable && response.GetImmutableDecisionRaft()}
 		c.mu.Lock()
 		if generation == c.generation {
 			if c.leaders == nil {

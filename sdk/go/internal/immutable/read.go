@@ -18,6 +18,13 @@ func RecoverStat(ctx context.Context, routes *routing.Client, pool, epoch uint64
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	leader, err := routes.Resolve(ctx, pool, object)
+	if err != nil {
+		return 0, false, err
+	}
+	if !leader.Immutable || leader.ImmutableDecisionRaft {
+		return 0, false, nil
+	}
 	targets, err := routes.ResolveImmutableReplicas(ctx, pool, object)
 	if err != nil {
 		return 0, false, ctx.Err()
@@ -85,6 +92,10 @@ func BackupRead(ctx context.Context, routes *routing.Client, dataRPC *transport.
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	leader, err := routes.Resolve(ctx, pool, object)
+	if err != nil || !leader.Immutable || leader.ImmutableDecisionRaft {
+		return nil, original
 	}
 	targets, err := routes.ResolveImmutableReplicas(ctx, pool, object)
 	if ctx.Err() != nil {

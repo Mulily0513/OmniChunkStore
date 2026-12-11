@@ -13,6 +13,7 @@ import (
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datardma"
 )
 
 func Delete(ctx context.Context, routes *routing.Client, poolID, epoch uint64, object string) error {
@@ -34,6 +35,16 @@ func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC
 	digest := sha256.Sum256(payload)
 	size := uint32(len(payload))
 	pgID := targets[0].PGID
+	leader, err := routes.Resolve(ctx, poolID, object)
+	if err != nil {
+		return err
+	}
+	if leader.PGID != pgID || !leader.Immutable {
+		return fmt.Errorf("immutable placement changed while resolving decision leader")
+	}
+	if leader.ImmutableDecisionRaft {
+		return putWithRaft(ctx, routes, dataRPC, leader, targets, epoch, object, payload, digest, size)
+	}
 	committed, err := routes.ReserveImmutable(ctx, poolID, pgID, epoch, object, digest, size)
 	if err != nil {
 		return err
@@ -52,6 +63,65 @@ func Put(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC
 		return err
 	}
 	return publishPut(ctx, routes, dataRPC, chaser, targets, epoch, object, payload, digest, size, false)
+}
+
+func putWithRaft(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, leader routing.Target, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32) error {
+	request := &datapb.ImmutableReplicaRequest{
+		PoolId: leader.PoolID, PgId: leader.PGID, ObjectName: []byte(object),
+		Epoch: epoch, Primary: targets[0].OSDID, Sha256: digest[:], ExpectedSize: size,
+		Phase: datapb.ImmutableReplicaRequest_DECISION_RESERVE,
+	}
+	callLeader := func(phase datapb.ImmutableReplicaRequest_Phase) error {
+		attempts := 5
+		publish := phase == datapb.ImmutableReplicaRequest_DECISION_PUBLISH_MEMBER
+		if publish && ctx != nil {
+			if _, bounded := ctx.Deadline(); bounded {
+				attempts = 16
+			}
+		}
+		excluded := make(map[int32]struct{})
+		return transport.Do(ctx, attempts, func(ctx context.Context) error {
+			current, err := routes.ResolveWithExcludedOSDs(ctx, leader.PoolID, object, excluded)
+			if err != nil {
+				return err
+			}
+			if current.PGID != leader.PGID || !current.ImmutableDecisionRaft {
+				return fmt.Errorf("immutable Raft decision authority changed")
+			}
+			request.Phase = phase
+			if phase == datapb.ImmutableReplicaRequest_DECISION_PUBLISH_MEMBER {
+				request.MemberTarget = current.OSDID
+			}
+			err = callReplicaOnce(ctx, dataRPC, current, request)
+			if errors.Is(err, datardma.ErrNotSent) ||
+				(publish && errors.Is(err, transport.ErrUnknownOutcome)) {
+				err = &status.StatusError{Service: status.ServiceOSD, Status: status.StatusRetryLater}
+			}
+			if transport.ShouldRetry(err) {
+				if errors.Is(err, transport.ErrConnect) {
+					excluded[current.OSDID] = struct{}{}
+					if len(excluded) == len(targets) {
+						excluded = make(map[int32]struct{})
+					}
+				}
+				routes.Invalidate(leader.PoolID)
+			}
+			return err
+		})
+	}
+	if err := callLeader(datapb.ImmutableReplicaRequest_DECISION_RESERVE); err != nil {
+		return fmt.Errorf("reserve through Raft: %w", err)
+	}
+	if err := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_DECISION_PREPARE); err != nil {
+		return fmt.Errorf("prepare Raft replicas: %w", err)
+	}
+	if err := callLeader(datapb.ImmutableReplicaRequest_DECISION_COMMIT); err != nil {
+		return fmt.Errorf("commit through Raft: %w", err)
+	}
+	if err := callLeader(datapb.ImmutableReplicaRequest_DECISION_PUBLISH_MEMBER); err != nil {
+		return fmt.Errorf("publish on Raft leader: %w", err)
+	}
+	return nil
 }
 
 func publishPut(ctx context.Context, routes *routing.Client, dataRPC *transport.DataRPC, chaser *Chaser, targets []routing.Target, epoch uint64, object string, payload []byte, digest [32]byte, size uint32, repairMissing bool) error {
@@ -214,19 +284,29 @@ func replicateCount(ctx context.Context, dataRPC *transport.DataRPC, targets []r
 
 func callReplica(ctx context.Context, dataRPC *transport.DataRPC, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
 	return transport.Do(ctx, 5, func(ctx context.Context) error {
-		reply := &datapb.WriteReply{}
-		if err := dataRPC.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil {
-			return err
-		}
-		switch state := reply.GetState(); state {
-		case 0:
-			return nil
-		case -int32(syscall.ENOENT):
-			return syscall.ENOENT
-		case -11, -16:
-			return &status.StatusError{Service: status.ServiceOSD, Status: status.StatusRetryLater}
-		default:
-			return fmt.Errorf("state %d", state)
-		}
+		return callReplicaOnce(ctx, dataRPC, target, request)
 	})
+}
+
+func callReplicaOnce(ctx context.Context, dataRPC *transport.DataRPC, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
+	reply := &datapb.WriteReply{}
+	if err := dataRPC.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil {
+		return err
+	}
+	switch state := reply.GetState(); state {
+	case 0:
+		return nil
+	case -int32(syscall.ENOENT):
+		return syscall.ENOENT
+	case -int32(syscall.EEXIST):
+		return syscall.EEXIST
+	case -int32(syscall.ESTALE):
+		return syscall.ESTALE
+	case -135:
+		return &status.StatusError{Service: status.ServiceOSD, Status: status.StatusNotLeader}
+	case -11, -16:
+		return &status.StatusError{Service: status.ServiceOSD, Status: status.StatusRetryLater}
+	default:
+		return fmt.Errorf("state %d", state)
+	}
 }
