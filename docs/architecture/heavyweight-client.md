@@ -19,16 +19,63 @@ Application / JuiceFS
 ```
 
 The public entry points are in `sdk/go/client.go`. Mutable operations reuse the
-leader-aware executor. Immutable write and delete orchestration lives in
-`sdk/go/internal/immutable`; placement and Monitor requests live in
+leader-aware executor; Mutable request construction, retry policy and list page
+merging live in `sdk/go/internal/mutable`. Immutable write, verified read and
+delete orchestration live in `sdk/go/internal/immutable`. Placement, the shared
+metadata cache, and Monitor requests live in
 `sdk/go/internal/routing`. `sdk/go/replicaverify` exposes the existing DataRPC
 verification call to the Monitor module. The Monitor never handles payloads.
+
+## Regression evidence for `46e24a27`
+
+The following WSL labs used SDK and Monitor binaries rebuilt from `46e24a27`
+with the existing OSD build (`heavyweight-amd64.aaHUZZ`). Labs sit under
+the repository's sibling `.cache` directory. They are separate from the
+historical results later in this document.
+
+| Gate | Evidence |
+| --- | --- |
+| Go SDK and Monitor placement race tests | `heavyweight-46e24a27-race.Mpm0PL/{sdk,placement}.log`; `go test -race -count=1 ./...` from `sdk/go`, and `go test -race -count=1 ./placement` from `src/monitor` |
+| Zero, one and two durable prepares before writer SIGKILL; no read/list exposure and same-content retry | `heavyweight-46e24a27-prepare{0.kagCnP,1.JNTLoI,2.AXZF4k}/result.log` |
+| Commit acknowledged before Publish, then writer SIGKILL; lost Commit reply | `heavyweight-46e24a27-crash.PtvWQT/result.log`, `heavyweight-46e24a27-07398406-lost-reply.A4600a/result.log` |
+| All successful Prepare replies discarded; verified commit, idempotency, and direct readback from every replica | `heavyweight-46e24a27-lost-prepare.xG0Gox/result.log` |
+| Default full-copy policy rejects an offline replica and succeeds after original-disk rejoin | `heavyweight-46e24a27-fullcopy.kFq6bQ/result.log` |
+| Client Chasing; Delete wins against a gated late Chasing Publish | `heavyweight-46e24a27-current-chasing.6Rka5i/result.log`, `heavyweight-46e24a27-chasing-delete.4u4fwj/result.log` |
+| Monitor repair handoff survives restart and original-disk OSD rejoin | `heavyweight-46e24a27-partial-live.5dzxMC/result.log` |
+| Mixed Auto: two-copy Put acknowledged, writer SIGKILL, offline read, Monitor restart, verified readback of all replicas | `heavyweight-46e24a27-mixed-write-kill.F6jhc3/result.log` |
+| Delete fences late replica Publish; late repair completion cannot overwrite the etcd tombstone | `heavyweight-46e24a27-delete-interleave-current.FY8scY/result.log`, `heavyweight-46e24a27-repair-cas.AYP41E` |
+| Real OSD-to-OSD repair copy succeeds, then Delete fences repair Publish | `heavyweight-copy-delete-interleave.KpoKgs/result.log`; `46e24a27` plus the test-only extension to `delete-before-publish` |
+| TCP: local tombstones reject late payload Prepare while Monitor still reports COMMITTED; pending Delete rejects Put and resumes after restart | `heavyweight-46e24a27-tcp-delete-retry.ZE5wB0/result.log` |
+| Original-disk restart of all three OSDs preserves both pool payloads and the tombstone after leader election | `heavyweight-46e24a27-all-restart.G8xHDf/result.log` |
+| Legacy index backfill fails closed while offline and succeeds after same-disk upgrade | `heavyweight-46e24a27-legacy-migrate.8lP41G/result.log` |
+| Native Soft-RoCE and mixed Auto: cross-PG public API and automatic interrupted-delete recovery | `heavyweight-46e24a27-native-api.j5R6WC/{rdma,auto}/result.log` |
+| Two conflicting writers and stale-epoch removal rejected by Monitor and each OSD | Unconditional checks in `TestLiveHeavyweightPublicAPI`; the native logs above and `heavyweight-mutable-mutations.qFg4zc/result.log` for TCP |
+| All three TCP endpoints changed and old endpoints refused connections; the original SDK instance verified readback | `heavyweight-46e24a27-relocation.4QXosN/result.log` |
+| Native RDMA deadline then reuse, and Close with a paused peer, both with Go race detection | `heavyweight-46e24a27-native-deadline.Qe7ILt/result.log`, `heavyweight-46e24a27-native-close.K6YXKl/result.log` |
+| JuiceFS Object, encrypted Object, cancellation, and foreground memkv filesystem | `heavyweight-46e24a27-juicefs.uL4v0Q/{tcp,rdma-explicit.v65G6t}/result.log` |
+| Same-client Mutable reads and new writes after cached Leader SIGKILL | `heavyweight-mutable-post-failover-write.XxG2sk/result.log`; `46e24a27` plus the test-only extension to `TestLiveMutableCachedLeaderFailover` |
+
+The cluster fixtures retain their `run.sh`. Native Go binaries were built with
+`-tags omnistore_rdma`; the RDMA-only JuiceFS lab used
+`OMNISTORE_SDK_DATA_TRANSPORT=rdma`. Neither the TCP-only Prepare integration
+test nor the default TCP JuiceFS configuration is a valid RDMA-only test.
+
+The repair/delete evidence covers the etcd decision transaction, a real copy
+followed by Delete before publication, and a late payload Prepare sent to
+already-tombstoned targets. The latter uses the same `CLIENT_PREPARE` handler
+as OSD-to-OSD repair. It does not pause a Monitor-issued copy RPC in flight
+against a concurrent Delete. The JuiceFS foreground fixture
+does not register the background `DeleteSlice` callback, so it does not prove
+background reclamation. These are Soft-RoCE/AIO function tests, not physical
+RDMA, NVMe, power-loss, FUSE, or performance qualification.
+
+## SDK Layout and Mutable Write Path
 
 ```text
 sdk/go/
   client.go, options.go           Public API, lifecycle, pool dispatch
   internal/immutable/             Direct replication, Chasing, Read/Stat recovery
-  internal/mutable/               Leader-routed List page merge (also legacy List)
+  internal/mutable/               Mutation encoding, Raft retry policy and List merging
   internal/routing/               Shared map cache, placement, leader and decision RPCs
   internal/transport/             Shared DataRPC, retry and endpoint health
     datatcp/, datardma/             TCP and native RDMA backends

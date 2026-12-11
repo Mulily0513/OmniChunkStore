@@ -52,12 +52,14 @@ lower it. An explicit setting of two out of three tolerates one unavailable
 member at commit; it does not guarantee survival of two further losses before
 repair. Existing pools are not changed by this command.
 
-Read and Stat try the primary first and can fall back to another replica.
-Fallback validates the committed identity with Monitor before returning
-secondary data. Indexed List uses the Monitor decision view: an atomic
+Read and Stat try the first member from the placement map without a Raft
+leader lookup. If the read falls back to another replica, it validates the
+committed identity with Monitor and verifies the payload before returning it.
+Stat fallback returns the committed size from the decision. Indexed List
+uses the Monitor decision view: an atomic
 commit adds the name, and the final durable delete acknowledgement atomically
-removes it. Merely prepared
-objects are omitted. Existing pools use the primary-published view until
+removes it. Merely prepared objects are omitted. Existing pools use the
+primary-published view until
 `omnistorectl pool backfill-list-index` succeeds for that pool.
 A reader can resume publication of a committed identity if its prepared
 payloads still exist; that procedure does not copy or reconstruct missing
@@ -101,7 +103,7 @@ completion, index removal, absence on Read/Stat, and rejection of a late Put.
 | Forced Soft-RoCE | `heavyweight-linearize-native.m3VuFZ/rdma/result.log` |
 | Mixed TCP/Soft-RoCE Auto | `heavyweight-linearize-native.m3VuFZ/auto/result.log` |
 
- +Before commit, an interrupted create leaves a reservation and possibly
+Before commit, an interrupted create leaves a reservation and possibly
 prepared replicas. They are not readable; the same payload can resume the
 write. There is no safe automatic reservation expiry or identity reuse yet.
 After commit, publication can be retried with the same identity without

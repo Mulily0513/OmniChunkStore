@@ -295,20 +295,25 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 			t.Fatalf("stat repaired primary: %+v, %v", info, err)
 		}
 	case "delete-before-publish":
-		primary := targets[:1]
+		primary, source := targets[0], targets[1]
 		digest := sha256.Sum256(payload)
 		size := uint32(len(payload))
-		if err := immutable.Publish(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, digest, size); !errors.Is(err, syscall.ENOENT) {
+		verifier := replicaverify.New(3 * time.Second)
+		defer verifier.Close()
+		publish := func() error {
+			return verifier.PublishRepair(ctx, primary.Endpoints, pool, primary.PGID, immutablePlacementEpoch, primary.OSDID, ref.ChunkID, digest, size)
+		}
+		if err := publish(); !errors.Is(err, syscall.ENOENT) {
 			t.Fatalf("expected primary to be missing before repair: %v", err)
 		}
-		if err := immutable.Prepare(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
-			t.Fatalf("persist repair before delete: %v", err)
+		if err := verifier.CopyRepair(ctx, source.Endpoints, pool, source.PGID, immutablePlacementEpoch, primary.OSDID, ref.ChunkID, digest, size, primary.OSDID); err != nil {
+			t.Fatalf("copy repair before delete: %v", err)
 		}
 		if err := sdk.Delete(ctx, ref); err != nil {
-			t.Fatalf("delete between repair prepare and publish: %v", err)
+			t.Fatalf("delete between repair copy and publish: %v", err)
 		}
-		if err := immutable.Publish(ctx, impl.transport, primary, immutablePlacementEpoch, ref.ChunkID, digest, size); err == nil {
-			t.Fatal("late publish succeeded after deletion")
+		if err := publish(); err == nil {
+			t.Fatal("late repair publish succeeded after deletion")
 		}
 		if body, err := sdk.ReadChunk(ctx, ref, 0, size); !errors.Is(err, ErrNotFound) || len(body) != 0 {
 			t.Fatalf("read after late publish: %q, %v", body, err)
@@ -514,6 +519,14 @@ func TestLiveMutableCachedLeaderFailover(t *testing.T) {
 				t.Fatalf("read after leader exit: %q", body)
 			}
 			t.Logf("read recovered after %d SDK call(s), killed OSD %d", attempt, leader.OSDID)
+			newPayload := []byte("acknowledged by the replacement leader")
+			if count, err := sdk.WriteAt(ctx, ref, uint32(len(payload)), newPayload); err != nil || count != len(newPayload) {
+				t.Fatalf("write after leader exit: %d, %v", count, err)
+			}
+			want := append(payload, newPayload...)
+			if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(want))); err != nil || !bytes.Equal(body, want) {
+				t.Fatalf("read back write after leader exit: %q, %v", body, err)
+			}
 			return
 		}
 		if ctx.Err() != nil || (!errors.Is(err, ErrUnavailable) && !errors.Is(err, ErrNotLeader)) {

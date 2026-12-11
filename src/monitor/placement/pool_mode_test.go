@@ -48,6 +48,26 @@ func TestRejectInvalidImmutableMinCopyBeforePoolCreation(t *testing.T) {
 	}
 }
 
+func TestImmutableRejectsMemberChangeCompletion(t *testing.T) {
+	pool := &PoolConfig{Mode: msg.PoolMode_IMMUTABLE, PoolPgMap: PoolPGsConfig{
+		Version: 1, PgMap: map[string]PGConfig{"0": {Version: 1, OsdList: []int{1, 2, 3}}},
+	}}
+	AllPools.RwMutex.Lock()
+	old := AllPools.pools
+	AllPools.pools = map[PoolID]*PoolConfig{2: pool}
+	AllPools.RwMutex.Unlock()
+	defer func() { AllPools.RwMutex.Lock(); AllPools.pools = old; AllPools.RwMutex.Unlock() }()
+
+	if err := ProcessPgMemberChangeFinish(context.Background(), nil, 0, 2, 0, []int{1, 2, 4}); err == nil {
+		t.Fatal("accepted Immutable PG membership change")
+	}
+	pg := pool.PoolPgMap.PgMap["0"]
+	if pool.PoolPgMap.Version != 1 || pg.Version != 1 || len(pg.OsdList) != 3 ||
+		pg.OsdList[0] != 1 || pg.OsdList[1] != 2 || pg.OsdList[2] != 3 {
+		t.Fatalf("rejected membership change modified placement: %+v", pool.PoolPgMap)
+	}
+}
+
 func TestOSDDiscoversNewPools(t *testing.T) {
 	AllPools.RwMutex.Lock()
 	old := AllPools.pools

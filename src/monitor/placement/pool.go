@@ -578,6 +578,9 @@ func ProcessPgMemberChangeFinish(ctx context.Context, client *etcdapi.EtcdClient
 		}
 		defer unlockPool()
 
+		if poolConf.Mode == msg.PoolMode_IMMUTABLE {
+			return fmt.Errorf("immutable PG membership changes are not supported")
+		}
 		if pgConf, gok := poolConf.PoolPgMap.PgMap[pgIdStr]; gok {
 			if result != 0 {
 				if pgConf.PgInState(PgRemapped) {
