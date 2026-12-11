@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <tuple>
 
 #include <boost/property_tree/ptree.hpp>
 
@@ -28,6 +29,19 @@
 
 class connect_cache {
 public:
+    struct remote_shard {
+        int osd;
+        uint32_t shard;
+        auto operator<=>(const remote_shard&) const = default;
+    };
+    struct connection_key {
+        remote_shard peer;
+        std::optional<msg::transport_type> transport;
+        connection_key(remote_shard route, std::optional<msg::transport_type> pinned = {})
+          : peer(route), transport(pinned) {}
+        connection_key(int osd, uint32_t shard) : peer{osd, shard} {}
+        auto operator<=>(const connection_key&) const = default;
+    };
     using connect_ptr = std::shared_ptr<msg::rpc_connection>;
     using connect_listener = std::function<void(bool, msg::rpc_connection*)>;
 
@@ -42,19 +56,38 @@ public:
     // Submit an advertised endpoint from outside its owner shard.
     void update_endpoint(uint32_t shard, int key, std::string address, uint16_t port,
                          std::function<void(bool)> done);
+    void update_endpoint(uint32_t shard, int key, std::vector<msg::endpoint>, std::function<void(bool)> done);
+    void update_endpoint(uint32_t shard, remote_shard peer, std::vector<msg::endpoint>, std::function<void(bool)> done);
     void forget_endpoint(int key);
+    void forget_endpoint(uint32_t shard, int key);
+    void forget_endpoint(uint32_t shard, remote_shard peer);
 
     bool contains(uint32_t shard_id, int node_id) {
         if (shard_id >= _shard_count) {
             return false;
         }
-        return _cache[shard_id].find(node_id) != _cache[shard_id].end();
+        return _cache[shard_id].contains({node_id, shard_id});
     }
 
     connect_ptr get_connect(uint32_t shard, int node);
+    connect_ptr get_connect(uint32_t shard, connection_key peer);
+
+    void retire_connect(uint32_t shard, remote_shard peer, const connect_ptr& expected) {
+        if (shard >= _shard_count || !expected) return;
+        auto& cache = _cache[shard];
+        const auto current = cache.find(peer);
+        if (current != cache.end() && current->second.channel == expected) {
+            remove_connect(shard, peer, [](bool) {});
+        }
+    }
 
     template<typename Callback>
     void remove_connect(uint32_t shard_id, int node_id, Callback&& on_removed) {
+        remove_connect(shard_id, remote_shard{node_id, shard_id}, std::forward<Callback>(on_removed));
+    }
+
+    template<typename Callback>
+    void remove_connect(uint32_t shard_id, connection_key node_id, Callback&& on_removed) {
         if (shard_id >= _shard_count) {
             on_removed(false);
             return;
@@ -66,41 +99,53 @@ public:
             return;
         }
 
-        auto cached = iter->second;
+        auto channel = iter->second.channel;
+        const auto* transport = transport_name(iter->second.selected.transport);
+        unpublish_channel(shard_id, node_id.peer, channel);
         auto callback = std::forward<Callback>(on_removed);
         _clients[shard_id]->remove_connection(
-          cached.channel,
-          [this, node_id, shard_id, channel = cached.channel, callback = std::move(callback)](bool is_ok) mutable {
-              if (!is_ok) {
-                  callback(false);
-                  return;
-              }
-              auto current = _cache[shard_id].find(node_id);
-              if (current != _cache[shard_id].end() && current->second.channel == channel) {
-                  _cache[shard_id].erase(current);
-              }
-              observability::observe_transport_event(transport_name(), "close");
-              callback(true);
+          std::move(channel),
+          [transport, callback = std::move(callback)](bool is_ok) mutable {
+              if (is_ok) observability::observe_transport_event(transport, "close");
+              callback(is_ok);
           });
     }
 
 private:
+    friend struct connect_cache_test;
+
     struct cached_connection {
         connect_ptr channel;
-        std::string address;
-        uint16_t port;
+        msg::endpoint selected;
+        std::vector<msg::endpoint> endpoints;
     };
 
     struct pending_connection {
-        std::string address;
-        uint16_t port;
+        std::vector<msg::endpoint> endpoints;
         std::vector<connect_listener> listeners;
     };
 
-    const char* transport_name() const noexcept { return _clients.front()->transport_name(); }
+    using dial_key = std::tuple<remote_shard, msg::transport_type, std::string, uint16_t>;
+    struct dial_waiter {
+        connection_key route;
+        std::shared_ptr<pending_connection> attempt;
+        size_t index;
+    };
 
-    void emplace_connection(uint32_t shard, std::string address, uint16_t port,
-                            msg::rpc_client::connection_callback callback);
+    void finish_backend_dial(uint32_t shard, const dial_key& key, bool ok, connect_ptr channel);
+
+    static const char* transport_name(msg::transport_type type) noexcept {
+        return type == msg::transport_type::tcp ? "tcp" : "rdma";
+    }
+
+    void create_connect(uint32_t shard, connection_key node, std::vector<msg::endpoint>, connect_listener);
+    void unpublish_channel(uint32_t shard, remote_shard, const connect_ptr&);
+    connect_ptr find_channel(uint32_t shard, remote_shard, const msg::endpoint&);
+    void dial(uint32_t shard, connection_key node, std::shared_ptr<pending_connection>, size_t index);
+    void finish_dial(uint32_t shard, connection_key node, const std::shared_ptr<pending_connection>&,
+                     size_t index, bool ok, connect_ptr channel, bool backend_dial = true);
+    static constexpr size_t max_routes_per_shard = 4096;
+    static constexpr size_t max_waiters_per_route = 128;
 
     struct stop_context {
         std::function<void()> cb_fn;
@@ -134,8 +179,10 @@ public:
                     "Stopping connect cache shard %u, cached connections=%zu\n",
                     shard_id,
                     cached_conn_num);
+                  _stopping[shard_id] = 1;
                   _cache[shard_id].clear();
                   _pending[shard_id].clear();
+                  _advertised[shard_id].clear();
                   _clients[shard_id]->stop([complete] { complete->complete(0); });
               });
             if (rc) complete->complete(rc);
@@ -154,6 +201,10 @@ private:
     std::vector<std::unique_ptr<msg::rpc_client>> _clients;
     core_sharded& _runtime;
     uint32_t _shard_count;
-    std::vector<std::map<int, cached_connection>> _cache;
-    std::vector<std::map<int, std::shared_ptr<pending_connection>>> _pending;
+    std::vector<std::map<connection_key, cached_connection>> _cache;
+    std::vector<std::map<connection_key, std::shared_ptr<pending_connection>>> _pending;
+    std::vector<std::map<remote_shard, std::vector<msg::endpoint>>> _advertised;
+    std::vector<std::map<dial_key, std::vector<dial_waiter>>> _backend_dials;
+    std::vector<size_t> _inflight_dials;
+    std::vector<uint8_t> _stopping;
 };

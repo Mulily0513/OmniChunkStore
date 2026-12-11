@@ -88,6 +88,12 @@ func TestDockerImmutablePool(t *testing.T) {
 	if n, err := client.ReadAt(ctx, ref, uint32(len(data)-3), tail); n != 3 || err != nil || !bytes.Equal(tail[:n], data[len(data)-3:]) {
 		t.Fatalf("partial EOF: %d, %v", n, err)
 	}
+	if os.Getenv("OMNISTORE_IMMUTABLE_AFTER_PRESSURE") == "1" {
+		seed := omnistore.ChunkRef{PoolID: 2, ChunkID: "immutable-before-pressure"}
+		if err := client.PutChunk(ctx, seed, data); err != nil {
+			t.Fatalf("seed recovery probe: %v", err)
+		}
+	}
 	// Independent IDs can be created concurrently, including on different PGs.
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
@@ -265,6 +271,36 @@ func TestDockerImmutableUnavailable(t *testing.T) {
 		if !errors.Is(err, omnistore.ErrUnavailable) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("unexpected failure for %s: %v", id, err)
 		}
+	}
+}
+
+func TestDockerImmutableAfterPressure(t *testing.T) {
+	if os.Getenv("OMNISTORE_IMMUTABLE_AFTER_PRESSURE") != "1" {
+		t.Skip("runner must first finish the pressure workload without restarting OSDs")
+	}
+	client, err := omnistore.New(omnistore.Config{
+		Monitors:    immutableMonitors(),
+		DialTimeout: time.Second, RequestTimeout: 2 * time.Second, MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ref := omnistore.ChunkRef{PoolID: 2, ChunkID: "immutable-before-pressure"}
+	want := bytes.Repeat([]byte("complete immutable chunk\x00"), 4097)
+	got := make([]byte, len(want))
+	if count, err := client.ReadAt(ctx, ref, 0, got); err != nil || count != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("read acknowledged object after pressure: %d, %v, matches=%v", count, err, bytes.Equal(got, want))
+	}
+	ref.ChunkID = "immutable-after-pressure"
+	if err := client.PutChunk(ctx, ref, want); err != nil {
+		t.Fatalf("write fresh object after pressure: %v", err)
+	}
+	got = make([]byte, len(want))
+	if count, err := client.ReadAt(ctx, ref, 0, got); err != nil || count != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("read fresh object after pressure: %d, %v, matches=%v", count, err, bytes.Equal(got, want))
 	}
 }
 

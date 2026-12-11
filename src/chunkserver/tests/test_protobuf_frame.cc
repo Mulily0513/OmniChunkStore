@@ -136,6 +136,11 @@ void test_external_bytes(size_t size) {
         std::shared_ptr<const char>(storage, storage.get() + 37), size), "unknown field accepted");
     require(controller.attach_response_bytes(*message, osd::read_reply::kDataFieldNumber,
         std::shared_ptr<const char>(storage, storage.get() + 37), size), "external bytes rejected");
+    msg::rpc_controller peer;
+    osd::write_request request;
+    require(peer.attach_payload(msg::rpc_controller::direction::request, request,
+        {osd::write_request::kDataFieldNumber, std::shared_ptr<const char>(storage, storage.get() + 37), size}),
+        "same immutable storage rejected by a second RPC");
     require(!controller.attach_response_bytes(*message, osd::read_reply::kDataFieldNumber,
         std::shared_ptr<const char>(storage, storage.get() + 37), size), "second bytes field accepted");
     const char* pointer = storage.get() + 37;
@@ -160,6 +165,8 @@ void test_external_bytes(size_t size) {
     if (size >= 4096) require(aliased && frame->aliased_bytes() >= size, "external payload copied");
     require(released == 0, "buffer released before queued send/drop");
     frame.reset();
+    require(released == 0, "first RPC released storage still owned by the second RPC");
+    peer.Reset();
     require(released == 1, "buffer leaked or released twice after dropped frame");
 
     message = std::make_unique<osd::read_reply>();

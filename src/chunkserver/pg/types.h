@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #pragma once
+#include "transport/endpoint.h"
 #include <cstdio>
 #include <cstdint>
 #include <map>
@@ -38,6 +39,7 @@ struct core_shard_map {
     uint32_t port;
     uint32_t core_id;
     uint32_t shard_id;
+    std::vector<msg::endpoint> endpoints{};
 };
 
 struct osd_info_t

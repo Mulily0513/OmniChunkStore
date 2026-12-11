@@ -12,7 +12,7 @@
 
 #include "transport/rdma/memory_pool.h"
 #include "transport/rdma/types.h"
-#include "transport/rpc/response_bytes.h"
+#include "transport/rpc/payload.h"
 
 #include <google/protobuf/message.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -286,7 +286,7 @@ public:
     }
 
     void serialize_data(void* meta_src, const size_t meta_size, const google::protobuf::Message* request,
-                        const response_bytes* bytes = nullptr) {
+                        const rpc_payload* bytes = nullptr) {
         std::ptrdiff_t off{0};
         if (meta_src) {
             off = meta_size;
@@ -438,7 +438,7 @@ public:
 private:
 
     static bool encode(google::protobuf::io::ZeroCopyOutputStream& stream,
-                       const google::protobuf::Message& message, const response_bytes* bytes) {
+                       const google::protobuf::Message& message, const rpc_payload* bytes) {
         if (!bytes) return message.SerializeToZeroCopyStream(&stream);
         google::protobuf::io::CodedOutputStream output(&stream);
         if (!message.SerializeToCodedStream(&output)) return false;

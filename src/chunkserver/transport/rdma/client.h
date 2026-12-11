@@ -168,7 +168,7 @@ public:
             google::protobuf::Message* response{nullptr};
             google::protobuf::Closure* closure{nullptr};
             std::unique_ptr<char[]> meta{nullptr};
-            std::unique_ptr<response_bytes> bytes;
+            std::unique_ptr<rpc_payload> bytes;
             size_t body_size{};
             std::unique_ptr<transport_data> request_data{nullptr};
             std::unique_ptr<transport_data> reply_data{nullptr};
@@ -416,7 +416,7 @@ public:
         void enqueue_request(std::unique_ptr<rpc_request> req, bool priority_req) {
             const auto& queue = priority_req ? _priority_onflight_requests : _onflight_requests;
             if (queue.size() >= _opts->metadata_memory_pool_capacity) {
-                req->ctrlr->SetFailed("RDMA request queue capacity exhausted");
+                msg::rpc_controller::fail_unsent(req->ctrlr, "RDMA request queue capacity exhausted");
                 req->closure->Run();
                 return;
             }
@@ -426,7 +426,7 @@ public:
               req->body_size + request_meta_size,
               _meta_pool, _data_pool);
             if (!req->request_data->fits_pool_capacity()) {
-                req->ctrlr->SetFailed("RDMA request exceeds configured pool capacity");
+                msg::rpc_controller::fail_unsent(req->ctrlr, "RDMA request exceeds configured pool capacity");
                 req->closure->Run();
                 return;
             }
@@ -564,7 +564,7 @@ public:
           google::protobuf::Message* response,
           google::protobuf::Closure* c) override {
             if (_resources_freed.load(std::memory_order_acquire)) {
-                ctrlr->SetFailed("connection terminated");
+                msg::rpc_controller::fail_unsent(ctrlr, "connection terminated");
                 c->Run();
                 return;
             }
@@ -575,13 +575,13 @@ public:
                 if (!rc) {
                     ctx.release();
                 } else {
-                    ctrlr->SetFailed("dispatch to RPC thread failed");
+                    msg::rpc_controller::fail_unsent(ctrlr, "dispatch to RPC thread failed");
                     c->Run();
                 }
                 return;
             }
             if (_state != state::running) {
-                set_failed_msg(ctrlr);
+                msg::rpc_controller::fail_unsent(ctrlr, "connection is not running");
                 c->Run();
                 return;
             }
@@ -591,7 +591,8 @@ public:
                 SPDK_ERRLOG(
                   "ERROR: RPC service name's length(%ld) is beyond the max size(%d)\n",
                   service_name.size(), max_rpc_meta_string_size);
-                ctrlr->SetFailed(OMNISTORE_FMT_1("service name too long, should less than or equal to %1%", max_rpc_meta_string_size));
+                msg::rpc_controller::fail_unsent(ctrlr,
+                  OMNISTORE_FMT_1("service name too long, should less than or equal to %1%", max_rpc_meta_string_size));
                 c->Run();
                 return;
             }
@@ -601,7 +602,8 @@ public:
                 SPDK_ERRLOG(
                   "ERROR: RPC method name's length(%ld) is beyond the max size(%d)\n",
                   method_name.size(), max_rpc_meta_string_size);
-                ctrlr->SetFailed(OMNISTORE_FMT_1( "method name is too long, should less than or equal to %1%", max_rpc_meta_string_size));
+                msg::rpc_controller::fail_unsent(ctrlr,
+                  OMNISTORE_FMT_1("method name is too long, should less than or equal to %1%", max_rpc_meta_string_size));
                 c->Run();
                 return;
             }
@@ -609,7 +611,7 @@ public:
             auto bytes = msg::rpc_controller::take_request_bytes(ctrlr);
             const auto body_size = request->ByteSizeLong() + (bytes ? bytes->encoded_size() : 0);
             if (body_size > INT_MAX - request_meta_size) {
-                ctrlr->SetFailed("rpc request is too large");
+                msg::rpc_controller::fail_unsent(ctrlr, "rpc request is too large");
                 c->Run();
                 return;
             }
@@ -1649,7 +1651,13 @@ public:
 
             auto old_fd_id = task_ptr->conn->fd().id();
             auto old_conn_id = task_ptr->conn->id();
-            auto sock = std::make_unique<socket>(task_ptr->conn->fd().get_endpoint(), *_pd, _channel.value());
+            std::unique_ptr<socket> sock;
+            try {
+                sock = std::make_unique<socket>(task_ptr->conn->fd().get_endpoint(), *_pd, _channel.value());
+            } catch (const std::exception& error) {
+                SPDK_ERRLOG("Cannot retry RDMA dial: %s\n", error.what());
+                continue;
+            }
             auto new_fd_id = sock->id();
             task_ptr->conn = std::make_shared<connection>(
               connection_id{},
@@ -1707,8 +1715,13 @@ public:
         case connect_state::wait_address_resolved: {
             auto ret = fd.is_resolve_address_done(evt);
             if (ret == 0) {
-                fd.resolve_route();
-                task_ptr->conn_state = connect_state::wait_route_resolved;
+                try {
+                    fd.resolve_route();
+                    task_ptr->conn_state = connect_state::wait_route_resolved;
+                } catch (const std::exception& error) {
+                    SPDK_ERRLOG("Cannot start RDMA route resolution: %s\n", error.what());
+                    task_ptr->conn_state = connect_state::connect_failed;
+                }
             } else {
                 SPDK_ERRLOG(
                   "ERROR: resolve route failed when connecting %s\n",
@@ -1720,7 +1733,13 @@ public:
         case connect_state::wait_route_resolved: {
             auto ret = fd.is_resolve_route_done(evt);
             if (ret == 0) {
-                fd.create_qp(*_pd, _cq->cq());
+                try {
+                    fd.create_qp(*_pd, _cq->cq());
+                } catch (const std::exception& error) {
+                    SPDK_ERRLOG("Cannot create RDMA dial QP: %s\n", error.what());
+                    task_ptr->conn_state = connect_state::connect_failed;
+                    break;
+                }
                 auto rc = fd.start_connect();
                 if (rc) {
                     SPDK_ERRLOG(

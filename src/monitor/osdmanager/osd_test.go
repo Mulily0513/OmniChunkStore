@@ -10,6 +10,26 @@ import (
 	"testing"
 )
 
+func TestBootRejectsInvalidTypedEndpoints(t *testing.T) {
+	tcp := msg.EndpointTransport_ENDPOINT_TRANSPORT_TCP
+	tests := map[string][]*msg.ShardEndpoint{
+		"nil":          {nil},
+		"unknown":      {{Transport: 99, Address: "osd-1", Port: 9000}},
+		"zero port":    {{Transport: tcp, Address: "osd-1"}},
+		"invalid port": {{Transport: tcp, Address: "osd-1", Port: 65536}},
+		"empty host":   {{Transport: tcp, Port: 9000}},
+		"duplicate":    {{Transport: tcp, Address: "osd-1", Port: 9000}, {Transport: tcp, Address: "osd-1", Port: 9001}},
+	}
+	for name, endpoints := range tests {
+		t.Run(name, func(t *testing.T) {
+			shards := map[uint32]*msg.ShardCore{0: {Port: 9000, Endpoints: endpoints}}
+			if code := ProcessBootMessage(context.Background(), nil, 7, "uuid", 1024, shards, "host", "osd-1", 1, ""); code != OSD_ERR_ADDRESS_INVALID {
+				t.Fatalf("Boot returned %v, want OSD_ERR_ADDRESS_INVALID", code)
+			}
+		})
+	}
+}
+
 func TestIsValidAddress(t *testing.T) {
 	valid := []string{
 		"127.0.0.1",
@@ -92,12 +112,12 @@ func TestProcessBootMessageAcceptsIdenticalRetry(t *testing.T) {
 	placement.AllOSDInfo = placement.OsdMap{
 		Osdinfo: map[placement.OSDID]*placement.OSDInfo{
 			7: {
-				Osdid:    7,
-				Uuid:     osdUUID,
-				IsUp:     true,
-				Address:  "127.0.0.1",
-				Host:     "osd-7",
-				CoreNum:  1,
+				Osdid:   7,
+				Uuid:    osdUUID,
+				IsUp:    true,
+				Address: "127.0.0.1",
+				Host:    "osd-7",
+				CoreNum: 1,
 			},
 		},
 	}

@@ -86,6 +86,13 @@ void controlplane::report_boot(int id, const std::string& address,
         auto& published = (*boot->mutable_sharded_ports())[shard];
         published.set_coreid(endpoint.core_id);
         published.set_port(endpoint.port);
+        for (const auto& address : endpoint.endpoints) {
+            auto* typed = published.add_endpoints();
+            typed->set_transport(address.transport == msg::transport_type::tcp ?
+              msg::ENDPOINT_TRANSPORT_TCP : msg::ENDPOINT_TRANSPORT_RDMA);
+            typed->set_address(address.address);
+            typed->set_port(address.port);
+        }
     }
     char hostname[256]{};
     if (host.empty() && ::gethostname(hostname, sizeof(hostname) - 1) != 0) return done(-errno);
@@ -178,9 +185,19 @@ bool controlplane::process_osd_map(const msg::GetOsdMapResponse& response) {
     for (const auto& wire : response.osds()) {
         pg::osd_info_t peer{wire.osdid(), wire.isin(), wire.isup(), wire.ispendingcreate(), {}, wire.address()};
         for (const auto& [shard, endpoint] : wire.sharded_ports()) {
-            if (!peer.address.empty() && endpoint.port() > 0 && endpoint.port() <= UINT16_MAX) {
-                peer.sharded_ports.emplace(shard, pg::core_shard_map{endpoint.port(), endpoint.coreid(), shard});
+            pg::core_shard_map route{endpoint.port(), endpoint.coreid(), shard};
+            for (const auto& typed : endpoint.endpoints()) {
+                if (typed.transport() != msg::ENDPOINT_TRANSPORT_TCP &&
+                    typed.transport() != msg::ENDPOINT_TRANSPORT_RDMA) continue;
+                const auto type = typed.transport() == msg::ENDPOINT_TRANSPORT_TCP ?
+                  msg::transport_type::tcp : msg::transport_type::rdma;
+                route.endpoints.push_back({type, typed.address(),
+                  typed.port() <= UINT16_MAX ? static_cast<uint16_t>(typed.port()) : uint16_t{0}});
             }
+            if (endpoint.endpoints_size() && route.endpoints.empty())
+                route.endpoints.push_back({msg::transport_type::tcp, {}, 0});
+            if (!route.endpoints.empty() || (!peer.address.empty() && route.port > 0 && route.port <= UINT16_MAX))
+                peer.sharded_ports.emplace(shard, std::move(route));
         }
         updated.emplace(peer.node_id, std::move(peer));
     }
@@ -189,6 +206,11 @@ bool controlplane::process_osd_map(const msg::GetOsdMapResponse& response) {
         auto peer = updated.find(id);
         if (_connections && id != _id && previous.isup && (peer == updated.end() || !peer->second.isup)) {
             _connections->forget_endpoint(id);
+        } else if (_connections && id != _id && previous.isup && peer != updated.end()) {
+            for (const auto& [shard, route] : previous.sharded_ports) {
+                if (!peer->second.sharded_ports.contains(shard))
+                    _connections->forget_endpoint(shard, id);
+            }
         }
     }
     for (const auto& [id, peer] : updated) {
@@ -200,10 +222,10 @@ bool controlplane::process_osd_map(const msg::GetOsdMapResponse& response) {
                 previous->second.address == peer.address) {
                 const auto existing = previous->second.sharded_ports.find(shard);
                 if (existing != previous->second.sharded_ports.end() &&
-                    existing->second.port == route.port && !_retry_connections.erase(key)) continue;
+                    existing->second.port == route.port && existing->second.endpoints == route.endpoints &&
+                    !_retry_connections.erase(key)) continue;
             }
-            _connections->update_endpoint(shard, id, peer.address, route.port,
-              [weak = weak_from_this(), key](bool ok) {
+            auto done = [weak = weak_from_this(), key](bool ok) {
                 if (auto self = weak.lock(); self && !ok) {
                     self->post([weak, key] {
                         if (auto owner = weak.lock(); owner && !owner->_quiescing) {
@@ -211,7 +233,12 @@ bool controlplane::process_osd_map(const msg::GetOsdMapResponse& response) {
                         }
                     });
                 }
-              });
+            };
+            if (route.endpoints.empty()) {
+                _connections->update_endpoint(shard, id, peer.address, route.port, std::move(done));
+            } else {
+                _connections->update_endpoint(shard, id, route.endpoints, std::move(done));
+            }
         }
     }
 

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #pragma once
 
+#include "transport/endpoint.h"
+
 #include <boost/property_tree/ptree_fwd.hpp>
 #include <cstdint>
 #include <functional>
@@ -43,12 +45,19 @@ public:
     void stop_write_rings();
     uint32_t count() const;
     uint16_t port(uint32_t shard) const;
+    std::vector<endpoint> endpoints(uint32_t shard) const;
     const std::string& address() const { return _address; }
     std::string describe(const boost::property_tree::ptree& settings) const;
 
 private:
     bool _tcp{};
+    bool _listen_tcp{};
+    bool _listen_rdma{};
     std::string _address;
+    std::string _tcp_address;
+    std::string _rdma_address;
+    void start_listener(transport_type, uint32_t, const std::string&,
+                        const boost::property_tree::ptree&, std::span<google::protobuf::Service* const>);
     std::string _rdma_bind_address;
     std::vector<std::unique_ptr<tcp::server>> _tcp_servers;
     std::vector<spdk_poller*> _tcp_server_io_pollers;

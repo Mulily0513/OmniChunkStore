@@ -420,7 +420,8 @@ void osd_app::report_boot() {
     const auto& cores = core_sharded::get_shard_cores();
     std::map<uint32_t, pg::core_shard_map> ports;
     for (uint32_t shard = 0; shard < _listeners.count(); ++shard) {
-        ports.emplace(shard, pg::core_shard_map{_listeners.port(shard), cores[shard], shard});
+        ports.emplace(shard, pg::core_shard_map{_listeners.port(shard), cores[shard], shard,
+                                               _listeners.endpoints(shard)});
     }
     _monitor->report_boot(_id, _listeners.address(), ports, _uuid,
       _listeners.describe(_config.settings), _config.settings.get<std::string>("osd_host", ""),

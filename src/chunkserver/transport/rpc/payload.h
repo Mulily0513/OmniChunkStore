@@ -9,7 +9,7 @@
 namespace msg {
 // A singular bytes field whose immutable storage is retained through sending.
 // Protobuf still owns tag/length encoding and all other message fields.
-struct response_bytes {
+struct rpc_payload {
     int field_number;
     std::shared_ptr<const char> data;
     size_t size;

@@ -19,8 +19,10 @@ type OSD struct {
 }
 
 type Shard struct {
-	ID   uint32
-	Port uint16 // Protobuf RPC port
+	ID             uint32
+	Port           uint16
+	TCPHost        string
+	TypedEndpoints bool
 }
 
 type PG struct {

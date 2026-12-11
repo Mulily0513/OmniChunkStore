@@ -96,11 +96,26 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 			if shardInfo == nil {
 				continue
 			}
-			rpcPort := shardInfo.GetPort()
-			if rpcPort == 0 || rpcPort > math.MaxUint16 {
-				return ClusterMap{}, fmt.Errorf("osd %d shard %d has invalid rpc port %d", osd.ID, shardID, rpcPort)
+			shard := Shard{ID: shardID, TypedEndpoints: len(shardInfo.GetEndpoints()) != 0}
+			if shard.TypedEndpoints {
+				for _, endpoint := range shardInfo.GetEndpoints() {
+					if endpoint.GetTransport() != monitorpb.EndpointTransport_ENDPOINT_TRANSPORT_TCP {
+						continue
+					}
+					port := endpoint.GetPort()
+					if endpoint.GetAddress() == "" || port == 0 || port > math.MaxUint16 || shard.Port != 0 {
+						return ClusterMap{}, fmt.Errorf("osd %d shard %d has invalid or duplicate TCP endpoint", osd.ID, shardID)
+					}
+					shard.TCPHost, shard.Port = endpoint.GetAddress(), uint16(port)
+				}
+			} else {
+				port := shardInfo.GetPort()
+				if port == 0 || port > math.MaxUint16 {
+					return ClusterMap{}, fmt.Errorf("osd %d shard %d has invalid rpc port %d", osd.ID, shardID, port)
+				}
+				shard.Port = uint16(port)
 			}
-			osd.Shards[shardID] = Shard{ID: shardID, Port: uint16(rpcPort)}
+			osd.Shards[shardID] = shard
 		}
 		result.OSDs[osd.ID] = osd
 	}

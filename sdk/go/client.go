@@ -40,7 +40,7 @@ type Client interface {
 }
 
 type client struct {
-	transport *datatcp.Client
+	transport transportretry.DataRPC
 	routing   *routing.Client
 	attempts  int
 	metrics   *sdkMetrics
@@ -59,6 +59,13 @@ type client struct {
 func New(cfg Config) (Client, error) {
 	if len(cfg.Monitors) == 0 {
 		return nil, ErrInvalidArgument
+	}
+	switch cfg.DataTransport {
+	case "", "tcp", "auto":
+	case "rdma":
+		return nil, fmt.Errorf("%w: Go SDK does not implement RDMA", ErrInvalidArgument)
+	default:
+		return nil, fmt.Errorf("%w: unknown data transport %q", ErrInvalidArgument, cfg.DataTransport)
 	}
 	if cfg.DialTimeout <= 0 {
 		cfg.DialTimeout = 5 * time.Second

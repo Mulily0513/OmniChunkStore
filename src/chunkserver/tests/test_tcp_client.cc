@@ -124,6 +124,8 @@ void test_timeout_and_late_reply() {
     stub.process_read(&expired, &request, &reply, &timed_out);
     stub.process_read(&full, &request, &reply, &rejected);
     require(rejected.calls == 1 && full.Failed(), "in-flight limit did not reject excess request");
+    require(full.failure() == msg::rpc_controller::failure_kind::not_sent,
+      "admission rejection was not classified as unsent");
 
     auto read_request = [&](uint64_t expected) {
         msg::tcp::rpc_frame_header header{};
@@ -146,6 +148,8 @@ void test_timeout_and_late_reply() {
     std::this_thread::sleep_for(std::chrono::milliseconds{55});
     connection->poll();
     require(timed_out.calls == 1 && expired.Failed(), "RPC did not time out once");
+    require(expired.failure() == msg::rpc_controller::failure_kind::unknown,
+      "submitted request timeout was not classified as unknown");
     stub.process_read(&ok, &request, &reply, &accepted);
     connection->poll();
     read_request(2);

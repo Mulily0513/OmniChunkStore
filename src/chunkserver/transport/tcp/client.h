@@ -116,7 +116,7 @@ public:
           ::google::protobuf::Closure* done) override {
             if (!method || !controller || !request || !response || !done) {
                 if (controller) {
-                    controller->SetFailed("invalid rpc call");
+                    msg::rpc_controller::fail_unsent(controller, "invalid rpc call");
                 }
                 if (done) {
                     done->Run();
@@ -125,7 +125,7 @@ public:
             }
 
             if (!is_running() || _pending.size() >= _max_in_flight || _write_queue.size() >= _max_in_flight) {
-                controller->SetFailed(is_running() ? "rpc request queue full" : "connection terminated");
+                msg::rpc_controller::fail_unsent(controller, is_running() ? "rpc request queue full" : "connection terminated");
                 done->Run();
                 return;
             }
@@ -141,7 +141,7 @@ public:
             if (service_name.size() > rpc_max_service_len ||
                 method_name.size() > rpc_max_method_len ||
                 body_size > rpc_max_body_len) {
-                controller->SetFailed("rpc request is too large");
+                msg::rpc_controller::fail_unsent(controller, "rpc request is too large");
                 done->Run();
                 return;
             }
@@ -158,7 +158,7 @@ public:
             // body allocation and no second full-payload frame copy.
             if (!request->AppendToString(&frame)) {
                 observability::observe_stage("tcp_rpc", "request_serialize", 0, 1);
-                controller->SetFailed("serialize request failed");
+                msg::rpc_controller::fail_unsent(controller, "serialize request failed");
                 done->Run();
                 return;
             }
@@ -189,7 +189,7 @@ public:
             uint64_t id{};
             std::string frame{};
             std::chrono::steady_clock::time_point queued_at{};
-            std::unique_ptr<msg::response_bytes> bytes;
+            std::unique_ptr<msg::rpc_payload> bytes;
 
         };
 

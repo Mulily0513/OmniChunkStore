@@ -187,7 +187,8 @@ static void snapshot_pg_stress(void* arg1)
 
         if (g_op_type == SNAP_ECHO) {
             const int rc = cli->echo_payload(server->node_id, g_payload, [](int result) {
-                if (!result) std::puts("RDMA echo payload verified");
+                if (!result && !std::getenv("OMNISTORE_PG_VERIFY_UNSENT"))
+                    std::puts("RDMA echo payload verified");
                 stop_app(result);
             });
             if (rc) stop_app(rc);

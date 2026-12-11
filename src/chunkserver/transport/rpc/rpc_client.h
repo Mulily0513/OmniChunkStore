@@ -2,6 +2,7 @@
 #pragma once
 
 #include "transport/rpc/rpc_channel.h"
+#include "transport/policy.h"
 
 #include <boost/property_tree/ptree_fwd.hpp>
 #include <cstdint>
@@ -31,10 +32,16 @@ public:
     void start();
     void stop(std::optional<std::function<void()>> done = std::nullopt) noexcept;
     void emplace_connection(std::string address, uint16_t port, connection_callback);
+    void emplace_connection(endpoint, connection_callback);
     void remove_connection(connection_ptr, std::function<void(bool)>);
-    const char* transport_name() const noexcept { return _tcp ? "tcp" : "rdma"; }
+    bool supports(transport_type transport) const noexcept;
+    transport_policy policy() const noexcept { return _policy; }
+    transport_type legacy_transport() const noexcept { return _legacy_transport; }
+    const char* transport_name() const noexcept { return _legacy_transport == transport_type::tcp ? "tcp" : "rdma"; }
 
 private:
+    transport_policy _policy{};
+    transport_type _legacy_transport{};
     std::shared_ptr<rdma::client> _rdma;
     std::shared_ptr<tcp::client> _tcp;
     spdk_poller* _tcp_client_io_poller = nullptr;

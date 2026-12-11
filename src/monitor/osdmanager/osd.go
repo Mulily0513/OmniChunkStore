@@ -19,6 +19,7 @@ import (
 	"monitor/placement"
 	"monitor/transport/protocol/generated"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -413,10 +414,26 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	}
 
 	for _, shard_port := range sharded_ports {
-		port := shard_port.Port
-		if !isValidPort(port) {
+		port := shard_port.GetPort()
+		if shard_port == nil || !isValidPort(port) {
 			observability.Warn(ctx, "invalide port: ", port)
 			return OSD_ERR_ADDRESS_INVALID
+		}
+		var tcpSeen, rdmaSeen bool
+		for _, endpoint := range shard_port.GetEndpoints() {
+			var seen *bool
+			switch endpoint.GetTransport() {
+			case msg.EndpointTransport_ENDPOINT_TRANSPORT_TCP:
+				seen = &tcpSeen
+			case msg.EndpointTransport_ENDPOINT_TRANSPORT_RDMA:
+				seen = &rdmaSeen
+			}
+			if seen == nil || *seen || !isValidAddress(endpoint.GetAddress()) ||
+				endpoint.GetPort() == 0 || !isValidPort(endpoint.GetPort()) {
+				observability.Warn(ctx, "invalid typed OSD endpoint")
+				return OSD_ERR_ADDRESS_INVALID
+			}
+			*seen = true
 		}
 	}
 
@@ -432,6 +449,13 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 		shardPort := ShardPort{
 			Coreid: shard_port.Coreid,
 			Port:   shard_port.Port,
+		}
+		for _, endpoint := range shard_port.GetEndpoints() {
+			shardPort.Endpoints = append(shardPort.Endpoints, placement.ShardEndpoint{
+				Transport: int32(endpoint.GetTransport()),
+				Address:   endpoint.GetAddress(),
+				Port:      endpoint.GetPort(),
+			})
 		}
 		shard_port_m[shard_id] = shardPort
 	}
@@ -452,17 +476,19 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	oinfo.RwMutex.Lock()
 
 	oldIsUp := oinfo.IsUp
-	if oldIsUp {
+	if oldIsUp && (oinfo.Address != address || oinfo.Host != host || oinfo.CoreNum != core_num) {
+		oinfo.RwMutex.Unlock()
+		AllOSDInfo.RwMutex.Unlock()
+		observability.Warn(ctx, "osd is up with a different endpoint.")
+		return OSD_ERR_ID_CONFLICT
+	}
+	samePorts := (len(oinfo.ShardedPorts) == 0 && len(shard_port_m) == 0) ||
+		reflect.DeepEqual(oinfo.ShardedPorts, shard_port_m)
+	if oldIsUp && samePorts {
 		// A live OSD may retry Boot after losing the response.  Refresh the
 		// heartbeat before returning and enqueue a PG reconciliation: the
 		// heartbeat checker may have marked the OSD down, or a PG may still
 		// carry a stale down state from the restart race.
-		if oinfo.Address != address || oinfo.Host != host || oinfo.CoreNum != core_num {
-			oinfo.RwMutex.Unlock()
-			AllOSDInfo.RwMutex.Unlock()
-			observability.Warn(ctx, "osd is up with a different endpoint.")
-			return OSD_ERR_ID_CONFLICT
-		}
 		if AllHeartBeatInfo == nil {
 			AllHeartBeatInfo = make(map[OSDID]*HeartBeatInfo)
 		}
@@ -482,7 +508,9 @@ func ProcessBootMessage(ctx context.Context, client *etcdapi.EtcdClient, id int3
 	oinfo.Config = osd_config
 
 	oldIsIn := oinfo.IsIn
-	if oinfo.IsPendingCreate {
+	if oldIsUp {
+		oinfo.ShardedPorts = shard_port_m
+	} else if oinfo.IsPendingCreate {
 		//this is a newly create osd
 		oinfo.Address = address
 		oinfo.Host = host
@@ -597,6 +625,13 @@ func ProcessGetOsdMapMessage(ctx context.Context, cv int64, oid int32) ([]*msg.O
 			var shard_core msg.ShardCore
 			shard_core.Coreid = shard_port.Coreid
 			shard_core.Port = shard_port.Port
+			for _, endpoint := range shard_port.Endpoints {
+				shard_core.Endpoints = append(shard_core.Endpoints, &msg.ShardEndpoint{
+					Transport: msg.EndpointTransport(endpoint.Transport),
+					Address:   endpoint.Address,
+					Port:      endpoint.Port,
+				})
+			}
 			info.ShardedPorts[shard_id] = &shard_core
 		}
 		// info.ShardedPorts = osdState.ShardedPorts

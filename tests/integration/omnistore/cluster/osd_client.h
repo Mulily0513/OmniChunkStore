@@ -22,6 +22,7 @@
 #include "transport/generated/internal_osd.pb.h"
 #include "transport/rpc/rpc_controller.h"
 #include "error.h"
+#include <google/protobuf/descriptor.pb.h>
 #include <google/protobuf/stubs/callback.h>
 
 #include <boost/property_tree/ptree.hpp>
@@ -425,6 +426,43 @@ public:
     int echo_payload(int node, const std::string& payload, std::function<void(int)> done) {
         auto stub = _get_internal_stub(0, node);
         if (!stub) return err::PEER_NOT_CONNECTED;
+        if (std::getenv("OMNISTORE_PG_VERIFY_UNSENT")) {
+            struct rejected_call final : google::protobuf::Closure {
+                google::protobuf::DescriptorPool descriptors{google::protobuf::DescriptorPool::generated_pool()};
+                msg::rpc_controller controller;
+                osd::bench_request request;
+                osd::bench_response response;
+                std::function<void(int)> completion;
+                void Run() override {
+                    std::unique_ptr<rejected_call> self(this);
+                    if (controller.failure() != msg::rpc_controller::failure_kind::not_sent) {
+                        completion(-EIO);
+                        return;
+                    }
+                    std::puts("RDMA pre-submission rejection classified as not_sent");
+                    completion(0);
+                }
+            };
+            auto call = std::make_unique<rejected_call>();
+            const auto* request = call->request.GetDescriptor();
+            const auto* response = call->response.GetDescriptor();
+            google::protobuf::FileDescriptorProto schema;
+            schema.set_name("rpc_admission_probe.proto");
+            schema.add_dependency(request->file()->name());
+            auto* service = schema.add_service();
+            service->set_name("AdmissionProbe");
+            auto* method = service->add_method();
+            method->set_name(std::string(512, 'a'));
+            method->set_input_type("." + request->full_name());
+            method->set_output_type("." + response->full_name());
+            const auto* descriptor = call->descriptors.BuildFile(schema);
+            if (!descriptor) return -EINVAL;
+            call->completion = std::move(done);
+            auto* pending = call.release();
+            stub->channel()->CallMethod(descriptor->service(0)->method(0), &pending->controller,
+                                       &pending->request, &pending->response, pending);
+            return 0;
+        }
         struct echo_call final : google::protobuf::Closure {
             msg::rpc_controller controller;
             osd::bench_request request;

@@ -2,7 +2,7 @@
 #pragma once
 
 #include "transport/tcp/protocol.h"
-#include "transport/rpc/response_bytes.h"
+#include "transport/rpc/payload.h"
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream.h>
 #include <google/protobuf/message.h>
@@ -128,7 +128,7 @@ bool write_buffers(std::vector<iovec> buffers, size_t max_iov, Send send) {
 class protobuf_frame {
 public:
     protobuf_frame(rpc_frame_header header, std::unique_ptr<google::protobuf::Message> message,
-                   std::unique_ptr<msg::response_bytes> bytes = {})
+                   std::unique_ptr<msg::rpc_payload> bytes = {})
       : _header(header), _message(std::move(message)), _bytes(std::move(bytes)) {}
     protobuf_frame(const protobuf_frame&) = delete;
     protobuf_frame& operator=(const protobuf_frame&) = delete;
@@ -163,7 +163,7 @@ public:
 private:
     rpc_frame_header _header;
     std::unique_ptr<google::protobuf::Message> _message;
-    std::unique_ptr<msg::response_bytes> _bytes;
+    std::unique_ptr<msg::rpc_payload> _bytes;
     detail::segmented_output _output;
 };
 } // namespace msg::tcp

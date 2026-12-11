@@ -113,7 +113,7 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
                                  : runtime::memory::dma_buffer{};
     if (!payload) {
         observability::observe_stage("immutable_prepare", "buffer_copy", elapsed_us(buffer_started), -ENOMEM);
-        done(-ENOMEM);
+        done(-EBUSY);
         return;
     }
     if (request.data().empty()) payload.data()[0] = '\0';
@@ -335,8 +335,9 @@ void pg::read(const osd::read_request* request, osd::read_reply* response,
                     owner.reset();
                 }
                 if (owner) {
-                    handed_off = transport->attach_response_bytes(*response, osd::read_reply::kDataFieldNumber,
-                        std::shared_ptr<const char>(owner, owner->data() + request->offset()), returned_bytes);
+                    handed_off = transport->attach_payload(msg::rpc_controller::direction::response, *response,
+                      {osd::read_reply::kDataFieldNumber,
+                       std::shared_ptr<const char>(owner, owner->data() + request->offset()), returned_bytes});
                 }
             }
             if (!handed_off)

@@ -13,6 +13,7 @@ type Config struct {
 	PoolID         uint64
 	DialTimeout    time.Duration
 	RequestTimeout time.Duration
+	DataTransport  string
 	// MaxRetries is the number of retries after the first attempt. A value of
 	// zero still performs one request.
 	MaxRetries int

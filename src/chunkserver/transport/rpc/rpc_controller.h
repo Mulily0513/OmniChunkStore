@@ -13,7 +13,7 @@
 #include <string>
 #include <memory>
 #include <climits>
-#include "transport/rpc/response_bytes.h"
+#include "transport/rpc/payload.h"
 #include <utility>
 
 #include <google/protobuf/service.h>
@@ -22,10 +22,12 @@ namespace msg {
 
 class rpc_controller : public google::protobuf::RpcController {
 public:
+    enum class failure_kind { none, not_sent, unknown };
+
     rpc_controller() = default;
 
     void Reset() override {
-        _failed = false;
+        _failure = failure_kind::none;
         _error_reason.clear();
         _peer_address.clear();
         _request_bytes.reset();
@@ -33,15 +35,25 @@ public:
         _priority = false;
     }
 
-    bool Failed() const override { return _failed; }
+    bool Failed() const override { return _failure != failure_kind::none; }
+    failure_kind failure() const noexcept { return _failure; }
 
     std::string ErrorText() const override { return _error_reason; }
 
     void StartCancel() override {}
 
     void SetFailed(const std::string& error) override {
-        _failed = true;
+        _failure = failure_kind::unknown;
         _error_reason = error;
+    }
+
+    static void fail_unsent(google::protobuf::RpcController* controller, const std::string& error) {
+        if (auto* rpc = dynamic_cast<rpc_controller*>(controller)) {
+            rpc->_failure = failure_kind::not_sent;
+            rpc->_error_reason = error;
+        } else {
+            controller->SetFailed(error);
+        }
     }
 
     bool IsCanceled() const override { return false; }
@@ -56,17 +68,23 @@ public:
         return _peer_address;
     }
 
+    enum class direction { request, response };
+
+    bool attach_payload(direction side, const google::protobuf::Message& message, rpc_payload payload) {
+        return attach_bytes(side == direction::request ? _request_bytes : _response_bytes, message, std::move(payload));
+    }
+
     bool attach_response_bytes(const google::protobuf::Message& message, int number,
                                std::shared_ptr<const char> data, size_t size) {
-        return attach_bytes(_response_bytes, message, number, std::move(data), size);
+        return attach_payload(direction::response, message, {number, std::move(data), size});
     }
 
     bool attach_request_bytes(const google::protobuf::Message& message, int number,
                               std::shared_ptr<const char> data, size_t size) {
-        return attach_bytes(_request_bytes, message, number, std::move(data), size);
+        return attach_payload(direction::request, message, {number, std::move(data), size});
     }
 
-    static std::unique_ptr<response_bytes> take_request_bytes(google::protobuf::RpcController* controller) {
+    static std::unique_ptr<rpc_payload> take_request_bytes(google::protobuf::RpcController* controller) {
         auto* rpc = dynamic_cast<rpc_controller*>(controller);
         return rpc ? std::move(rpc->_request_bytes) : nullptr;
     }
@@ -74,25 +92,25 @@ public:
     void set_priority() noexcept { _priority = true; }
     bool priority() const noexcept { return _priority; }
 
-    const response_bytes* attached_response_bytes() const noexcept { return _response_bytes.get(); }
-    std::unique_ptr<response_bytes> take_response_bytes() noexcept { return std::move(_response_bytes); }
+    const rpc_payload* attached_response_bytes() const noexcept { return _response_bytes.get(); }
+    std::unique_ptr<rpc_payload> take_response_bytes() noexcept { return std::move(_response_bytes); }
 
 private:
-    static bool attach_bytes(std::unique_ptr<response_bytes>& bytes, const google::protobuf::Message& message,
-                             int number, std::shared_ptr<const char> data, size_t size) {
-        const auto* field = message.GetDescriptor()->FindFieldByNumber(number);
-        if (bytes || !data || size == 0 || size > INT_MAX || !field ||
+    static bool attach_bytes(std::unique_ptr<rpc_payload>& bytes, const google::protobuf::Message& message,
+                             rpc_payload payload) {
+        const auto* field = message.GetDescriptor()->FindFieldByNumber(payload.field_number);
+        if (bytes || !payload.data || payload.size == 0 || payload.size > INT_MAX || !field ||
             field->type() != google::protobuf::FieldDescriptor::TYPE_BYTES ||
             field->is_repeated() || field->containing_oneof() || field->is_extension() ||
             message.GetReflection()->HasField(message, field)) return false;
-        bytes = std::make_unique<response_bytes>(response_bytes{number, std::move(data), size});
+        bytes = std::make_unique<rpc_payload>(std::move(payload));
         return true;
     }
 
-    std::unique_ptr<response_bytes> _request_bytes;
+    std::unique_ptr<rpc_payload> _request_bytes;
     bool _priority{};
-    std::unique_ptr<response_bytes> _response_bytes;
-    bool _failed{false};
+    std::unique_ptr<rpc_payload> _response_bytes;
+    failure_kind _failure{failure_kind::none};
     std::string _error_reason{};
     std::string _peer_address{};
 };

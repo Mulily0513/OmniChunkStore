@@ -12,7 +12,7 @@ import (
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/status"
-	"omnistorage/sdk/go/internal/transport/datatcp"
+	"omnistorage/sdk/go/internal/transport"
 	transportgrpc "omnistorage/sdk/go/internal/transport/monitorgrpc"
 )
 
@@ -38,7 +38,7 @@ func (t Target) Address() string {
 type Client struct {
 	monitors         []string
 	monitorTransport *transportgrpc.Client
-	transport        *datatcp.Client
+	transport        transport.DataRPC
 	mu               sync.Mutex
 	generation       uint64
 	maps             map[uint64]cachedMap
@@ -82,7 +82,7 @@ func (c *Client) SetMonitorStageObserver(observer func(stage string, elapsed tim
 
 const defaultMonitorRPCPort = "3333"
 
-func New(monitors []string, transport *datatcp.Client) (*Client, error) {
+func New(monitors []string, transport transport.DataRPC) (*Client, error) {
 	if len(monitors) == 0 {
 		return nil, fmt.Errorf("at least one monitor address is required")
 	}
@@ -192,7 +192,7 @@ func (c *Client) resolvePG(
 			continue
 		}
 		osd, ok := cluster.OSDs[osdID]
-		if !ok || !osd.Up || !osd.In || osd.Address == "" {
+		if !ok || !osd.Up || !osd.In {
 			continue
 		}
 		shard, ok := osd.Shards[pg.PrimaryShard]
@@ -202,7 +202,14 @@ func (c *Client) resolvePG(
 		if !ok || shard.Port == 0 {
 			continue
 		}
-		address := net.JoinHostPort(osd.Address, strconv.Itoa(int(shard.Port)))
+		host := shard.TCPHost
+		if !shard.TypedEndpoints {
+			host = osd.Address
+		}
+		if host == "" {
+			continue
+		}
+		address := net.JoinHostPort(host, strconv.Itoa(int(shard.Port)))
 		request := &datapb.GetLeaderRequest{PoolId: poolID, PgId: uint64(pg.ID)}
 		response := &datapb.GetLeaderReply{}
 		callErr := c.transport.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader", request, response)
@@ -230,6 +237,18 @@ func (c *Client) resolvePG(
 		}
 		leaderAddress := string(response.GetLeaderAddr())
 		leaderPort := response.GetLeaderPort()
+		if leader, ok := cluster.OSDs[leaderID]; ok {
+			if leaderShard, ok := leader.Shards[pg.PrimaryShard]; ok && leaderShard.TypedEndpoints {
+				if leaderShard.Port == 0 {
+					lastErr = fmt.Errorf("pool %d PG %d: leader %d has no TCP endpoint: %w",
+						poolID, pg.ID, leaderID,
+						&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
+					continue
+				}
+				leaderAddress = leaderShard.TCPHost
+				leaderPort = int32(leaderShard.Port)
+			}
+		}
 		if leaderAddress == "" || leaderPort <= 0 || leaderPort > 65535 {
 			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises invalid leader %d endpoint %q:%d: %w",
 				poolID, pg.ID, osdID, leaderID, leaderAddress, leaderPort,

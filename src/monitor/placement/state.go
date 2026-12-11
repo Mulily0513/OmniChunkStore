@@ -15,8 +15,15 @@ import "sync"
 type OSDID int
 
 type ShardPort struct {
-	Coreid  uint32 `json:"shardid"`
-	Port    uint32 `json:"port"`
+	Coreid    uint32          `json:"shardid"`
+	Port      uint32          `json:"port"`
+	Endpoints []ShardEndpoint `json:"endpoints,omitempty"`
+}
+
+type ShardEndpoint struct {
+	Transport int32  `json:"transport"`
+	Address   string `json:"address"`
+	Port      uint32 `json:"port"`
 }
 
 // OSDInfo is the monitor's durable description of one OSD.

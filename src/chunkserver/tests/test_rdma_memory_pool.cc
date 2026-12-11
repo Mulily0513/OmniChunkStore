@@ -273,7 +273,7 @@ int main() {
             auto occupied3 = dma->allocate(1);
             if (!*source || !occupied || !occupied2 || !occupied3) return 1;
             std::memcpy(source->data(), input.value().data(), source->size());
-            auto bytes = std::make_unique<msg::response_bytes>(msg::response_bytes{
+            auto bytes = std::make_unique<msg::rpc_payload>(msg::rpc_payload{
                 1, std::shared_ptr<const char>(source, source->data()), source->size()});
             source.reset();
             transport_data waiting(2, bytes->encoded_size(), meta, data);
@@ -299,8 +299,8 @@ int main() {
         for (const size_t payload_size : {4U * 1024 * 1024, 8U * 1024 * 1024}) {
         input.set_value(std::string(payload_size, char(0x5a)));
         const auto owned = std::make_shared<const std::string>(input.value());
-        const msg::response_bytes attached{1, std::shared_ptr<const char>(owned, owned->data()), owned->size()};
-        for (const auto* external : {static_cast<const msg::response_bytes*>(nullptr), &attached}) {
+        const msg::rpc_payload attached{1, std::shared_ptr<const char>(owned, owned->data()), owned->size()};
+        for (const auto* external : {static_cast<const msg::rpc_payload*>(nullptr), &attached}) {
             const auto payload_slots = dma->available_blocks();
             const auto metadata_contexts = meta->size();
             const auto data_contexts = data->size();

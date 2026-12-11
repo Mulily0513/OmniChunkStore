@@ -1,0 +1,328 @@
+# Communication Architecture V1
+
+```text
+Go SDK / ChunkServer control plane --> Monitor gRPC/TCP --> placement / etcd
+Go SDK routing --> Omni RPC/TCP ----------------------------┐
+PG / Raft --> Connect Cache --> Omni RPC TCP or RDMA --------+--> Shard service --> PG
+                                         |                   |
+                                         +--> Shard runtime and DMA memory
+```
+
+The Monitor publishes topology, not a transport decision. One service set
+per Shard is registered with each enabled listener. Socket and QP ownership
+stays in `transport/tcp/` and `transport/rdma/`; `transport/rpc/` owns the
+shared client, server and cache. `transport/endpoint.h` describes an address;
+`transport/policy.h` defines the outbound transport policy. The existing
+Monitor client submits cluster business operations over gRPC/TCP.
+
+- Control path: ChunkServer binds its listeners, sends Boot to the Monitor,
+  and consumes versioned OSD/PG maps. The Monitor persists advertised
+  endpoints in its existing metadata store. The SDK reads those maps over
+  gRPC; Monitor-to-Monitor coordination remains etcd-native.
+- Data path: SDK routing selects a TCP endpoint, then calls the Omni RPC
+  backend through `DataRPC`. On the OSD, the listener dispatches to the
+  owning Shard's service and PG. Replication gets a channel from Connect
+  Cache on the owning Shard; it does not operate on sockets or QPs.
+- Layout: shared endpoint and policy live at the `transport/` root;
+  channel, controller, framing adapter, payload and cache live in
+  `transport/rpc/`. Backend implementations live under `transport/tcp/`
+  and `transport/rdma/`; Monitor and data business logic stay under
+  `service/controlplane/` and `service/dataplane/`.
+
+## Deployment and compatibility
+
+```json
+{
+  "transport": "rdma",
+  "communication": {
+    "listen": ["tcp", "rdma"],
+    "replication": { "rpc": "omni", "transport": "auto" }
+  },
+  "tcp_bind_address": "192.0.2.10",
+  "tcp_advertise_address": "storage.example.net",
+  "msg_server_bind_address": "192.0.2.20",
+  "rdma_advertise_address": "192.0.2.20"
+}
+```
+
+RDMA also requires the existing RDMA device settings. Without a
+`communication` override, `transport` retains the previous single-backend
+behavior. Boot and map messages carry enabled listeners in `ShardCore.endpoints`;
+`transport_mode` remains an alias when `transport` is absent.
+The old address and port still describe the legacy listener. An old peer's
+untyped address is interpreted using the connecting OSD's legacy `transport`
+setting; it does not supply enough information for automatic negotiation.
+The TCP-only Go SDK preserves its previous routing for old maps, but will not
+use an RDMA-only port from a map that supplies typed endpoints.
+
+Automatic replication prefers a supported RDMA endpoint and can try TCP only
+after a failed connection attempt. No published or issued RPC is replayed by
+this fallback. Connection replacement retires the old channel; a superseded
+attempt cannot install its result in the cache. Explicit removal unpublishes
+the channel before asynchronous backend teardown, so lookups cannot reuse a
+channel that is being closed.
+
+Each local Shard owns its cache and tracks remote OSD and remote Shard
+separately. Existing PG placement still routes to the matching Shard index.
+The cache can resolve a route through policy or pin it to TCP or RDMA. A
+physical dial is identified by the remote Shard, transport, address and
+port; policy and pinned requests for the same endpoint join that dial and
+can reuse its channel. Changing one endpoint retires only connections that
+no longer match the route; retiring a shared channel removes all aliases
+before closing it. RPC failure handlers retire only the channel that
+carried the failed request, not a replacement published in the meantime.
+
+## Payload and completion
+
+`rpc_controller::attach_payload` accepts an optional owned, immutable byte
+range for each direction. The attachment identifies one singular Protobuf
+`bytes` field. The transport encodes that field with its existing tag and
+length; there is no new wire-format version. Distinct controllers may retain
+the same backing storage. TCP frames retain it through send or drop. RDMA
+staging retains the transport-owned DMA storage until completion permits
+reclamation; application callbacks do not revoke peer access to RDMA memory.
+The Immutable PG read path attaches its buffer through this interface.
+
+Transport failures are not proof that the service rejected a request.
+A failure during validation or admission before enqueue leaves the request
+unsent; a transport error or timeout after submission must be treated as
+unknown unless the caller has stronger evidence. A received business reply
+reports service rejection or success under that operation's existing storage
+contract. The C++ controller classifies known admission failures as
+`not_sent` and other transport failures conservatively as `unknown`.
+The classification does not authorize retries. Callbacks run on the
+owning Shard for asynchronous I/O; immediate admission failure may invoke
+the callback inline. Transport completion and DMA reclamation are separate
+from business completion.
+
+The Go SDK's internal `DataRPC` interface leaves routing independent of the
+TCP implementation. `Config.DataTransport` accepts empty, `tcp`, or `auto`,
+all of which select TCP today. An explicit `rdma` setting is rejected.
+A synchronous `DataRPC.CallProto` borrows request fields, including byte
+slices, for the duration of the call; callers must not mutate them during
+that interval. The TCP backend marshals into transport scratch storage and
+decodes responses into caller-owned messages without lending that scratch.
+
+Future Heavyweight Client replication can use the typed topology and place
+its replica selection, quorum and retry policy above the data RPC backend.
+That policy is intentionally absent from V1. Copy reduction, shared DMA
+buffers and batching can be evaluated separately without changing the
+existing payload field encoding or replication contract.
+
+## Verification Status
+
+Three-replica Soft-RoCE/AIO: `comm-mixed.7WERrBxx` passed dual listeners,
+forced RDMA replication and TCP Go SDK Mutable data operations. After the
+Payload change, `comm-auto-mixed.fv2Go4LM` passed the same SDK operations
+with two dual-listener OSDs and one TCP-only OSD under `auto`. Both runs
+verified Monitor endpoint publication and cleanly stopped the OSDs.
+Protobuf framing, TCP client/server, RDMA pool and Go SDK unit tests passed.
+
+After explicit remote-Shard identity was added, `comm-shard-relocation.gr4gUmSd`
+passed TCP/AIO Immutable SDK operations, required-follower loss and recovery
+with one follower restarting on a new port. `comm-shard-dual.41cvCjnh` passed
+three dual listeners, forced RDMA replication, Mutable TCP SDK read/write,
+and a 128 KiB RDMA Echo against each OSD. Both used the Monitor with typed
+endpoint validation. These runs precede the shared-dial and Raft failure
+retirement changes and do not validate the final binary.
+
+With both changes present, `test_controlplane_view` verified remote Shard
+isolation, independent TCP/RDMA retirement, shared-channel reuse and
+concurrent dial coalescing. On the same ChunkServer build,
+`comm-shared-dual.cj2vJWsV` passed the dual-listener Mutable SDK and RDMA
+Echo checks, and `comm-shared-relocation.dZze4GBl` passed Immutable
+contract, follower loss, endpoint replacement and SDK recovery checks.
+
+`comm-fallback-metrics-final.YsOe4ATc` passed with the same build and
+unreachable RDMA advertisements: the Mutable PG became active, TCP SDK
+read/write passed, and cache-hit metrics reported TCP rather than RDMA.
+`comm-rdma-bounded-final` passed RDMA-only Mutable recovery with a 5 MiB
+payload pool. The server recorded capacity expiry; one writer exhausted
+its bounded retry budget, the other recovered on its original connection,
+completed 128 writes and passed independent readback. The harness accepts
+either writer as the recovering one and still requires an observed
+rejection and readback. Both runs completed OSD shutdown.
+
+`comm-auto-mixed-final.ZGDz61HE` passed the TCP SDK Mutable regression
+with two dual-listener OSDs and one TCP-only OSD under `auto`.
+`comm-rdma-drain-pool.u4LPJnmd` sent SIGTERM to an RDMA leader after the
+client reported write progress: the client reported failure, the server
+unregistered its pollers, and all OSDs returned zero. This does not pin
+the signal to a specific DMA phase. The preceding 5 MiB experiment
+aborted before SIGTERM due to capacity rejection and is not drain evidence.
+`comm-juicefs-shared.B4LHvNNS` passed `make integration-juicefs` against
+the same ChunkServer and Monitor build, with TCP/AIO and Redis. Logs and
+binary hashes are recorded in the lab directory.
+
+`comm-legacy-final.EwXgR11v` rebuilt and ran all 22 C++ unit targets from
+`tests/Makefile`, then passed the three-replica TCP SDK test with just the
+legacy `transport_mode: tcp` policy and no RDMA device. `comm-go-final.qzbWgYC7`
+passed the CLI, Monitor, Go SDK and robustness Go tests without network access.
+`comm-immutable-restart-final.C5tmDBf7` passed the Immutable SDK contract,
+required replica loss and all-replica crash/restart on the original disks.
+After the RDMA admission classification fix, `comm-rdma-outcome.lGB4NFUe`
+rebuilt the ChunkServer and passed the control-plane/cache, RDMA pool, TCP
+client and Protobuf frame regressions. `comm-rdma-unsent-probe.9Odfjgqe`
+used `OMNISTORE_PG_VERIFY_UNSENT=1` in the native client to verify an
+oversized method name returns `not_sent` on each dual-listener OSD.
+To repeat the probe, build the existing `snapshot_pg_stress` target and
+run it once per OSD against its **advertised RDMA** address and port:
+
+```sh
+OMNISTORE_PG_VERIFY_UNSENT=1 OMNISTORE_PG_MODE=echo OMNISTORE_PG_IO_SIZE=131072 \
+  timeout 60 build/tests/snapshot_pg_stress --no-pci --no-huge -s 512 \
+  -m "$core_mask" -r "$rpc_socket" -C "$rdma_config" \
+  -I "$osd_id" -o "$rdma_address" -t "$rdma_port" -P 1 -G 0
+```
+Use an unused SPDK RPC socket and a config for the test RDMA device/GID.
+Require exit status zero on every target; a timeout is not a pass.
+
+`comm-rdma-forced-final.vU1E6TAw` held the PG in `creating` with
+unreachable RDMA addresses and available TCP listeners under forced RDMA.
+The post-classification `auto` control (`comm-rdma-outcome-rerun.aIGTpQxz`)
+passed TCP SDK I/O and reported only TCP cache hits. On the same build,
+`comm-rdma-outcome-rerun.VDNrUpNx` recorded an RDMA capacity rejection;
+both writers finished on their original connections and both objects passed
+readback. `make proto-check` also passed with protoc 3.12.4 and Go 1.25.10.
+
+With unreachable advertised RDMA addresses and valid TCP listeners on all
+three OSDs, `comm-cache-regression.0HpKWCCB` passed after the cache removal
+change: `auto` reached an active PG, the TCP SDK Mutable regression passed,
+and all OSDs exited normally. The previous binary's forced-RDMA control,
+`comm-rdma-forced-negative.VPC1hm3c`, exhausted RDMA dial retries and left
+the PG in `creating` throughout 100 one-second polling iterations; all
+three OSDs exited normally. These labs use Soft-RoCE and AIO and require
+adequate container memlock for RDMA memory registration. They do not measure
+physical RDMA or NVMe performance.
+
+The current Monitor and SDK passed `go test ./...` in their respective
+modules. `comm-tcp-v1.z5zxgJei` verified one typed TCP endpoint per OSD,
+Mutable SDK reads and writes, and clean OSD shutdown with no RDMA device
+passed to the container.
+
+`comm-juicefs-fresh.892BoFzI` passed `make integration-juicefs` using the
+current Monitor, CLI, ChunkServer and SDK, with three TCP/AIO OSDs and
+Redis metadata. The suite exercised object, chunk cache, filesystem,
+VFS, gateway, compaction and command integration cases.
+
+`comm-juicefs-current.TfGqqQLA` reran the full suite with the latest
+ChunkServer and offline-rebuilt Monitor and CLI, reusing the existing
+JuiceFS test image. It exited zero and removed its temporary Compose project.
+`postfix-juicefs.kdvaYCio` also passed the full suite after the Immutable
+Prepare backpressure fix, using the same offline-built Go components.
+
+`comm-immutable-default-pool.pMzgw0QI` passed the Immutable SDK contract,
+required-follower loss and all-replica crash/restart cases on the original
+AIO disks, including readback, conflict and tombstone checks. The matching
+5 MiB payload-pool run (`comm-immutable-restart.WKkGeX1U`) failed during
+concurrent Put and listing before any replica fault. The default 128 MiB
+run passed with unchanged assertions and timeouts. A pre-fix recovery
+probe also failed to read acknowledged data after pressure. Prepare now
+returns retryable busy when its payload allocation fails before any write,
+rather than freezing the PG as it does for potentially dirty storage failures.
+`comm-immutable-low-fixed.0ijoKgDY` passed the unchanged 5 MiB contract,
+serial read/write after pressure without restart, required-replica loss,
+and all-replica crash/restart on the original disks.
+
+The fixed ChunkServer also passed TCP-only (`postfix-comm-legacy-tcp.3JdDYvkL`),
+dual listeners and forced RDMA replication (`postfix-comm-dual-rpc.yEwPaEJB`),
+and mixed deployment (`postfix-comm-auto-mixed-final.2y1wu3Me`). In
+`postfix-rdma-capacity.NMpHu2j6`, RDMA-only data traffic hit real payload
+capacity rejections, both writers finished without redialing, and both
+objects passed readback. The earlier `postfix-comm-rdma-only-final.uRcLUi6T`
+attempt omitted `RXE_ADDRESS` and did not run its clients.
+
+On the fixed build, `postfix-cpp.v2yK1aYa` rebuilt and passed all 22 C++
+unit executables. `postfix-rdma-drain.oicqd9PP` stopped the Leader during
+native RDMA writes, observed a client connection failure and Poller
+unregistration, and checked clean exits for all OSDs.
+
+`comm-rdma-only.gHWfW9fe` verified three RDMA-only advertised data
+endpoints on Soft-RoCE/AIO. Under concurrent writes with a 5 MiB payload
+pool, the RDMA server rejected requests whose capacity wait expired; one
+writer returned an error, while the other recovered on the same connection
+and finished. A separate RDMA reader verified the data, and all OSDs exited
+normally. This exercises the Mutable RDMA pressure path, not Immutable
+pressure recovery or shutdown with RPCs in flight.
+
+`comm-endpoint-fixed.GMuYkF0x` verified a fast restart with new TCP ports
+while the Monitor still considered the OSDs up. The Monitor published all
+three replacement endpoints, the old listeners refused connections, and
+the Immutable restart readback and tombstone assertions passed. An unchanged
+Boot remains a heartbeat refresh without an OSD-map version change.
+
+`comm-dial-bound.9XkARr9y` passed the automatic TCP fallback regression
+after bounding backend dials, including superseded attempts. This run
+does not saturate the new dial limit.
+
+In `comm-rdma-drain.gShVQINp`, a `SIGTERM` stopped the RDMA Leader after
+the writer had reported 10 of 8192 writes. The client received a transport
+failure, the server unregistered its RDMA pollers, and all OSDs exited with
+status zero. This exercises shutdown during a write workload; it does not
+pin the exact DMA or business-completion phase at signal delivery. The TCP
+server unit test covers delayed business completion after disconnect and
+graceful stop. `comm-live-reconnect.x4o31TAZ` verified that two running
+Immutable Primaries resumed replication after their shared follower
+restarted on the original disk with a different TCP port. The control-plane
+unit test verifies that a stale OSD map cannot overwrite a newer route and
+that the new snapshot retains both typed endpoints. Endpoint replacement
+with pending dials is covered at the completion-handler level by a
+deterministic unit test: a superseded success cannot replace the current
+channel, and reentrant removal prevents later coalesced waiters from
+receiving it. The test also checks rejection at the dial limit and slot
+release after a superseded failure; it does not saturate a real backend.
+`comm-live-dial-retry.eIYg2XUe` additionally used the optional
+`OMNISTORE_TEST_LIVE_DIAL_MASK=0x1` mode of `test_controlplane_view` in
+the Linux SPDK builder. It sets the counter to the limit, checks rejection,
+releases one slot through the stale completion path, then requires a real
+loopback TCP connection through the SPDK Poller and checks slot return.
+The mask must select an available core; this mode reserves 2 GiB and uses
+no PCI devices or huge pages. It does not open thousands of connections.
+`comm-callback-recheck.Y1ZAU7H9`
+repeated the live Follower replacement successfully after making each
+coalesced waiter recheck the published channel after earlier callbacks.
+
+`comm-legacy-tcp.3uAiI97U` passed the three-replica TCP workload with only
+the legacy `transport_mode: tcp` selector and no RDMA device available.
+
+`comm-dual-rpc.kRmkYiuw` used all three dual listeners with forced RDMA
+replication. TCP SDK Mutable I/O passed, and the native client verified a
+128 KiB RDMA echo on every OSD's advertised RDMA endpoint. All three OSDs
+exited normally.
+
+The current ChunkServer build was rerun in `comm-legacy-tcp-final.pcXbFlJB`
+(legacy TCP-only without RDMA devices), `comm-dual-rpc-final.PlUakI9o`
+(TCP SDK I/O with forced RDMA replication and native RDMA echo on all
+three OSDs), and `comm-immutable-restart-current.pnaFR2oy` (Immutable
+contract, required replica unavailable, and all-replica crash/restart on
+the original disks). All three runs passed with existing Monitor, CLI,
+and SDK test binaries. `comm-cpp-final.CRvbeaH3/unit.log` records all 22
+C++ unit executables listed by `tests/Makefile` passing; the build does
+not register them with CTest.
+
+An offline rebuild from the same worktree produced Monitor, CLI, and the
+tagged SDK integration test in `comm-go-cached-vcs.MuK2ClJu`; its logs
+record passing CLI, Monitor, SDK, and robustness tests, and
+`artifacts.sha256` identifies the Go binaries. With those binaries and
+the current ChunkServer, the `coherent-comm-legacy-tcp.3nUGM7Of`,
+`coherent-comm-dual-rpc.iN0cJY0y`, `coherent-comm-auto-mixed-final.qqyD1OoA`,
+and `coherent-comm-immutable-restart-final.kGl0Qu5F` labs all passed.
+
+`comm-partial-listener-host.sEQ8klYb` exercised startup rollback with an
+isolated healthy Monitor, TCP replication, and a deliberately invalid RDMA
+device. The TCP listener started, RDMA startup failed while allocating its
+protection domain, and the OSD stopped its cache and storage before exiting
+with status 251 (the process exit status for `-EIO`, not a timeout or signal).
+Monitor showed only an allocated OSD ID, with no address and with both `up`
+and `in` false; no usable endpoint was published. The earlier attempts
+`comm-partial-listener.poW2Q3Vn` and `comm-partial-listener-retry.VgPqoGlh`
+did not reach listener startup and are not rollback evidence.
+
+## Verification limits
+
+Soft-RoCE and AIO establish functional behavior, not physical RNIC/NVMe
+performance or an io_uring result on this restricted runner. Shutdown was
+tested during active writes, but not with the signal pinned to a specific
+DMA phase. The live dial test seeds the limit counter; it does not measure
+behavior with 4096 simultaneous real dials. Go RDMA and Heavyweight Client
+replication are intentionally outside V1.
