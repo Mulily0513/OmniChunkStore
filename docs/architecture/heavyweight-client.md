@@ -28,6 +28,27 @@ verification call to the Monitor module. The Monitor never handles payloads.
 
 ## Current Worktree Regression
 
+### Repair with the first source paused
+
+With a bounded repair context, copy attempts divide half of the remaining
+deadline equally among candidate sources. The other half remains available
+for destination publication and the decision-store acknowledgement. A source
+timeout is not proof that its copy did not run; publication and retry still
+use the same committed identity and existing fencing checks.
+
+In isolated three-replica experiments, the destination was restarted from
+a pre-write disk and the first source in the actual placement was stopped.
+The destination passed direct verification and readback while that source
+was still stopped; all replicas passed verification after it resumed.
+TCP evidence is in `heavyweight-first-source.FXXKMV/result.log`; the old
+Monitor failed the same role-based test with `ENOENT` in
+`heavyweight-source-control.hBYnc4/result.log`. Forced Soft-RoCE and mixed
+Auto passed in `heavyweight-native-device.4nkaYY/{rdma,auto}/result.log`.
+These are WSL lab results, not physical RDMA results.
+The 4 MiB variant also passed direct readback before resuming the first
+source, on TCP (`heavyweight-max-repair.NyNeXL/result.log`) and on forced
+Soft-RoCE and mixed Auto (`heavyweight-native-max-repair.90VXvv/{rdma,auto}/result.log`).
+
 ### Transport reconnect checkpoint: `aafd27e0`
 
 Rebuilt the Monitor and `sdk/go` test binary with `-tags omnistore_rdma`
@@ -288,12 +309,87 @@ after a connection failure before submission. The next eligible request
 probes it after cooldown. An unknown outcome is not a connection failure
 and does not authorize generic retry or cross-transport replay.
 
+Routing and transport audit (requirements XIV–XVI):
+
+| Invariant | Verification |
+| --- | --- |
+| An older Cluster Map cannot replace or renew a newer cached map | `TestClusterMapRefreshDoesNotReplaceNewerTopology` injects an older reply and asserts that both the map and its expiry are preserved. |
+| Invalidation fences an in-flight metadata reply | `TestClusterMapDiscardsResponseCrossingInvalidation` invalidates the pool while the Monitor reply is in flight. |
+| RDMA cooldown does not blacklist TCP, and recovery is probed on demand | `TestDataRPCEndpointCooldownAndProbe` checks call counts across failure, cooldown expiry and recovery using synthetic backends; it is not a real-link probe. |
+| An endpoint replacement does not inherit cooldown | `TestDataRPCEndpointReplacementDoesNotInheritCooldown` changes the address tuple and verifies immediate contact and stale-state pruning. |
+| An ambiguous write is not replayed on another transport | `TestDataRPCFallbackOnlyBeforeSubmission` and `TestDataRPCEndpointCooldownAndProbe` exercise transport classification; the TCP lost-reply lab separately exercises recovery at the Immutable protocol layer. |
+| A stale Mutable Leader cache does not require a new SDK instance | `TestLiveMutableCachedLeaderFailover` passed on TCP in `heavyweight-mutable-failover-current.HrPZB3/result.log`; election consumed more than one caller invocation. |
+
 Pangu's published design motivates client-side payload fanout and separating
 placement from data transfer. The fixed-placement, SHA-256 identity and etcd
 decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
 
+Public references:
+
+- [More Than Capacity: Performance-oriented Evolution of Pangu in Alibaba](https://www.usenix.org/conference/fast23/presentation/li-qiang-deployed)
+  (FAST 2023): reference for client-side replication and replica chasing.
+- [When Cloud Storage Meets RDMA](https://www.usenix.org/conference/nsdi21/presentation/gao)
+  (NSDI 2021): reference for RDMA in cloud storage, not for the Immutable
+  commit protocol or proof of this implementation's performance.
+
+FAST 2023 §3.1.2 and §3.3 describe heavyweight clients and recovery from
+storage jitter, including `2 × MinCopy > MaxCopy` for Pangu Chasing
+(Figure 4), delayed backup reads, and server blacklists with probes.
+OmniChunkStore instead uses a durable decision per create-only identity,
+sequential read fallback with integrity checks, and per-transport endpoint
+cooldown with on-demand probing. It does not implement Pangu's adaptive
+hedging or its two server blacklists.
+
+OmniChunkStore uses the same SDK routing and transport layers for both pool
+types, but only Immutable uses client replication. MinCopy is an admission
+threshold, not a commit decision; etcd records the decision and repair
+handoff. Neither these semantics nor the local tombstone format are claims
+about Pangu's internal implementation.
+
 ## Acceptance boundaries
+
+### Current acceptance evidence and limits
+
+| Gate | Current worktree evidence under `../.cache/` |
+| --- | --- |
+| Default MaxCopy admission rejects an offline replica and leaves a hidden reservation | `heavyweight-fullcopy-current.YicozZ/result.log` checks the write error, decision state, Read and Stat. |
+| Backup Read after actual preferred-replica exit; corrupt backup rejection and stale-epoch fencing | `heavyweight-backup-current.VVBOni/result.log` (TCP). Normal OSD reads also validate the stored digest in `src/chunkserver/pg/immutable/pg.cc`. |
+| Existing published objects survive same-disk upgrades without mixed-version writes | `heavyweight-legacy-current.2noiF6/result.log` checks failed offline index backfill, delayed readiness, then successful backfill, read, List, retry, conflict and Delete. |
+| Go race detection, non-native SDK and Monitor | `heavyweight-source-budget-race.Al6KI6/{sdk,monitor}.log` |
+| Native SDK with Go race detection: Close against a stopped peer and reuse after a deadline | `heavyweight-native-lifecycle-current.PtqNBq/{close,deadline}/result.log` (Soft-RoCE only; not a C++ memory-safety check) |
+| TCP: Prepare and Commit responses dropped after the receiver executes the operation | `heavyweight-lost-reply-current.Vo81IO/result.log` |
+| TCP: Delete before repair publication on a rolled-back replica | `heavyweight-repair-delete-loopback.B7FyNJ/result.log` |
+| TCP: client Chasing publishes a delayed replica; a separate run rejects the late publish after Delete | `heavyweight-chasing-normal.vRKhwE/result.log`, `heavyweight-chasing-delete-official.9jicF6/result.log` (both pools configured through `--immutable-min-copy 2`) |
+
+- `TestLiveHeavyweightPublicAPI` now exercises empty and 4 MiB objects through
+  put, byte-for-byte readback, Stat, Delete and post-delete Stat. It passed
+  on TCP, forced Soft-RoCE and mixed Auto, together with the dual-pool API
+  and cross-PG pagination (`heavyweight-sdk-sizes.YDrUHN/result.log`,
+  `heavyweight-native-sizes.4h4dBe/{rdma,auto}/result.log`).
+- Mixed Auto MinCopy=2 passed with one replica offline, writer SIGKILL
+  immediately after acknowledgement, Monitor restart, and original-disk
+  rejoin. The durable repair handoff survived restart and cleared after
+  convergence (`heavyweight-mincopy-source-budget.FNIjr4/`).
+- Mixed Auto interrupted Delete passed with one offline OSD, Monitor restart,
+  and original-disk rejoin without a client retry. Read returned NotFound and
+  recreating the object was rejected (`heavyweight-delete-source-budget.v8cL8X/result.log`).
+- TCP writer crash matrix passed at 0, 1, 2 and all durable prepares before
+  commit and after commit before publish (`heavyweight-crash-source-budget.2iUHKh/result.log`).
+  Uncommitted data stayed hidden; a fresh client recovered committed data.
+- TCP/AIO all-OSD SIGKILL and original-disk restart preserved the two pool
+  payloads and an Immutable tombstone with Monitor left running
+  (`heavyweight-restart-source-budget.fLNzmV/result.log`).
+- Existing JuiceFS test binaries passed Object, encrypted Object,
+  cancellation and memkv Filesystem against the current Monitor on TCP and
+  forced Soft-RoCE (`heavyweight-juicefs-source-budget.RgkOTT/tcp/result.log`,
+  `heavyweight-juicefs-forced-rxe.jSY6ds/result.log`). The adapter selects
+  RDMA through `OMNISTORE_SDK_DATA_TRANSPORT=rdma`, not a URL parameter.
+  The fixture checked logical slice cleanup, not FUSE or physical reclamation.
+- Legacy compatibility evidence describes offline backfill, not mixed-version
+  writers. Interrupted reservations deliberately retain their identity and
+  stay invisible until a matching retry or Delete; automatic expiry or
+  reusing a reserved identity with a different payload is not supported.
 
 ### SDK module-split checkpoint
 

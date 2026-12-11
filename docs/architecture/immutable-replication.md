@@ -52,6 +52,14 @@ lower it. An explicit setting of two out of three tolerates one unavailable
 member at commit; it does not guarantee survival of two further losses before
 repair. Existing pools are not changed by this command.
 
+Replica acknowledgement sets need not intersect to protect object identity:
+they are not independent commit quorums. Every writer must first acquire
+the same linearizable reservation key, and the commit CAS is conditional on
+its revision and identity. MinCopy governs how many durable payload copies
+exist at admission, not which value wins. Setting it to one permits one
+durable copy at admission and therefore does not tolerate loss of that copy
+before repair; use the default unless that availability tradeoff is intended.
+
 Read and Stat try the first member from the placement map without a Raft
 leader lookup. If the read falls back to another replica, it validates the
 committed identity with Monitor and verifies the payload before returning it.
@@ -150,7 +158,12 @@ The leader scans persisted handoffs and first attempts Publish on the target.
 If it has no prepared data, a source OSD checks the committed digest and
 sends bytes directly to the target. Monitor clears a pending member with CAS
 only after successful Publish under the same identity. The Monitor never
-transfers the payload. A separate cursor in the leader worker probes one
+transfers the payload. With a caller deadline, source copy attempts share
+half of the remaining budget in bounded per-source slices. This leaves time
+for a healthy source and for publication and acknowledgement. A timed-out
+copy may have staged the same identity at the destination; later attempts
+must still pass the original identity and deletion fences.
+A separate cursor in the leader worker probes one
 decision per tick, with a one-second deadline. For a committed identity
 without pending repair, only an explicit replica `ENOENT` adds repair work
 using the decision revision as a CAS fence. Transport failures and digest

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"syscall"
+	"time"
 
 	"monitor/metadata"
 	msg "monitor/transport/protocol/generated"
@@ -55,12 +56,24 @@ func VerifyImmutableRepair(ctx context.Context, store *metadata.EtcdClient, veri
 			if err := publish(); !errors.Is(err, syscall.ENOENT) {
 				return err
 			}
+			deadline, bounded := ctx.Deadline()
+			var sourceBudget time.Duration
+			if bounded && len(placement.OsdList) > 1 {
+				sourceBudget = time.Until(deadline) / 2 / time.Duration(len(placement.OsdList)-1)
+			}
 			for _, source := range placement.OsdList {
 				if int32(source) == member {
 					continue
 				}
 				sourceEndpoints := immutableVerificationEndpoints(int32(source), placement.CoreIndex)
-				if err := verifier.CopyRepair(ctx, sourceEndpoints, pool, pg, identity.Epoch, primary, object, identity.Digest, identity.Size, member); err == nil {
+				sourceCtx := ctx
+				cancelSource := func() {}
+				if bounded {
+					sourceCtx, cancelSource = context.WithTimeout(ctx, sourceBudget)
+				}
+				copyErr := verifier.CopyRepair(sourceCtx, sourceEndpoints, pool, pg, identity.Epoch, primary, object, identity.Digest, identity.Size, member)
+				cancelSource()
+				if copyErr == nil {
 					return publish()
 				}
 			}

@@ -97,6 +97,13 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		ref.ChunkID = object
 	}
 	payload := []byte("restore primary from a verified secondary")
+	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_MAX_PAYLOAD") == "1" {
+		seed := payload
+		payload = make([]byte, 4<<20)
+		for offset := 0; offset < len(payload); offset += len(seed) {
+			copy(payload[offset:], seed)
+		}
+	}
 	impl := sdk.(*client)
 	targets, err := impl.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
 	if err != nil || len(targets) != 3 {
@@ -335,8 +342,8 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 			if err := impl.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, reply); err != nil {
 				t.Fatalf("read replica %d: %v", target.OSDID, err)
 			}
-			if reply.GetState() != 0 || string(reply.GetData()) != string(payload) {
-				t.Fatalf("replica %d returned state %d and payload %q", target.OSDID, reply.GetState(), reply.GetData())
+			if reply.GetState() != 0 || !bytes.Equal(reply.GetData(), payload) {
+				t.Fatalf("replica %d returned state %d and %d bytes; want %d matching bytes", target.OSDID, reply.GetState(), len(reply.GetData()), len(payload))
 			}
 		}
 		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
@@ -520,6 +527,31 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 		testLiveCorruptBackup(t, ctx, client, monitor, ref, payload)
 	}
 	testLiveConflictingPuts(t, ctx, client, monitor, ref)
+	for _, size := range []int{0, 4 << 20} {
+		t.Run(fmt.Sprintf("immutable-size-%d", size), func(t *testing.T) {
+			boundary := ref
+			boundary.ChunkID += fmt.Sprintf("-size-%d", size)
+			payload := make([]byte, size)
+			for index := range payload {
+				payload[index] = byte(index % 251)
+			}
+			if err := client.PutChunk(ctx, boundary, payload); err != nil {
+				t.Fatalf("put: %v", err)
+			}
+			if info, err := client.Stat(ctx, boundary); err != nil || uint64(info.Size) != uint64(size) {
+				t.Fatalf("stat: %+v, %v", info, err)
+			}
+			if body, err := client.ReadChunkInto(ctx, boundary, 0, uint32(size), nil); err != nil || !bytes.Equal(body, payload) {
+				t.Fatalf("read: got %d bytes, want %d, error %v", len(body), size, err)
+			}
+			if err := client.Delete(ctx, boundary); err != nil {
+				t.Fatalf("delete: %v", err)
+			}
+			if _, err := client.Stat(ctx, boundary); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("stat after delete: %v", err)
+			}
+		})
+	}
 	testLiveStaleEpoch(t, ctx, client, ref, payload)
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_KILL_PRIMARY") == "1" {
 		testLiveBackupRead(t, ctx, client, ref, payload)
