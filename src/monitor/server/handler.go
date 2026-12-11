@@ -454,6 +454,26 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 			ImmutableDecisionResult: result,
 		}}, nil
 
+	case *msg.Request_ImmutableListBackfillRequest:
+		if err := placement.BackfillImmutableList(ctx, client, verifier, payload.ImmutableListBackfillRequest.GetPoolId()); err != nil {
+			return nil, err
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableListBackfillResponse{
+			ImmutableListBackfillResponse: &msg.ImmutableListBackfillResponse{Ready: true},
+		}}, nil
+
+	case *msg.Request_ImmutableListRequest:
+		request := payload.ImmutableListRequest
+		entries, next, err := placement.ListImmutablePage(ctx, client, request.GetPoolId(), string(request.GetPrefix()), string(request.GetMarker()), request.GetLimit())
+		if err != nil {
+			return nil, err
+		}
+		result := &msg.ImmutableListResponse{NextMarker: []byte(next)}
+		for _, entry := range entries {
+			result.Entries = append(result.Entries, &msg.ImmutableListEntry{Name: []byte(entry.Name), Size_: entry.Size})
+		}
+		return &msg.Response{Union: &msg.Response_ImmutableListResponse{ImmutableListResponse: result}}, nil
+
 	case *msg.Request_ImmutableDeleteRequest:
 		result, err := placement.DeleteImmutableDecision(ctx, client, verifier, payload.ImmutableDeleteRequest)
 		if err != nil {

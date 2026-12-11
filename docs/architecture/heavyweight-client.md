@@ -60,11 +60,9 @@ blindly replay a mutation with an unknown outcome.
   from returning stale data. If every replica is prepared but not published,
   a reader can use the committed identity to retry publication without the
   original payload or writer. Mutable reads and writes retain Raft semantics.
-- Immutable `ListChunks` reads each PG's primary-published view. It excludes
-  prepared and locally deleted records. In partial-copy mode a committed
-  object can be readable from a secondary before it appears in List. List
-  returns an error if its primary cannot serve the page; a single secondary
-  cannot supply a complete page because it may lack acknowledged objects.
+- Immutable `ListChunks` uses the Monitor index once the pool is ready.
+  Commit adds the name before Publish; delete intent removes it. Unmigrated
+  pools use the primary-published view until explicit backfill succeeds.
 - After partial confirmation, the SDK can chase missing replicas with one
   bounded task per client. Monitor owns restart recovery. Dynamic Immutable
   membership is not supported; the default MinCopy still equals MaxCopy.
@@ -95,13 +93,39 @@ claim about Pangu's append protocol. See [Immutable Replication](immutable-repli
 | Transport and routing | TCP, forced Soft-RoCE and mixed Auto have live evidence. The relocation lab checks one SDK instance across Monitor-published TCP port changes. `TestDataRPCEndpointReplacementDoesNotInheritCooldown` separately checks cooldown isolation and expiry. |
 | Compatibility | The upgrade lab opens legacy disks and retains access to published records. It does not establish support for mixed-version writers, dynamic Immutable membership, or reservation expiry. |
 
-A successful List page uses the primary-published view, so it does not expose
-merely prepared records. This does not establish a complete listing while a
-primary is offline, nor immediate listing of a partially acknowledged object
-before primary publication. Returning a page from just one secondary would
-silently omit objects that have not reached that secondary.
+New Immutable pools start with a ready index. For an existing pool, stop all
+legacy writers, upgrade Monitor and OSDs, then run:
+
+```sh
+omnistorectl --monitor <address> --timeout 5m pool backfill-list-index <pool-id>
+```
+
+Backfill scans published names on every PG primary and committed Monitor
+decisions. Revision checks prevent concurrent delete intent from recreating
+an index row. Failed scans leave the pool on its existing List path; the
+command can be retried. Indexed pages use bytewise names and an exclusive
+marker, not a cross-page snapshot. An unmigrated pool still reports an
+explicit error on primary outage instead of returning an incomplete page.
 
 ## Live Validation
+
+| Indexed List validation | TCP lab under `../.cache/` |
+| --- | --- |
+| Cross-PG page, primary outage, delete intent, Monitor restart | `heavyweight-indexed-list-tcp.0Nu825` |
+| Legacy writer, failed migration with no ready marker, same-disk retry | `heavyweight-legacy-list-migrate.fpJWEo` |
+| Writer killed after Commit before Publish, List then read recovery | `heavyweight-indexed-crash.jWrrKh` |
+| Commit response lost, indexed visibility, same-content retry | `heavyweight-indexed-lost-reply.2mTGRc` |
+| JuiceFS Object and memkv Filesystem using the indexed SDK | `heavyweight-indexed-juicefs.d4Q73m/tcp` |
+
+On top of `ec9ec112`, `heavyweight-delete-auto-monitor-restart.6lzpsI`
+(`run.sh`, `result.log`) passed on three isolated TCP OSDs with a race-enabled
+SDK. `TestLiveHeavyweightPublicAPI` exercised two Immutable PGs with page size
+two (`OMNISTORE_IMMUTABLE_TEST_CROSS_PG=1`), exclusive markers, and prepared and
+deleted entries omitted. After the primary was killed, the backup returned
+verified data and List returned an error with no partial page. The incomplete
+delete fenced a duplicate Put. After restarting Monitor and rejoining the OSD
+on its original disk, `TestLiveHeavyweightResumeDelete` observed `DELETED`
+without issuing Delete, then verified `Stat` and `PutChunk` stayed fenced.
 
 The delete-intent worktree on top of `367bffc9` was exercised in WSL/AIO:
 

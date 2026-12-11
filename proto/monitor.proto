@@ -385,6 +385,31 @@ message ImmutableReserveRequest {
     uint32 size = 3;
 }
 
+message ImmutableListRequest {
+    uint64 pool_id = 1;
+    bytes prefix = 2;
+    bytes marker = 3;
+    uint32 limit = 4;
+}
+
+message ImmutableListEntry {
+    bytes name = 1;
+    uint32 size = 2;
+}
+
+message ImmutableListResponse {
+    repeated ImmutableListEntry entries = 1;
+    bytes next_marker = 2;
+}
+
+message ImmutableListBackfillRequest {
+    uint64 pool_id = 1;
+}
+
+message ImmutableListBackfillResponse {
+    bool ready = 1;
+}
+
 message Request {
     oneof union {
         BootRequest boot_request = 1;
@@ -411,6 +436,8 @@ message Request {
         ImmutableReserveRequest immutable_reserve_request = 26;
         ImmutableReserveRequest immutable_commit_request = 27;
         ImmutableDecisionQuery immutable_delete_request = 28;
+        ImmutableListRequest immutable_list_request = 29;
+        ImmutableListBackfillRequest immutable_list_backfill_request = 30;
     }
 }
 
@@ -437,6 +464,8 @@ message Response {
         OsdConfigResponse osd_config_response=23;
         GetPgOsdInfoResponse  pg_osd_info_response=24;
         ImmutableDecisionResult immutable_decision_result = 25;
+        ImmutableListResponse immutable_list_response = 26;
+        ImmutableListBackfillResponse immutable_list_backfill_response = 27;
     }
 }
 

@@ -84,3 +84,24 @@ func (client *Client) replicaOperation(ctx context.Context, endpoints []Endpoint
 	}
 	return nil
 }
+
+type PublishedEntry struct {
+	Name string
+	Size uint32
+}
+
+func (client *Client) ListPublished(ctx context.Context, endpoints []Endpoint, pool, pg uint64, marker string, limit uint32) ([]PublishedEntry, bool, error) {
+	request := &datapb.ListRequest{PoolId: pool, PgId: pg, Marker: []byte(marker), Limit: limit}
+	reply := &datapb.ListReply{}
+	if err := client.data.CallProto(ctx, endpoints, "osd.rpc_service_osd", "process_list", request, reply); err != nil {
+		return nil, false, err
+	}
+	if reply.GetState() != 0 {
+		return nil, false, fmt.Errorf("immutable published enumeration rejected: state %d", reply.GetState())
+	}
+	entries := make([]PublishedEntry, 0, len(reply.GetEntries()))
+	for _, entry := range reply.GetEntries() {
+		entries = append(entries, PublishedEntry{Name: string(entry.GetObjectName()), Size: entry.GetSize_()})
+	}
+	return entries, reply.GetHasMore(), nil
+}

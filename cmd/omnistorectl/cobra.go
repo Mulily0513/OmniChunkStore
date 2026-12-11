@@ -159,6 +159,27 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 	create.Flags().StringVar(&failureDomain, "failure-domain", "osd", "failure domain")
 	pool.AddCommand(create)
 
+	pool.AddCommand(&cobra.Command{
+		Use:   "backfill-list-index POOL_ID",
+		Short: "Backfill an existing Immutable pool list index",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			poolID, err := strconv.ParseUint(args[0], 10, 31)
+			if err != nil || poolID == 0 {
+				return fmt.Errorf("invalid pool ID %q", args[0])
+			}
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			if err := client.backfillListIndex(cmd.Context(), poolID); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "pool %d list index ready\n", poolID)
+			return nil
+		},
+	})
+
 	var deleteName string
 	remove := &cobra.Command{
 		Use:   "delete",

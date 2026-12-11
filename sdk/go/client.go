@@ -297,7 +297,8 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		return response.GetData(), nil
 	}
 	body, err := c.execute(ctx, ref, "read", uint64(length), read)
-	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrCorrupt) || errors.Is(err, ErrNotFound) {
+	if errors.Is(err, ErrUnavailable) || errors.Is(err, ErrNotLeader) || errors.Is(err, ErrCorrupt) ||
+		errors.Is(err, ErrNotFound) || errors.Is(err, transportretry.ErrUnknownOutcome) {
 		body, err = c.backupImmutableRead(ctx, ref, off, length, read, err)
 	}
 	if err != nil {
@@ -591,10 +592,33 @@ func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker s
 		endSpan(span, &requestErr)()
 	}()
 
+	immutablePool, err := c.routing.IsImmutable(traceCtx, poolID, prefix)
+	if err != nil {
+		requestErr = mapWireError(err)
+		return nil, false, "", requestErr
+	}
+	if immutablePool {
+		attemptsMade++
+		page, err := c.routing.ListImmutablePage(traceCtx, poolID, prefix, marker, limit)
+		if err != nil {
+			requestErr = mapWireError(err)
+			return nil, false, "", requestErr
+		}
+		if page != nil {
+			entries := make([]ChunkEntry, 0, len(page.GetEntries()))
+			for _, entry := range page.GetEntries() {
+				entries = append(entries, ChunkEntry{ChunkID: string(entry.GetName()), Size: entry.GetSize_()})
+			}
+			next := string(page.GetNextMarker())
+			return entries, next != "", next, nil
+		}
+		attemptsMade--
+	}
+
 	var entries []ChunkEntry
 	var hasMore bool
 	var nextMarker string
-	err := transportretry.Do(traceCtx, c.attempts, func(ctx context.Context) error {
+	err = transportretry.Do(traceCtx, c.attempts, func(ctx context.Context) error {
 		attemptsMade++
 		placementCtx, placementSpan := c.tracer.Start(ctx, "sdk.placement")
 		placementStarted := time.Now()

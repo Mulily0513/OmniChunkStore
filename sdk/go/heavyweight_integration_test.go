@@ -99,7 +99,11 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
 			t.Fatalf("lost reply did not leave a committed identity: %v, %v", decision, err)
 		}
-		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		page, err := impl.routing.ListImmutablePage(ctx, pool, ref.ChunkID, "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), page != nil)
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
 			t.Fatalf("retry after losing the commit reply: %v", err)
 		}
@@ -175,7 +179,11 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
 			t.Fatalf("expected committed identity after client exit: %v, %v", decision, err)
 		}
-		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		page, err := impl.routing.ListImmutablePage(ctx, pool, ref.ChunkID, "", 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), page != nil)
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
 			t.Fatalf("read recovery without the original client: %q, %v", body, err)
 		}
@@ -347,6 +355,9 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 		t.Fatalf("put after deletion: %v", err)
 	}
 	testLiveRecoverPublication(t, ctx, client, monitor, ref, payload)
+	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_CROSS_PG") == "1" {
+		testLiveImmutablePagination(t, ctx, client, ref, payload)
+	}
 	if liveHeavyweightTransport() == "tcp" {
 		testLiveCorruptBackup(t, ctx, client, monitor, ref, payload)
 	}
@@ -354,6 +365,61 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	testLiveStaleEpoch(t, ctx, client, ref, payload)
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_KILL_PRIMARY") == "1" {
 		testLiveBackupRead(t, ctx, client, ref, payload)
+	}
+}
+
+func testLiveImmutablePagination(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
+	sdk := public.(*client)
+	t.Helper()
+	prefix := fmt.Sprintf("pagination-%d-", time.Now().UnixNano())
+	var expected []string
+	pgs := make(map[uint64]bool)
+	for index := 0; index < 64 && (len(expected) < 3 || len(pgs) < 2); index++ {
+		ref.ChunkID = fmt.Sprintf("%s%02d", prefix, index)
+		if index == 1 {
+			if err := immutable.ReserveAndPrepare(ctx, sdk.routing, sdk.transport, ref.PoolID, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatal(err)
+		}
+		if index == 2 {
+			if err := sdk.Delete(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+			continue
+		}
+		targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
+		if err != nil || len(targets) == 0 {
+			t.Fatalf("resolve %q: %v", ref.ChunkID, err)
+		}
+		pgs[uint64(targets[0].PGID)] = true
+		expected = append(expected, ref.ChunkID)
+	}
+	if len(pgs) < 2 {
+		t.Fatal("pagination fixture requires objects on at least two PGs")
+	}
+	marker := ""
+	for offset := 0; offset < len(expected); offset += 2 {
+		end := offset + 2
+		if end > len(expected) {
+			end = len(expected)
+		}
+		entries, more, next, err := sdk.ListChunks(ctx, ref.PoolID, prefix, marker, 2)
+		if err != nil || len(entries) != end-offset || more != (end < len(expected)) {
+			t.Fatalf("list after %q: entries=%+v more=%t error=%v", marker, entries, more, err)
+		}
+		for index, entry := range entries {
+			if entry.ChunkID != expected[offset+index] || entry.Size != uint32(len(payload)) {
+				t.Fatalf("list entry %+v, want %q (%d bytes)", entry, expected[offset+index], len(payload))
+			}
+		}
+		if more && next != expected[end-1] {
+			t.Fatalf("next marker %q, want %q", next, expected[end-1])
+		}
+		marker = next
 	}
 }
 
@@ -651,19 +717,22 @@ func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref Ch
 	if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
 		t.Fatalf("backup read after primary exit: %q, %v", body, err)
 	}
+	checkLiveListVisibility(t, ctx, public, interrupted, uint32(len(payload)), true)
 	if err := sdk.Delete(ctx, interrupted); err == nil {
 		t.Fatal("delete succeeded without every replica")
 	}
-	decision, err := sdk.routing.QueryImmutableDecision(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, interrupted.ChunkID)
-	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
-		t.Fatalf("failed delete changed the global decision: %+v, %v", decision, err)
+	interruptedTargets, err := sdk.routing.ResolveImmutableReplicas(ctx, interrupted.PoolID, interrupted.ChunkID)
+	if err != nil || len(interruptedTargets) != 3 {
+		t.Fatalf("resolve interrupted delete: %+v, %v", interruptedTargets, err)
 	}
-	if err := sdk.routing.DeleteImmutableDecision(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID); err != nil {
-		t.Fatal(err)
+	decision, err := sdk.routing.QueryImmutableDecision(ctx, interrupted.PoolID, interruptedTargets[0].PGID, immutablePlacementEpoch, interrupted.ChunkID)
+	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_MISSING || decision.GetPlacementEpoch() != immutablePlacementEpoch {
+		t.Fatalf("expected a persisted, incomplete delete decision: %+v, %v", decision, err)
 	}
-	if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) || len(body) != 0 {
-		t.Fatalf("backup read after durable delete decision: %q, %v", body, err)
+	if err := sdk.PutChunk(ctx, interrupted, payload); !errors.Is(err, ErrDeleted) {
+		t.Fatalf("put must be fenced while deletion is incomplete: %v", err)
 	}
+	checkLiveListVisibility(t, ctx, public, interrupted, 0, false)
 }
 
 func TestLiveHeavyweightResumeDelete(t *testing.T) {
@@ -684,11 +753,23 @@ func TestLiveHeavyweightResumeDelete(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ref := ChunkRef{PoolID: pool, ChunkID: object + "-backup-delete-interrupted"}
-	if _, err := public.Stat(ctx, ref); err != nil {
-		t.Fatalf("interrupted object on the restarted primary: %v", err)
+	sdk := public.(*client)
+	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("resolve restarted fixture: %+v, %v", targets, err)
 	}
-	if err := public.Delete(ctx, ref); err != nil {
-		t.Fatalf("resume delete: %v", err)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		decision, err := sdk.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err == nil && decision.GetState() == monitorpb.ImmutableDecisionResult_DELETED {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("delete did not finish without a client retry: %+v, %v", decision, err)
+		case <-ticker.C:
+		}
 	}
 	if _, err := public.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stat after resumed delete: %v", err)

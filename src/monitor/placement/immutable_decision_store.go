@@ -15,6 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func immutableListKey(pool uint64, object string) string {
+	return fmt.Sprintf("/immutable-list/%d/%s", pool, object)
+}
+
 func immutableDecisionKey(pool, pg uint64, object string) string {
 	return fmt.Sprintf("/immutable-decisions/%d/%d/%s", pool, pg, base64.RawURLEncoding.EncodeToString([]byte(object)))
 }
@@ -81,7 +85,10 @@ func verifyAndCommitImmutable(ctx context.Context, store *metadata.EtcdClient, p
 	if err != nil {
 		return immutableDecision{}, err
 	}
-	if !found || existing.Digest != identity.Digest || existing.Size != identity.Size || existing.State == immutableDeleted {
+	if found && (existing.State == immutableDeleting || existing.State == immutableDeleted) {
+		return immutableDecision{}, status.Error(codes.FailedPrecondition, "immutable object was deleted")
+	}
+	if !found || existing.Digest != identity.Digest || existing.Size != identity.Size {
 		return immutableDecision{}, errors.New("no matching immutable reservation")
 	}
 	if existing.State == immutableCommitted {
@@ -271,7 +278,13 @@ func persistImmutableDecision(ctx context.Context, store *metadata.EtcdClient, p
 		if err != nil {
 			return immutableDecision{}, err
 		}
-		stored, err := store.CompareAndPut(ctx, key, revision, string(value))
+		var stored bool
+		if commit {
+			size := strconv.FormatUint(uint64(next.Size), 10)
+			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), &size)
+		} else {
+			stored, err = store.CompareAndPut(ctx, key, revision, string(value))
+		}
 		if err != nil {
 			return immutableDecision{}, err
 		}

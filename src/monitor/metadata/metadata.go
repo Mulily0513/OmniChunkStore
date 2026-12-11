@@ -201,9 +201,31 @@ func (c *EtcdClient) GetPrefixPage(ctx context.Context, prefix, after string, li
 }
 
 func (c *EtcdClient) CompareAndPut(ctx context.Context, key string, expectedRevision int64, value string) (bool, error) {
+	return c.compareAndPut(ctx, key, expectedRevision, value)
+}
+
+func (c *EtcdClient) CompareAndPutDerived(ctx context.Context, sourceKey string, sourceRevision int64, key, value string) (bool, error) {
+	result, err := c.client.Txn(ctx).
+		If(clientv3.Compare(clientv3.ModRevision(sourceKey), "=", sourceRevision)).
+		Then(clientv3.OpPut(key, value)).Commit()
+	if err != nil {
+		return false, err
+	}
+	return result.Succeeded, nil
+}
+
+func (c *EtcdClient) CompareAndPutIndexed(ctx context.Context, key string, expectedRevision int64, value, indexKey string, indexValue *string) (bool, error) {
+	index := clientv3.OpDelete(indexKey)
+	if indexValue != nil {
+		index = clientv3.OpPut(indexKey, *indexValue)
+	}
+	return c.compareAndPut(ctx, key, expectedRevision, value, index)
+}
+
+func (c *EtcdClient) compareAndPut(ctx context.Context, key string, expectedRevision int64, value string, extra ...clientv3.Op) (bool, error) {
 	result, err := c.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedRevision)).
-		Then(clientv3.OpPut(key, value)).Commit()
+		Then(append([]clientv3.Op{clientv3.OpPut(key, value)}, extra...)...).Commit()
 	if err != nil {
 		return false, err
 	}

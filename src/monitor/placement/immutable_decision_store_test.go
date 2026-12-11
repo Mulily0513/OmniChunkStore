@@ -163,6 +163,23 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		t.Fatalf("late commit failed to preserve tombstone: %+v, %t, %v", tombstone, found, err)
 	}
 
+	const deletingObject = "commit-after-delete-intent"
+	if _, err := updateImmutableDecision(ctx, store, poolID, 0, deletingObject, identity, false, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := beginImmutableDelete(ctx, store, poolID, 0, deletingObject, identity.Epoch, []int32{3, 5, 7}); err != nil {
+		t.Fatal(err)
+	}
+	verifyCalls := make(chan struct{}, 3)
+	_, err = verifyAndCommitImmutable(ctx, store, poolID, 0, deletingObject, identity,
+		func(context.Context, int32, uint32, int32, immutableDecision) error {
+			verifyCalls <- struct{}{}
+			return nil
+		})
+	if err == nil || len(verifyCalls) != 0 {
+		t.Fatalf("commit after delete intent: error=%v, verifier calls=%d", err, len(verifyCalls))
+	}
+
 	const repairObject = "repair-deleted-during-verification"
 	repairIdentity := immutableDecision{Epoch: 1}
 	if _, err := updateImmutableDecision(ctx, store, poolID, 0, repairObject, repairIdentity, false, nil, nil); err != nil {
@@ -202,8 +219,8 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		after = page[0].Key
 		scanned++
 	}
-	if scanned != 3 {
-		t.Fatalf("expected three decision records, scanned %d", scanned)
+	if scanned != 4 {
+		t.Fatalf("expected four decision records, scanned %d", scanned)
 	}
 	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 5, func(context.Context) error {
 		return fmt.Errorf("repair not durable")
@@ -256,4 +273,83 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	if err != nil || !found || reservation.State != immutableReserved {
 		t.Fatalf("expected unchanged reservation: %+v, %t, %v", reservation, found, err)
 	}
+
+	t.Run("ordered list index follows decision CAS", func(t *testing.T) {
+		const prefix = "indexed/"
+		objects := []string{prefix + "a", prefix + "a\x00", prefix + "z", prefix + "\xff"}
+		members := []int32{3, 5, 7}
+		identity := immutableDecision{Epoch: 1, Size: 42}
+		for index := len(objects) - 1; index >= 0; index-- {
+			object := objects[index]
+			if _, err := updateImmutableDecision(ctx, store, poolID, 0, object, identity, false, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			key := immutableListKey(poolID, object)
+			if _, revision, err := store.GetVersioned(ctx, key); err != nil || revision != 0 {
+				t.Fatalf("reservation appeared in index: revision=%d error=%v", revision, err)
+			}
+			if _, err := updateImmutableDecision(ctx, store, poolID, 0, object, identity, true, members, members); err != nil {
+				t.Fatal(err)
+			}
+			_, decisionRevision, err := store.GetVersioned(ctx, immutableDecisionKey(poolID, 0, object))
+			if err != nil || decisionRevision == 0 {
+				t.Fatalf("get committed decision: revision=%d error=%v", decisionRevision, err)
+			}
+			if size, indexRevision, err := store.GetVersioned(ctx, key); err != nil || size != "42" || indexRevision != decisionRevision {
+				t.Fatalf("commit index is not atomic: size=%q index revision=%d decision revision=%d error=%v", size, indexRevision, decisionRevision, err)
+			}
+		}
+		if _, err := beginImmutableDelete(ctx, store, poolID, 0, objects[2], identity.Epoch, members); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := updateImmutableDecision(ctx, store, poolID, 0, objects[2], identity, true, members, members); err == nil {
+			t.Fatal("late commit recreated a deleting index entry")
+		}
+		key := immutableListKey(poolID, objects[0])
+		if err := store.Delete(ctx, key); err != nil {
+			t.Fatal(err)
+		}
+		if err := backfillImmutableDecisions(ctx, store, poolID); err != nil {
+			t.Fatal(err)
+		}
+		if size, revision, err := store.GetVersioned(ctx, key); err != nil || revision == 0 || size != "42" {
+			t.Fatalf("committed index was not backfilled: size=%q revision=%d error=%v", size, revision, err)
+		}
+		for _, entry := range []ImmutableListEntry{{Name: objects[2], Size: 42}, {Name: "legacy-only", Size: 7}} {
+			if err := backfillPublishedImmutable(ctx, store, poolID, 0, entry); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if size, revision, err := store.GetVersioned(ctx, immutableListKey(poolID, "legacy-only")); err != nil || revision == 0 || size != "7" {
+			t.Fatalf("legacy published object not indexed: size=%q revision=%d error=%v", size, revision, err)
+		}
+		if _, _, err := ListImmutablePage(ctx, store, poolID, prefix, "", 1); err == nil {
+			t.Fatal("unbackfilled list returned a page")
+		}
+		if err := store.Put(ctx, immutableListReadyKey(poolID), "1"); err != nil {
+			t.Fatal(err)
+		}
+		entries, next, err := ListImmutablePage(ctx, store, poolID, prefix, "a", 2)
+		if err != nil || len(entries) != 2 || entries[0].Name != objects[0] || entries[1].Name != objects[1] || next != objects[1] {
+			t.Fatalf("unexpected indexed page: %+v, %q, %v", entries, next, err)
+		}
+		entries, next, err = ListImmutablePage(ctx, store, poolID, prefix, next, 2)
+		if err != nil || len(entries) != 1 || entries[0].Name != objects[3] || entries[0].Size != 42 || next != "" {
+			t.Fatalf("unexpected final indexed page: %+v, %q, %v", entries, next, err)
+		}
+		if entries, next, err := ListImmutablePage(ctx, store, poolID, prefix, "z", 2); err != nil || len(entries) != 0 || next != "" {
+			t.Fatalf("marker after prefix returned data: %+v, %q, %v", entries, next, err)
+		}
+		marker := ""
+		for _, object := range []string{objects[0], objects[1], objects[3]} {
+			page, err := store.GetPrefixPage(ctx, immutableListKey(poolID, prefix), marker, 1)
+			if err != nil || len(page) != 1 || page[0].Key != immutableListKey(poolID, object) {
+				t.Fatalf("page after %q: %+v, %v; want %q", marker, page, err, object)
+			}
+			marker = page[0].Key
+		}
+		if page, err := store.GetPrefixPage(ctx, immutableListKey(poolID, prefix), marker, 1); err != nil || len(page) != 0 {
+			t.Fatalf("expected end of list after %q: %+v, %v", marker, page, err)
+		}
+	})
 }
