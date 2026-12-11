@@ -1,4 +1,4 @@
-#include "../pg/immutable/decision_entry.h"
+#include "../pg/immutable/decision_apply.h"
 
 #include <cstdlib>
 
@@ -6,7 +6,84 @@ static void require(bool condition) {
     if (!condition) std::abort();
 }
 
+struct apply_result {
+    int io{1};
+    int proposal{1};
+};
+
+class capture_apply final : public state_machine_apply {
+public:
+    explicit capture_apply(apply_result& result) : _result(result) {}
+    void finish(int rc) override { _result = {rc, proposal_result()}; }
+private:
+    apply_result& _result;
+};
+
+static void test_apply_boundary() {
+    const std::array<int32_t, 3> members{1, 2, 3};
+    immutable::decision_table table(7, members, 2);
+    using operation = immutable::decision_operation;
+    using state = immutable::decision::state;
+    raft::entry entry;
+    entry.index = 9;
+    entry.metadata = *immutable::encode_decision({operation::reserve, 7, "object", {{1}, 41}});
+    apply_result result;
+    for (const int failure : {-EIO, 0}) {
+        immutable::apply_decision(table, entry, 0, new capture_apply(result),
+          [&](auto index, std::string object, immutable::decision record, state_machine_apply* complete) {
+              require(index == 9 && object == "object" && table.status(object) == state::absent);
+              if (!failure) table.install(std::move(object), std::move(record));
+              complete->complete(failure);
+          });
+        require(result.io == failure && result.proposal == 0);
+        require(table.status("object") == (failure ? state::absent : state::reserved));
+    }
+    auto unexpected_persist = [](auto&&...) { std::abort(); };
+    entry.metadata = *immutable::encode_decision({operation::reserve, 7, "object", {{2}, 41}});
+    immutable::apply_decision(table, entry, 0, new capture_apply(result), unexpected_persist);
+    require(result.io == 0 && result.proposal == -EEXIST);
+    entry.payload = "not metadata";
+    immutable::apply_decision(table, entry, 0, new capture_apply(result), unexpected_persist);
+    require(result.io == -EINVAL && result.proposal == 0);
+
+    entry.payload.clear();
+    require(table.apply({operation::begin_delete, 7, "object"}) == 0);
+    for (const auto member : members) {
+        require(table.apply({operation::acknowledge_delete, 7, "object", {}, {}, member}) == 0);
+    }
+    immutable::apply_decision(table, entry, 10, new capture_apply(result), unexpected_persist);
+    require(result.io == 0 && result.proposal == 0);
+    require(table.status("object") == state::deleted);
+    entry.index = 11;
+    immutable::apply_decision(table, entry, 10, new capture_apply(result), unexpected_persist);
+    require(result.io == 0 && result.proposal == -ESTALE);
+    require(table.status("object") == state::deleted);
+}
+
+static void test_record_recovery() {
+    using state = immutable::decision::state;
+    const std::array<int32_t, 3> members{1, 2, 3};
+    immutable::decision record(7);
+    const immutable::decision_identity identity{{0x80}, 41};
+    require(record.reserve(7, identity) == 0);
+    auto recovered = immutable::decision::decode_record(7, members, record.encode_record());
+    require(recovered && recovered->reserve(7, identity) == 0);
+    require(recovered->reserve(7, {{0x81}, 41}) == -EEXIST);
+    require(recovered->begin_delete(7, members) == 0);
+    require(recovered->acknowledge_delete(7, 1) == 0);
+    auto bytes = recovered->encode_record();
+    require(!immutable::decision::decode_record(7, members, std::string_view(bytes).substr(0, bytes.size() - 1)));
+    recovered = immutable::decision::decode_record(7, members, bytes);
+    require(recovered && recovered->status() == state::deleting);
+    require(recovered->acknowledge_delete(7, 2) == 0 && recovered->status() == state::deleting);
+    require(recovered->acknowledge_delete(7, 3) == 0 && recovered->status() == state::deleted);
+    recovered = immutable::decision::decode_record(7, members, recovered->encode_record());
+    require(recovered && recovered->reserve(7, identity) == -ESTALE);
+}
+
 int main() {
+    test_apply_boundary();
+    test_record_recovery();
     immutable::decision record(7);
     immutable::decision_identity winner{{1}, 41}, loser{{2}, 41};
     const std::array<int32_t, 3> members{1, 2, 3};
@@ -22,11 +99,25 @@ int main() {
     require(record.commit(7, winner, members, receipts, 2) == 0);
     require(record.commit(7, loser, members, receipts, 2) == -EEXIST);
     require(record.commit(7, winner, members, receipts, 2) == 0);
+    require(std::ranges::equal(record.pending_publish(), members));
+    require(record.acknowledge_publish(7, loser, 1, members) == -EEXIST);
+    require(record.acknowledge_publish(7, winner, 4, members) == -EINVAL);
+    require(record.acknowledge_publish(7, winner, 1, members) == 0);
+    require(record.acknowledge_publish(7, winner, 1, members) == 0);
+    require(record.commit(7, winner, members, receipts, 2) == 0);
+    auto recovered_commit = immutable::decision::decode_record(7, members, record.encode_record());
+    require(recovered_commit && std::ranges::equal(recovered_commit->pending_publish(), std::span(members).subspan(1)));
+    auto legacy_commit = record.encode_record().substr(0, 38);
+    legacy_commit[0] = 1;
+    auto recovered_legacy = immutable::decision::decode_record(7, members, legacy_commit);
+    require(recovered_legacy && std::ranges::equal(recovered_legacy->pending_publish(), members));
     require(record.acknowledge_delete(7, 1) == -EINVAL);
     require(record.begin_delete(6, members) == -ESTALE);
     require(record.begin_delete(7, duplicate) == -EINVAL);
     require(record.begin_delete(7, members) == 0);
     require(record.status() == immutable::decision::state::deleting);
+    require(record.pending_publish().empty());
+    require(record.acknowledge_publish(7, winner, 2, members) == -ESTALE);
     require(record.commit(7, winner, members, receipts, 2) == -ESTALE);
     require(record.acknowledge_delete(6, 1) == -ESTALE);
     require(record.acknowledge_delete(7, 1) == 0);
@@ -81,5 +172,15 @@ int main() {
         require(table.status("first") == immutable::decision::state::deleted);
         require(table.status("second") == immutable::decision::state::reserved);
         require(table.status("missing") == immutable::decision::state::absent);
+        const auto snapshot = table.snapshot_records();
+        require(snapshot.size() == 2 && snapshot[0].first == "first" && snapshot[1].first == "second");
+        immutable::decision_table restored(7, members, 2);
+        for (const auto& [object, bytes] : snapshot) {
+            require(!restored.restore_record(object, {}));
+            require(restored.restore_record(object, bytes));
+            require(!restored.restore_record(object, bytes));
+        }
+        require(restored.snapshot_records() == snapshot);
+        require(restored.apply({operation::reserve, 7, "first", winner}) == -ESTALE);
     }
 }

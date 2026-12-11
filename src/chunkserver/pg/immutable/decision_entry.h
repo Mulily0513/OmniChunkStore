@@ -9,7 +9,7 @@ namespace immutable {
 inline std::optional<std::string> encode_decision(const decision_command& command) {
     constexpr size_t max_receipts = 1024;
     const auto operation = static_cast<unsigned>(command.operation);
-    if (operation > static_cast<unsigned>(decision_operation::acknowledge_delete) ||
+    if (operation > static_cast<unsigned>(decision_operation::acknowledge_publish) ||
         command.object.empty() || command.object.size() > 4096 || command.verified.size() > max_receipts ||
         command.member < 0 || std::any_of(command.verified.begin(), command.verified.end(),
             [](int32_t member) { return member <= 0; })) return std::nullopt;
@@ -46,7 +46,7 @@ inline std::optional<int> decode_decision(std::string_view bytes, Apply&& apply)
     constexpr size_t suffix_size = 42;
     if (bytes.size() < prefix_size + suffix_size || read(1) != 1) return std::nullopt;
     const auto operation = read(1);
-    if (operation > static_cast<unsigned>(decision_operation::acknowledge_delete)) return std::nullopt;
+    if (operation > static_cast<unsigned>(decision_operation::acknowledge_publish)) return std::nullopt;
     const auto epoch = read(8);
     const auto object_size = read(2);
     if (!object_size || object_size > 4096 || bytes.size() < object_size + suffix_size) return std::nullopt;

@@ -178,10 +178,20 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
             finish(0);
             return;
         }
+        if (!owns_follower_completion(request_term, node_id)) {
+            finish(-EAGAIN);
+            return;
+        }
 
         // Preserve the old log until all installed object data is durable.
-        storage_flush(core_sharded::get_core_sharded().this_shard_id(),
-          [this, index, term, request_term, node_id, finish = std::move(finish)](int rc) mutable {
+        _machine->finish_snapshot_install(index, term,
+          [this, index, term, request_term, node_id, finish = std::move(finish)](void*, int rc) mutable {
+            if (rc || !owns_follower_completion(request_term, node_id)) {
+                finish(rc ? rc : -EAGAIN);
+                return;
+            }
+            storage_flush(core_sharded::get_core_sharded().this_shard_id(),
+              [this, index, term, request_term, node_id, finish = std::move(finish)](int rc) mutable {
               if (rc || !owns_follower_completion(request_term, node_id)) {
                   finish(rc ? rc : -EAGAIN);
                   return;
@@ -194,7 +204,8 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
                     }
                     finish_snapshot_reset(index, term, std::move(finish));
                 });
-          });
+              });
+          }, nullptr);
     };
     auto object_size = request->objects_size();
     write_ctx *wc = new write_ctx(object_size, *_machine, std::move(write_fn));
@@ -207,23 +218,31 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
         }
     }
 
-    if (plan == raft::snapshot_chunk::resume) {
+    auto receive = [this, wc, index = request->last_idx(), term = request->last_term(),
+                    request_term = request->term(), node_id] {
+        if (!owns_follower_completion(request_term, node_id)) {
+            wc->abort(-EAGAIN);
+            return;
+        }
+        if (const auto rc = _machine->prepare_snapshot_install(index, term); rc) {
+            wc->abort(rc);
+            return;
+        }
         write_snapshot(wc);
+    };
+    if (plan == raft::snapshot_chunk::resume) {
+        receive();
         return 0;
     }
     persist_snapshot_boundary(request->last_idx(), request->last_term(), raft::snapshot_marker::receiving,
       [this, wc, index = request->last_idx(), term = request->last_term(),
-       request_term = request->term(), node_id](int rc) {
+       receive = std::move(receive)](int rc) {
           if (rc) {
               wc->abort(rc);
               return;
           }
           _core.begin_snapshot_receive(index, term);
-          if (!owns_follower_completion(request_term, node_id)) {
-              wc->abort(-EAGAIN);
-              return;
-          }
-          write_snapshot(wc);
+          receive();
       });
 
     return 0;

@@ -541,6 +541,14 @@ public:
 
     size_t size() { return table.size(); }
 
+    template <typename Visit>
+    bool visit_prefix(std::string_view prefix, Visit&& visit) const {
+        for (const auto& [key, value] : table) {
+            if (key.starts_with(prefix) && !visit(std::string_view(key).substr(prefix.size()), value)) return false;
+        }
+        return true;
+    }
+
     void replay(kvstore_rw_complete cb_fn, void* arg);
 
 private:

@@ -44,5 +44,9 @@ public:
     virtual const std::string* next_snapshot_name() const = 0;
     virtual void read_snapshot_next(char*, stm_complete, void*) = 0;
     virtual void read_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
+    virtual int prepare_snapshot_install(raft_index_t, raft_term_t) { return 0; }
     virtual void install_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
+    virtual void finish_snapshot_install(raft_index_t, raft_term_t, stm_complete done, void* arg) {
+        done(arg, 0);
+    }
 };

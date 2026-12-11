@@ -5,10 +5,12 @@
 #include <cerrno>
 #include <cstdint>
 #include <span>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <utility>
 
 namespace immutable {
 
@@ -34,6 +36,63 @@ public:
         return 0;
     }
 
+    std::string encode_record() const {
+        std::string bytes{2, static_cast<char>(_state)};
+        auto append = [&](uint32_t value) {
+            for (unsigned offset = 0; offset < 32; offset += 8)
+                bytes.push_back(static_cast<char>((value >> offset) & 0xff));
+        };
+        append(_identity.size);
+        bytes.append(reinterpret_cast<const char*>(_identity.digest.data()), _identity.digest.size());
+        const auto& pending = _state == state::committed ? _pending_publish : _pending_delete;
+        for (auto member : pending) append(static_cast<uint32_t>(member));
+        return bytes;
+    }
+
+    static std::optional<decision> decode_record(uint64_t epoch, std::span<const int32_t> members,
+                                                  std::string_view bytes) {
+        constexpr size_t header_size = 38;
+        if (!epoch || bytes.size() < header_size || (bytes[0] != 1 && bytes[0] != 2) ||
+            (bytes.size() - header_size) % 4 != 0 || (bytes.size() - header_size) / 4 > members.size())
+            return std::nullopt;
+        auto status = static_cast<unsigned char>(bytes[1]);
+        if (status < static_cast<unsigned>(state::reserved) || status > static_cast<unsigned>(state::deleted))
+            return std::nullopt;
+        decision record(epoch);
+        record._state = static_cast<state>(status);
+        const bool legacy = bytes[0] == 1;
+        const bool has_members = bytes.size() > header_size;
+        if ((!has_members && record._state == state::deleting) ||
+            (has_members && record._state != state::deleting && (legacy || record._state != state::committed)))
+            return std::nullopt;
+        bytes.remove_prefix(2);
+        auto read = [&]() {
+            uint32_t value = 0;
+            for (unsigned offset = 0; offset < 32; offset += 8) {
+                value |= static_cast<uint32_t>(static_cast<unsigned char>(bytes.front())) << offset;
+                bytes.remove_prefix(1);
+            }
+            return value;
+        };
+        record._identity.size = read();
+        if (record._identity.size > (4u << 20)) return std::nullopt;
+        for (auto& byte : record._identity.digest) {
+            byte = static_cast<uint8_t>(bytes.front());
+            bytes.remove_prefix(1);
+        }
+        auto& pending = record._state == state::committed ? record._pending_publish : record._pending_delete;
+        while (!bytes.empty()) {
+            const auto member = read();
+            if (!member || member > INT32_MAX || std::find(members.begin(), members.end(), member) == members.end() ||
+                std::find(pending.begin(), pending.end(), member) != pending.end())
+                return std::nullopt;
+            pending.push_back(static_cast<int32_t>(member));
+        }
+        if (legacy && record._state == state::committed)
+            pending.assign(members.begin(), members.end());
+        return record;
+    }
+
     int commit(uint64_t epoch, const decision_identity& identity, std::span<const int32_t> members,
                std::span<const int32_t> verified, size_t minimum) {
         if (!epoch || epoch != _epoch || _state == state::deleting || _state == state::deleted) return -ESTALE;
@@ -49,7 +108,20 @@ public:
                 std::find(verified.begin(), receipt, *receipt) != receipt) return -EINVAL;
         }
         if (verified.size() < minimum) return -EAGAIN;
+        _pending_publish.assign(members.begin(), members.end());
         _state = state::committed;
+        return 0;
+    }
+
+    std::span<const int32_t> pending_publish() const { return _pending_publish; }
+
+    int acknowledge_publish(uint64_t epoch, const decision_identity& identity, int32_t member,
+                            std::span<const int32_t> members) {
+        if (!epoch || epoch != _epoch || _state == state::deleting || _state == state::deleted) return -ESTALE;
+        if (_state != state::committed) return -EINVAL;
+        if (_identity != identity) return -EEXIST;
+        if (std::find(members.begin(), members.end(), member) == members.end()) return -EINVAL;
+        std::erase(_pending_publish, member);
         return 0;
     }
 
@@ -62,6 +134,7 @@ public:
         }
         _pending_delete.assign(members.begin(), members.end());
         _state = state::deleting;
+        _pending_publish.clear();
         return 0;
     }
 
@@ -81,9 +154,10 @@ private:
     decision_identity _identity;
     state _state{state::absent};
     std::vector<int32_t> _pending_delete;
+    std::vector<int32_t> _pending_publish;
 };
 
-enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete };
+enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete, acknowledge_publish };
 
 struct decision_command {
     decision_operation operation;
@@ -125,6 +199,9 @@ public:
         case decision_operation::acknowledge_delete:
             result = next.acknowledge_delete(command.epoch, command.member);
             break;
+        case decision_operation::acknowledge_publish:
+            result = next.acknowledge_publish(command.epoch, command.identity, command.member, _members);
+            break;
         }
         if (result == 0) accept(std::move(object), std::move(next));
         return result;
@@ -133,6 +210,22 @@ public:
     void install(std::string object, decision record) {
         _objects.insert_or_assign(std::move(object), std::move(record));
     }
+    std::vector<std::pair<std::string, std::string>> snapshot_records() const {
+        std::vector<std::pair<std::string, std::string>> records;
+        records.reserve(_objects.size());
+        for (const auto& [object, record] : _objects)
+            records.emplace_back(object, record.encode_record());
+        std::sort(records.begin(), records.end());
+        return records;
+    }
+
+    bool restore_record(std::string_view object, std::string_view bytes) {
+        if (object.empty() || object.size() > 4096) return false;
+        auto record = decision::decode_record(_epoch, _members, bytes);
+        if (!record) return false;
+        return _objects.try_emplace(std::string(object), std::move(*record)).second;
+    }
+
 
     int apply(const decision_command& command) {
         return stage(command, [this](std::string object, decision record) {
