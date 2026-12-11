@@ -30,10 +30,8 @@ public:
     int status() const;
     void freeze() { _frozen = true; }
     bool matches(const std::vector<::pg::osd_info_t>& members) const;
-    void put(const osd::put_request*, osd::write_reply*, google::protobuf::Closure*);
     void read(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,
               google::protobuf::RpcController* = nullptr);
-    void remove(const osd::delete_request*, osd::delete_reply*, google::protobuf::Closure*);
     void replica(const osd::immutable_replica_request*, completion);
     int stat(const std::string&, uint32_t*) const;
     int list(const std::string&, const std::string&, uint32_t,
@@ -41,7 +39,6 @@ public:
     void stop(completion);
     static std::string digest(std::string_view);
 private:
-    void replicate(osd::immutable_replica_request, completion);
     void send(int, std::shared_ptr<osd::immutable_replica_request>, completion);
     int record(const std::string&, osd::immutable_record*) const;
     void persist(const std::string&, osd::immutable_record, completion);
@@ -56,7 +53,7 @@ private:
     object_store _objects;
     std::shared_ptr<connect_cache> _connections;
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
-    std::set<std::string> _busy, _replica_busy;
+    std::set<std::string> _replica_busy;
     // Async read pins prevent reclamation without serializing immutable readers.
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};

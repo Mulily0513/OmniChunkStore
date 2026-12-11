@@ -342,18 +342,18 @@ func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, err
 		return ClusterMap{}, err
 	}
 	c.mu.Lock()
-	if generation == c.generation {
-		current, exists := c.maps[poolID]
-		if exists && (cluster.PGMapEpoch < current.cluster.PGMapEpoch || cluster.OSDMapEpoch < current.cluster.OSDMapEpoch) {
-			cluster = current.cluster
-		} else {
-			if c.maps == nil {
-				c.maps = make(map[uint64]cachedMap)
-			}
-			c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
-		}
+	defer c.mu.Unlock()
+	if generation != c.generation {
+		return ClusterMap{}, &status.StatusError{Status: status.StatusRetryLater}
 	}
-	c.mu.Unlock()
+	current, exists := c.maps[poolID]
+	if exists && (cluster.PGMapEpoch < current.cluster.PGMapEpoch || cluster.OSDMapEpoch < current.cluster.OSDMapEpoch) {
+		return current.cluster, nil
+	}
+	if c.maps == nil {
+		c.maps = make(map[uint64]cachedMap)
+	}
+	c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
 	return cluster, nil
 }
 
@@ -414,8 +414,8 @@ func queryMonitor(ctx context.Context, c *Client, request *monitorpb.Request, de
 	defer cancel()
 
 	type result struct {
-		value   interface{}
-		err     error
+		value interface{}
+		err   error
 	}
 	results := make(chan result, len(c.monitors))
 	for _, monitor := range c.monitors {

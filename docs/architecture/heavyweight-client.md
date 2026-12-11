@@ -24,6 +24,25 @@ leader-aware executor. Immutable write and delete orchestration lives in
 `sdk/go/internal/routing`. `sdk/go/replicaverify` exposes the existing DataRPC
 verification call to the Monitor module. The Monitor never handles payloads.
 
+```text
+sdk/go/
+  client.go, options.go           Public API, lifecycle, pool dispatch
+  internal/immutable/             Direct replication and client Chasing
+  internal/routing/               Shared map cache, placement, leader and decision RPCs
+  internal/transport/             Shared DataRPC, retry and endpoint health
+    datatcp/, datardma/             TCP and native RDMA backends
+    monitorgrpc/                   Monitor control-plane RPCs
+  replicaverify/                  Monitor adapter to the same DataRPC
+src/monitor/placement/            Immutable decisions and restart repair
+src/chunkserver/pg/immutable/     Local records, payload and OSD-to-OSD repair
+```
+
+Mutable stays in the SDK's leader-aware path rather than acquiring a second
+transport, cache, or Raft implementation. Mutable writes map the object to a
+PG, resolve its Raft leader, and send one write through DataRPC. The leader
+owns replication and commit; the SDK does not fan out Mutable writes or
+blindly replay a mutation with an unknown outcome.
+
 ## Current Semantics
 
 - `PutChunk` on Immutable pools uses fixed placement. By default it requires
@@ -41,6 +60,11 @@ verification call to the Monitor module. The Monitor never handles payloads.
   from returning stale data. If every replica is prepared but not published,
   a reader can use the committed identity to retry publication without the
   original payload or writer. Mutable reads and writes retain Raft semantics.
+- Immutable `ListChunks` reads each PG's primary-published view. It excludes
+  prepared and locally deleted records. In partial-copy mode a committed
+  object can be readable from a secondary before it appears in List. List
+  returns an error if its primary cannot serve the page; a single secondary
+  cannot supply a complete page because it may lack acknowledged objects.
 - After partial confirmation, the SDK can chase missing replicas with one
   bounded task per client. Monitor owns restart recovery. Dynamic Immutable
   membership is not supported; the default MinCopy still equals MaxCopy.
@@ -103,6 +127,63 @@ The test used `TestLiveImmutablePrimaryReadRepair` phases `ready`,
 not successful completion by the client Chasing worker. The same scenario
 passed on TCP, Soft-RoCE, and mixed TCP/Soft-RoCE (`auto`, two dual-transport
 OSDs and one TCP-only OSD). This is not a physical RDMA/NVMe result.
+
+### Regression checkpoint: `b66e720c`
+
+- `go test -race -count=1 ./...` from `sdk/go` and
+  `go test -count=1 ./placement ./server` from `src/monitor` passed.
+- `TestLiveImmutablePrimaryReadRepair` on TCP/AIO killed the writer after
+  Commit was acknowledged but before Publish. A new process saw the persisted
+  commit, read the original bytes without another Put, and verified that the
+  object subsequently appeared in List.
+- The `ready`, `write-kill`, `offline-access`, and `verify` phases passed
+  again on pure Soft-RoCE and on the mixed cluster. The SDK used
+  `OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma` and `auto`, respectively. Both the
+  SDK test binary and Monitor used `-tags omnistore_rdma` for these runs.
+- The JuiceFS Object and Filesystem cases listed below passed again on TCP
+  and Soft-RoCE with the `b66e720c` SDK. The RDMA lab used a build overlay
+  to select RDMA explicitly; Filesystem used `memkv`, not FUSE.
+
+### Deterministic ambiguous outcomes
+
+On a fresh three-replica TCP/AIO cluster, run
+`TestLiveImmutablePrimaryReadRepair` with
+`OMNISTORE_IMMUTABLE_READ_REPAIR_PHASE=lost-prepare-reply` or
+`lost-commit-reply`, then run `verify` in a separate process against the same
+pool. The runs must use separate fresh pools because they reuse the same
+object ID. The first fault discards all successful durable Prepare replies
+at the SDK data backend boundary; Monitor verifies the replicas and commits.
+The second forwards the real Commit RPC through a test gRPC proxy, discards
+the successful reply, and checks that an independent SDK can resume the
+committed write. The final phase verifies identity and reads bytes directly
+from every member. Both scenarios passed.
+
+### After removal of legacy writer fanout
+
+The `omnistore-chunkserver` and `test_immutable` targets built successfully.
+The C++ Immutable test and the live TCP `TestLiveReservePrepareVerify` and
+`TestLiveHeavyweightPublicAPI` passed. The two `legacy-seed` / `legacy-upgrade`
+phases ran against the same three disks without reformatting: the new SDK
+read and listed old published data before adoption, adopted it with a
+same-content Put, rejected conflicting content, and deleted it.
+
+| Case | Lab directory under `../.cache/` |
+| --- | --- |
+| TCP protocol and public API | `heavyweight-clean-legacy-fence-tcp.c4qdEjNO` |
+| TCP old-writer to new-server disk upgrade | `heavyweight-clean-legacy-upgrade.Lju5CyPF` |
+| Pure Soft-RoCE replica failure and repair | `heavyweight-clean-rdma.cWHyloqF` |
+| Mixed `auto` replica failure and repair | `heavyweight-clean-mixed.uPJQofTJ` |
+| JuiceFS Object and Filesystem over TCP | `heavyweight-clean-juicefs-tcp.NszKPagz` |
+| JuiceFS Object and Filesystem over Soft-RoCE | `heavyweight-clean-juicefs-rdma.6CJpCJan` |
+| Same SDK public API for both pools over Soft-RoCE | `heavyweight-clean-public-rdma.TLpuNUam` |
+| Same SDK public API for both pools over mixed `auto` | `heavyweight-clean-public-auto.orqysqmt` |
+| CLI MinCopy, restart, and durable repair over mixed `auto` | `heavyweight-cli-mincopy.1Zg4THT5` |
+
+The CLI MinCopy run created the pool with `--pg-size 3 --immutable-min-copy 2`
+and inspected the saved configuration without modifying etcd. After Monitor
+restart, it killed the primary, committed with two available members, killed
+the acknowledged writer, restarted Monitor again, then verified the original
+payload on all three members after repair.
 
 The server and SDK baseline is `7954328a`. These runs used fresh three-replica
 clusters with AIO disks in WSL; RDMA runs used Soft-RoCE, not physical hardware.

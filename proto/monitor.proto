@@ -26,6 +26,7 @@ message CreatePoolRequest{
     string failuredomain = 4;
     string root = 5;
     PoolMode mode = 6;
+    int32 immutable_min_copy = 7;
 }
 
 

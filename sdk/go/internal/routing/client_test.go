@@ -156,6 +156,36 @@ func TestClusterMapRefreshDoesNotReplaceNewerTopology(t *testing.T) {
 	}
 }
 
+func TestClusterMapDiscardsResponseCrossingInvalidation(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp := datatcp.New(time.Second, time.Second, 0)
+	t.Cleanup(func() { tcp.Close() })
+	client, err := New([]string{listener.Addr().String()}, datapolicy.NewDataRPC(tcp, nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls atomic.Int32
+	server := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, request interface{}, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
+		response, err := handler(ctx, request)
+		if calls.Add(1) == 1 {
+			client.Invalidate(1)
+		}
+		return response, err
+	}))
+	monitorpb.RegisterMonitorServiceServer(server, &placementMonitorServer{osdPort: 14000})
+	go server.Serve(listener)
+	t.Cleanup(server.Stop)
+	if cluster, err := client.clusterMap(context.Background(), 1); !datapolicy.ShouldRetry(err) {
+		t.Fatalf("expected retryable invalidation, got map %+v, error %v", cluster, err)
+	}
+	if cluster, err := client.clusterMap(context.Background(), 1); err != nil || len(cluster.OSDs) == 0 || calls.Load() != 2 {
+		t.Fatalf("fresh map was not fetched: %+v, %v (%d calls)", cluster, err, calls.Load())
+	}
+}
+
 func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

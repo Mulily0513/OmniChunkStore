@@ -18,6 +18,28 @@ import (
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
+type lostPrepareReply struct {
+	transport.Backend
+	object string
+	lost   atomic.Int32
+}
+
+func (fault *lostPrepareReply) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	err := fault.Backend.CallProto(ctx, address, service, method, request, response)
+	if err != nil {
+		return err
+	}
+	replica, ok := request.(*datapb.ImmutableReplicaRequest)
+	reply, hasReply := response.(*datapb.WriteReply)
+	if ok && hasReply && replica.GetPhase() == datapb.ImmutableReplicaRequest_CLIENT_PREPARE &&
+		string(replica.GetObjectName()) == fault.object && reply.GetState() == 0 {
+		fault.lost.Add(1)
+		reply.Reset()
+		return &transport.UnknownOutcomeError{Cause: errors.New("test discarded successful durable prepare reply")}
+	}
+	return nil
+}
+
 type chasePublishGate struct {
 	transport.Backend
 	object          string

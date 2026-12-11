@@ -104,8 +104,8 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	if err := dataRPC.CallProto(ctx, targets[0].Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", missing, missingReply); err != nil {
 		t.Fatal(err)
 	}
-	if missingReply.GetState() != -2 {
-		t.Fatalf("publish without a local prepare: state = %d, want ENOENT", missingReply.GetState())
+	if missingReply.GetState() != -95 {
+		t.Fatalf("legacy publish without a local prepare: state = %d, want ENOTSUP", missingReply.GetState())
 	}
 	if committed, err := routes.ReserveImmutable(ctx, pool, pgID, epoch, partialObject, digest, size); err != nil || committed {
 		t.Fatalf("expected new reservation: %t, %v", committed, err)
@@ -136,7 +136,7 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	}
 	publishReply := &datapb.WriteReply{}
 	err = dataRPC.CallProto(ctx, primary.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", legacy, publishReply)
-	if err != nil || publishReply.GetState() != -22 {
+	if err != nil || publishReply.GetState() != -95 {
 		t.Fatalf("legacy publish must reject client-prepared record: %+v, %v", publishReply, err)
 	}
 	clientPublish := *legacy
@@ -177,11 +177,13 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	legacyObject := object + "-legacy"
 	legacyPut := &datapb.PutRequest{PoolId: pool, PgId: primary.PGID, ObjectName: []byte(legacyObject), Data: payload}
 	legacyReply := &datapb.WriteReply{}
-	if err := dataRPC.CallProto(ctx, primary.Endpoints, "osd.rpc_service_osd", "process_put", legacyPut, legacyReply); err != nil || legacyReply.GetState() != 0 {
-		t.Fatalf("legacy put: %+v, %v", legacyReply, err)
+	if err := dataRPC.CallProto(ctx, primary.Endpoints, "osd.rpc_service_osd", "process_put", legacyPut, legacyReply); err != nil || legacyReply.GetState() != -95 {
+		t.Fatalf("legacy put must be rejected: %+v, %v", legacyReply, err)
 	}
-	if err := Put(ctx, routes, dataRPC, nil, pool, epoch, legacyObject, payload); err != nil {
-		t.Fatalf("same-content retry of a published legacy object: %v", err)
+	legacyDelete := &datapb.DeleteRequest{PoolId: pool, PgId: primary.PGID, ObjectName: []byte(object)}
+	deleteReply := &datapb.DeleteReply{}
+	if err := dataRPC.CallProto(ctx, primary.Endpoints, "osd.rpc_service_osd", "process_delete", legacyDelete, deleteReply); err != nil || deleteReply.GetState() != -95 {
+		t.Fatalf("legacy delete must be rejected: %+v, %v", deleteReply, err)
 	}
 	completeObject := object + "-complete"
 	for attempt := 0; attempt < 2; attempt++ {

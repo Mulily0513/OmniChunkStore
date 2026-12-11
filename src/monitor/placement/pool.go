@@ -366,8 +366,11 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 	// printAllPool(ctx)
 }
 
-func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string, mode msg.PoolMode) (int32, error) {
+func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string, mode msg.PoolMode, minCopy int) (int32, error) {
 	if mode != msg.PoolMode_MUTABLE && mode != msg.PoolMode_IMMUTABLE {
+		return -1, EInternalError
+	}
+	if minCopy < 0 || minCopy > size || (minCopy != 0 && mode != msg.PoolMode_IMMUTABLE) {
 		return -1, EInternalError
 	}
 	AllPools.RwMutex.Lock()
@@ -383,14 +386,15 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	//pgs of the pool is created by RecheckPgs
 	ppgc := PoolPGsConfig{Version: 1, PgMap: make(map[string]PGConfig)}
 	poolConf := &PoolConfig{
-		Mode:          mode,
-		Poolid:        int(pid),
-		Name:          name,
-		PGSize:        size,
-		PGCount:       pc,
-		FailureDomain: fd,
-		Root:          root,
-		PoolPgMap:     ppgc,
+		ImmutableMinCopy: minCopy,
+		Mode:             mode,
+		Poolid:           int(pid),
+		Name:             name,
+		PGSize:           size,
+		PGCount:          pc,
+		FailureDomain:    fd,
+		Root:             root,
+		PoolPgMap:        ppgc,
 	}
 
 	AllPools.pools[PoolID(pid)] = poolConf

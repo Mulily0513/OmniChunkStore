@@ -5,7 +5,7 @@
 Monitor owns the authoritative fixed placement and the decision per pool, PG
 and object ID. The decision records the epoch, logical length and SHA-256
 digest. Its etcd transitions are absent → reserved → committed, with a
-terminal deleted state. A reservation pins the identity; identical retries
+deleting → deleted transition. A reservation pins the identity; identical retries
 reuse it and different content conflicts. Payload never passes through etcd
 or Monitor. The SDK path currently uses epoch 1, not dynamic membership.
 
@@ -30,12 +30,34 @@ operations with readers. Tombstones remain after their payload is reclaimed.
    fewer publish acknowledgements only if at least one member published and
    Monitor confirms the same committed identity with durable handoff.
 
+Configure MinCopy at Immutable pool creation. For example:
+
+```bash
+omnistorectl pool create --name archive --mode immutable --failure-domain osd \
+  --pg-count 2 --pg-size 3 --immutable-min-copy 2
+```
+
+Omit `--immutable-min-copy` or set it to `0` to require all replicas. The
+Monitor validates the setting and persists it with the pool; the SDK cannot
+lower it. An explicit setting of two out of three tolerates one unavailable
+member at commit; it does not guarantee survival of two further losses before
+repair. Existing pools are not changed by this command.
+
 Ordinary read, stat and list still use existing primary routing. Backup reads
 validate the committed identity with Monitor before returning secondary data.
 A reader can resume publication of a committed identity if its prepared
 payloads still exist; that procedure does not copy or reconstruct missing
 payload. Existing published legacy objects can be retried with identical
 content; unfinished legacy records are not adopted by the SDK protocol.
+
+### Legacy writers
+
+The server returns `ENOTSUP` for legacy Immutable Put and Delete and for
+legacy replica `PREPARE` and `PUBLISH`. The wire messages and disk records
+retain their existing definitions. Readers can still access existing
+published records; unfinished legacy records are not adopted. Quiesce legacy
+writers before upgrading the OSDs, and use the Heavyweight SDK for subsequent
+mutations. Mixed-version rolling writes are not supported.
 
 ## Delete and recovery
 
@@ -81,8 +103,8 @@ If it has no prepared data, a source OSD checks the committed digest and
 sends bytes directly to the target. Monitor clears a pending member with CAS
 only after successful Publish under the same identity. The Monitor never
 transfers the payload. This worker does not discover replicas lost after a
-handoff completed. Automatic reservation cleanup, interrupted-delete recovery
-and online membership changes remain unimplemented.
+handoff completed. Automatic reservation cleanup and online membership
+changes remain unimplemented.
 
 See [Heavyweight Client](heavyweight-client.md) for live validation and its
 limits.

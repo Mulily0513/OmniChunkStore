@@ -5,7 +5,6 @@
 #include "error.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
-#include "observability/tracing.h"
 #include "transport/rpc/rpc_controller.h"
 #include <openssl/evp.h>
 #include <algorithm>
@@ -298,58 +297,10 @@ int replica_status(bool frozen, const osd::immutable_config& config,
            request.primary() != config.members(0) ? -EAGAIN : 0;
 }
 
-void pg::put(const osd::put_request* request, osd::write_reply* response,
-             google::protobuf::Closure* done) {
-    auto name = request->object_name();
-    int rc = status();
-    if (!rc && (name.empty() || name.size() > 4096 || request->data().size() > object_store::blob_size))
-        rc = -EINVAL;
-    if (!rc && (_readers.contains(name) || !_busy.insert(name).second)) rc = -EBUSY;
-    if (rc) { response->set_state(rc); done->Run(); return; }
-    auto span = std::make_shared<observability::tracing::Span>(
-        observability::tracing::start_server_span("immutable.put", request->traceparent()));
-    osd::immutable_replica_request op;
-    op.set_object_name(name);
-    op.set_data(request->data());
-    op.set_sha256(digest(request->data()));
-    op.set_phase(osd::immutable_replica_request::PREPARE);
-    op.set_traceparent(request->traceparent());
-    // The continuation needs only the identity/hash, not another complete
-    // payload. Move the PREPARE request into fanout and keep a small PUBLISH.
-    osd::immutable_replica_request publish;
-    publish.set_object_name(name);
-    publish.set_sha256(op.sha256());
-    publish.set_traceparent(op.traceparent());
-    publish.set_phase(osd::immutable_replica_request::PUBLISH);
-    replicate(std::move(op), [self = shared_from_this(), publish = std::move(publish), response, done, span](int rc) mutable {
-        auto finish = [self, name = publish.object_name(), response, done, span](int rc) {
-            self->_busy.erase(name); response->set_state(rc); span->set_error(rc); span->end(); done->Run();
-        };
-        if (rc) { finish(rc); return; }
-        self->replicate(std::move(publish), std::move(finish));
-    });
-}
-
-void pg::remove(const osd::delete_request* request, osd::delete_reply* response,
-                google::protobuf::Closure* done) {
-    int rc = status();
-    auto name = request->object_name();
-    if (!rc && (name.empty() || name.size() > 4096)) rc = -EINVAL;
-    if (!rc && (_readers.contains(name) || !_busy.insert(name).second)) rc = -EBUSY;
-    if (rc) { response->set_state(rc); done->Run(); return; }
-    osd::immutable_replica_request op;
-    op.set_object_name(name);
-    op.set_phase(osd::immutable_replica_request::REMOVE);
-    op.set_traceparent(request->traceparent());
-    replicate(std::move(op), [self = shared_from_this(), name, response, done](int rc) {
-        self->_busy.erase(name); response->set_state(rc); done->Run();
-    });
-}
-
 int pg::stat(const std::string& name, uint32_t* size) const {
     if (_frozen) return -EAGAIN;
     const bool secondary = _node != primary();
-    if (_busy.contains(name) || _replica_busy.contains(name)) return -EAGAIN;
+    if (_replica_busy.contains(name)) return -EAGAIN;
     osd::immutable_record value;
     const int rc = record(name, &value);
     if (secondary && (rc || !value.client_prepared())) return err::PG_NOT_LEADER;
@@ -429,7 +380,7 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
     if (!limit) return -EINVAL;
     rc = _objects.visit_names([&](const std::string& name) {
         if (!name.starts_with(prefix) || name <= marker) return 0;
-        if (_busy.contains(name) || _replica_busy.contains(name)) return -EAGAIN;
+        if (_replica_busy.contains(name)) return -EAGAIN;
         osd::immutable_record value;
         const auto result = record(name, &value);
         if (result == -ENOENT) return 0;

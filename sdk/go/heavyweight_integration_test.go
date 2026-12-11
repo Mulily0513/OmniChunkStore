@@ -14,6 +14,8 @@ import (
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datatcp"
 	"omnistorage/sdk/go/replicaverify"
 )
 
@@ -43,6 +45,58 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 	}
 	t.Logf("primary OSD: %d", targets[0].OSDID)
 	switch phase {
+	case "full-copy-offline":
+		if err := sdk.PutChunk(ctx, ref, payload); !errors.Is(err, ErrUnavailable) {
+			t.Fatalf("default policy must reject a write with an offline member: %v", err)
+		}
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_RESERVED {
+			t.Fatalf("expected reserved identity with a missing replica: %v, %v", decision, err)
+		}
+		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("uncommitted write became readable: %v", err)
+		}
+	case "legacy-seed":
+		request := &datapb.PutRequest{PoolId: pool, PgId: targets[0].PGID, ObjectName: []byte(ref.ChunkID), Data: payload}
+		reply := &datapb.WriteReply{}
+		if err := impl.transport.CallProto(ctx, targets[0].Endpoints, dataRPCService, "process_put", request, reply); err != nil || reply.GetState() != 0 {
+			t.Fatalf("old OSD did not publish legacy object: %v, %v", reply, err)
+		}
+	case "legacy-upgrade":
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
+			t.Fatalf("read legacy record without rewriting it: %q, %v", body, err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, uint32(len(payload)), true)
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("same-content adoption of published legacy record: %v", err)
+		}
+		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
+			t.Fatalf("different content replaced adopted record: %v", err)
+		}
+		if err := sdk.Delete(ctx, ref); err != nil {
+			t.Fatalf("delete adopted legacy record: %v", err)
+		}
+		if _, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("adopted record visible after delete: %v", err)
+		}
+	case "lost-commit-reply":
+		proxy := startLostCommitProxy(t, monitor, ref.ChunkID)
+		writer, err := New(Config{Monitors: []string{proxy.address}, DataTransport: "tcp", MaxRetries: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer writer.Close()
+		if err := writer.PutChunk(ctx, ref, payload); err == nil || proxy.lost.Load() == 0 {
+			t.Fatalf("expected a lost reply after commit, got %v (%d replies discarded)", err, proxy.lost.Load())
+		}
+		decision, err := impl.routing.QueryImmutableDecision(ctx, pool, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID)
+		if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
+			t.Fatalf("lost reply did not leave a committed identity: %v, %v", decision, err)
+		}
+		checkLiveListVisibility(t, ctx, sdk, ref, 0, false)
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("retry after losing the commit reply: %v", err)
+		}
 	case "ready":
 		verifier := replicaverify.New(time.Second)
 		defer verifier.Close()
@@ -52,6 +106,24 @@ func TestLiveImmutablePrimaryReadRepair(t *testing.T) {
 			if !errors.Is(err, syscall.ENOENT) {
 				t.Fatalf("replica %d did not confirm the object is absent: %v", target.OSDID, err)
 			}
+		}
+	case "lost-prepare-reply":
+		fault := &lostPrepareReply{Backend: datatcp.New(time.Second, time.Second, 0), object: ref.ChunkID}
+		if err := impl.transport.Close(); err != nil {
+			t.Fatal(err)
+		}
+		impl.transport = transport.NewDataRPC(fault, nil)
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("commit after losing all durable prepare replies: %v", err)
+		}
+		if lost := fault.lost.Load(); lost != int32(len(targets)) {
+			t.Fatalf("discarded %d successful prepare replies, want %d", lost, len(targets))
+		}
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("same-identity retry: %v", err)
+		}
+		if err := sdk.PutChunk(ctx, ref, []byte("different")); !errors.Is(err, ErrConflict) {
+			t.Fatalf("different payload replaced committed identity: %v", err)
 		}
 	case "prepare-kill", "commit-kill":
 		if err := immutable.ReserveAndPrepare(ctx, impl.routing, impl.transport, pool, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {

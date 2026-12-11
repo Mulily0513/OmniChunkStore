@@ -794,14 +794,13 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
         auto* immutable_ptr = entry ? std::get_if<std::shared_ptr<immutable::pg>>(entry) : nullptr;
         if (immutable_ptr) {
             auto immutable = *immutable_ptr;
-            if constexpr (std::is_same_v<request_type, osd::put_request>) {
-                immutable->put(request, response, done);
-            } else if constexpr (std::is_same_v<request_type, osd::read_request>) {
+            if constexpr (std::is_same_v<request_type, osd::read_request>) {
                 immutable->read(request, response, done, controller);
-            } else if constexpr (std::is_same_v<request_type, osd::delete_request>) {
-                immutable->remove(request, response, done);
             } else {
-                response->set_state(-ENOTSUP); done->Run();
+                response->set_state(-ENOTSUP);
+                observe_dispatch(-ENOTSUP);
+                done->Run();
+                return;
             }
             observe_dispatch(0);
             return;

@@ -244,16 +244,17 @@ func (c *monitorClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error
 	return nil, unexpectedResponse(response, "PG map")
 }
 
-func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
+func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pgSize, minCopy int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_CreatePoolRequest{
 			CreatePoolRequest: &msg.CreatePoolRequest{
-				Mode:          mode,
-				Name:          name,
-				Pgcount:       pgCount,
-				Pgsize:        pgSize,
-				Failuredomain: failureDomain,
-				Root:          "defaultroot",
+				ImmutableMinCopy: minCopy,
+				Mode:             mode,
+				Name:             name,
+				Pgcount:          pgCount,
+				Pgsize:           pgSize,
+				Failuredomain:    failureDomain,
+				Root:             "defaultroot",
 			},
 		},
 	})
