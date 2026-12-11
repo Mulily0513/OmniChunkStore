@@ -26,6 +26,79 @@ metadata cache, and Monitor requests live in
 `sdk/go/internal/routing`. `sdk/go/replicaverify` exposes the existing DataRPC
 verification call to the Monitor module. The Monitor never handles payloads.
 
+## Current Worktree Regression
+
+The build under test includes both the Immutable remap guard and pool ID
+reservation under the pool-map lock. The public API cases enable cross-PG
+pagination, and the interrupted-delete cases require the fixture object and
+an OSD restart rather than accepting a skipped test.
+
+| Gate | WSL lab under the sibling `.cache` directory |
+| --- | --- |
+| Three-replica TCP: Prepare verification, public API, and automatic interrupted-delete recovery | `heavyweight-current-pool-id-api.ogNT2Q/result.log` |
+| Three-replica forced Soft-RoCE and mixed Auto: public API and automatic interrupted-delete recovery, rebuilt Monitor and SDK | `heavyweight-current-pool-id-native.WPDe7n/{rdma,auto}/result.log` |
+| Old replica Prepare and Publish return `ENOTSUP` on all three TCP OSDs; current protocol still passes Prepare verification | `heavyweight-legacy-wire.vq0QdU/result.log` |
+
+## Regression evidence for the Immutable remap guard
+
+On `d87358bf` plus the remap guard, the Monitor preserves the shared PG
+creation notification but rejects an Immutable PG remap through that same
+entry point. `go test -race -count=1 ./placement ./server` from `src/monitor`
+passed; `server` had no test files. The regression checks that rejected
+notifications preserve both placements, core assignments, and map versions.
+
+Initial placement is allocated when the pool is created. The rebalance and
+OSD state-change schedulers bypass Mutable membership scheduling for
+Immutable pools; OSD-down notification only changes health and map versions.
+The member-change completion and election-remap handlers reject replacement
+for Immutable pools. The decision path also rejects a PG with a pending
+replacement list and accepts only V1's fixed placement epoch.
+
+Pool creation reserves the ID under the pool-map lock, before provisioning or
+persisting the pool. Four concurrent Immutable create requests returned four
+distinct IDs backed by four matching etcd records, including with a race-enabled
+Monitor (`heavyweight-pool-id-race.nvALKo/result.log`).
+
+| Gate | WSL lab under the sibling `.cache` directory |
+| --- | --- |
+| Three-replica TCP Prepare verification, public API, and automatic interrupted-delete recovery | `heavyweight-election-resume-tcp.OOFe7Z/result.log` |
+| Rebuilt native Monitor and SDK: forced Soft-RoCE and mixed Auto public API and automatic interrupted-delete recovery | `heavyweight-election-native.IFfO82/{rdma,auto}/result.log` |
+| Latest Monitor with existing JuiceFS test binaries: Object, encrypted Object, cancellation, and foreground memkv filesystem over TCP and forced Soft-RoCE | `heavyweight-election-juicefs.S7KBnT/{tcp,rdma}/result.log` |
+| Three-replica TCP: real OSD copy, Delete before Publish, and late payload Prepare rejected by every replica | `heavyweight-repair-tombstones.FBcUhR/result.log` |
+| Three-replica TCP: Delete completes while Monitor-issued repair is held before target Prepare | `heavyweight-live-repair-gate.eh3CSW/{run.sh,gate.py,result.log,held-decision.json,deleted-decision.json,reply}` |
+
+The copy-before-Publish case checks Read, Stat, and List after a test-issued
+copy and replay. Separately, the gated case holds the real background repair
+payload on its way to the rejoining target. The decision has pending repair
+while held; Delete completes before release, and the target rejects the late
+Prepare with `ESTALE`. A subsequent public read still returns NotFound.
+
+A separate JuiceFS filesystem test was rebuilt with a Go overlay registering
+the mount command's `DeleteSlice` callback. After unlink, the test polls the
+real Immutable backend until no slice blocks remain in the file's namespace.
+It passed on TCP (`heavyweight-juicefs-reclaim.t95B9g/result.log`) and forced
+Soft-RoCE (`heavyweight-juicefs-reclaim-rdma.LOuddy/result.log`). This checks
+logical object removal, not FUSE behavior or physical space reclamation.
+These labs reuse the existing AIO OSD build; they are not hardware qualification.
+
+The current RDMA backend also passed `TestLiveCloseWhilePeerPaused` and
+`TestLiveDeadlineThenResume` with `-race -tags omnistore_rdma` on Soft-RoCE
+(`heavyweight-election-lifecycle.0hKGn9/{close,deadline}/result.log`).
+Go marshals the request before starting the background call. The native C ABI
+parses the bytes into an owned Protobuf message before queueing work; the
+request survives a caller timeout through the native queue or completion
+closure. The Go worker copies native response bytes before freeing them, and
+only the caller unmarshals into the public response. Close stops admission,
+signals native stop, waits for Go calls, then joins and destroys the native
+worker. The Go race detector does not instrument native DMA memory.
+
+At the SDK boundary, Close marks the client closed and cancels and joins its
+Chasing worker before shutting down the shared DataRPC. The durable repair
+handoff remains with Monitor. TCP closes idle connections and closes in-flight
+connections when their calls release them; it does not join those callers.
+Monitor gRPC has no persistent connection owned by the SDK: each call closes
+its own connection on return.
+
 ## Regression evidence for `46e24a27`
 
 The following WSL labs used SDK and Monitor binaries rebuilt from `46e24a27`
@@ -63,8 +136,9 @@ test nor the default TCP JuiceFS configuration is a valid RDMA-only test.
 The repair/delete evidence covers the etcd decision transaction, a real copy
 followed by Delete before publication, and a late payload Prepare sent to
 already-tombstoned targets. The latter uses the same `CLIENT_PREPARE` handler
-as OSD-to-OSD repair. It does not pause a Monitor-issued copy RPC in flight
-against a concurrent Delete. The JuiceFS foreground fixture
+as OSD-to-OSD repair. The historical labs in this section did not pause an
+in-flight Monitor-issued copy; the newer gated lab above covers it. The
+JuiceFS foreground fixture
 does not register the background `DeleteSlice` callback, so it does not prove
 background reclamation. These are Soft-RoCE/AIO function tests, not physical
 RDMA, NVMe, power-loss, FUSE, or performance qualification.

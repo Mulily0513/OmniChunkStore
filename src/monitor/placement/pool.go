@@ -382,6 +382,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	}
 
 	pid := findUsablePoolId()
+	lastSeenPoolId = int32(pid)
 
 	//pgs of the pool is created by RecheckPgs
 	ppgc := PoolPGsConfig{Version: 1, PgMap: make(map[string]PGConfig)}
@@ -436,10 +437,6 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	}
 	poolConf.RwMutex.Unlock()
 
-	if lastSeenPoolId < int32(pid) {
-		lastSeenPoolId = int32(pid)
-	}
-
 	observability.Info(ctx, "successfully put to ectd for newly created pool", pid)
 	return int32(pid), nil
 }
@@ -482,6 +479,10 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 				pgConf.Version++
 				observability.Info(ctx, "pg", poolId, ".", pgId, " in PgCreating.")
 			} else if pgConf.PgInState(PgRemapped) {
+				if poolConf.Mode == msg.PoolMode_IMMUTABLE {
+					poolConf.RwMutex.Unlock()
+					return fmt.Errorf("immutable PG membership changes are not supported")
+				}
 				//pg remap过程中，leader down掉或切换，导致remap中断
 				if Compare_arry(pgConf.OsdList, osdList) {
 					outNum := getPgOsdOutNum(ctx, osdList, poolConf.PGSize)

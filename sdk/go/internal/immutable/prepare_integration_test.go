@@ -96,16 +96,23 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	digest := sha256.Sum256(payload)
 	size := uint32(len(payload))
 	pgID := targets[0].PGID
-	missing := &datapb.ImmutableReplicaRequest{
-		PoolId: pool, PgId: pgID, ObjectName: []byte(object), Epoch: epoch,
-		Primary: targets[0].OSDID, Sha256: digest[:], Phase: datapb.ImmutableReplicaRequest_PUBLISH,
-	}
-	missingReply := &datapb.WriteReply{}
-	if err := dataRPC.CallProto(ctx, targets[0].Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", missing, missingReply); err != nil {
-		t.Fatal(err)
-	}
-	if missingReply.GetState() != -95 {
-		t.Fatalf("legacy publish without a local prepare: state = %d, want ENOTSUP", missingReply.GetState())
+	for _, phase := range []datapb.ImmutableReplicaRequest_Phase{datapb.ImmutableReplicaRequest_PREPARE, datapb.ImmutableReplicaRequest_PUBLISH} {
+		legacy := &datapb.ImmutableReplicaRequest{
+			PoolId: pool, PgId: pgID, ObjectName: []byte(object), Epoch: epoch,
+			Primary: targets[0].OSDID, Sha256: digest[:], ExpectedSize: size, Phase: phase,
+		}
+		if phase == datapb.ImmutableReplicaRequest_PREPARE {
+			legacy.Data = payload
+		}
+		for _, target := range targets {
+			reply := &datapb.WriteReply{}
+			if err := dataRPC.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", legacy, reply); err != nil {
+				t.Fatalf("legacy %s on OSD %d: %v", phase, target.OSDID, err)
+			}
+			if reply.GetState() != -95 {
+				t.Fatalf("legacy %s on OSD %d: state = %d, want ENOTSUP", phase, target.OSDID, reply.GetState())
+			}
+		}
 	}
 	if committed, err := routes.ReserveImmutable(ctx, pool, pgID, epoch, partialObject, digest, size); err != nil || committed {
 		t.Fatalf("expected new reservation: %t, %v", committed, err)

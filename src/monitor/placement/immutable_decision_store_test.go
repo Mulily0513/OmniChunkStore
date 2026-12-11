@@ -239,12 +239,22 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		t.Fatalf("unexpected remaining repairs: %+v, %t, %v", remaining, found, err)
 	}
 	if err := completeImmutableRepair(ctx, store, poolID, 0, repairObject, pending, 7, func(ctx context.Context) error {
-		if err := deleteImmutableDecision(ctx, store, poolID, 0, repairObject, 1); err != nil {
+		if _, err := beginImmutableDelete(ctx, store, poolID, 0, repairObject, 1, []int32{3, 5, 7}); err != nil {
 			t.Fatal(err)
 		}
 		return nil
 	}); err == nil {
-		t.Fatal("late repair completion overwrote deletion")
+		t.Fatal("late repair completion overwrote the pending delete")
+	}
+	deletingRepair, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
+	if err != nil || !found || deletingRepair.State != immutableDeleting || len(deletingRepair.PendingRepair) != 0 ||
+		!reflect.DeepEqual(deletingRepair.PendingDelete, []int32{3, 5, 7}) {
+		t.Fatalf("repair changed pending delete: %+v, %t, %v", deletingRepair, found, err)
+	}
+	for _, member := range deletingRepair.PendingDelete {
+		if _, err := acknowledgeImmutableDelete(ctx, store, poolID, 0, repairObject, 1, member); err != nil {
+			t.Fatal(err)
+		}
 	}
 	deletedRepair, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
 	if err != nil || !found || deletedRepair.State != immutableDeleted || len(deletedRepair.PendingRepair) != 0 {

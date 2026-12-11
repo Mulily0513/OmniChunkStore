@@ -68,6 +68,29 @@ func TestImmutableRejectsMemberChangeCompletion(t *testing.T) {
 	}
 }
 
+func TestImmutableRejectsLeaderElectionDuringRemap(t *testing.T) {
+	pg := PGConfig{Version: 1, OsdList: []int{1, 2, 3}, NewOsdList: []int{1, 2, 4}, CoreIndex: 1, NewCoreIndex: 2}
+	pg.SetPgState(PgRemapped)
+	pool := &PoolConfig{Mode: msg.PoolMode_IMMUTABLE, PoolPgMap: PoolPGsConfig{
+		Version: 1, PgMap: map[string]PGConfig{"0": pg},
+	}}
+	AllPools.RwMutex.Lock()
+	old := AllPools.pools
+	AllPools.pools = map[PoolID]*PoolConfig{2: pool}
+	AllPools.RwMutex.Unlock()
+	defer func() { AllPools.RwMutex.Lock(); AllPools.pools = old; AllPools.RwMutex.Unlock() }()
+
+	if err := ProcessLeaderBeElected(context.Background(), nil, 1, 2, 0, []int{1, 2, 4}, nil); err == nil {
+		t.Fatal("accepted leader election for Immutable PG")
+	}
+	actual := pool.PoolPgMap.PgMap["0"]
+	if pool.PoolPgMap.Version != 1 || actual.Version != 1 || !actual.PgInState(PgRemapped) ||
+		actual.CoreIndex != 1 || actual.NewCoreIndex != 2 || !Compare_arry(actual.OsdList, []int{1, 2, 3}) ||
+		!Compare_arry(actual.NewOsdList, []int{1, 2, 4}) {
+		t.Fatalf("rejected election modified placement: %+v", pool.PoolPgMap)
+	}
+}
+
 func TestOSDDiscoversNewPools(t *testing.T) {
 	AllPools.RwMutex.Lock()
 	old := AllPools.pools
