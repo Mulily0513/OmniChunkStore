@@ -107,6 +107,22 @@ func (c *Client) ResolveWithExcludedOSDs(
 	objectID string,
 	excludedOSDs map[int32]struct{},
 ) (Target, error) {
+	return c.resolveObject(ctx, poolID, objectID, excludedOSDs, false)
+}
+
+func (c *Client) ResolveRead(ctx context.Context, poolID uint64, objectID string,
+	excludedOSDs map[int32]struct{},
+) (Target, error) {
+	return c.resolveObject(ctx, poolID, objectID, excludedOSDs, true)
+}
+
+func (c *Client) resolveObject(
+	ctx context.Context,
+	poolID uint64,
+	objectID string,
+	excludedOSDs map[int32]struct{},
+	allowImmutableReplica bool,
+) (Target, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return Target{}, ctx.Err()
 	}
@@ -123,6 +139,17 @@ func (c *Client) ResolveWithExcludedOSDs(
 	pg, err := selectPG(cluster.PGs, poolID, objectID)
 	if err != nil {
 		return Target{}, err
+	}
+	if allowImmutableReplica && pg.Immutable {
+		for _, target := range immutableReplicaTargets(cluster, poolID, pg) {
+			if _, excluded := excludedOSDs[target.OSDID]; excluded {
+				continue
+			}
+			if c.transport.Supports(target.Endpoints) {
+				return target, nil
+			}
+		}
+		return Target{}, &MonitorError{Status: status.StatusOSDDown}
 	}
 	return c.resolvePG(ctx, cluster, poolID, pg, excludedOSDs)
 }
@@ -154,6 +181,10 @@ func (c *Client) ResolveImmutableReplicas(ctx context.Context, poolID uint64, ob
 	if !pg.Immutable || len(pg.Replicas) == 0 {
 		return nil, fmt.Errorf("pool %d PG %d has no immutable placement", poolID, pg.ID)
 	}
+	return immutableReplicaTargets(cluster, poolID, pg), nil
+}
+
+func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target {
 	targets := make([]Target, 0, len(pg.Replicas))
 	for _, osdID := range pg.Replicas {
 		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true}
@@ -164,7 +195,7 @@ func (c *Client) ResolveImmutableReplicas(ctx context.Context, poolID uint64, ob
 		}
 		targets = append(targets, target)
 	}
-	return targets, nil
+	return targets
 }
 
 func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Target, error) {

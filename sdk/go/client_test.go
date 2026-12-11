@@ -17,6 +17,7 @@ import (
 
 	gogoproto "github.com/gogo/protobuf/proto"
 	"google.golang.org/grpc"
+	"omnistorage/sdk/go/internal/mutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	transportretry "omnistorage/sdk/go/internal/transport"
@@ -136,15 +137,15 @@ func TestConnectionLimitValidation(t *testing.T) {
 func TestBusyDoesNotExcludePrimary(t *testing.T) {
 	for _, state := range []int32{-16, -11} {
 		err := dataStateError("put", state)
-		if !transportretry.ShouldRetry(err) || shouldExcludeOSD(err) {
+		if !transportretry.ShouldRetry(err) || mutable.ShouldExcludeOSD(err) {
 			t.Fatalf("busy state %d must retry without excluding Primary: %v", state, err)
 		}
 	}
-	if !shouldExcludeOSD(dataStateError("read", -135)) {
+	if !mutable.ShouldExcludeOSD(dataStateError("read", -135)) {
 		t.Fatal("stale leader must still be excluded")
 	}
 	for _, err := range []error{nil, ErrConflict, context.Canceled, context.DeadlineExceeded} {
-		if shouldExcludeOSD(err) {
+		if mutable.ShouldExcludeOSD(err) {
 			t.Fatalf("non-routing failure must not exclude Primary: %v", err)
 		}
 	}

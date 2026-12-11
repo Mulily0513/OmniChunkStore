@@ -55,7 +55,8 @@ repair. Existing pools are not changed by this command.
 Read and Stat try the primary first and can fall back to another replica.
 Fallback validates the committed identity with Monitor before returning
 secondary data. Indexed List uses the Monitor decision view: an atomic
-commit adds the name, and atomic delete intent removes it. Merely prepared
+commit adds the name, and the final durable delete acknowledgement atomically
+removes it. Merely prepared
 objects are omitted. Existing pools use the primary-published view until
 `omnistorectl pool backfill-list-index` succeeds for that pool.
 A reader can resume publication of a committed identity if its prepared
@@ -79,15 +80,28 @@ before sending any removals. This fences new commit and repair decisions.
 Each member persists a local tombstone even if the object is absent. Monitor
 records each acknowledgement with CAS and marks the decision deleted only
 after every member acknowledges. Its leader worker resumes pending removals
-without a client retry. Indexed List stops returning the name at the intent
-transaction. A published replica that has not yet applied its local tombstone
-can still serve Read or Stat while deletion is pending; ordinary reads do not
-consult Monitor on each request. The legacy list fallback is also subject to
-local visibility. An incomplete Delete is not a successful deletion. Successful
-deletion waits for all local fences. Local
-tombstones still reject late prepares and publications.
+without a client retry. The final transaction removes the name from indexed
+List. Before that transaction a published replica can still serve Read or
+Stat until its local tombstone; a decision-dependent fallback returns
+unavailable rather than declaring the object absent or repairing it. The
+legacy List still follows local visibility. An intent written by an older
+Monitor that already removed the index is not re-indexed during recovery.
+Successful deletion waits for all local fences, and local tombstones reject
+late prepares and publications.
 
-Before commit, an interrupted create leaves a reservation and possibly
+The revised delete boundary was exercised with three replicas in WSL. In
+each run the public API test confirmed that the index remained visible during
+a replica outage. After restarting Monitor and rejoining the killed OSD with
+its original disk, `TestLiveHeavyweightResumeDelete` checked autonomous
+completion, index removal, absence on Read/Stat, and rejection of a late Put.
+
+| Transport | Lab under `../.cache/` |
+| --- | --- |
+| TCP | `heavyweight-linearize-restart.JgL1W7/result.log` |
+| Forced Soft-RoCE | `heavyweight-linearize-native.m3VuFZ/rdma/result.log` |
+| Mixed TCP/Soft-RoCE Auto | `heavyweight-linearize-native.m3VuFZ/auto/result.log` |
+
+ +Before commit, an interrupted create leaves a reservation and possibly
 prepared replicas. They are not readable; the same payload can resume the
 write. There is no safe automatic reservation expiry or identity reuse yet.
 After commit, publication can be retried with the same identity without

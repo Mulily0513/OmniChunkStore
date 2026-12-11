@@ -163,6 +163,9 @@ func QueryImmutableDecision(ctx context.Context, store *metadata.EtcdClient, que
 	if !found {
 		return &msg.ImmutableDecisionResult{State: msg.ImmutableDecisionResult_MISSING}, nil
 	}
+	if decision.State == immutableDeleting {
+		return nil, status.Error(codes.Unavailable, "immutable deletion awaiting replica fences")
+	}
 	return immutableDecisionResult(decision), nil
 }
 

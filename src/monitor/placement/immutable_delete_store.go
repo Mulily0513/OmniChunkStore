@@ -54,7 +54,13 @@ func changeImmutableDelete(ctx context.Context, store *metadata.EtcdClient, pool
 		if string(value) == encoded {
 			return next, nil
 		}
-		if stored, err := store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), nil); stored || err != nil {
+		var stored bool
+		if next.State == immutableDeleted {
+			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), nil)
+		} else {
+			stored, err = store.CompareAndPut(ctx, key, revision, string(value))
+		}
+		if stored || err != nil {
 			return next, err
 		}
 	}

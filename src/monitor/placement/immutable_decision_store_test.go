@@ -306,6 +306,17 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		if _, err := updateImmutableDecision(ctx, store, poolID, 0, objects[2], identity, true, members, members); err == nil {
 			t.Fatal("late commit recreated a deleting index entry")
 		}
+		for _, member := range members {
+			if size, revision, err := store.GetVersioned(ctx, immutableListKey(poolID, objects[2])); err != nil || revision == 0 || size != "42" {
+				t.Fatalf("index disappeared before all fences: size=%q revision=%d error=%v", size, revision, err)
+			}
+			if _, err := acknowledgeImmutableDelete(ctx, store, poolID, 0, objects[2], identity.Epoch, member); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, revision, err := store.GetVersioned(ctx, immutableListKey(poolID, objects[2])); err != nil || revision != 0 {
+			t.Fatalf("index survived all fences: revision=%d error=%v", revision, err)
+		}
 		key := immutableListKey(poolID, objects[0])
 		if err := store.Delete(ctx, key); err != nil {
 			t.Fatal(err)

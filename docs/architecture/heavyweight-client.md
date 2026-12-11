@@ -27,7 +27,8 @@ verification call to the Monitor module. The Monitor never handles payloads.
 ```text
 sdk/go/
   client.go, options.go           Public API, lifecycle, pool dispatch
-  internal/immutable/             Direct replication and client Chasing
+  internal/immutable/             Direct replication, Chasing, Read/Stat recovery
+  internal/mutable/               Leader-routed List page merge (also legacy List)
   internal/routing/               Shared map cache, placement, leader and decision RPCs
   internal/transport/             Shared DataRPC, retry and endpoint health
     datatcp/, datardma/             TCP and native RDMA backends
@@ -54,20 +55,38 @@ blindly replay a mutation with an unknown outcome.
   before sending replica removals. Success requires durable local tombstones
   on every fixed replica. Monitor resumes pending removals after client or
   Monitor restart; a failed response does not imply the delete was rolled back.
-- Normal SDK reads, stat and list use the existing routing. After a retryable
-  read failure, the SDK can read an eligible Immutable secondary and verifies
-  the Monitor decision before returning data. A tombstone prevents the fallback
-  from returning stale data. If every replica is prepared but not published,
-  a reader can use the committed identity to retry publication without the
-  original payload or writer. Mutable reads and writes retain Raft semantics.
+- Normal Immutable reads and stat select an eligible replica from the cached
+  placement without a `get_leader` RPC. After a retryable data RPC failure,
+  they use the Immutable fallback instead of the generic leader retry. The
+  fallback checks the Monitor decision and verifies backup payloads before
+  returning them. A tombstone prevents the fallback from returning stale data.
+  If every replica is prepared but not published, a reader can use the
+  committed identity to retry publication without the original payload or
+  writer. Mutable reads and writes retain Raft semantics.
 - Immutable `ListChunks` uses the Monitor index once the pool is ready.
-  Commit adds the name before Publish; delete intent removes it. Unmigrated
-  pools use the primary-published view until explicit backfill succeeds.
+  Commit adds the name before Publish; the final durable delete acknowledgement
+  removes it. Unmigrated pools use the primary-published view until explicit
+  backfill succeeds.
 - After partial confirmation, the SDK can chase missing replicas with one
   bounded task per client. Monitor owns restart recovery. Dynamic Immutable
   membership is not supported; the default MinCopy still equals MaxCopy.
 
 ### Routing and transport
+
+The direct-read SDK changes were verified in isolated WSL clusters using
+fresh test binaries and existing OSD binaries:
+
+| Case | Lab under `../.cache/` |
+| --- | --- |
+| TCP public API, cross-PG pagination, no `get_leader` on Immutable Read/Stat, corrupt backup reply and preferred replica exit | `heavyweight-no-leader.aAGDfv/result.log` |
+| Public API and cross-PG pagination with native Go RDMA and mixed Auto | `heavyweight-direct-native.pSTkPx/{rdma,auto}/result.log` |
+| JuiceFS Object, encrypted Object, cancellation and memkv Filesystem using the changed SDK | `heavyweight-direct-juicefs.hnmJ9G/{tcp,rdma}/result.log` |
+
+The native runs used Soft-RoCE, not physical RDMA, and did not inject a
+replica exit. The JuiceFS filesystem result covers foreground operations;
+the RDMA run logged an unsupported background slice deletion message and
+does not verify slice reclamation or FUSE.
+
 
 Mutable requests map an object to its PG, then use the cached Raft leader
 or discover a replacement. Writes complete through Multi-Raft, not the
@@ -84,6 +103,27 @@ decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
 
 ## Acceptance boundaries
+
+### SDK module-split checkpoint
+
+The following results use SDK test binaries rebuilt after extracting
+Immutable Read/Stat recovery and the leader-routed list merge. The Monitor
+binaries include the final-delete-acknowledgement index transaction; the OSD
+binary was reused because these changes did not modify OSD code.
+
+| Gate | Evidence under `../.cache/` |
+| --- | --- |
+| Three-replica TCP public API, Mutable List, Immutable cross-PG pagination, and injected corrupt backup response | `heavyweight-list-boundary.XluQYj/result.log` |
+| TCP, forced Soft-RoCE and mixed Auto: pending delete, Monitor restart, OSD rejoin on original disk, and no client Delete retry | `heavyweight-list-boundary.XluQYj/result.log`, `heavyweight-split-native.iutJ4J/{rdma,auto}/result.log` |
+| JuiceFS Object, encrypted Object, cancellation, parallel reads, empty and maximum-sized objects, foreground Filesystem with memkv | `heavyweight-split-juicefs.hdLOIR/{tcp,rdma}/result.log` |
+
+The JuiceFS runs do not establish FUSE behavior or background slice
+reclamation (both logged an unsupported slice deletion message). The WSL
+native runs do not establish physical RDMA, NVMe, or power-loss durability.
+The final SDK module split has not yet been rerun through every historical
+crash, repair, and migration fixture. Mutable operations still share the
+public client's request dispatch and Raft-aware retry path; only list-page
+merging is extracted into the Mutable package at this checkpoint.
 
 | Requirement | Evidence and limits |
 | --- | --- |

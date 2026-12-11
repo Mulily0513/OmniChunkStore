@@ -1,11 +1,13 @@
 package omnistore
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
+	"omnistorage/sdk/go/internal/routing"
 	"os"
 	"strconv"
 	"syscall"
@@ -655,13 +657,26 @@ type corruptBackupBackend struct {
 	modified    int
 	statUnknown bool
 	missing     bool
+	inject      bool
+	leaderCalls int
+	cancelRead  context.CancelFunc
 }
 
 func (fault *corruptBackupBackend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	if method == "get_leader" {
+		fault.leaderCalls++
+		return fmt.Errorf("immutable reader requested a leader")
+	}
+	if !fault.inject {
+		return fault.Backend.CallProto(ctx, address, service, method, request, response)
+	}
 	if fault.missing {
 		switch reply := response.(type) {
 		case *datapb.ReadReply:
 			reply.State = -int32(syscall.ENOENT)
+			if fault.cancelRead != nil {
+				fault.cancelRead()
+			}
 			return nil
 		case *datapb.WriteReply:
 			reply.State = -int32(syscall.ENOENT)
@@ -716,6 +731,17 @@ func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, mon
 		t.Fatal(err)
 	}
 	sdk.transport = transport.NewDataRPC(fault, nil)
+	sdk.routing, err = routing.New([]string{monitor}, sdk.transport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info, err := reader.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) {
+		t.Fatalf("stat without leader lookup: %+v, %v", info, err)
+	}
+	if body, err := reader.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(body, payload) {
+		t.Fatalf("read without leader lookup: %q, %v", body, err)
+	}
+	fault.inject = true
 	if info, err := reader.Stat(ctx, ref); err != nil || info.Size != uint32(len(payload)) || !fault.statUnknown {
 		t.Fatalf("stat after injected unknown outcome: %+v, injected=%t, %v", info, fault.statUnknown, err)
 	}
@@ -732,6 +758,15 @@ func testLiveCorruptBackup(t *testing.T, ctx context.Context, writer Client, mon
 	body, err = reader.ReadChunk(ctx, ref, 0, uint32(len(payload)))
 	if !errors.Is(err, ErrUnavailable) || len(body) != 0 {
 		t.Fatalf("read of committed object with missing replicas: %q, %v", body, err)
+	}
+	if fault.leaderCalls != 0 {
+		t.Fatalf("immutable read/stat issued %d leader RPCs", fault.leaderCalls)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	defer cancel()
+	fault.cancelRead = cancel
+	if body, err := reader.ReadChunk(canceled, ref, 0, uint32(len(payload))); !errors.Is(err, context.Canceled) || len(body) != 0 {
+		t.Fatalf("cancel after replica miss: %q, %v", body, err)
 	}
 }
 
@@ -778,18 +813,18 @@ func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref Ch
 		t.Fatalf("resolve interrupted delete: %+v, %v", interruptedTargets, err)
 	}
 	decision, err := sdk.routing.QueryImmutableDecision(ctx, interrupted.PoolID, interruptedTargets[0].PGID, immutablePlacementEpoch, interrupted.ChunkID)
-	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_MISSING || decision.GetPlacementEpoch() != immutablePlacementEpoch {
-		t.Fatalf("expected a persisted, incomplete delete decision: %+v, %v", decision, err)
+	if !errors.Is(mapWireError(err), ErrUnavailable) || decision != nil {
+		t.Fatalf("expected pending delete to be unavailable, not absent: %+v, %v", decision, err)
 	}
 	if err := sdk.PutChunk(ctx, interrupted, payload); !errors.Is(err, ErrDeleted) {
 		t.Fatalf("put must be fenced while deletion is incomplete: %v", err)
 	}
-	checkLiveListVisibility(t, ctx, public, interrupted, 0, false)
-	if body, err := public.ReadChunk(ctx, interrupted, 0, uint32(len(payload))); err == nil || len(body) != 0 {
+	checkLiveListVisibility(t, ctx, public, interrupted, uint32(len(payload)), true)
+	if body, err := public.ReadChunk(ctx, interrupted, 0, uint32(len(payload))); !errors.Is(err, ErrUnavailable) || len(body) != 0 {
 		t.Fatalf("read exposed data after durable delete intent: %q, %v", body, err)
 	}
-	if _, err := public.Stat(ctx, interrupted); err == nil {
-		t.Fatal("stat exposed an object after durable delete intent")
+	if _, err := public.Stat(ctx, interrupted); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("stat after durable delete intent: %v", err)
 	}
 }
 
