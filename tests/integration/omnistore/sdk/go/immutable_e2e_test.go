@@ -54,8 +54,9 @@ func TestDockerImmutablePool(t *testing.T) {
 		t.Skip("real Docker cluster required")
 	}
 	client, err := omnistore.New(omnistore.Config{
-		Monitors:    immutableMonitors(),
-		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 40,
+		Monitors:      immutableMonitors(),
+		DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
+		DialTimeout:   2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 40,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -115,6 +116,7 @@ func TestDockerImmutablePool(t *testing.T) {
 	// values successfully. Same-value concurrent retries must remain idempotent.
 	other, err := omnistore.New(omnistore.Config{
 		Monitors: immutableMonitors(), DialTimeout: 2 * time.Second,
+		DataTransport:  os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		RequestTimeout: 5 * time.Second, MaxRetries: 40,
 	})
 	if err != nil {
@@ -309,8 +311,9 @@ func TestDockerImmutableRestart(t *testing.T) {
 		t.Skip("runner must first crash and restart the same three OSDs")
 	}
 	client, err := omnistore.New(omnistore.Config{
-		Monitors:    immutableMonitors(),
-		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 40,
+		Monitors:      immutableMonitors(),
+		DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
+		DialTimeout:   2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 40,
 	})
 	if err != nil {
 		t.Fatal(err)

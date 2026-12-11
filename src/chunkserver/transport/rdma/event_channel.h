@@ -13,6 +13,7 @@
 #include <spdk/log.h>
 
 #include <rdma/rdma_cma.h>
+#include "transport/rdma/unavailable.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -31,17 +32,16 @@ public:
     event_channel() {
         _channel = ::rdma_create_event_channel();
         if (not _channel) [[unlikely]] {
-            throw std::runtime_error{"create rdma event channel failed"};
+            throw unavailable{"create rdma event channel failed"};
         }
 
         _fd.fd = _channel->fd;
         _fd.events = POLLIN;
 
-        int ret = ::fcntl(_fd.fd, F_GETFL);
-        ret = ::fcntl(_fd.fd, F_SETFL, ret | O_NONBLOCK);
-
-        if (ret) [[unlikely]] {
-            throw std::runtime_error{"make poll fd nonblock failed"};
+        const int flags = ::fcntl(_fd.fd, F_GETFL);
+        if (flags < 0 || ::fcntl(_fd.fd, F_SETFL, flags | O_NONBLOCK) < 0) [[unlikely]] {
+            close();
+            throw unavailable{"make poll fd nonblock failed"};
         }
     }
 

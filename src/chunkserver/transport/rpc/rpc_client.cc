@@ -20,9 +20,14 @@ rpc_client::rpc_client(std::string name, spdk_thread* thread,
     }
     if (permits(_policy, transport_type::rdma) &&
         (_policy == transport_policy::rdma || settings.count("rdma_device_name"))) {
-        _rdma = std::make_shared<rdma::client>(
-          std::move(name), thread, rdma::client::make_options(settings), socket,
-          std::move(payload_pool));
+        try {
+            _rdma = std::make_shared<rdma::client>(
+              std::move(name), thread, rdma::client::make_options(settings), socket,
+              std::move(payload_pool));
+        } catch (const rdma::unavailable& err) {
+            if (_policy != transport_policy::automatic) throw;
+            SPDK_WARNLOG("Optional outbound RDMA backend unavailable: %s\n", err.what());
+        }
     }
 }
 

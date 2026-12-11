@@ -371,6 +371,18 @@ int main() {
         }
     }
 
+    const auto previous_allocations = allocation_calls;
+    const auto previous_frees = dma_frees;
+    const auto previous_registrations = register_calls;
+    const auto previous_deregistrations = deregister_calls;
+    {
+        pool_type heap_pool(pd, "native", 2, 4096, 0, SPDK_ENV_SOCKET_ID_ANY,
+                            {}, msg::rdma::memory_backend::registered_heap);
+    }
+    if (allocation_calls != previous_allocations || dma_frees != previous_frees ||
+        register_calls != previous_registrations + 2 ||
+        deregister_calls != previous_deregistrations + 2) return 1;
+
     if (msg::rdma::shared_payload_mr_count.load() != 0) return 1;
     std::puts("RDMA pool ownership, shared Runtime DMA registration, bulk reuse and failure cleanup passed");
     return 0;

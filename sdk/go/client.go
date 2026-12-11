@@ -19,6 +19,7 @@ import (
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
 	transportretry "omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datardma"
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
@@ -40,7 +41,7 @@ type Client interface {
 }
 
 type client struct {
-	transport transportretry.DataRPC
+	transport *transportretry.DataRPC
 	routing   *routing.Client
 	attempts  int
 	metrics   *sdkMetrics
@@ -53,17 +54,13 @@ type client struct {
 // New creates the MVP Go SDK client. Monitors may be host:port addresses of
 // the Monitor gRPC endpoint, or host names/IPs, in which case the default
 // Monitor gRPC port 3333 is used.
-// Data requests use the shared data-plane Protobuf RPC contract. The Go SDK
-// currently selects its TCP implementation; C++ clients may select TCP or
-// RDMA behind the same service and method names.
+// Data requests use the configured transport policy and shared RPC contract.
 func New(cfg Config) (Client, error) {
 	if len(cfg.Monitors) == 0 {
 		return nil, ErrInvalidArgument
 	}
 	switch cfg.DataTransport {
-	case "", "tcp", "auto":
-	case "rdma":
-		return nil, fmt.Errorf("%w: Go SDK does not implement RDMA", ErrInvalidArgument)
+	case "", "tcp", "auto", "rdma":
 	default:
 		return nil, fmt.Errorf("%w: unknown data transport %q", ErrInvalidArgument, cfg.DataTransport)
 	}
@@ -79,21 +76,39 @@ func New(cfg Config) (Client, error) {
 	if cfg.ConnectionsPerOSD < 0 || cfg.ConnectionsPerOSD > 64 {
 		return nil, ErrInvalidArgument
 	}
-	transport := datatcp.New(cfg.DialTimeout, cfg.RequestTimeout, cfg.ConnectionsPerOSD)
+	var rdma transportretry.Backend
+	if cfg.DataTransport == "auto" || cfg.DataTransport == "rdma" {
+		var err error
+		rdma, err = datardma.New(cfg.RequestTimeout)
+		if err != nil && (cfg.DataTransport == "rdma" || !errors.Is(err, datardma.ErrUnavailable)) {
+			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
+		}
+	}
+	var tcp *datatcp.Client
+	var tcpBackend transportretry.Backend
+	if cfg.DataTransport != "rdma" {
+		tcp = datatcp.New(cfg.DialTimeout, cfg.RequestTimeout, cfg.ConnectionsPerOSD)
+		tcpBackend = tcp
+	}
+	transport := transportretry.NewDataRPC(tcpBackend, rdma)
 	routingClient, err := routing.New(cfg.Monitors, transport)
 	if err != nil {
+		_ = transport.Close()
 		return nil, fmt.Errorf("create routing client: %w", err)
 	}
 	metrics, err := newSDKMetrics(cfg.MetricsRegisterer)
 	if err != nil {
+		_ = transport.Close()
 		return nil, err
 	}
-	transport.SetStageObserver(func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {
-		if metrics != nil {
-			metrics.observeStageDuration(operation, "transport_"+stage, elapsed, err)
-			metrics.observeObjectStageDuration(operation, "transport_"+stage, objectBytes, elapsed, err)
-		}
-	})
+	if tcp != nil {
+		tcp.SetStageObserver(func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {
+			if metrics != nil {
+				metrics.observeStageDuration(operation, "transport_"+stage, elapsed, err)
+				metrics.observeObjectStageDuration(operation, "transport_"+stage, objectBytes, elapsed, err)
+			}
+		})
+	}
 	routingClient.SetMonitorStageObserver(func(stage string, elapsed time.Duration, err error) {
 		if metrics != nil {
 			metrics.observeStageDuration("placement", "monitor_"+stage, elapsed, err)
@@ -264,7 +279,7 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 			response = &into.ReadReply
 			message = into
 		}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_read", request, message); err != nil {
+		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, message); err != nil {
 			return nil, err
 		}
 		if err := dataStateError("read", response.GetState()); err != nil {
@@ -298,7 +313,7 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 			Traceparent: traceparent(ctx),
 		}
 		response := &datapb.WriteReply{}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_write", request, response); err != nil {
+		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_write", request, response); err != nil {
 			return nil, err
 		}
 		return nil, dataStateError("write", response.GetState())
@@ -317,7 +332,7 @@ func (c *client) PutChunk(ctx context.Context, ref ChunkRef, data []byte) error 
 		request := &datapb.PutRequest{PoolId: ref.PoolID, PgId: target.PGID,
 			ObjectName: []byte(ref.ChunkID), Data: data, Traceparent: traceparent(ctx)}
 		response := &datapb.WriteReply{}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_put", request, response); err != nil {
+		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_put", request, response); err != nil {
 			return nil, err
 		}
 		return nil, dataStateError("put", response.GetState())
@@ -337,7 +352,7 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 			Traceparent: traceparent(ctx),
 		}
 		response := &datapb.StatReply{}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_stat", request, response); err != nil {
+		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_stat", request, response); err != nil {
 			return nil, err
 		}
 		if err := dataStateError("stat", response.GetState()); err != nil {
@@ -401,7 +416,7 @@ func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker s
 				Traceparent: traceparent(dataCtx),
 			}
 			response := &datapb.ListReply{}
-			if callErr := c.transport.CallProto(dataCtx, target.Address(), dataRPCService, "process_list", request, response); callErr != nil {
+			if callErr := c.transport.CallProto(dataCtx, target.Endpoints, dataRPCService, "process_list", request, response); callErr != nil {
 				c.routing.Invalidate(poolID)
 				c.metrics.observeStage("list", "data_rpc", dataStarted, callErr)
 				endSpan(dataSpan, &callErr)()
@@ -472,7 +487,7 @@ func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 			Traceparent: traceparent(ctx),
 		}
 		response := &datapb.DeleteReply{}
-		if err := c.transport.CallProto(ctx, target.Address(), dataRPCService, "process_delete", request, response); err != nil {
+		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_delete", request, response); err != nil {
 			return nil, err
 		}
 		return nil, dataStateError("delete", response.GetState())

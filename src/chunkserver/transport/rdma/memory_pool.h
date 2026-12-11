@@ -7,6 +7,7 @@
 #include <spdk/log.h>
 
 #include "runtime/memory/dma_buffer_pool.h"
+#include "transport/rdma/unavailable.h"
 
 #include <algorithm>
 #include <atomic>
@@ -23,6 +24,8 @@
 
 namespace msg::rdma {
 inline std::atomic<size_t> shared_payload_mr_count{0};
+
+enum class memory_backend { spdk_dma, registered_heap };
 
 
 template<typename work_request_type>
@@ -44,9 +47,10 @@ public:
     // the entire Runtime region is registered once for this Protection Domain.
     memory_pool(ibv_pd* pd, std::string name, size_t capacity, size_t element_size,
                 size_t cache_size = 0, int sock_id = SPDK_ENV_SOCKET_ID_ANY,
-                std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {})
+                std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {},
+                memory_backend backend = memory_backend::spdk_dma)
       : _capacity(capacity), _element_size(element_size), _name(std::move(name)),
-        _payload_pool(std::move(payload_pool)) {
+        _backend(backend), _payload_pool(std::move(payload_pool)) {
         (void)cache_size;
         if (!pd || !_capacity || !_element_size ||
             _element_size > std::numeric_limits<uint32_t>::max() ||
@@ -57,9 +61,8 @@ public:
 
         try {
             _available.reserve(_capacity);
-            _net_ctx_ptr = static_cast<net_context*>(::spdk_zmalloc(
-                sizeof(net_context) * _capacity, 0x1000, nullptr, sock_id, SPDK_MALLOC_DMA));
-            if (!_net_ctx_ptr) throw std::runtime_error("allocate RDMA network contexts failed");
+            _net_ctx_ptr = static_cast<net_context*>(allocate_storage(sizeof(net_context) * _capacity, sock_id));
+            if (!_net_ctx_ptr) throw unavailable("allocate RDMA network contexts failed");
             for (; _constructed_count < _capacity; ++_constructed_count)
                 new (&_net_ctx_ptr[_constructed_count]) net_context{};
 
@@ -74,7 +77,7 @@ public:
                     IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
                 if (!_shared_mr) {
                     const int error = errno;
-                    throw std::runtime_error("register Runtime DMA pool failed: " +
+                    throw unavailable("register Runtime DMA pool failed: " +
                                              std::string(std::strerror(error)));
                 }
                 shared_payload_mr_count.fetch_add(1, std::memory_order_relaxed);
@@ -85,9 +88,8 @@ public:
                     _available.push_back(ctx);
                 }
             } else {
-                _data_ptr = ::spdk_zmalloc(_element_size * _capacity, 0x1000, nullptr,
-                                           sock_id, SPDK_MALLOC_DMA);
-                if (!_data_ptr) throw std::runtime_error("allocate RDMA payload region failed");
+                _data_ptr = allocate_storage(_element_size * _capacity, sock_id);
+                if (!_data_ptr) throw unavailable("allocate RDMA payload region failed");
                 auto* data = static_cast<uint8_t*>(_data_ptr);
                 for (size_t i = 0; i < _capacity; ++i) {
                     auto* ctx = &_net_ctx_ptr[i];
@@ -95,7 +97,7 @@ public:
                         IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE | IBV_ACCESS_REMOTE_READ);
                     if (!mr) {
                         const int error = errno;
-                        throw std::runtime_error("ibv_reg_mr failed: " +
+                        throw unavailable("ibv_reg_mr failed: " +
                                                  std::string(std::strerror(error)));
                     }
                     ctx->mr = mr;
@@ -245,6 +247,21 @@ public:
     }
 
 private:
+    void* allocate_storage(size_t size, int socket) const noexcept {
+        constexpr size_t alignment = 4096;
+        if (_backend == memory_backend::spdk_dma)
+            return ::spdk_zmalloc(size, alignment, nullptr, socket, SPDK_MALLOC_DMA);
+        void* storage = nullptr;
+        if (::posix_memalign(&storage, alignment, size) != 0) return nullptr;
+        std::memset(storage, 0, size);
+        return storage;
+    }
+
+    void free_storage(void* storage) const noexcept {
+        if (_backend == memory_backend::spdk_dma) ::spdk_free(storage);
+        else std::free(storage);
+    }
+
     size_t required_payload_blocks(size_t bytes) const noexcept {
         const auto block = _payload_pool->block_size();
         const auto span = block - block % _element_size;
@@ -294,11 +311,11 @@ private:
         if (_net_ctx_ptr) {
             for (size_t i = 0; i < _constructed_count; ++i)
                 _net_ctx_ptr[i].~net_context();
-            ::spdk_free(_net_ctx_ptr);
+            free_storage(_net_ctx_ptr);
             _net_ctx_ptr = nullptr;
         }
         if (_data_ptr) {
-            ::spdk_free(_data_ptr);
+            free_storage(_data_ptr);
             _data_ptr = nullptr;
         }
         _registered_count = 0;
@@ -311,6 +328,7 @@ private:
     size_t _capacity{};
     size_t _element_size{};
     std::string _name;
+    memory_backend _backend;
     bool _is_free{};
     bool _closing{};
     size_t _registered_count{};

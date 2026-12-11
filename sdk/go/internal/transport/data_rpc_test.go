@@ -1,0 +1,48 @@
+package transport
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/gogo/protobuf/proto"
+)
+
+type policyBackend struct {
+	addresses []string
+	err       error
+}
+
+func (backend *policyBackend) CallProto(_ context.Context, address, _, _ string, _, _ proto.Message) error {
+	backend.addresses = append(backend.addresses, address)
+	return backend.err
+}
+
+func (*policyBackend) Close() error { return nil }
+
+func TestDataRPCFallbackOnlyBeforeSubmission(t *testing.T) {
+	unknown := errors.New("outcome unknown")
+	endpoints := []Endpoint{{TCP, "127.0.0.1", 14000}, {RDMA, "127.0.0.2", 15000}}
+	for _, test := range []struct {
+		name      string
+		rdmaError error
+		wantError error
+		tcpCalls  int
+	}{
+		{"rdma success", nil, nil, 0},
+		{"connect failure", ErrConnect, nil, 1},
+		{"unknown outcome", unknown, unknown, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tcp, rdma := &policyBackend{}, &policyBackend{err: test.rdmaError}
+			err := NewDataRPC(tcp, rdma).CallProto(context.Background(), endpoints, "service", "method", nil, nil)
+			if !errors.Is(err, test.wantError) || len(tcp.addresses) != test.tcpCalls ||
+				len(rdma.addresses) != 1 || rdma.addresses[0] != "127.0.0.2:15000" {
+				t.Fatalf("error=%v TCP=%v RDMA=%v", err, tcp.addresses, rdma.addresses)
+			}
+		})
+	}
+	if err := NewDataRPC(nil, &policyBackend{}).CallProto(context.Background(), endpoints[:1], "service", "method", nil, nil); !errors.Is(err, ErrNoEndpoint) {
+		t.Fatalf("forced RDMA on a TCP-only endpoint: %v", err)
+	}
+}

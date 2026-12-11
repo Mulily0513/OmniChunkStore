@@ -11,6 +11,7 @@
 #pragma once
 
 #include "transport/rdma/types.h"
+#include "transport/rdma/unavailable.h"
 #include "runtime/fmt.h"
 
 
@@ -74,11 +75,12 @@ public:
 
         if (not dev_list) {
             SPDK_ERRLOG("get device list failed\n");
-            throw std::runtime_error{"get device list failed"};
+            throw unavailable{"get device list failed"};
         }
 
-        filter_active_port(dev_list);
-        ::ibv_free_device_list(dev_list);
+        const std::unique_ptr<::ibv_device*, decltype(&::ibv_free_device_list)> list{
+          dev_list, ::ibv_free_device_list};
+        filter_active_port(list.get());
     }
 
     device(const device&) = delete;
@@ -89,25 +91,7 @@ public:
 
     device& operator=(device&&) = delete;
 
-    ~device() noexcept {
-        if (_contexts.empty()) {
-            return;
-        }
-
-        int ret{0};
-        std::accumulate(
-          _contexts.begin(),
-          _contexts.end(),
-          reinterpret_cast<device_context*>(0),
-          [&ret] (device_context* acc, device_context& ctx) {
-              if (!acc or acc->context != ctx.context) {
-                  ::ibv_close_device(ctx.context);
-              }
-
-              return &ctx;
-          }
-        );
-    }
+    ~device() noexcept = default;
 
 public:
 
@@ -303,10 +287,10 @@ private:
         bool should_allocate_device_attr = false;
         auto port_attr = std::make_shared<::ibv_port_attr>();
         auto device_attr = std::make_shared<::ibv_device_attr_ex>();
-        ::ibv_context* context;
-
-        while (*devices) {
-            context = ::ibv_open_device(*devices);
+        for (; *devices; ++devices) {
+            std::unique_ptr<::ibv_context, decltype(&::ibv_close_device)> opened{
+              ::ibv_open_device(*devices), ::ibv_close_device};
+            auto* context = opened.get();
             auto dev_name = device_name(*devices);
             if (!context) {
                 SPDK_ERRLOG(
@@ -321,7 +305,6 @@ private:
                   "query rdma device %s failed, will skip this device\n",
                   dev_name.c_str());
 
-                ::ibv_close_device(context);
                 continue;
             }
 
@@ -386,16 +369,16 @@ private:
             }
 
             if (should_allocate_device_attr) {
+                _owned_contexts.push_back(std::move(opened));
                 device_attr = std::make_shared<::ibv_device_attr_ex>();
                 should_allocate_device_attr = false;
             }
 
-            ++devices;
         }
 
         if (_contexts.empty()) {
             SPDK_ERRLOG("no active port\n");
-            throw std::runtime_error{"no active port"};
+            throw unavailable{"no active port"};
         }
 
         _contexts.shrink_to_fit();
@@ -413,6 +396,7 @@ private:
 private:
 
     std::optional<std::function<void(::ibv_context*, ::ibv_async_event*)>> _on_polled_ib_evt{std::nullopt};
+    std::vector<std::unique_ptr<::ibv_context, decltype(&::ibv_close_device)>> _owned_contexts;
     std::vector<device_context> _contexts{};
     std::unique_ptr<::pollfd[]> _ib_event_pollfds{nullptr};
     std::optional<std::string> _default_ipv4{std::nullopt};

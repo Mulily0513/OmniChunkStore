@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,15 +17,10 @@ import (
 
 // Target is the resolved Protobuf data endpoint for one PG request.
 type Target struct {
-	PoolID uint64
-	PGID   uint64
-	OSDID  int32
-	Host   string
-	Port   uint16
-}
-
-func (t Target) Address() string {
-	return net.JoinHostPort(t.Host, strconv.Itoa(int(t.Port)))
+	PoolID    uint64
+	PGID      uint64
+	OSDID     int32
+	Endpoints []Endpoint
 }
 
 // Client discovers the cluster map through the Monitor protobuf RPC and then
@@ -38,7 +32,7 @@ func (t Target) Address() string {
 type Client struct {
 	monitors         []string
 	monitorTransport *transportgrpc.Client
-	transport        transport.DataRPC
+	transport        *transport.DataRPC
 	mu               sync.Mutex
 	generation       uint64
 	maps             map[uint64]cachedMap
@@ -82,7 +76,7 @@ func (c *Client) SetMonitorStageObserver(observer func(stage string, elapsed tim
 
 const defaultMonitorRPCPort = "3333"
 
-func New(monitors []string, transport transport.DataRPC) (*Client, error) {
+func New(monitors []string, transport *transport.DataRPC) (*Client, error) {
 	if len(monitors) == 0 {
 		return nil, fmt.Errorf("at least one monitor address is required")
 	}
@@ -196,23 +190,18 @@ func (c *Client) resolvePG(
 			continue
 		}
 		shard, ok := osd.Shards[pg.PrimaryShard]
-		if !ok || shard.Port == 0 {
-			shard, ok = firstShard(osd.Shards)
+		if !ok || !c.transport.Supports(shard.endpoints(osd.Address)) {
+			shard, ok = firstShard(osd.Shards, func(shard Shard) bool {
+				return c.transport.Supports(shard.endpoints(osd.Address))
+			})
 		}
-		if !ok || shard.Port == 0 {
+		if !ok {
+			lastErr = transport.ErrNoEndpoint
 			continue
 		}
-		host := shard.TCPHost
-		if !shard.TypedEndpoints {
-			host = osd.Address
-		}
-		if host == "" {
-			continue
-		}
-		address := net.JoinHostPort(host, strconv.Itoa(int(shard.Port)))
 		request := &datapb.GetLeaderRequest{PoolId: poolID, PgId: uint64(pg.ID)}
 		response := &datapb.GetLeaderReply{}
-		callErr := c.transport.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader", request, response)
+		callErr := c.transport.CallProto(ctx, shard.endpoints(osd.Address), "osd.rpc_service_osd", "get_leader", request, response)
 		if callErr != nil {
 			lastErr = callErr
 			continue
@@ -237,25 +226,24 @@ func (c *Client) resolvePG(
 		}
 		leaderAddress := string(response.GetLeaderAddr())
 		leaderPort := response.GetLeaderPort()
+		var endpoints []Endpoint
+		var typed bool
 		if leader, ok := cluster.OSDs[leaderID]; ok {
-			if leaderShard, ok := leader.Shards[pg.PrimaryShard]; ok && leaderShard.TypedEndpoints {
-				if leaderShard.Port == 0 {
-					lastErr = fmt.Errorf("pool %d PG %d: leader %d has no TCP endpoint: %w",
-						poolID, pg.ID, leaderID,
-						&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
-					continue
+			if leaderShard, ok := leader.Shards[pg.PrimaryShard]; ok {
+				typed = leaderShard.TypedEndpoints
+				if typed || shard.TypedEndpoints {
+					endpoints = leaderShard.endpoints(leader.Address)
 				}
-				leaderAddress = leaderShard.TCPHost
-				leaderPort = int32(leaderShard.Port)
 			}
 		}
-		if leaderAddress == "" || leaderPort <= 0 || leaderPort > 65535 {
-			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises invalid leader %d endpoint %q:%d: %w",
-				poolID, pg.ID, osdID, leaderID, leaderAddress, leaderPort,
-				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
+		if !typed && !shard.TypedEndpoints && leaderAddress != "" && leaderPort > 0 && leaderPort <= 65535 {
+			endpoints = []Endpoint{{Transport: TransportTCP, Address: leaderAddress, Port: uint16(leaderPort)}}
+		}
+		if !c.transport.Supports(endpoints) {
+			lastErr = fmt.Errorf("pool %d PG %d: leader %d: %w", poolID, pg.ID, leaderID, transport.ErrNoEndpoint)
 			continue
 		}
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Host: leaderAddress, Port: uint16(leaderPort)}
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints}
 		c.mu.Lock()
 		if generation == c.generation {
 			if c.leaders == nil {
@@ -414,7 +402,7 @@ func selectPG(pgs []PG, poolID uint64, objectID string) (PG, error) {
 	return poolPGs[int(jenkinsHash(objectID)%uint32(len(poolPGs)))], nil
 }
 
-func firstShard(shards map[uint32]Shard) (Shard, bool) {
+func firstShard(shards map[uint32]Shard, eligible func(Shard) bool) (Shard, bool) {
 	if len(shards) == 0 {
 		return Shard{}, false
 	}
@@ -423,7 +411,12 @@ func firstShard(shards map[uint32]Shard) (Shard, bool) {
 		ids = append(ids, id)
 	}
 	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	return shards[ids[0]], true
+	for _, id := range ids {
+		if shard := shards[id]; eligible(shard) {
+			return shard, true
+		}
+	}
+	return Shard{}, false
 }
 
 func jenkinsHash(s string) uint32 {

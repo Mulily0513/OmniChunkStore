@@ -56,7 +56,7 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	}
 	osd := clusterMap.OSDs[3]
 	if osd.Address != "10.0.0.3" || !osd.Up || !osd.In ||
-		osd.Shards[2].Port != 12000 {
+		osd.Shards[2].endpoint(TransportTCP, osd.Address).Port != 12000 {
 		t.Fatalf("unexpected OSD: %+v", osd)
 	}
 	if clusterMap.PGs[0].PrimaryShard != 2 || len(clusterMap.PGs[0].Replicas) != 1 {
@@ -76,15 +76,17 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shard := clusterMap.OSDs[3].Shards[2]; !shard.TypedEndpoints || shard.TCPHost != tcp.Address || shard.Port != 14000 {
-		t.Fatalf("did not select the advertised TCP endpoint: %+v", shard)
+	if shard := clusterMap.OSDs[3].Shards[2]; len(shard.Endpoints) != 2 ||
+		shard.endpoint(TransportTCP, "") != (Endpoint{TransportTCP, tcp.Address, 14000}) ||
+		shard.endpoint(TransportRDMA, "") != (Endpoint{TransportRDMA, rdma.Address, 13000}) {
+		t.Fatalf("did not preserve both advertised endpoints: %+v", shard)
 	}
 	wireShard.Endpoints = []*monitorpb.ShardEndpoint{rdma}
 	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shard := clusterMap.OSDs[3].Shards[2]; !shard.TypedEndpoints || shard.Port != 0 {
+	if shard := clusterMap.OSDs[3].Shards[2]; len(shard.Endpoints) != 1 || shard.endpoint(TransportTCP, "10.0.0.3").Port != 0 {
 		t.Fatalf("RDMA-only shard incorrectly inherited the legacy port: %+v", shard)
 	}
 }

@@ -25,6 +25,7 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	}
 	client, err := omnistore.New(omnistore.Config{
 		Monitors:       monitors,
+		DataTransport:  os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout:    2 * time.Second,
 		RequestTimeout: 5 * time.Second,
 		// The first PG election may still be converging immediately after the

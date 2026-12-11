@@ -70,7 +70,7 @@ public:
         _device->fold_device_while(fn);
 
         if (not _pd) {
-            throw std::runtime_error{"allocate pd failed"};
+            throw unavailable{"allocate pd failed"};
         }
     }
 

@@ -2,10 +2,9 @@
 
 ```text
 Go SDK / ChunkServer control plane --> Monitor gRPC/TCP --> placement / etcd
-Go SDK routing --> Omni RPC/TCP ----------------------------┐
-PG / Raft --> Connect Cache --> Omni RPC TCP or RDMA --------+--> Shard service --> PG
-                                         |                   |
-                                         +--> Shard runtime and DMA memory
+Go SDK routing --> typed DataRPC --> Go TCP -----------------------> Shard service
+                              \----> CGO --> Native worker --\      /
+PG / Raft --> Connect Cache --> SPDK thread ------------------+--> shared C++ RDMA RPC
 ```
 
 The Monitor publishes topology, not a transport decision. One service set
@@ -52,8 +51,9 @@ behavior. Boot and map messages carry enabled listeners in `ShardCore.endpoints`
 The old address and port still describe the legacy listener. An old peer's
 untyped address is interpreted using the connecting OSD's legacy `transport`
 setting; it does not supply enough information for automatic negotiation.
-The TCP-only Go SDK preserves its previous routing for old maps, but will not
-use an RDMA-only port from a map that supplies typed endpoints.
+The Go SDK retains both typed endpoints and interprets old maps as TCP only.
+An untyped leader reply never overrides typed Monitor topology. Both discovery
+and data methods use the same endpoint policy.
 
 Automatic replication prefers a supported RDMA endpoint and can try TCP only
 after a failed connection attempt. No published or issued RPC is replayed by
@@ -95,13 +95,28 @@ owning Shard for asynchronous I/O; immediate admission failure may invoke
 the callback inline. Transport completion and DMA reclamation are separate
 from business completion.
 
-The Go SDK's internal `DataRPC` interface leaves routing independent of the
-TCP implementation. `Config.DataTransport` accepts empty, `tcp`, or `auto`,
-all of which select TCP today. An explicit `rdma` setting is rejected.
-A synchronous `DataRPC.CallProto` borrows request fields, including byte
-slices, for the duration of the call; callers must not mutate them during
-that interval. The TCP backend marshals into transport scratch storage and
-decodes responses into caller-owned messages without lending that scratch.
+`sdk/go/internal/routing/` resolves placement, while `internal/transport/`
+selects among compatible typed endpoints. The default (`""` or `tcp`) only
+creates `datatcp`. `rdma` requires `datardma` and never falls back. `auto`
+prefers RDMA, uses TCP if the optional backend is unavailable, and tries TCP
+after a definite RDMA connection failure before submission. A timeout or
+unknown outcome never authorizes transport-level replay.
+
+`transport/rdma/native_client.{h,cc}` wraps the same RDMA engine as the OSD.
+One worker per handle owns polling, connection reuse and protocol callbacks.
+It uses registered heap storage instead of the OSD shard DMA allocator and
+does not initialize the SPDK environment, reactor or storage. The library
+still links SPDK components used by the shared core, including its logging
+and the OSD execution path. ChunkServer retains its SPDK thread and pollers.
+
+The C ABI provides `omni_rdma_create`, `omni_rdma_call`, `omni_rdma_stop`,
+`omni_rdma_close` and `omni_rdma_free`. Calls can run concurrently; callers
+stop admission and join their calls before destroying the handle. Input is
+borrowed only for parsing during the call. Output belongs to the caller until
+released with `omni_rdma_free`. Go copies it before decoding; no RNIC access
+targets Go memory. Context cancellation ends the Go wait, not the device
+operation. The Native request retains its messages until transport completion
+or safe shutdown. Business response codes remain in the protobuf response.
 
 Future Heavyweight Client replication can use the typed topology and place
 its replica selection, quorum and retry policy above the data RPC backend.
@@ -110,6 +125,60 @@ buffers and batching can be evaluated separately without changing the
 existing payload field encoding or replication contract.
 
 ## Verification Status
+
+### Go RDMA SDK
+
+The default SDK still builds with `CGO_ENABLED=0 go test ./...` from `sdk/go`.
+For Linux RDMA, configure the existing ChunkServer CMake build with its
+dependencies and build the optional shared library target:
+
+```sh
+cmake --build build --target omnistore_rdma_native
+native_dir="$PWD/build/src/chunkserver/transport/rdma"
+export CGO_ENABLED=1
+export CGO_LDFLAGS="-L$native_dir"
+export LD_LIBRARY_PATH="$native_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+(cd sdk/go && go test -tags omnistore_rdma ./...)
+(cd ../juicefs && go build -tags omnistore_rdma -o juicefs-rdma .)
+```
+
+At runtime provide the shared library and its dependent libraries, an active
+verbs device, RDMA CM access and enough locked memory for MR registration.
+For JuiceFS using the OmniStore object backend, set
+`OMNISTORE_SDK_DATA_TRANSPORT=rdma` to require RDMA, or `auto` to allow TCP.
+Without the setting, JuiceFS continues to use TCP.
+
+The SDK integration tests can be built with `-tags integration,omnistore_rdma`
+from `tests/integration/omnistore/sdk/go`. Against a test cluster with Mutable
+pool 1 and Immutable pool 2, set `OMNISTORE_GO_SDK_E2E=1`,
+`OMNISTORE_E2E_MONITORS` to the Monitor address and
+`OMNISTORE_E2E_DATA_TRANSPORT=rdma` to disallow TCP fallback. The WSL runs
+`go-rdma-e2e.uADv4E` and `go-rdma-dual-restart.nSGG8a` passed the Mutable and
+Immutable SDK tests with three Soft-RoCE/AIO OSDs. The latter also passed a
+forced TCP run against dual listeners and verified Immutable data, ranges and
+tombstones after all three OSD processes were killed and restarted on the same
+disks. These runs precede the later Native dial coalescing and stop changes;
+they do not validate those changes.
+
+After dial coalescing and stop changes, `go-rdma-mixed.hZp6rw` verified a
+Monitor map with two dual-listener OSDs and one TCP-only OSD, then passed
+the Mutable and Immutable SDK integration tests in `auto` mode.
+`go-rdma-juicefs-default.IzBPoE` passed the JuiceFS object-backend live tests
+with `OMNISTORE_SDK_DATA_TRANSPORT=rdma` against RDMA-only OSDs. It covered
+small, empty and maximum-sized objects, 16 concurrent readers without retry,
+and pre-cancelled object operations. The 5 MiB experiment
+`go-rdma-juicefs.XhsRfD` did not pass the concurrent-read test; the passing
+run used the default 128 MiB OSD payload budget with unchanged assertions.
+The C++ build and all 22 executables listed by `tests/Makefile`'s `unit`
+target passed; the build log is `comm-go-rdma-cpp.K5jFjs/final-unit.log`.
+`go-rdma-no-device.5g6Mof` verified that a tagged SDK without a verbs device
+can perform both storage modes in `auto` against TCP-only OSDs, but forced
+`rdma` fails at initialization. `go-rdma-close.6LDoHP` paused a connected
+RDMA peer, verified Go cancellation and drained pending calls on close.
+`go-rdma-reconnect.Dx6c7D` recovered a call using the same Native handle
+and endpoint after an OSD kill and restart. `go-rdma-juicefs-tcp.krp0yQ`
+passed the full TCP `make integration-juicefs` suite and cleaned up its
+temporary Compose project.
 
 Three-replica Soft-RoCE/AIO: `comm-mixed.7WERrBxx` passed dual listeners,
 forced RDMA replication and TCP Go SDK Mutable data operations. After the
@@ -324,5 +393,5 @@ Soft-RoCE and AIO establish functional behavior, not physical RNIC/NVMe
 performance or an io_uring result on this restricted runner. Shutdown was
 tested during active writes, but not with the signal pinned to a specific
 DMA phase. The live dial test seeds the limit counter; it does not measure
-behavior with 4096 simultaneous real dials. Go RDMA and Heavyweight Client
-replication are intentionally outside V1.
+behavior with 4096 simultaneous real dials. Heavyweight Client replication
+is intentionally outside V1.

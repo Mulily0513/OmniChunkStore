@@ -1,0 +1,131 @@
+//go:build omnistore_rdma && cgo && linux
+// +build omnistore_rdma,cgo,linux
+
+package datardma
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"syscall"
+	"testing"
+	"time"
+
+	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+)
+
+func TestLiveReconnectSameClient(t *testing.T) {
+	address := os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINT")
+	barriers := os.Getenv("OMNISTORE_RDMA_TEST_BARRIERS")
+	if address == "" || barriers == "" {
+		t.Skip("requires an isolated RDMA peer and a restart runner")
+	}
+	client, err := New(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	call := func() error {
+		return client.CallProto(context.Background(), address, "osd.rpc_service_osd", "get_leader",
+			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+	}
+	waitFor := func(name string) {
+		t.Helper()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			if _, err := os.Stat(filepath.Join(barriers, name)); err == nil {
+				return
+			} else if !os.IsNotExist(err) || time.Now().After(deadline) {
+				t.Fatalf("waiting for %s: %v", name, err)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	signal := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(barriers, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := call(); err != nil {
+		t.Fatalf("warm RDMA connection: %v", err)
+	}
+	signal("client-ready")
+	waitFor("peer-stopped")
+	if err := call(); err == nil {
+		t.Fatal("RPC succeeded while peer process was stopped")
+	}
+	signal("failure-observed")
+	waitFor("peer-restarted")
+	if err := call(); err != nil {
+		t.Fatalf("same client did not reconnect to %s: %v", address, err)
+	}
+}
+
+func TestLiveCloseWhilePeerPaused(t *testing.T) {
+	address := os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINT")
+	if address == "" {
+		t.Skip("requires an isolated RDMA peer controlled by the test runner")
+	}
+	pid, err := strconv.Atoi(os.Getenv("OMNISTORE_RDMA_TEST_PEER_PID"))
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		t.Fatal("requires a dedicated peer process ID")
+	}
+	peer, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(15 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	call := func(ctx context.Context) error {
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
+			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+	}
+	if err := call(context.Background()); err != nil {
+		t.Fatalf("warm RDMA connection: %v", err)
+	}
+	if err := peer.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Signal(syscall.SIGCONT)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- call(ctx) }()
+	pending := make(chan error, 1)
+	go func() { pending <- call(context.Background()) }()
+	select {
+	case err := <-cancelled:
+		t.Fatalf("paused peer unexpectedly completed RPC: %v", err)
+	case err := <-pending:
+		t.Fatalf("paused peer unexpectedly completed RPC: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-cancelled:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled call: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("context cancellation did not release the Go caller")
+	}
+	started := time.Now()
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(started); elapsed >= 5*time.Second {
+		t.Fatalf("close waited for the call deadline: %s", elapsed)
+	}
+	if err := <-pending; !errors.Is(err, ErrUnknown) && !errors.Is(err, ErrNotSent) {
+		t.Fatalf("pending call after close: %v", err)
+	}
+	if err := call(context.Background()); !errors.Is(err, ErrNotSent) {
+		t.Fatalf("closed client accepted a new call: %v", err)
+	}
+}

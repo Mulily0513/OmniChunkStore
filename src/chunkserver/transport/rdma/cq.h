@@ -177,7 +177,7 @@ public:
     completion_queue(const int cqe, protection_domain& pd)
       : _cq{::ibv_create_cq(pd.device_context(), cqe, nullptr, nullptr, 0)} {
         if (not _cq) {
-            throw std::runtime_error{"create cq failed"};
+            throw unavailable{"create cq failed"};
         }
     }
 

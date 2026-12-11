@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	datapolicy "omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
@@ -67,7 +69,7 @@ func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
 		close(monitorDone)
 	}()
 
-	client, err := New([]string{monitorListener.Addr().String()}, datatcp.New(time.Second, time.Second, 0))
+	client, err := New([]string{monitorListener.Addr().String()}, datapolicy.NewDataRPC(datatcp.New(time.Second, time.Second, 0), nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,13 +77,13 @@ func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if target.PGID != 0 || target.OSDID != 1 || target.Host != "127.0.0.1" || target.Port != 14000 {
+	if target.PGID != 0 || target.OSDID != 1 || len(target.Endpoints) != 1 || target.Endpoints[0] != (Endpoint{TransportTCP, "127.0.0.1", 14000}) {
 		t.Fatalf("target = %+v", target)
 	}
 	// The leader RPC connection has already closed. A second resolution must
 	// reuse the discovered hint instead of requiring another network round trip.
 	second, err := client.Resolve(context.Background(), 1, "chunk-2")
-	if err != nil || second != target {
+	if err != nil || !reflect.DeepEqual(second, target) {
 		t.Fatalf("cached target = %+v, %v", second, err)
 	}
 	monitorServer.Stop()
@@ -141,7 +143,7 @@ func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 	t.Cleanup(server.Stop)
 	transport := datatcp.New(time.Second, time.Second, 0)
 	t.Cleanup(func() { transport.Close() })
-	c, err := New([]string{listener.Addr().String()}, transport)
+	c, err := New([]string{listener.Addr().String()}, datapolicy.NewDataRPC(transport, nil))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,11 +184,11 @@ func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 
 func TestLeaderHintRespectsExclusionAndPoolInvalidation(t *testing.T) {
 	c := &Client{monitors: []string{"unused"}, maps: make(map[uint64]cachedMap), leaders: make(map[pgKey]cachedTarget)}
-	target := Target{PoolID: 1, PGID: 0, OSDID: 1, Host: "127.0.0.1", Port: 14000}
+	target := Target{PoolID: 1, PGID: 0, OSDID: 1, Endpoints: []Endpoint{{TransportTCP, "127.0.0.1", 14000}}}
 	c.leaders[pgKey{1, 0}] = cachedTarget{target, time.Now().Add(time.Second)}
 	c.leaders[pgKey{2, 0}] = cachedTarget{Target{PoolID: 2}, time.Now().Add(time.Second)}
 	pg := PG{PoolID: 1, ID: 0, Replicas: []int32{1}}
-	if got, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, nil); err != nil || got != target {
+	if got, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, nil); err != nil || !reflect.DeepEqual(got, target) {
 		t.Fatalf("cached target = %+v, %v", got, err)
 	}
 	if _, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, map[int32]struct{}{1: {}}); err == nil {

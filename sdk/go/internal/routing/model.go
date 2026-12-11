@@ -1,5 +1,7 @@
 package routing
 
+import "omnistorage/sdk/go/internal/transport"
+
 // ClusterMap is the transport-neutral placement view built from the Monitor's
 // Protobuf response. It contains no wire encoding; requests and responses use
 // the generated Monitor Protobuf messages.
@@ -20,9 +22,40 @@ type OSD struct {
 
 type Shard struct {
 	ID             uint32
-	Port           uint16
-	TCPHost        string
+	Endpoints      []Endpoint
+	LegacyPort     uint16
 	TypedEndpoints bool
+}
+
+type Transport = transport.Transport
+
+const (
+	TransportTCP  = transport.TCP
+	TransportRDMA = transport.RDMA
+)
+
+type Endpoint = transport.Endpoint
+
+func (s Shard) endpoints(legacyHost string) []Endpoint {
+	if s.TypedEndpoints {
+		return s.Endpoints
+	}
+	if s.LegacyPort != 0 && legacyHost != "" {
+		return []Endpoint{{Transport: TransportTCP, Address: legacyHost, Port: s.LegacyPort}}
+	}
+	return nil
+}
+
+func (s Shard) endpoint(transport Transport, legacyHost string) Endpoint {
+	for _, endpoint := range s.Endpoints {
+		if endpoint.Transport == transport {
+			return endpoint
+		}
+	}
+	if !s.TypedEndpoints && transport == TransportTCP {
+		return Endpoint{Transport: transport, Address: legacyHost, Port: s.LegacyPort}
+	}
+	return Endpoint{}
 }
 
 type PG struct {
