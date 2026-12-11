@@ -18,7 +18,8 @@
 
 enum {
     SNAP_WRITE = 1,
-    SNAP_READ
+    SNAP_READ,
+    SNAP_ECHO
 };
 
 static const char* g_json_conf{nullptr};
@@ -55,7 +56,7 @@ static void usage()
     printf("   OMNISTORE_PG_OBJECT_COUNT      distinct suffixed objects in write mode, default 1\n");
     printf("   OMNISTORE_PG_IO_SIZE           payload size in bytes, default 4096\n");
     printf("   OMNISTORE_PG_EXTERNAL_BYTES   use a separate request payload buffer when set\n");
-    printf("   OMNISTORE_PG_MODE              write or read, default write\n");
+    printf("   OMNISTORE_PG_MODE              write, read or echo, default write\n");
 }
 
 static int parse_arg(int ch, char* arg)
@@ -165,6 +166,15 @@ static void snapshot_pg_stress(void* arg1)
             return;
         }
 
+        if (g_op_type == SNAP_ECHO) {
+            const int rc = cli->echo_payload(server->node_id, g_payload, [](int result) {
+                if (!result) std::puts("RDMA echo payload verified");
+                stop_app(result);
+            });
+            if (rc) stop_app(rc);
+            return;
+        }
+
         auto op = [cli, server]() {
             if (g_op_type == SNAP_WRITE) {
                 issue_next_write(cli, server);
@@ -243,6 +253,8 @@ int main(int argc, char* argv[])
             g_op_type = SNAP_WRITE;
         } else if (!strcmp(mode, "read")) {
             g_op_type = SNAP_READ;
+        } else if (!strcmp(mode, "echo")) {
+            g_op_type = SNAP_ECHO;
         } else {
             return -EINVAL;
         }

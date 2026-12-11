@@ -20,6 +20,7 @@
 #include "transport/generated/raft_msg.pb.h"
 #include <boost/property_tree/ptree_fwd.hpp>
 #include "runtime/core_sharded.h"
+#include "runtime/memory/dma_buffer_pool.h"
 #include "runtime/utils.h"
 #include <functional>
 #include <optional>
@@ -43,7 +44,8 @@ public:
     };
     static timing read_timing(const boost::property_tree::ptree&);
     pg_manager(int node_id, std::shared_ptr<connect_cache> connections,
-               int heartbeat_msec = 0, int lease_msec = 0, int election_msec = 0);
+               int heartbeat_msec = 0, int lease_msec = 0, int election_msec = 0,
+               std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools = {});
     ~pg_manager();
     void start(utils::context *complete, std::shared_ptr<const pg_event_handlers> events);
 
@@ -141,6 +143,7 @@ private:
     instance* find_pg(routed_shard shard, uint64_t pool, uint64_t pg);
     std::unique_ptr<mutable_runtime> _mutable;
     std::shared_ptr<connect_cache> _connections;
+    std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;
     using pg_key = std::pair<uint64_t, uint64_t>;
     std::vector<std::map<pg_key, registry_entry>> _instances;
     int _node_id;

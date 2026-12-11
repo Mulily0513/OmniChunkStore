@@ -169,6 +169,42 @@ struct Metrics::Impl {
       , spdk_bdev_io_time_us(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_spdk_bdev_io_time_microseconds")
           .Help("Cumulative SPDK bdev I/O time in microseconds.")
+          .Register(*registry))
+      , immutable_prepare_copy_bytes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_immutable_prepare_copy_bytes_total")
+          .Help("Immutable Prepare payload bytes copied from protobuf into Runtime DMA memory.")
+          .Register(*registry).Add({}))
+      , immutable_prepare_copies(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_immutable_prepare_copies_total")
+          .Help("Immutable Prepare payload copies into Runtime DMA memory.")
+          .Register(*registry).Add({}))
+      , rdma_shared_payload_mrs(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_rdma_shared_payload_mrs")
+          .Help("Active RDMA registrations of shared Runtime payload regions.")
+          .Register(*registry).Add({}))
+      , dma_pool_capacity(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_capacity_bytes")
+          .Help("Reserved Runtime DMA payload-pool capacity by Shard.")
+          .Register(*registry))
+      , dma_pool_free(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_free_bytes")
+          .Help("Unallocated Runtime DMA payload-pool capacity by Shard.")
+          .Register(*registry))
+      , dma_pool_leased(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_leased_payload_bytes")
+          .Help("Requested payload bytes held by live Runtime DMA leases.")
+          .Register(*registry))
+      , dma_pool_used(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_used_bytes")
+          .Help("DMA payload-pool bytes currently in use by Shard.")
+          .Register(*registry))
+      , dma_pool_peak_used(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_peak_used_bytes")
+          .Help("Peak DMA payload-pool bytes in use since OSD startup by Shard.")
+          .Register(*registry))
+      , dma_pool_allocation_failures(&prometheus::BuildGauge()
+          .Name("omnistore_chunkserver_dma_pool_allocation_failures")
+          .Help("Cumulative failed DMA payload-pool allocation attempts by Shard.")
           .Register(*registry)) {
         exposer->RegisterCollectable(registry);
     }
@@ -201,6 +237,16 @@ struct Metrics::Impl {
     prometheus::Family<prometheus::Gauge>* spdk_reactor_idle_tsc;
     prometheus::Family<prometheus::Gauge>* spdk_bdev_queue_depth;
     prometheus::Family<prometheus::Gauge>* spdk_bdev_io_time_us;
+    prometheus::Counter* immutable_prepare_copy_bytes;
+    prometheus::Counter* immutable_prepare_copies;
+    prometheus::Gauge* rdma_shared_payload_mrs;
+    prometheus::Family<prometheus::Gauge>* dma_pool_capacity;
+    prometheus::Family<prometheus::Gauge>* dma_pool_free;
+    prometheus::Family<prometheus::Gauge>* dma_pool_leased;
+    prometheus::Family<prometheus::Gauge>* dma_pool_used;
+    prometheus::Family<prometheus::Gauge>* dma_pool_peak_used;
+    prometheus::Family<prometheus::Gauge>* dma_pool_allocation_failures;
+    std::function<void()> dma_pool_sampler;
 
     using operation_key = std::tuple<std::string, bool>;
     using stage_key = std::tuple<std::string, std::string, bool>;
@@ -211,6 +257,12 @@ struct Metrics::Impl {
     metric_handles<stage_key, prometheus::Histogram> stage_handles;
     metric_handles<operation_key, prometheus::Histogram> raft_latency_handles;
     metric_handles<object_stage_key, prometheus::Histogram> object_stage_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_capacity_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_free_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_leased_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_used_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_peak_used_handles;
+    metric_handles<uint32_t, prometheus::Gauge> dma_allocation_failure_handles;
 
     struct raft_snapshot {
         uint64_t entry_queue_depth{0};
@@ -487,6 +539,7 @@ void Metrics::remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id)
 void Metrics::observe_spdk(const bool sample_bdev) noexcept {
     if (!_impl) return;
     try {
+        if (sample_bdev && _impl->dma_pool_sampler) _impl->dma_pool_sampler();
         spdk_thread_stats stats{};
         if (spdk_thread_get_stats(&stats) != 0) return;
         auto* thread = spdk_get_thread();
@@ -541,6 +594,56 @@ void Metrics::observe_spdk(const bool sample_bdev) noexcept {
         }
     } catch (...) {
     }
+}
+
+void Metrics::observe_rdma_shared_payload_mrs(uint64_t count) noexcept {
+    if (_impl) _impl->rdma_shared_payload_mrs->Set(static_cast<double>(count));
+}
+
+void Metrics::set_dma_buffer_pool_sampler(std::function<void()> sampler) {
+    if (_impl) _impl->dma_pool_sampler = std::move(sampler);
+}
+
+void Metrics::observe_dma_buffer_pool(const uint32_t shard,
+                                      const uint64_t capacity_bytes,
+                                      const uint64_t used_bytes,
+                                      const uint64_t peak_used_bytes,
+                                      const uint64_t allocation_failures,
+                                      const uint64_t leased_payload_bytes) noexcept {
+    if (!_impl) return;
+    try {
+        const auto label = std::to_string(shard);
+        _impl->dma_capacity_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_capacity->Add({{"shard", label}});
+        }).Set(static_cast<double>(capacity_bytes));
+        _impl->dma_free_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_free->Add({{"shard", label}});
+        }).Set(static_cast<double>(capacity_bytes - std::min(capacity_bytes, used_bytes)));
+        _impl->dma_used_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_used->Add({{"shard", label}});
+        }).Set(static_cast<double>(used_bytes));
+        _impl->dma_leased_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_leased->Add({{"shard", label}});
+        }).Set(static_cast<double>(leased_payload_bytes));
+        _impl->dma_peak_used_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_peak_used->Add({{"shard", label}});
+        }).Set(static_cast<double>(peak_used_bytes));
+        _impl->dma_allocation_failure_handles.get(shard, [&]() -> auto& {
+            return _impl->dma_pool_allocation_failures->Add({{"shard", label}});
+        }).Set(static_cast<double>(allocation_failures));
+    } catch (...) {
+    }
+}
+
+void Metrics::observe_immutable_prepare_copy(uint64_t bytes) noexcept {
+    if (!_impl || !bytes) return;
+    _impl->immutable_prepare_copy_bytes->Increment(static_cast<double>(bytes));
+    _impl->immutable_prepare_copies->Increment();
+}
+
+void observe_immutable_prepare_copy(uint64_t bytes) noexcept {
+    if (auto* metrics = global_metrics.load(std::memory_order_acquire))
+        metrics->observe_immutable_prepare_copy(bytes);
 }
 
 void set_global(Metrics* metrics) noexcept {

@@ -25,6 +25,11 @@ struct response_bytes {
         output.WriteRawMaybeAliased(data.get(), static_cast<int>(size));
     }
 
+    void materialize(google::protobuf::Message& message) const {
+        const auto* field = message.GetDescriptor()->FindFieldByNumber(field_number);
+        message.GetReflection()->SetString(&message, field, std::string(data.get(), size));
+    }
+
     size_t encoded_size() const {
         using wire = google::protobuf::internal::WireFormatLite;
         return wire::TagSize(field_number, wire::TYPE_BYTES) + wire::LengthDelimitedSize(size);

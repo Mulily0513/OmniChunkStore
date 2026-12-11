@@ -22,6 +22,7 @@
 
 #include "transport/rpc/rpc_client.h"
 #include "runtime/core_sharded.h"
+#include "runtime/memory/dma_buffer_pool.h"
 #include "runtime/utils.h"
 #include "observability/metrics.h"
 
@@ -30,7 +31,8 @@ public:
     using connect_ptr = std::shared_ptr<msg::rpc_connection>;
     using connect_listener = std::function<void(bool, msg::rpc_connection*)>;
 
-    connect_cache(core_sharded& runtime, boost::property_tree::ptree& conf);
+    connect_cache(core_sharded& runtime, boost::property_tree::ptree& conf,
+                  const std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>>& payload_pools = {});
 
     connect_cache(const connect_cache&) = delete;
     connect_cache& operator=(const connect_cache&) = delete;

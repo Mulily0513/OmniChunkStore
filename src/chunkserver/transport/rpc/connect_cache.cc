@@ -1,7 +1,9 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "transport/rpc/connect_cache.h"
 
-connect_cache::connect_cache(core_sharded& shards, boost::property_tree::ptree& settings)
+connect_cache::connect_cache(
+  core_sharded& shards, boost::property_tree::ptree& settings,
+  const std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>>& payload_pools)
   : _runtime(shards)
   , _shard_count(shards.count())
   , _cache(_shard_count)
@@ -10,7 +12,8 @@ connect_cache::connect_cache(core_sharded& shards, boost::property_tree::ptree& 
     for (uint32_t shard = 0; shard < _shard_count; ++shard) {
         _clients.push_back(std::make_unique<msg::rpc_client>(
           "connect_cache" + std::to_string(shard), shards.thread_for_shard(shard), settings,
-          spdk_env_get_socket_id(shards.shard_cores()[shard])));
+          spdk_env_get_socket_id(shards.shard_cores()[shard]),
+          shard < payload_pools.size() ? payload_pools[shard] : nullptr));
     }
     for (auto& client : _clients) client->start();
 }

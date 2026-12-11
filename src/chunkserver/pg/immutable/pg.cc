@@ -14,6 +14,7 @@
 #include <optional>
 
 namespace immutable {
+using runtime::memory::dma_buffer;
 namespace {
 using clock = std::chrono::steady_clock;
 
@@ -43,10 +44,11 @@ const char* record_operation(osd::immutable_record::State state) {
 
 pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
        spdk_blob* config_blob, osd::immutable_config config,
-       object_store::container objects, std::shared_ptr<connect_cache> connections)
+       object_store::container objects, std::shared_ptr<connect_cache> connections,
+       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool)
   : _node(node), _shard(shard), _pool(pool), _id(id), _config_blob(config_blob),
     _config(std::move(config)), _objects(global_blobstore(shard), global_io_channel(shard)),
-    _connections(std::move(connections)) {
+    _connections(std::move(connections)), _payload_pool(std::move(payload_pool)) {
     _objects.set_pg(std::to_string(pool) + "." + std::to_string(id));
     _objects.load(std::move(objects));
 }
@@ -104,32 +106,40 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
     rc = request.sha256() == digest(request.data()) ? 0 : -EINVAL;
     observability::observe_stage("immutable_prepare", "checksum", elapsed_us(checksum_started), rc);
     if (rc) { done(rc); return; }
+
     const auto buffer_started = clock::now();
-    auto size = std::max<size_t>(1, request.data().size());
-    auto* buffer = static_cast<char*>(spdk_zmalloc(utils::align_up<size_t>(size, 4096),
-        4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA));
-    if (!buffer) {
+    const size_t logical_size = std::max<size_t>(1, request.data().size());
+    auto payload = _payload_pool ? _payload_pool->allocate(logical_size)
+                                 : runtime::memory::dma_buffer{};
+    if (!payload) {
         observability::observe_stage("immutable_prepare", "buffer_copy", elapsed_us(buffer_started), -ENOMEM);
-        done(-ENOMEM); return;
+        done(-ENOMEM);
+        return;
     }
-    std::memcpy(buffer, request.data().data(), request.data().size());
+    if (request.data().empty()) payload.data()[0] = '\0';
+    else std::memcpy(payload.data(), request.data().data(), request.data().size());
+    observability::observe_immutable_prepare_copy(request.data().size());
+    const auto io_size = utils::align_up<size_t>(logical_size, object_store::unit_size);
+    if (io_size > logical_size) std::memset(payload.data() + logical_size, 0, io_size - logical_size);
     observability::observe_stage("immutable_prepare", "buffer_copy", elapsed_us(buffer_started), 0);
+
     value.set_state(osd::immutable_record::PREPARED);
     value.set_sha256(request.sha256());
     value.set_size(request.data().size());
     value.set_epoch(_config.epoch());
     auto name = request.object_name();
-    _objects.write_unpublished(name, buffer, size,
-      [self = shared_from_this(), name, value, buffer, started = clock::now(),
-       done = std::move(done)](void*, int rc) mutable {
+    auto* data = payload.data();
+    _objects.write_unpublished(name, data, logical_size,
+      [self = shared_from_this(), name, value, payload = std::move(payload),
+       started = clock::now(), done = std::move(done)](void*, int rc) mutable {
         // Pooled blobs defer name/size persistence to the PREPARED record.
         // The pool-miss path still includes normal create/open persistence.
         const auto us = elapsed_us(started);
         observability::observe_stage("immutable_prepare", "data_write", us, rc);
         observability::observe_object_stage("immutable_prepare", "data_write", value.size(), us, rc);
-        spdk_free(buffer);
+        payload = {}; // The async BlobStore write has completed; its DMA lease ends here.
         if (rc) { done(rc); return; }
-        // Data is durable before the prepared record can become durable.
+        // Preserve the data-before-record durability order.
         storage_flush(self->_shard, measured("immutable_prepare", "data_flush",
           [self, name, value, done = std::move(done)](int rc) mutable {
           if (rc) { done(rc); return; }
@@ -291,23 +301,24 @@ void pg::read(const osd::read_request* request, osd::read_reply* response,
         response->set_state(0); done->Run(); return;
     }
     const auto allocation_started = std::chrono::steady_clock::now();
-    auto* buffer = static_cast<char*>(spdk_zmalloc(utils::align_up<size_t>(std::max<uint32_t>(size, 1), 4096),
-        4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA));
+    auto payload = _payload_pool ? _payload_pool->allocate(std::max<uint32_t>(size, 1))
+                                 : runtime::memory::dma_buffer{};
     const auto allocation_us = elapsed_us(allocation_started);
-    observability::observe_stage("read", "buffer_allocate", allocation_us, buffer ? 0 : -ENOMEM);
+    observability::observe_stage("read", "buffer_allocate", allocation_us, payload ? 0 : -ENOMEM);
     observability::observe_object_stage("read", "buffer_allocate", size,
-        allocation_us, buffer ? 0 : -ENOMEM);
-    if (!buffer) { response->set_state(-ENOMEM); done->Run(); return; }
-    // Readers can share immutable bytes; only mutation/reclamation is excluded.
+        allocation_us, payload ? 0 : -ENOMEM);
+    if (!payload) { response->set_state(-ENOMEM); done->Run(); return; }
+
     ++_readers[request->object_name()];
-    _objects.read(request->object_name(), 0, buffer, std::max<uint32_t>(size, 1),
-      [self = shared_from_this(), request, response, done, buffer, size, controller](void*, int rc) {
-        std::shared_ptr<const char> owner;
+    auto* data = payload.data();
+    _objects.read(request->object_name(), 0, data, std::max<uint32_t>(size, 1),
+      [self = shared_from_this(), request, response, done, payload = std::move(payload), size, controller](void*, int rc) mutable {
+        std::shared_ptr<dma_buffer> owner;
         osd::immutable_record value;
         if (!rc) rc = self->record(request->object_name(), &value);
         if (!rc) {
             const auto checksum_started = std::chrono::steady_clock::now();
-            if (digest(std::string_view(buffer, size)) != value.sha256()) rc = -EILSEQ;
+            if (pg::digest(std::string_view(payload.data(), size)) != value.sha256()) rc = -EILSEQ;
             const auto checksum_us = elapsed_us(checksum_started);
             observability::observe_stage("read", "checksum", checksum_us, rc);
             observability::observe_object_stage("read", "checksum", size, checksum_us, rc);
@@ -317,24 +328,28 @@ void pg::read(const osd::read_request* request, osd::read_reply* response,
             const auto returned_bytes = std::min<uint64_t>(request->length(), size - request->offset());
             auto* transport = dynamic_cast<msg::rpc_controller*>(controller);
             bool handed_off = false;
-            // Small replies retain the original allocation/copy/free path.
             if (transport && returned_bytes >= 1024 * 1024) {
-                owner = std::shared_ptr<const char>(buffer, [](const char* p) {
-                    spdk_free(const_cast<char*>(p));
-                });
-                handed_off = transport->attach_response_bytes(*response, osd::read_reply::kDataFieldNumber,
-                    std::shared_ptr<const char>(owner, buffer + request->offset()), returned_bytes);
+                try {
+                    owner = std::make_shared<dma_buffer>(payload);
+                } catch (...) {
+                    owner.reset();
+                }
+                if (owner) {
+                    handed_off = transport->attach_response_bytes(*response, osd::read_reply::kDataFieldNumber,
+                        std::shared_ptr<const char>(owner, owner->data() + request->offset()), returned_bytes);
+                }
             }
-            if (!handed_off) response->set_data(buffer + request->offset(), returned_bytes);
+            if (!handed_off)
+                response->set_data(payload.data() + request->offset(), returned_bytes);
             const auto copy_us = elapsed_us(copy_started);
             const auto* stage = handed_off ? "response_handoff" : "response_copy";
             observability::observe_stage("read", stage, copy_us, 0);
             observability::observe_object_stage("read", stage, returned_bytes, copy_us, 0);
         }
-        if (!owner) spdk_free(buffer);
         auto reader = self->_readers.find(request->object_name());
         if (--reader->second == 0) self->_readers.erase(reader);
-        response->set_state(rc); done->Run();
+        response->set_state(rc);
+        done->Run();
       }, nullptr);
 }
 

@@ -14,6 +14,7 @@
 #include "transport/rdma/cq.h"
 #include "transport/rdma/socket.h"
 #include "transport/rdma/transport_data.h"
+#include <spdk/string.h>
 #include "transport/rdma/work_request_id.h"
 #include "transport/rdma/controller.h"
 #include "runtime/simple_poller.h"
@@ -227,7 +228,9 @@ public:
     server() = delete;
 
     // The caller owns the SPDK thread and keeps it alive through stop().
-    server(::spdk_thread* thread, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
+    server(::spdk_thread* thread, std::shared_ptr<options> opts,
+           int sock_id = SPDK_ENV_SOCKET_ID_ANY,
+           std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {})
       : _thread{thread}
       , _rdma_server_cm_poller{_thread}
       , _rdma_server_io_poller{_thread}
@@ -247,7 +250,7 @@ public:
       , _data_pool{std::make_shared<memory_pool<::ibv_send_wr>>(
         _pd->value(), "srv_data",
         _opts->data_memory_pool_capacity,
-        _opts->data_memory_pool_element_size, 0, _sock_id)} {
+        _opts->data_memory_pool_element_size, 0, _sock_id, std::move(payload_pool))} {
         if (_opts->bind_address.empty()) {
             auto ipv4_address = _dev->get_ipv4(_opts->ep->device_name);
 
@@ -516,8 +519,10 @@ private:
             if (result != status::success) {
                 task->response_data->serialize_data(&header);
             } else {
+                auto bytes = task->rpc_ctrlr->take_response_bytes();
+                // Registered response_data owns the encoded bytes after this call.
                 task->response_data->serialize_data(&header, reply_meta_size, task->response_body.get(),
-                                                    task->rpc_ctrlr->attached_response_bytes());
+                                                    bytes.get());
             }
             task->reply_serialized = true;
         }
@@ -540,6 +545,28 @@ private:
         SPDK_DEBUGLOG(msg, "task id is %d, status is success\n", task->id);
         task->response_data = std::make_unique<transport_data>(
           task->id, response_size, _meta_pool, _data_pool);
+        if (!task->response_data->fits_pool_capacity()) {
+            SPDK_WARNLOG("RDMA reply for task %u exceeds configured pool capacity" "\n", task->id);
+            (void)task->rpc_ctrlr->take_response_bytes();
+            task->response_body.reset();
+            make_response_data(task, status::server_error);
+            return;
+        }
+        // A response waiting for an encoding slot must not hold a DMA slot
+        // that another pending response needs in order to make progress.
+        if (!task->response_data->is_ready()) {
+            if (auto bytes = task->rpc_ctrlr->take_response_bytes()) {
+                // At most eight staged payloads of up to 4 MiB per Shard.
+                constexpr size_t max_staged_replies = 8;
+                constexpr size_t max_staged_bytes = 4 * 1024 * 1024;
+                if (_reply_task_list.size() >= max_staged_replies || bytes->size > max_staged_bytes) {
+                    task->response_body.reset();
+                    make_response_data(task, status::server_error);
+                    return;
+                }
+                bytes->materialize(*task->response_body);
+            }
+        }
     }
 
     void on_response(rpc_task* task) {
@@ -760,6 +787,14 @@ private:
             return SPDK_POLLER_IDLE;
         }
 
+        if (!task->request_data->fits_pool_capacity()) {
+            task->request_data.reset();
+            make_response_data(task.get(), status::bad_request_body);
+            _reply_task_list.push_back(std::move(task));
+            _task_list.pop_front();
+            return SPDK_POLLER_BUSY;
+        }
+
         if (not task->request_data->is_ready()) {
             SPDK_DEBUGLOG(msg, "rpc task %d, transport data is not complete\n", task->id);
             return SPDK_POLLER_IDLE;
@@ -844,6 +879,14 @@ private:
             if (is_new_task or is_inlined) {
                 if (task_it != conn->rpc_tasks.end()) {
                     SPDK_ERRLOG("Duplicate active RDMA RPC id %u\n", task_id);
+                    close_connection(conn.get());
+                    return true;
+                }
+                // Leave existing RPCs and their release notifications able to drain.
+                const auto queued = _task_list.size() + _read_task_list.size() +
+                    _on_fligh_tasks.size() + _reply_task_list.size();
+                if (queued >= _opts->metadata_memory_pool_capacity) {
+                    SPDK_WARNLOG("RDMA shard RPC backlog exhausted; closing overloaded connection" "\n");
                     close_connection(conn.get());
                     return true;
                 }

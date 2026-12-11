@@ -2,6 +2,7 @@
 #pragma once
 #include "pg/types.h"
 #include "localstore/objectstore/object_store.h"
+#include "runtime/memory/dma_buffer_pool.h"
 #include "transport/generated/internal_osd.pb.h"
 #include <memory>
 #include <map>
@@ -23,7 +24,8 @@ class pg : public std::enable_shared_from_this<pg> {
 public:
     pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
        spdk_blob* config_blob, osd::immutable_config config,
-       object_store::container objects, std::shared_ptr<connect_cache> connections);
+       object_store::container objects, std::shared_ptr<connect_cache> connections,
+       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     int primary() const { return _config.members(0); }
     int status() const;
     void freeze() { _frozen = true; }
@@ -52,6 +54,7 @@ private:
     osd::immutable_config _config;
     object_store _objects;
     std::shared_ptr<connect_cache> _connections;
+    std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     std::set<std::string> _busy, _replica_busy;
     // Async read pins prevent reclamation without serializing immutable readers.
     std::map<std::string, uint32_t> _readers;
@@ -61,8 +64,10 @@ private:
 using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
-            std::shared_ptr<connect_cache> connections, pg_complete complete);
+            std::shared_ptr<connect_cache> connections,
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
             std::shared_ptr<pg>* result);
 }

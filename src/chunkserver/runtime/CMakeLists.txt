@@ -4,6 +4,7 @@ compile_library(
     core_sharded.cc
     get_core.cc
     memory/buffer_pool.cc
+    memory/dma_buffer_pool.cc
     memory/spdk_buffer.cc
   DEPS
     spdk::spdk

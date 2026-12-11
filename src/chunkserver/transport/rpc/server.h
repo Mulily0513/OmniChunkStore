@@ -11,6 +11,8 @@
 
 struct spdk_poller;
 
+namespace runtime::memory { class dma_buffer_pool; }
+
 namespace google::protobuf { class Service; class RpcController; class MessageLite; }
 
 namespace msg {
@@ -23,7 +25,8 @@ public:
     ~rpc_server();
 
     bool configure(const boost::property_tree::ptree& settings);
-    void resize(uint32_t shards);
+    void resize(uint32_t shards,
+                const std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>>& payload_pools = {});
     void start_shard(uint32_t shard, const std::string& state_dir,
                      const boost::property_tree::ptree& settings,
                      std::span<google::protobuf::Service* const> services);
@@ -50,6 +53,7 @@ private:
     std::vector<std::unique_ptr<tcp::server>> _tcp_servers;
     std::vector<spdk_poller*> _tcp_server_io_pollers;
     std::vector<std::unique_ptr<rdma::server>> _rdma_servers;
+    std::vector<std::weak_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;
     std::unique_ptr<rdma::write_ring_registry> _write_rings;
 };
 }

@@ -422,6 +422,26 @@ public:
         return err::E_SUCCESS;
     }
 
+    int echo_payload(int node, const std::string& payload, std::function<void(int)> done) {
+        auto stub = _get_internal_stub(0, node);
+        if (!stub) return err::PEER_NOT_CONNECTED;
+        struct echo_call final : google::protobuf::Closure {
+            msg::rpc_controller controller;
+            osd::bench_request request;
+            osd::bench_response response;
+            std::function<void(int)> completion;
+            void Run() override {
+                std::unique_ptr<echo_call> self(this);
+                completion(controller.Failed() || response.resp() != request.req() ? -EIO : 0);
+            }
+        };
+        auto* call = new echo_call;
+        call->request.set_req(payload);
+        call->completion = std::move(done);
+        stub->process_rpc_bench(&call->controller, &call->request, &call->response, call);
+        return 0;
+    }
+
     void set_leader_id(int32_t leader_id){
         _leader_id = leader_id;
     }

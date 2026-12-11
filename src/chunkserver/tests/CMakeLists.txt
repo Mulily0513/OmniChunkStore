@@ -31,6 +31,24 @@ target_include_directories(test_blob_read PRIVATE
 )
 
 add_executable(test_buffer_pool test_buffer_pool.cc ../runtime/memory/buffer_pool.cc)
+add_executable(test_dma_buffer_pool test_dma_buffer_pool.cc ../runtime/memory/dma_buffer_pool.cc)
+target_include_directories(test_dma_buffer_pool PRIVATE
+  ${COMMON_INCLUDE_DIRS}
+  ${OMNISTORE_DEPS_INSTALL_DIR}/include
+  ${OMNISTORE_SPDK_BUILD_DIR}/include
+)
+
+add_executable(test_rdma_memory_pool
+  test_rdma_memory_pool.cc
+  ../runtime/memory/dma_buffer_pool.cc
+)
+target_link_libraries(test_rdma_memory_pool PRIVATE protobuf::libprotobuf)
+target_include_directories(test_rdma_memory_pool PRIVATE
+  ${COMMON_INCLUDE_DIRS}
+  ${OMNISTORE_DEPS_INSTALL_DIR}/include
+  ${OMNISTORE_SPDK_BUILD_DIR}/include
+)
+
 target_include_directories(test_buffer_pool PRIVATE
   ${COMMON_INCLUDE_DIRS}
   ${OMNISTORE_DEPS_INSTALL_DIR}/include

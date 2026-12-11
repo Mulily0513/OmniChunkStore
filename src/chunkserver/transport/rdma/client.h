@@ -402,11 +402,22 @@ public:
         }
 
         void enqueue_request(std::unique_ptr<rpc_request> req, bool priority_req) {
+            const auto& queue = priority_req ? _priority_onflight_requests : _onflight_requests;
+            if (queue.size() >= _opts->metadata_memory_pool_capacity) {
+                req->ctrlr->SetFailed("RDMA request queue capacity exhausted");
+                req->closure->Run();
+                return;
+            }
             OMNISTORE_DUR_MAP_EMPLACE_END(_enqueue_dur_map, req->request_key);
             req->request_data = std::make_unique<transport_data>(
               req->request_key,
               req->body_size + request_meta_size,
               _meta_pool, _data_pool);
+            if (!req->request_data->fits_pool_capacity()) {
+                req->ctrlr->SetFailed("RDMA request exceeds configured pool capacity");
+                req->closure->Run();
+                return;
+            }
             if (priority_req) {
                 if (_priority_onflight_requests.empty()) {
                     _busy_priority_list->push_back(shared_from_this());
@@ -762,6 +773,7 @@ public:
             }
 
             auto& req = _send_read_requests.front();
+            if (!req->reply_data->is_ready()) return false;
             auto err = send_read_request(req->reply_data.get());
             if (err) {
                 if (err->err.value() == ENOMEM) {
@@ -949,11 +961,8 @@ public:
                             break;
                         }
 
-                        if (not req_it->second->reply_data->is_ready()) {
-                            SPDK_DEBUGLOG(
-                              msg,
-                              "request key %d, transport data is not ready\n",
-                              req_it->second->request_key);
+                        if (!req_it->second->reply_data->fits_pool_capacity()) {
+                            fail_after_disconnect(*req_it->second, "RDMA reply exceeds configured pool capacity");
                             break;
                         }
 
@@ -1316,7 +1325,9 @@ public:
     client() = delete;
 
     // Thread is passed by caller and must be released by caller
-    client(std::string name, ::spdk_thread* thread, std::shared_ptr<options> opts, int sock_id = SPDK_ENV_SOCKET_ID_ANY)
+    client(std::string name, ::spdk_thread* thread, std::shared_ptr<options> opts,
+           int sock_id = SPDK_ENV_SOCKET_ID_ANY,
+           std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {})
       : _opts{opts}
       , _dev{std::make_shared<device>()}
       , _pd{std::make_unique<protection_domain>(_dev, _opts->ep->device_name)}
@@ -1333,7 +1344,7 @@ public:
       , _data_pool{std::make_shared<memory_pool<::ibv_send_wr>>(
         _pd->value(), OMNISTORE_FMT_1("%1%_d", name),
         _opts->data_memory_pool_capacity,
-        _opts->data_memory_pool_element_size, 0, _sock_id)} {}
+        _opts->data_memory_pool_element_size, 0, _sock_id, std::move(payload_pool))} {}
 
     client(const client&) = delete;
 

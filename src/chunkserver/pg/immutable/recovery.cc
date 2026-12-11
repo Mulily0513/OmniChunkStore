@@ -25,6 +25,7 @@ struct create_context {
     std::string config_bytes;
     osd::immutable_config config;
     std::shared_ptr<connect_cache> connections;
+    std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool;
     pg_complete complete;
     spdk_blob* blob{nullptr};
     static void xattr(void* arg, const char* name, const void** value, size_t* length) {
@@ -40,14 +41,16 @@ struct create_context {
 
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
-            std::shared_ptr<connect_cache> connections, pg_complete complete) {
+            std::shared_ptr<connect_cache> connections,
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
+    if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }
     auto* ctx = new create_context{node, shard, pool, id,
         {shard, std::to_string(pool) + "." + std::to_string(id)}, config.SerializeAsString(),
-        config, std::move(connections), std::move(complete)};
+        config, std::move(connections), std::move(payload_pool), std::move(complete)};
     spdk_blob_opts opts;
     spdk_blob_opts_init(&opts, sizeof(opts));
     opts.num_clusters = 0;
@@ -65,7 +68,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             ctx->blob = blob;
             storage_flush(ctx->shard, [ctx](int rc) {
                 auto instance = std::make_shared<pg>(ctx->node, ctx->shard, ctx->pool, ctx->id,
-                    ctx->blob, ctx->config, object_store::container{}, ctx->connections);
+                    ctx->blob, ctx->config, object_store::container{}, ctx->connections, ctx->payload_pool);
                 if (rc) instance->freeze();
                 ctx->complete(rc, std::move(instance));
                 delete ctx;
@@ -76,10 +79,12 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
 
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
             std::shared_ptr<pg>* result) {
     const void* value = nullptr;
     size_t length = 0;
     osd::immutable_config config;
+    if (!payload_pool || !payload_pool->initialized()) return -ENOMEM;
     if (spdk_blob_get_xattr_value(config_blob, "immutable_config", &value, &length) ||
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;
@@ -87,7 +92,7 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     localstore::take_recovered_objects(shard, objects);
     // Restore the object index directly from the object blobs.
     *result = std::make_shared<pg>(node, shard, pool, id, config_blob,
-                                  std::move(config), std::move(objects), std::move(connections));
+                                  std::move(config), std::move(objects), std::move(connections), std::move(payload_pool));
     return 0;
 }
 }

@@ -13,6 +13,8 @@
 struct spdk_thread;
 struct spdk_poller;
 
+namespace runtime::memory { class dma_buffer_pool; }
+
 namespace msg {
 namespace rdma { class client; }
 namespace tcp { class client; }
@@ -22,7 +24,8 @@ public:
     using connection_ptr = std::shared_ptr<rpc_connection>;
     using connection_callback = std::function<void(bool, connection_ptr)>;
 
-    rpc_client(std::string name, spdk_thread*, boost::property_tree::ptree&, int socket);
+    rpc_client(std::string name, spdk_thread*, boost::property_tree::ptree&, int socket,
+               std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {});
     ~rpc_client();
 
     void start();

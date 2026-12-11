@@ -1,0 +1,296 @@
+// Copyright (c) 2026 OmniStore contributors. Licensed under Mulan PSL v2.
+#include "transport/rdma/memory_pool.h"
+#include "transport/rdma/transport_data.h"
+#include <google/protobuf/wrappers.pb.h>
+#undef ibv_reg_mr
+
+#include <cstdlib>
+#include <cstring>
+#include <cstdio>
+#include <vector>
+
+struct spdk_mempool {
+    std::vector<void*> objects;
+    std::vector<void*> available;
+};
+
+namespace {
+size_t allocation_calls = 0;
+size_t fail_allocation_call = 0;
+size_t register_calls = 0;
+int last_registration_access = 0;
+size_t deregister_calls = 0;
+bool fail_deregistration = false;
+size_t fail_registration_call = 0;
+size_t dma_frees = 0;
+size_t mempool_frees = 0;
+}
+
+extern "C" {
+uint32_t spdk_env_get_first_core() { return 2; }
+uint32_t spdk_env_get_next_core(uint32_t) { return SPDK_ENV_LCORE_ID_ANY; }
+uint32_t spdk_env_get_socket_id(uint32_t) { return 0; }
+void* spdk_zmalloc(size_t size, size_t align, uint64_t*, int, uint32_t) {
+    ++allocation_calls;
+    if (allocation_calls == fail_allocation_call) return nullptr;
+    void* result = nullptr;
+    if (posix_memalign(&result, align, size) != 0) return nullptr;
+    std::memset(result, 0, size);
+    return result;
+}
+void* spdk_malloc(size_t size, size_t align, uint64_t*, int, uint32_t) {
+    void* result = nullptr;
+    if (posix_memalign(&result, align, size) != 0) return nullptr;
+    return result;
+}
+void spdk_free(void* value) {
+    if (value) {
+        ++dma_frees;
+        std::free(value);
+    }
+}
+spdk_mempool* spdk_mempool_create(const char*, size_t count, size_t element_size, size_t, int) {
+    auto* result = new spdk_mempool;
+    for (size_t i = 0; i < count; ++i) {
+        auto* item = ::operator new(element_size);
+        result->objects.push_back(item);
+        result->available.push_back(item);
+    }
+    return result;
+}
+void spdk_mempool_free(spdk_mempool* pool) {
+    if (!pool) return;
+    ++mempool_frees;
+    for (auto* item : pool->objects) ::operator delete(item);
+    delete pool;
+}
+void* spdk_mempool_get(spdk_mempool* pool) {
+    if (!pool || pool->available.empty()) return nullptr;
+    auto* item = pool->available.back();
+    pool->available.pop_back();
+    return item;
+}
+void spdk_mempool_put(spdk_mempool* pool, void* item) {
+    if (pool && item) pool->available.push_back(item);
+}
+size_t spdk_mempool_count(const spdk_mempool* pool) {
+    return pool ? pool->available.size() : 0;
+}
+ibv_mr* ibv_reg_mr(ibv_pd*, void* address, size_t length, int access) {
+    ++register_calls;
+    last_registration_access = access;
+    if (register_calls == fail_registration_call) return nullptr;
+    auto* result = new ibv_mr{};
+    result->addr = address;
+    result->length = length;
+    result->lkey = static_cast<uint32_t>(register_calls);
+    result->rkey = static_cast<uint32_t>(register_calls + 100);
+    return result;
+}
+ibv_mr* ibv_reg_mr_iova2(ibv_pd*, void*, size_t, uint64_t, unsigned int) { return nullptr; }
+int ibv_dereg_mr(ibv_mr* region) {
+    if (fail_deregistration) return EBUSY;
+    ++deregister_calls;
+    delete region;
+    return 0;
+}
+void spdk_log(spdk_log_level, const char*, int, const char*, const char*, ...) {}
+}
+
+int main() {
+    using pool_type = msg::rdma::memory_pool<ibv_send_wr>;
+    auto* pd = reinterpret_cast<ibv_pd*>(uintptr_t{0x1000});
+    {
+        pool_type pool(pd, "pool", 3, 4096, 0, 0);
+        auto bulk = pool.get_bulk(2);
+        if (!bulk || !bulk[0] || !bulk[1] || pool.size() != 1) return 1;
+        auto* third = pool.get();
+        if (!third || pool.get() || pool.size() != 0) return 1;
+        if (pool.free() || deregister_calls != 0) return 1;
+        pool.put_bulk(std::move(bulk), 2);
+        if (pool.size() != 2) return 1;
+        pool.put(third);
+        pool.put(third);
+        if (pool.size() != 3) return 1;
+        auto* reused = pool.get();
+        if (!reused || reused->sge.addr == 0 || reused->sge.lkey == 0) return 1;
+        pool.put(reused);
+        if (!pool.free() || deregister_calls != 3 || allocation_calls != 2) return 1;
+    }
+
+    auto runtime_pool = std::make_shared<runtime::memory::dma_buffer_pool>(
+        runtime::memory::dma_buffer_pool::config{
+            .owner_shard = 0, .numa_node = 0, .block_size = 16384,
+            .block_count = 2, .alignment = 4096, .name = "shared_rdma_payload"});
+    if (!runtime_pool->init()) return 1;
+    const auto registrations_before_shared = register_calls;
+    {
+        pool_type pool(pd, "shared", 16, 3000, 0, 0, runtime_pool);
+        if (register_calls != registrations_before_shared + 1) return 1;
+        if (last_registration_access != (IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ)) return 1;
+        auto bulk = pool.get_bulk(6, 16384);
+        if (!bulk || pool.size() != 10 || runtime_pool->stats().blocks_in_use != 1) return 1;
+        auto* base = static_cast<char*>(runtime_pool->region_data());
+        const auto* first = bulk[0]->payload.data();
+        if (first < base || first >= base + runtime_pool->region_capacity_bytes()) return 1;
+        for (size_t i = 0; i < 6; ++i) {
+            if (bulk[i]->data != first + i * 3000 || bulk[i]->mr != bulk[0]->mr ||
+                bulk[i]->sge.lkey != bulk[0]->sge.lkey) return 1;
+        }
+        pool.put(bulk[0]);
+        if (runtime_pool->stats().blocks_in_use != 1) return 1;
+        if (bulk[5]->sge.length != 1384 || pool.get_bulk(5, 16384)) return 1;
+        pool.put_bulk(std::move(bulk), 6);
+        if (pool.size() != 16 || runtime_pool->stats().blocks_in_use != 0) return 1;
+
+        auto multi = pool.get_bulk(7, 20000);
+        if (!multi || runtime_pool->stats().blocks_in_use != 2 ||
+            multi[4]->payload.data() == multi[5]->payload.data() ||
+            multi[5]->data != multi[5]->payload.data() ||
+            runtime_pool->stats().leased_payload_bytes != 20000) return 1;
+        pool.put_bulk(std::move(multi), 7);
+        if (runtime_pool->stats().blocks_in_use != 0) return 1;
+
+        // The same Runtime allocation can back both a storage lease and an
+        // RDMA SGE; the network context retains a reference until completion.
+        auto storage_lease = runtime_pool->allocate(1024, true);
+        auto* borrowed = pool.get(storage_lease, 128, 512);
+        if (!borrowed || borrowed->data != storage_lease.data() + 128 ||
+            borrowed->sge.addr != reinterpret_cast<uint64_t>(storage_lease.data() + 128) ||
+            borrowed->sge.length != 512 || runtime_pool->stats().blocks_in_use != 1) return 1;
+        {
+            ibv_pd second_pd{};
+            pool_type second(&second_pd, "second-pd", 2, 2048, 0, 0, runtime_pool);
+            auto* peer = second.get(storage_lease, 128, 512);
+            if (!peer || peer->data != borrowed->data || peer->mr == borrowed->mr ||
+                peer->sge.lkey == borrowed->sge.lkey ||
+                runtime_pool->stats().blocks_in_use != 1) return 1;
+            second.put(peer);
+            if (!second.free()) return 1;
+        }
+        std::memset(borrowed->data, 0x5a, borrowed->sge.length);
+        if (storage_lease.data()[128] != 0x5a || storage_lease.data()[639] != 0x5a) return 1;
+        pool.put(borrowed);
+        if (runtime_pool->stats().blocks_in_use != 1) return 1;
+        storage_lease = {};
+        if (runtime_pool->stats().blocks_in_use != 0) return 1;
+
+        auto foreign_pool = std::make_shared<runtime::memory::dma_buffer_pool>(
+            runtime::memory::dma_buffer_pool::config{
+                .owner_shard = 0, .numa_node = 0, .block_size = 16384,
+                .block_count = 1, .alignment = 4096, .name = "foreign_pool"});
+        if (!foreign_pool->init()) return 1;
+        auto foreign = foreign_pool->allocate(512);
+        if (pool.get(foreign, 0, 128) || pool.get(foreign, 500, 32) ||
+            pool.get(foreign, 0, 0)) return 1;
+        foreign_pool->close();
+        foreign_pool.reset();
+        foreign = {};
+
+        auto closed_lease = runtime_pool->allocate(512);
+        if (!closed_lease) return 1;
+        runtime_pool->close();
+        if (pool.has_payload_capacity(128) || pool.get(std::move(closed_lease), 0, 128)) return 1;
+        const auto frees_before_retry = dma_frees;
+        fail_deregistration = true;
+        if (pool.free() || dma_frees != frees_before_retry || pool.get() ||
+            msg::rdma::shared_payload_mr_count.load() != 1) return 1;
+        fail_deregistration = false;
+
+        if (!pool.free()) return 1;
+    }
+    if (deregister_calls != registrations_before_shared + 2) return 1;
+    runtime_pool->close();
+    runtime_pool.reset();
+
+    const auto frees_before = deregister_calls;
+    allocation_calls = 0;
+    register_calls = 0;
+    fail_registration_call = 2;
+    bool registration_failed = false;
+    try {
+        pool_type pool(pd, "partial-registration", 3, 4096, 0, 0);
+    } catch (const std::runtime_error&) {
+        registration_failed = true;
+    }
+    fail_registration_call = 0;
+    if (!registration_failed || deregister_calls != frees_before + 1 || allocation_calls != 2)
+        return 1;
+
+    allocation_calls = 0;
+    fail_allocation_call = 2;
+    bool allocation_failed = false;
+    try {
+        pool_type pool(pd, "partial-allocation", 3, 4096, 0, 0);
+    } catch (const std::runtime_error&) {
+        allocation_failed = true;
+    }
+    fail_allocation_call = 0;
+    if (!allocation_failed || allocation_calls != 2) return 1;
+
+    {
+        using msg::rdma::transport_data;
+        auto dma = std::make_shared<runtime::memory::dma_buffer_pool>(
+          runtime::memory::dma_buffer_pool::config{0, 0, 4 * 1024 * 1024 + 4096, 4, 4096, "rpc_payload"});
+        if (!dma->init()) return 1;
+        auto data = std::make_shared<pool_type>(pd, "rpc_data", 4096, 8192, 0, 0, dma);
+        auto meta = std::make_shared<pool_type>(pd, "rpc_meta", 32, 1024);
+        msg::rdma::memory_pool<ibv_recv_wr> recv(pd, "rpc_recv", 1, 1024);
+        google::protobuf::BytesValue input, output;
+        input.set_value(std::string(4 * 1024 * 1024, char(0x5a)));
+        {
+            auto source = std::make_shared<runtime::memory::dma_buffer>(dma->allocate(input.value().size()));
+            auto occupied = dma->allocate(1);
+            auto occupied2 = dma->allocate(1);
+            auto occupied3 = dma->allocate(1);
+            if (!*source || !occupied || !occupied2 || !occupied3) return 1;
+            std::memcpy(source->data(), input.value().data(), source->size());
+            auto bytes = std::make_unique<msg::response_bytes>(msg::response_bytes{
+                1, std::shared_ptr<const char>(source, source->data()), source->size()});
+            source.reset();
+            transport_data waiting(2, bytes->encoded_size(), meta, data);
+            if (waiting.is_ready()) return 1;
+            google::protobuf::BytesValue staged;
+            bytes->materialize(staged);
+            bytes.reset();
+            if (staged.value() != input.value() || !waiting.is_ready()) return 1;
+            waiting.serialize_data(nullptr, 0, &staged);
+        }
+        const google::protobuf::BytesValue empty;
+        for (const size_t payload_size : {4U * 1024 * 1024, 8U * 1024 * 1024}) {
+        input.set_value(std::string(payload_size, char(0x5a)));
+        const auto owned = std::make_shared<const std::string>(input.value());
+        const msg::response_bytes attached{1, std::shared_ptr<const char>(owned, owned->data()), owned->size()};
+        for (const auto* external : {static_cast<const msg::response_bytes*>(nullptr), &attached}) {
+            transport_data sender(1, external ? external->encoded_size() : input.ByteSizeLong(), meta, data);
+            transport_data receiver(data);
+            if (!sender.is_ready() || sender.is_inlined()) return 1;
+            sender.serialize_data(nullptr, 0, external ? &empty : &input, external);
+            std::vector<runtime::memory::dma_buffer> held_slots;
+            while (auto slot = dma->allocate(1)) held_slots.push_back(std::move(slot));
+            if (held_slots.empty()) return 1;
+            auto* ctx = recv.get();
+            for (auto* wr = sender.make_send_request([] { return 1; }); wr; wr = wr->next) {
+                std::memcpy(ctx->data, reinterpret_cast<const void*>(wr->sg_list->addr), 1024);
+                receiver.from_net_context(ctx);
+            }
+            recv.put(ctx);
+            if (!receiver.is_metadata_complete() || receiver.is_ready()) return 1;
+            held_slots.clear();
+            if (!receiver.is_ready()) return 1;
+            size_t read_bytes = 0;
+            for (auto* wr = receiver.make_read_request([] { return 2; }); wr; wr = wr->next) {
+                read_bytes += wr->sg_list->length;
+                std::memcpy(reinterpret_cast<void*>(wr->sg_list->addr),
+                            reinterpret_cast<const void*>(wr->wr.rdma.remote_addr), wr->sg_list->length);
+            }
+            if (read_bytes != sender.serilaized_size() || !receiver.is_rdma_read_complete() || !receiver.unserialize_data(&output) ||
+                output.value() != input.value()) return 1;
+        }
+        }
+    }
+
+    if (msg::rdma::shared_payload_mr_count.load() != 0) return 1;
+    std::puts("RDMA pool ownership, shared Runtime DMA registration, bulk reuse and failure cleanup passed");
+    return 0;
+}

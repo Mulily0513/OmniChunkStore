@@ -53,7 +53,7 @@ ctl() { "$bin/omnistorectl" -m 127.0.0.1 "$@"; }
 for id in 1 2; do
     directory="$lab/osd-$id"
     mkdir "$directory"
-    truncate -s 2G "$directory/device.img"
+    truncate -s 8G "$directory/device.img"
     printf '%s\n' "$directory/device.img" >"$directory/disk"
     cat >"$lab/osd-$id.json" <<EOF_OSD
 {"transport":"tcp","osd_address":"127.0.0.1","mon_host":["127.0.0.1"],

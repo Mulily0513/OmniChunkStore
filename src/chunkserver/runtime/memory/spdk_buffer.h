@@ -17,6 +17,7 @@
 #include <spdk/log.h>
 
 #include <string>
+#include <cstdint>
 #include <cstring>
 #include <list>
 #include <vector>
@@ -29,12 +30,14 @@ using iovecs = std::vector<::iovec>;
 
 class spdk_buffer {
 public:
-    spdk_buffer(char* buf, size_t sz) : _buf(buf), _size(sz), _used(0) {}
+    spdk_buffer(char* buf, size_t sz, uint32_t owner_core = UINT32_MAX)
+      : _buf(buf), _size(sz), _used(0), _owner_core(owner_core) {}
     spdk_buffer() noexcept = default;
 
     size_t append(const char* in, size_t len) {
       size_t sz = std::min(len, remain());
-      std::memcpy(get_append(), in, sz);
+      if (sz && (!in || !_buf)) return 0;
+      if (sz) std::memcpy(get_append(), in, sz);
       _used += sz;
       return sz;
     }
@@ -43,29 +46,31 @@ public:
       return append(str.c_str(), str.size());
     }
 
-
     char* get_buf() { return _buf; }
-
-    char* get_append() { return _buf + _used; }
+    const char* get_buf() const { return _buf; }
+    char* get_append() { return _buf ? _buf + _used : nullptr; }
 
     size_t inc(size_t n) {
       size_t sz = std::min(n, remain());
+      if (sz && !_buf) return 0;
       _used += sz;
       return sz;
     }
 
     void reset() { _used = 0; }
-
+    void clear() noexcept { _buf = nullptr; _size = 0; _used = 0; _owner_core = UINT32_MAX; }
     void set_used(size_t u) { _used = u > _size ? _size : u; }
 
     size_t size() const { return _size; }
     size_t used() { return _used; }
-    size_t remain() { return _size > _used ? _size - _used : 0; }
+    size_t remain() const { return _size > _used ? _size - _used : 0; }
+    uint32_t owner_core() const noexcept { return _owner_core; }
 
 private:
-    char*  _buf;
-    size_t _size;
-    size_t _used;
+    char*  _buf{};
+    size_t _size{};
+    size_t _used{};
+    uint32_t _owner_core{UINT32_MAX};
 };
 
 

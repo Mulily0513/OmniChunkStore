@@ -22,14 +22,18 @@
 #include "runtime/core_sharded.h"
 #include "runtime/get_core.h"
 #include "runtime/memory/buffer_pool.h"
+#include "runtime/memory/dma_buffer_pool.h"
 #include "service/controlplane/controlplane.h"
 #include "service/dataplane/dataplane.h"
 #include "transport/rpc/connect_cache.h"
 #include "transport/rpc/server.h"
+#include "transport/rdma/memory_pool.h"
 
 #include <spdk/event.h>
+#include <spdk/env.h>
 #include <spdk/log.h>
 #include <spdk/uuid.h>
+#include <cerrno>
 #include <sys/socket.h>
 
 #include <array>
@@ -49,6 +53,7 @@ private:
 
     bool configure(spdk_app_opts&);
     void start();
+    int init_payload_pools();
     void storage_ready(int rc);
     void start_pg(int id);
     void recover_pg(int rc);
@@ -83,6 +88,7 @@ private:
     std::shared_ptr<connect_cache> _connections;
     std::shared_ptr<controlplane> _monitor;
     std::shared_ptr<pg_manager> _pg;
+    std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;
     std::unique_ptr<dataplane> _service;
     msg::rpc_server _listeners;
     std::shared_ptr<observability::Metrics> _metrics;
@@ -193,20 +199,92 @@ int osd_app::run(int argc, char** argv, int ready_fd) {
     const auto rc = spdk_app_start(&opts, [](void* arg) { static_cast<osd_app*>(arg)->start(); }, this);
     active_app = nullptr;
     remove_bdev_config();
+    for (const auto& pool : _payload_pools) {
+        const auto stats = pool->stats();
+        if (stats.blocks_in_use != 0) {
+            SPDK_ERRLOG("DMA payload pool shard %u still has %zu/%zu blocks in use at shutdown\n",
+                        pool->owner_shard(), stats.blocks_in_use, pool->block_count());
+            if (!_exit_code) _exit_code = -EBUSY;
+        }
+        pool->close();
+    }
+    _payload_pools.clear();
+    if (!buffer_pool_fini() && !_exit_code) _exit_code = -EBUSY;
     spdk_app_fini();
-    buffer_pool_fini();
     utils::unclaim_cores();
-    return rc;
+    return _exit_code ? _exit_code : rc;
 }
 
+
+int osd_app::init_payload_pools() {
+    constexpr size_t block_size = 4_MB + 4_KB;
+    constexpr size_t minimum_pool_mb = 5;
+    constexpr size_t maximum_pool_mb = 512;
+    const auto& cores = core_sharded::get_shard_cores();
+    if (cores.empty()) return -EINVAL;
+
+    size_t budget_mb{};
+    try {
+        budget_mb = _config.settings.get<size_t>("dma_payload_pool_mb", 128);
+    } catch (const std::exception& error) {
+        SPDK_ERRLOG("Invalid dma_payload_pool_mb setting: %s\n", error.what());
+        return -EINVAL;
+    }
+    if (budget_mb < minimum_pool_mb || budget_mb > maximum_pool_mb) {
+        SPDK_ERRLOG("dma_payload_pool_mb must be between %zu and %zu MiB\n",
+                    minimum_pool_mb, maximum_pool_mb);
+        return -EINVAL;
+    }
+    const size_t blocks_total = (budget_mb * 1024 * 1024) / block_size;
+    const size_t blocks_per_shard = blocks_total / cores.size();
+    if (!blocks_per_shard) {
+        SPDK_ERRLOG("DMA payload budget %zu MiB cannot reserve one 4 MiB buffer per Shard (%zu Shards)\n",
+                    budget_mb, cores.size());
+        return -EINVAL;
+    }
+
+    try {
+        _payload_pools.reserve(cores.size());
+        for (uint32_t shard = 0; shard < cores.size(); ++shard) {
+            const auto core = cores[shard];
+            auto pool = std::make_shared<runtime::memory::dma_buffer_pool>(
+                runtime::memory::dma_buffer_pool::config{
+                    .owner_shard = shard,
+                    .numa_node = static_cast<int>(spdk_env_get_socket_id(core)),
+                    .block_size = block_size,
+                    .block_count = blocks_per_shard,
+                    .alignment = 4096,
+                    .name = "payload_dma_shard_" + std::to_string(shard)});
+            if (!pool->init()) {
+                SPDK_ERRLOG("Failed to reserve %zu MiB DMA payload pool on Shard %u (core %u)\n",
+                            blocks_per_shard * block_size / (1024 * 1024), shard, core);
+                _payload_pools.clear();
+                return -ENOMEM;
+            }
+            _payload_pools.push_back(std::move(pool));
+        }
+    } catch (const std::exception& error) {
+        SPDK_ERRLOG("Failed to initialize DMA payload pools: %s\n", error.what());
+        _payload_pools.clear();
+        return -ENOMEM;
+    }
+    return 0;
+}
 void osd_app::start() {
     remove_bdev_config();
     core_sharded::construct(core_sharded::system::begin(), core_sharded::system::capacity(), "osd");
     _runtime_started = true;
     if (_shutdown_requested) return request_stop();
-    if (!buffer_pool_init()) {
-        fail("initialize DMA buffers", -ENOMEM);
+    if (!buffer_pool_init(core_sharded::get_shard_cores())) {
+        fail("initialize Shard-local record buffers", -ENOMEM);
         return;
+    }
+    if (!_config.mkfs) {
+        const int rc = init_payload_pools();
+        if (rc) {
+            fail("initialize bounded DMA payload pools", rc);
+            return;
+        }
     }
 
     _startup_io = _storage_entered = true;
@@ -233,7 +311,7 @@ void osd_app::storage_ready(int rc) {
     }
     if (_shutdown_requested) return request_stop();
 
-    _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings);
+    _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings, _payload_pools);
     _monitor = std::make_shared<controlplane>(_monitors, 5, true, std::chrono::seconds{10});
     _monitor->set_connections(_connections);
     _monitor->register_osd(_uuid, [this](int error, int id) {
@@ -246,7 +324,7 @@ void osd_app::storage_ready(int rc) {
 void osd_app::start_pg(int id) {
     _id = id;
     _startup_io = true;
-    _pg = std::make_shared<pg_manager>(id, _connections, _timing.heartbeat, _timing.lease, _timing.election);
+    _pg = std::make_shared<pg_manager>(id, _connections, _timing.heartbeat, _timing.lease, _timing.election, _payload_pools);
     _monitor->set_pg_manager(_pg);
     _pg->start(new pg_start_completion([this](int rc) { recover_pg(rc); }), _monitor->events());
 }
@@ -289,12 +367,25 @@ void osd_app::start_services() {
     g_data_statistics = std::make_shared<data_statistics>();
     observability::tracing::initialize();
     _metrics = observability::Metrics::start(_config.settings, _bdev_name.c_str());
+    if (_metrics) {
+        auto* metrics = _metrics.get();
+        const auto pools = _payload_pools;
+        _metrics->set_dma_buffer_pool_sampler([metrics, pools] {
+            metrics->observe_rdma_shared_payload_mrs(msg::rdma::shared_payload_mr_count.load(std::memory_order_relaxed));
+            for (uint32_t shard = 0; shard < pools.size(); ++shard) {
+                const auto stats = pools[shard]->stats();
+                metrics->observe_dma_buffer_pool(shard, stats.capacity_bytes, stats.used_bytes,
+                                                 stats.peak_used_bytes, stats.allocations_failed,
+                                                 stats.leased_payload_bytes);
+            }
+        });
+    }
     if (_ready_fd >= 0 && !_metrics && _config.settings.get<uint16_t>("metrics_port", 0) != 0) {
         return fail("start required Metrics listener", -EADDRINUSE);
     }
 
     const auto count = core_sharded::get_core_sharded().count();
-    _listeners.resize(count);
+    _listeners.resize(count, _payload_pools);
     _service = std::make_unique<dataplane>(_pg.get(), _monitor, _listeners);
     _spdk_metrics_pollers.resize(count);
     _startup_io = true;
@@ -391,6 +482,10 @@ void osd_app::stop_next(int rc) {
         [[fallthrough]];
     case stop_step::storage:
         _stop_step = stop_step::done;
+        _connections.reset();
+        _service.reset();
+        _monitor.reset();
+        _pg.reset();
         if (_metrics) _metrics->stop();
         observability::tracing::shutdown();
         _metrics.reset();

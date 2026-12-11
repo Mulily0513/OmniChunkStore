@@ -43,12 +43,14 @@ pg_manager::timing pg_manager::read_timing(const boost::property_tree::ptree& se
 }
 
 pg_manager::pg_manager(int node_id, std::shared_ptr<connect_cache> connections,
-                       int heartbeat_msec, int lease_msec, int election_msec)
+                       int heartbeat_msec, int lease_msec, int election_msec,
+                       std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools)
   : _mutable(std::make_unique<mutable_runtime>(node_id, connections, heartbeat_msec, lease_msec, election_msec))
+  , _connections(std::move(connections))
+  , _payload_pools(std::move(payload_pools))
   , _node_id(node_id)
   , _shard(core_sharded::get_core_sharded())
   , _shard_cores(core_sharded::get_shard_cores()) {
-    _connections = connections;
     _instances.resize(_shard_cores.size());
 }
 pg_manager::~pg_manager() = default;
@@ -177,7 +179,9 @@ void pg_manager::create_pg(
         cb_fn(arg, rc);
     };
     if (immutable) {
-        immutable::create(_node_id, shard_id, pool_id, pg_id, osds, _connections, std::move(complete));
+        auto payload_pool = shard_id < _payload_pools.size() ? _payload_pools[shard_id] : nullptr;
+        immutable::create(_node_id, shard_id, pool_id, pg_id, osds, _connections,
+                          std::move(payload_pool), std::move(complete));
     } else {
         _mutable->create(shard_id, pool_id, pg_id, std::move(osds), _events, std::move(complete));
     }
@@ -245,16 +249,53 @@ void pg_manager::start(utils::context* complete, std::shared_ptr<const pg_event_
     }, nullptr);
 }
 
-void pg_manager::stop_instances(uint64_t shard_id, utils::complete_fun fun, void *arg) {
+void pg_manager::stop_instances(uint64_t shard_id, utils::complete_fun fun, void* arg) {
     auto& registry = _instances[shard_id];
     if (registry.empty()) return fun(arg, 0);
-    auto* complete = new utils::multi_complete(registry.size(), 1, std::move(fun), arg);
-    for (const auto& [_, instance] : registry) {
-        std::visit([complete](const auto& pg) {
-            if constexpr (std::is_same_v<std::decay_t<decltype(pg)>, std::monostate>) complete->complete(-EBUSY);
-            else pg->stop([complete](int rc) { complete->complete(rc); });
-        }, instance.pg);
+
+    struct stop_batch {
+        std::vector<instance> pgs;
+        size_t remaining{};
+        int error{};
+        utils::complete_fun done;
+        void* arg{};
+        bool starting{true};
+        bool finish_pending{};
+
+        void complete(int rc) {
+            if (rc && !error) error = rc;
+            if (--remaining != 0) return;
+            if (starting) {
+                finish_pending = true;
+                return;
+            }
+            finish();
+        }
+
+        void finish() {
+            pgs.clear(); // Destroy stopped PGs on their owning Shard thread.
+            auto callback = std::move(done);
+            callback(arg, error);
+        }
+    };
+
+    auto batch = std::make_shared<stop_batch>();
+    batch->done = std::move(fun);
+    batch->arg = arg;
+    batch->pgs.reserve(registry.size());
+    for (auto& [_, entry] : registry) batch->pgs.push_back(std::move(entry.pg));
+    registry.clear();
+    batch->remaining = batch->pgs.size();
+
+    for (auto& instance : batch->pgs) {
+        std::visit([batch](auto& pg) {
+            using pg_type = std::decay_t<decltype(pg)>;
+            if constexpr (std::is_same_v<pg_type, std::monostate>) batch->complete(-EBUSY);
+            else pg->stop([batch](int rc) { batch->complete(rc); });
+        }, instance);
     }
+    batch->starting = false;
+    if (batch->finish_pending) batch->finish();
 }
 
 void pg_manager::stop(utils::complete_fun fun, void* arg) {
@@ -431,8 +472,9 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         std::memcpy(&blob_kind, type, length);
     if (blob_kind == blob_type::immutable_pg) {
         std::shared_ptr<immutable::pg> instance;
+        auto payload_pool = shard_id < _payload_pools.size() ? _payload_pools[shard_id] : nullptr;
         int rc = immutable::restore(_node_id, shard_id, pool_id, pg_id, blob, std::move(objects),
-                                    _connections, &instance);
+                                    _connections, std::move(payload_pool), &instance);
         if (!rc) _instances[shard_id].emplace(pg_key{pool_id, pg_id}, registry_entry{std::move(instance), false, generation(pool_id, pg_id)});
         cb_fn(arg, rc);
         return;

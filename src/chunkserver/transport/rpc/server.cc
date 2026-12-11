@@ -56,7 +56,10 @@ bool rpc_server::configure(const boost::property_tree::ptree& settings) {
     return false;
 }
 
-void rpc_server::resize(uint32_t shards) {
+void rpc_server::resize(
+  uint32_t shards,
+  const std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>>& payload_pools) {
+    _payload_pools.assign(payload_pools.begin(), payload_pools.end());
     if (_tcp) {
         _tcp_servers.resize(shards);
         _tcp_server_io_pollers.resize(shards);
@@ -87,7 +90,10 @@ int rpc_server::parse_write_ring(google::protobuf::RpcController* controller, ui
 }
 
 void rpc_server::stop_write_rings() {
-    if (_write_rings) _write_rings->stop();
+    if (_write_rings) {
+        _write_rings->stop();
+        _write_rings.reset();
+    }
 }
 
 uint32_t rpc_server::count() const {
@@ -137,7 +143,8 @@ void rpc_server::start_shard(uint32_t shard, const std::string& state_dir,
         opts->bind_address = _rdma_bind_address;
         auto& server = _rdma_servers.at(shard);
         server = std::make_unique<rdma::server>(
-          spdk_get_thread(), opts, spdk_env_get_socket_id(spdk_env_get_current_core()));
+          spdk_get_thread(), opts, spdk_env_get_socket_id(spdk_env_get_current_core()),
+          shard < _payload_pools.size() ? _payload_pools[shard].lock() : nullptr);
         for (auto* service : services) server->add_service(service);
 
         constexpr int first_port = 9000;
@@ -174,7 +181,9 @@ void rpc_server::stop_shard(uint32_t shard, std::function<void()> done) {
             return;
         }
     } else {
-        if (auto& server = _rdma_servers.at(shard); server) return server->stop(std::move(done));
+        if (auto& server = _rdma_servers.at(shard); server) {
+            return server->stop(std::move(done));
+        }
     }
     done();
 }

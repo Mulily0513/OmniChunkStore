@@ -6,13 +6,15 @@
 
 namespace msg {
 rpc_client::rpc_client(std::string name, spdk_thread* thread,
-                       boost::property_tree::ptree& settings, int socket) {
+                       boost::property_tree::ptree& settings, int socket,
+                       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool) {
     if (settings.get<std::string>("transport", settings.get<std::string>("transport_mode", "rdma")) == "tcp") {
         _tcp = std::make_shared<tcp::client>(
           std::move(name), tcp::client::make_options(settings));
     } else {
         _rdma = std::make_shared<rdma::client>(
-          std::move(name), thread, rdma::client::make_options(settings), socket);
+          std::move(name), thread, rdma::client::make_options(settings), socket,
+          std::move(payload_pool));
     }
 }
 
