@@ -31,6 +31,13 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	ref := ChunkRef{PoolID: pool, ChunkID: fmt.Sprintf("public-heavyweight-%d", time.Now().UnixNano())}
+	if mutable := os.Getenv("OMNISTORE_MUTABLE_TEST_POOL"); mutable != "" {
+		mutablePool, err := strconv.ParseUint(mutable, 10, 64)
+		if err != nil || mutablePool == 0 || mutablePool == pool {
+			t.Fatal("set OMNISTORE_MUTABLE_TEST_POOL to a distinct Mutable pool ID")
+		}
+		testLiveMutablePool(t, ctx, client, ChunkRef{PoolID: mutablePool, ChunkID: ref.ChunkID})
+	}
 	if object := os.Getenv("OMNISTORE_IMMUTABLE_TEST_OBJECT"); object != "" {
 		ref.ChunkID = object
 	}
@@ -46,6 +53,7 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if info, err := client.Stat(ctx, ref); err != nil || uint64(info.Size) != uint64(len(payload)) {
 		t.Fatalf("stat: %+v, %v", info, err)
 	}
+	checkLiveListVisibility(t, ctx, client, ref, uint32(len(payload)), true)
 	if body, err := client.ReadChunkInto(ctx, ref, 1, 5, nil); err != nil || string(body) != string(payload[1:6]) {
 		t.Fatalf("range read: %q, %v", body, err)
 	}
@@ -55,6 +63,7 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if _, err := client.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stat after delete: %v", err)
 	}
+	checkLiveListVisibility(t, ctx, client, ref, 0, false)
 	if err := client.PutChunk(ctx, ref, payload); !errors.Is(err, ErrDeleted) {
 		t.Fatalf("put after deletion: %v", err)
 	}
@@ -62,6 +71,46 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	testLiveConflictingPuts(t, ctx, client, monitor, ref)
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_KILL_PRIMARY") == "1" {
 		testLiveBackupRead(t, ctx, client, ref, payload)
+	}
+}
+
+func checkLiveListVisibility(t *testing.T, ctx context.Context, client Client, ref ChunkRef, size uint32, visible bool) {
+	t.Helper()
+	entries, more, _, err := client.ListChunks(ctx, ref.PoolID, ref.ChunkID, "", 100)
+	if err != nil || more {
+		t.Fatalf("list %q: more=%t, err=%v", ref.ChunkID, more, err)
+	}
+	for _, entry := range entries {
+		if entry.ChunkID != ref.ChunkID {
+			continue
+		}
+		if !visible || entry.Size != size {
+			t.Fatalf("unexpected listed entry for %q: %+v", ref.ChunkID, entry)
+		}
+		return
+	}
+	if visible {
+		t.Fatalf("list did not include %q", ref.ChunkID)
+	}
+}
+
+func testLiveMutablePool(t *testing.T, ctx context.Context, client Client, ref ChunkRef) {
+	t.Helper()
+	payload := []byte("mutable raft write")
+	if count, err := client.WriteAt(ctx, ref, 0, payload); err != nil || count != len(payload) {
+		t.Fatalf("mutable write: %d, %v", count, err)
+	}
+	if info, err := client.Stat(ctx, ref); err != nil || uint64(info.Size) != uint64(len(payload)) {
+		t.Fatalf("mutable stat: %+v, %v", info, err)
+	}
+	if body, err := client.ReadChunkInto(ctx, ref, 0, uint32(len(payload)), nil); err != nil || string(body) != string(payload) {
+		t.Fatalf("mutable read: %q, %v", body, err)
+	}
+	if err := client.Delete(ctx, ref); err != nil {
+		t.Fatalf("mutable delete: %v", err)
+	}
+	if _, err := client.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mutable stat after delete: %v", err)
 	}
 }
 
@@ -122,6 +171,7 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 	if err := immutable.ReserveAndPrepare(ctx, sdk.routing, sdk.transport, ref.PoolID, immutablePlacementEpoch, ref.ChunkID, payload); err != nil {
 		t.Fatal(err)
 	}
+	checkLiveListVisibility(t, ctx, public, ref, 0, false)
 	if err := sdk.routing.CommitImmutable(ctx, ref.PoolID, targets[0].PGID, immutablePlacementEpoch, ref.ChunkID, sha256.Sum256(payload), uint32(len(payload))); err != nil {
 		t.Fatal(err)
 	}
@@ -133,6 +183,7 @@ func testLiveRecoverPublication(t *testing.T, ctx context.Context, public Client
 	if body, err := recovery.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || string(body) != string(payload) {
 		t.Fatalf("read recovery of committed, unpublished object: %q, %v", body, err)
 	}
+	checkLiveListVisibility(t, ctx, recovery, ref, uint32(len(payload)), true)
 }
 
 func testLiveBackupRead(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {

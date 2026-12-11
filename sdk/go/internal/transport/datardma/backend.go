@@ -1,9 +1,13 @@
 package datardma
 
-import "errors"
+import (
+	"errors"
+
+	"omnistorage/sdk/go/internal/transport"
+)
 
 var (
 	ErrUnavailable = errors.New("RDMA backend unavailable")
 	ErrNotSent     = errors.New("RDMA request not sent")
-	ErrUnknown     = errors.New("RDMA request outcome unknown")
+	ErrUnknown     = transport.ErrUnknownOutcome
 )

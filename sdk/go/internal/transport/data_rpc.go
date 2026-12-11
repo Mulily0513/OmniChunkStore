@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net"
 	"strconv"
+	"sync"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 )
@@ -28,15 +30,34 @@ type Endpoint struct {
 }
 
 var ErrConnect = errors.New("data transport connection failed before request submission")
+var ErrUnknownOutcome = errors.New("data request outcome unknown")
 var ErrNoEndpoint = errors.New("no compatible data endpoint")
 
-type DataRPC struct {
-	tcp  Backend
-	rdma Backend
+type UnknownOutcomeError struct {
+	Cause error
 }
 
+func (err *UnknownOutcomeError) Error() string {
+	return ErrUnknownOutcome.Error() + ": " + err.Cause.Error()
+}
+
+func (err *UnknownOutcomeError) Is(target error) bool {
+	return target == ErrUnknownOutcome
+}
+
+func (err *UnknownOutcomeError) Unwrap() error { return err.Cause }
+
+type DataRPC struct {
+	tcp      Backend
+	rdma     Backend
+	healthMu sync.Mutex
+	retryAt  map[Endpoint]time.Time
+}
+
+const endpointCooldown = time.Second
+
 func NewDataRPC(tcp, rdma Backend) *DataRPC {
-	return &DataRPC{tcp: tcp, rdma: rdma}
+	return &DataRPC{tcp: tcp, rdma: rdma, retryAt: make(map[Endpoint]time.Time)}
 }
 
 func (d *DataRPC) Supports(endpoints []Endpoint) bool {
@@ -62,11 +83,16 @@ func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, 
 			if endpoint.Transport != kind || endpoint.Address == "" || endpoint.Port == 0 {
 				continue
 			}
+			if d.coolingDown(endpoint, time.Now()) {
+				connectErr = ErrConnect
+				continue
+			}
 			address := net.JoinHostPort(endpoint.Address, strconv.Itoa(int(endpoint.Port)))
 			err := backend.CallProto(ctx, address, service, method, request, response)
-			if kind != RDMA || !errors.Is(err, ErrConnect) || ctx.Err() != nil {
+			if !errors.Is(err, ErrConnect) || ctx.Err() != nil {
 				return err
 			}
+			d.recordConnectFailure(endpoint, time.Now())
 			connectErr = err
 		}
 	}
@@ -74,6 +100,33 @@ func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, 
 		return connectErr
 	}
 	return ErrNoEndpoint
+}
+
+func (d *DataRPC) coolingDown(endpoint Endpoint, now time.Time) bool {
+	d.healthMu.Lock()
+	defer d.healthMu.Unlock()
+	until, exists := d.retryAt[endpoint]
+	if !exists {
+		return false
+	}
+	if now.Before(until) {
+		return true
+	}
+	delete(d.retryAt, endpoint)
+	return false
+}
+
+func (d *DataRPC) recordConnectFailure(endpoint Endpoint, now time.Time) {
+	d.healthMu.Lock()
+	defer d.healthMu.Unlock()
+	for previous, until := range d.retryAt {
+		if !now.Before(until) {
+			delete(d.retryAt, previous)
+		}
+	}
+	if len(d.retryAt) < 1024 {
+		d.retryAt[endpoint] = now.Add(endpointCooldown)
+	}
 }
 
 func (d *DataRPC) Close() error {

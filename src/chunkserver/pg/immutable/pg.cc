@@ -189,9 +189,9 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     }
     if (_readers.contains(name)) { done(-EBUSY); return; }
     if (!_replica_busy.insert(name).second) { done(-EBUSY); return; }
-    auto finish = [self = shared_from_this(), name, done = std::move(done)](int rc) {
+    auto finish = [self = shared_from_this(), name, done = std::move(done)](int rc, bool mutation = true) {
         self->_replica_busy.erase(name);
-        if (rc && rc != -EEXIST && rc != -ESTALE && rc != -EINVAL && rc != -EBUSY)
+        if (mutation && rc && rc != -EEXIST && rc != -ESTALE && rc != -EINVAL && rc != -EBUSY)
             self->freeze(); // A failed metadata sync can leave dirty in-memory state.
         done(rc);
     };
@@ -203,7 +203,7 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     auto rc = record(name, &value);
     const bool client_publish = request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH;
     if (request->phase() == osd::immutable_replica_request::PUBLISH || client_publish) {
-        if (rc) { finish(rc); return; }
+        if (rc) { finish(rc, rc != -ENOENT && rc != -EAGAIN); return; }
         if (value.state() == osd::immutable_record::DELETED) { finish(-ESTALE); return; }
         const bool legacy_published = client_publish && value.state() == osd::immutable_record::PUBLISHED;
         if ((value.client_prepared() != client_publish && !legacy_published) ||
@@ -391,11 +391,13 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
     if (!limit) return -EINVAL;
     rc = _objects.visit_names([&](const std::string& name) {
         if (!name.starts_with(prefix) || name <= marker) return 0;
-        uint32_t size = 0;
-        const auto result = stat(name, &size);
+        if (_busy.contains(name) || _replica_busy.contains(name)) return -EAGAIN;
+        osd::immutable_record value;
+        const auto result = record(name, &value);
         if (result == -ENOENT) return 0;
         if (result) return result;
-        entries->push_back({name, size});
+        if (value.state() != osd::immutable_record::PUBLISHED) return 0;
+        entries->push_back({name, value.size()});
         return 0;
     });
     if (rc) return rc;

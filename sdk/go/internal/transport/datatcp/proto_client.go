@@ -10,6 +10,8 @@ import (
 	"time"
 
 	gogoproto "github.com/gogo/protobuf/proto"
+
+	"omnistorage/sdk/go/internal/transport"
 )
 
 // The data-plane RPC frame is shared with the C++ ChunkServer transport.  The
@@ -109,7 +111,10 @@ func (c *Client) CallProto(
 		c.observeStage(operation, "connect", objectBytes, acquired.dial, err)
 	}
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("%w: %v", transport.ErrConnect, err)
 	}
 	conn := acquired.conn
 	// No bytes have been written yet: local marshal failures can reuse it.
@@ -167,7 +172,7 @@ func (c *Client) CallProto(
 	reusable = false
 	if _, err := frame.WriteTo(conn); err != nil {
 		c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), err)
-		return err
+		return &transport.UnknownOutcomeError{Cause: err}
 	}
 	c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), nil)
 
@@ -175,7 +180,7 @@ func (c *Client) CallProto(
 	if _, err := io.ReadFull(conn, header); err != nil {
 		c.observeStage(operation, "response_header_read", objectBytes, time.Since(responseReadStarted), err)
 		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
-		return err
+		return &transport.UnknownOutcomeError{Cause: err}
 	}
 	c.observeStage(operation, "response_header_read", objectBytes, time.Since(responseReadStarted), nil)
 	flags := binary.BigEndian.Uint16(header[6:8])
@@ -203,7 +208,7 @@ func (c *Client) CallProto(
 	if _, err := io.ReadFull(conn, responseBody); err != nil {
 		c.observeStage(operation, "response_body_read", objectBytes, time.Since(bodyReadStarted), err)
 		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
-		return err
+		return &transport.UnknownOutcomeError{Cause: err}
 	}
 	c.observeStage(operation, "response_body_read", objectBytes, time.Since(bodyReadStarted), nil)
 	c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), nil)

@@ -48,3 +48,34 @@ Pangu's published design motivates client-side payload fanout and separating
 placement from data transfer. The fixed-placement, SHA-256 identity and etcd
 decision protocol are OmniChunkStore choices for create-only objects, not a
 claim about Pangu's append protocol. See [Immutable Replication](immutable-replication.md).
+
+## Live Validation
+
+The server and SDK baseline is `7954328a`. These runs used fresh three-replica
+clusters with AIO disks in WSL; RDMA runs used Soft-RoCE, not physical hardware.
+
+| Case | Result |
+| --- | --- |
+| `TestLiveHeavyweightPublicAPI`, RDMA-only and mixed TCP/RDMA (`auto`) | Pass |
+| Same SDK instance, Mutable write/stat/read/delete followed by Immutable operations (`OMNISTORE_MUTABLE_TEST_POOL` set) | Pass on a mixed cluster |
+| JuiceFS Object: `TestOmniStoreAgainstCluster`, `TestOmniStoreCancelledRequestsAgainstCluster`, `TestChunkedEncryptedOmniStoreAgainstCluster` | Pass on TCP and RDMA |
+| JuiceFS `TestOmniStoreFileSystemAgainstCluster`, with in-memory metadata and real Immutable storage | Pass on TCP and RDMA |
+
+The native Go builds use `-tags omnistore_rdma`. The mixed topology has two
+dual-transport OSDs and one TCP-only OSD. The JuiceFS parallel-read tests
+passed with the historical 128 MiB DMA payload pool; a 5 MiB smoke-test
+configuration returned status 8 under concurrent reads. Neither run changes
+the product defaults.
+
+The filesystem test is not a FUSE mount or a background slice-reclamation
+test; the RDMA run logged unsupported asynchronous slice-deletion messages.
+
+In a separate TCP/AIO run, all three OSDs were killed after the Mutable and
+Immutable writes and an Immutable delete were acknowledged. After restarting
+from the original disks, with the original Monitor data, both payloads matched
+and the deleted object remained unreadable and could not be recreated. The
+first Mutable probe exhausted four retries while the PG lacked a Raft leader;
+the next invocation succeeded. A Monitor PG state of `active` is not proof
+that the Raft election has completed. The retry budget is caller-configured;
+this experiment does not establish transparent single-call recovery during
+election or cached-leader failover with a long-lived client.

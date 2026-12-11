@@ -10,8 +10,11 @@ import (
 )
 
 func ShouldRetry(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, ErrUnknownOutcome) {
 		return false
+	}
+	if errors.Is(err, ErrConnect) {
+		return true
 	}
 	var statusErr *status.StatusError
 	if errors.As(err, &statusErr) {

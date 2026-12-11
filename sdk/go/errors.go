@@ -9,6 +9,7 @@ import (
 	grpcstatus "google.golang.org/grpc/status"
 
 	"omnistorage/sdk/go/internal/status"
+	"omnistorage/sdk/go/internal/transport"
 )
 
 var (
@@ -21,11 +22,12 @@ var (
 	ErrConflict        = errors.New("omnistore: chunk ID already belongs to different content")
 	ErrDeleted         = errors.New("omnistore: chunk ID has been permanently deleted")
 	ErrCorrupt         = errors.New("omnistore: chunk checksum or metadata is corrupt")
+	ErrUnknownOutcome  = transport.ErrUnknownOutcome
 )
 
 func mapWireError(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || errors.Is(err, ErrUnknownOutcome) {
+		return err
 	}
 	// Data-plane Protobuf replies are decoded into public SDK errors before
 	// reaching this helper. Preserve them instead of wrapping them as a

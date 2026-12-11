@@ -12,6 +12,7 @@ import (
 
 	gogoproto "github.com/gogo/protobuf/proto"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/transport"
 )
 
 func TestConfiguredPoolIsBoundedAndCancelable(t *testing.T) {
@@ -284,6 +285,7 @@ func TestCallProtoHonorsRequestTimeoutBeforeOuterDeadline(t *testing.T) {
 	defer listener.Close()
 
 	serverDone := make(chan struct{})
+	requestReceived := make(chan struct{})
 	go func() {
 		defer close(serverDone)
 		conn, acceptErr := listener.Accept()
@@ -295,6 +297,7 @@ func TestCallProtoHonorsRequestTimeoutBeforeOuterDeadline(t *testing.T) {
 		if readErr != nil {
 			return
 		}
+		close(requestReceived)
 		time.Sleep(100 * time.Millisecond)
 		_ = writeProtoFrameForTest(conn, seq, &datapb.ReadReply{Data: []byte("late")})
 	}()
@@ -302,10 +305,15 @@ func TestCallProtoHonorsRequestTimeoutBeforeOuterDeadline(t *testing.T) {
 	outerCtx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	started := time.Now()
-	err = New(time.Second, 20*time.Millisecond, 0).CallProto(
-		outerCtx, listener.Addr().String(), "osd.rpc_service_osd", "process_read",
-		&datapb.ReadRequest{PoolId: 1, PgId: 2, ObjectName: []byte("chunk-1"), Length: 4},
-		&datapb.ReadReply{})
+	client := New(time.Second, 20*time.Millisecond, 0)
+	defer client.Close()
+	attempts := 0
+	err = transport.Do(outerCtx, 3, func(ctx context.Context) error {
+		attempts++
+		return client.CallProto(ctx, listener.Addr().String(), "osd.rpc_service_osd", "process_read",
+			&datapb.ReadRequest{PoolId: 1, PgId: 2, ObjectName: []byte("chunk-1"), Length: 4},
+			&datapb.ReadReply{})
+	})
 	if err == nil {
 		t.Fatal("CallProto succeeded, want request timeout")
 	}
@@ -317,6 +325,14 @@ func TestCallProtoHonorsRequestTimeoutBeforeOuterDeadline(t *testing.T) {
 		t.Fatalf("CallProto took %s, request timeout was ignored", elapsed)
 	}
 	<-serverDone
+	select {
+	case <-requestReceived:
+	default:
+		t.Fatal("server did not receive the complete request")
+	}
+	if !errors.Is(err, transport.ErrUnknownOutcome) || attempts != 1 {
+		t.Fatalf("result = %v after %d attempts, want an unknown outcome without replay", err, attempts)
+	}
 }
 
 func readProtoFrameForTest(conn net.Conn) (uint64, string, string, []byte, error) {

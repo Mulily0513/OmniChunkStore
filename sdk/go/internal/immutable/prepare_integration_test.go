@@ -3,9 +3,11 @@ package immutable
 import (
 	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -15,6 +17,55 @@ import (
 	"omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
+
+func TestLiveRepairMissingReplica(t *testing.T) {
+	phase := os.Getenv("OMNISTORE_IMMUTABLE_REPAIR_TEST_PHASE")
+	if phase == "" {
+		t.Skip("requires an isolated cluster and a restored pre-write replica disk")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if err != nil || pool == 0 {
+		t.Fatal("requires a dedicated Immutable pool ID")
+	}
+	dataRPC := transport.NewDataRPC(datatcp.New(time.Second, 5*time.Second, 0), nil)
+	defer dataRPC.Close()
+	routes, err := routing.New([]string{os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")}, dataRPC)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	const object, epoch = "repair-live-object", 1
+	payload := []byte("committed before one replica lost its local record")
+	digest := sha256.Sum256(payload)
+	targets, err := routes.ResolveImmutableReplicas(ctx, pool, object)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("expected three replicas: %+v, %v", targets, err)
+	}
+	size := uint32(len(payload))
+	switch phase {
+	case "write":
+		if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err != nil {
+			t.Fatal(err)
+		}
+	case "repair":
+		if err := Publish(ctx, dataRPC, targets, epoch, object, digest, size); !errors.Is(err, syscall.ENOENT) {
+			t.Fatalf("expected a missing replica before repair, got %v", err)
+		}
+		if err := Put(ctx, routes, dataRPC, pool, epoch, object, payload); err != nil {
+			t.Fatalf("same-content repair: %v", err)
+		}
+		for _, target := range targets {
+			request := &datapb.ReadRequest{PoolId: pool, PgId: target.PGID, ObjectName: []byte(object), Length: uint64(size)}
+			reply := &datapb.ReadReply{}
+			if err := dataRPC.CallProto(ctx, target.Endpoints, "osd.rpc_service_osd", "process_read", request, reply); err != nil || reply.GetState() != 0 || string(reply.GetData()) != string(payload) {
+				t.Fatalf("replica %d returned %+v, %v", target.OSDID, reply, err)
+			}
+		}
+	default:
+		t.Fatalf("unknown repair test phase %q", phase)
+	}
+}
 
 func TestLiveReservePrepareVerify(t *testing.T) {
 	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
@@ -45,6 +96,17 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	digest := sha256.Sum256(payload)
 	size := uint32(len(payload))
 	pgID := targets[0].PGID
+	missing := &datapb.ImmutableReplicaRequest{
+		PoolId: pool, PgId: pgID, ObjectName: []byte(object), Epoch: epoch,
+		Primary: targets[0].OSDID, Sha256: digest[:], Phase: datapb.ImmutableReplicaRequest_PUBLISH,
+	}
+	missingReply := &datapb.WriteReply{}
+	if err := dataRPC.CallProto(ctx, targets[0].Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", missing, missingReply); err != nil {
+		t.Fatal(err)
+	}
+	if missingReply.GetState() != -2 {
+		t.Fatalf("publish without a local prepare: state = %d, want ENOENT", missingReply.GetState())
+	}
 	if committed, err := routes.ReserveImmutable(ctx, pool, pgID, epoch, partialObject, digest, size); err != nil || committed {
 		t.Fatalf("expected new reservation: %t, %v", committed, err)
 	}
@@ -129,6 +191,29 @@ func TestLiveReservePrepareVerify(t *testing.T) {
 	}
 	if err := Put(ctx, routes, dataRPC, pool, epoch, completeObject, []byte("different")); err == nil {
 		t.Fatal("complete put accepted a conflicting payload")
+	}
+	if err := Prepare(ctx, dataRPC, targets, epoch+1, object, payload); err == nil {
+		t.Fatal("replicas accepted a mismatched placement epoch")
+	}
+	if err := replicate(ctx, dataRPC, targets, epoch, object, nil, [32]byte{}, 0, datapb.ImmutableReplicaRequest_REMOVE); err != nil {
+		t.Fatalf("persist local tombstones before recording Monitor deletion: %v", err)
+	}
+	decision, err = routes.QueryImmutableDecision(ctx, pool, pgID, epoch, object)
+	if err != nil || decision.GetState() != monitorpb.ImmutableDecisionResult_COMMITTED {
+		t.Fatalf("expected the decision to remain committed until delete completes: %+v, %v", decision, err)
+	}
+	latePrepare := clientPublish
+	latePrepare.Phase = datapb.ImmutableReplicaRequest_CLIENT_PREPARE
+	latePrepare.Data = payload
+	for _, target := range targets {
+		publishReply.Reset()
+		err := dataRPC.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", &latePrepare, publishReply)
+		if err != nil || publishReply.GetState() != -116 {
+			t.Fatalf("late prepare on replica %d: %+v, %v; want ESTALE", target.OSDID, publishReply, err)
+		}
+	}
+	if err := Publish(ctx, dataRPC, targets, epoch, object, digest, size); err == nil {
+		t.Fatal("the still-committed Monitor decision overrode local tombstones")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := Delete(ctx, routes, dataRPC, pool, epoch, object); err != nil {

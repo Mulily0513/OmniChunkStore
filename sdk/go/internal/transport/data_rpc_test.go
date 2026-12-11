@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/gogo/protobuf/proto"
 )
@@ -44,5 +45,34 @@ func TestDataRPCFallbackOnlyBeforeSubmission(t *testing.T) {
 	}
 	if err := NewDataRPC(nil, &policyBackend{}).CallProto(context.Background(), endpoints[:1], "service", "method", nil, nil); !errors.Is(err, ErrNoEndpoint) {
 		t.Fatalf("forced RDMA on a TCP-only endpoint: %v", err)
+	}
+}
+
+func TestDataRPCEndpointCooldownAndProbe(t *testing.T) {
+	tcp, rdma := &policyBackend{}, &policyBackend{err: ErrConnect}
+	rpc := NewDataRPC(tcp, rdma)
+	endpoints := []Endpoint{{RDMA, "127.0.0.1", 14000}, {TCP, "127.0.0.1", 14000}}
+	call := func() {
+		t.Helper()
+		if err := rpc.CallProto(context.Background(), endpoints, "service", "method", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	call()
+	call()
+	if len(tcp.addresses) != 2 || len(rdma.addresses) != 1 {
+		t.Fatalf("cooldown did not isolate RDMA: TCP=%v RDMA=%v", tcp.addresses, rdma.addresses)
+	}
+	rdma.err = nil
+	rpc.retryAt[endpoints[0]] = time.Now().Add(-time.Second)
+	call()
+	if len(tcp.addresses) != 2 || len(rdma.addresses) != 2 {
+		t.Fatalf("recovered RDMA endpoint was not probed: TCP=%v RDMA=%v", tcp.addresses, rdma.addresses)
+	}
+	rdma.err = ErrUnknownOutcome
+	for attempt := 0; attempt < 2; attempt++ {
+		if err := rpc.CallProto(context.Background(), endpoints, "service", "method", nil, nil); !errors.Is(err, ErrUnknownOutcome) {
+			t.Fatalf("unknown outcome was bypassed: %v", err)
+		}
 	}
 }
