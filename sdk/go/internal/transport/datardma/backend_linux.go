@@ -107,6 +107,12 @@ func (b *backend) CallProto(ctx context.Context, address, service, method string
 		return ctx.Err()
 	case result := <-completed:
 		if result.err != nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+				return context.DeadlineExceeded
+			}
 			return result.err
 		}
 		return proto.Unmarshal(result.data, response)

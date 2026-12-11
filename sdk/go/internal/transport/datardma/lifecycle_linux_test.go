@@ -6,15 +6,135 @@ package datardma
 import (
 	"context"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datatcp"
 )
+
+func TestLiveConcurrentEndpoints(t *testing.T) {
+	addresses := strings.Fields(os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINTS"))
+	if len(addresses) == 0 {
+		t.Skip("requires multiple live RDMA endpoints")
+	}
+	if len(addresses) < 2 || addresses[0] == addresses[1] {
+		t.Fatal("requires distinct RDMA endpoints")
+	}
+	client, err := New(5 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	start := make(chan struct{})
+	results := make(chan error, 2*len(addresses))
+	for _, address := range addresses {
+		for attempt := 0; attempt < 2; attempt++ {
+			go func(address string) {
+				<-start
+				results <- client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
+					&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+			}(address)
+		}
+	}
+	close(start)
+	for index := 0; index < cap(results); index++ {
+		if err := <-results; err != nil {
+			t.Errorf("concurrent Native call: %v", err)
+		}
+	}
+}
+
+func TestLiveDialFallsBack(t *testing.T) {
+	dead := os.Getenv("OMNISTORE_RDMA_TEST_REJECT_ENDPOINT")
+	live := os.Getenv("OMNISTORE_TCP_TEST_ENDPOINT")
+	if dead == "" || live == "" {
+		t.Skip("requires an unused RDMA endpoint and a live TCP listener")
+	}
+	endpoint := func(kind transport.Transport, address string) transport.Endpoint {
+		host, portText, err := net.SplitHostPort(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		port, err := strconv.ParseUint(portText, 10, 16)
+		if err != nil || port == 0 || host == "" {
+			t.Fatalf("invalid %s endpoint: %q", kind, address)
+		}
+		return transport.Endpoint{Transport: kind, Address: host, Port: uint16(port)}
+	}
+	native, err := New(2 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer native.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	const service = "osd.rpc_service_osd"
+	const method = "get_leader"
+	request := &datapb.GetLeaderRequest{PoolId: 1}
+	if err := native.CallProto(ctx, dead, service, method, request, &datapb.GetLeaderReply{}); !errors.Is(err, transport.ErrConnect) {
+		t.Fatalf("expected an RDMA dial error before submission, got %v", err)
+	}
+	tcp := datatcp.New(time.Second, 3*time.Second, 1)
+	defer tcp.Close()
+	auto := transport.NewDataRPC(tcp, native)
+	if err := auto.CallProto(ctx, []transport.Endpoint{endpoint(transport.RDMA, dead), endpoint(transport.TCP, live)},
+		service, method, request, &datapb.GetLeaderReply{}); err != nil {
+		t.Fatalf("auto did not complete the RPC through the TCP listener: %v", err)
+	}
+}
+
+func TestLiveDeadlineThenResume(t *testing.T) {
+	address := os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINT")
+	peerPID := os.Getenv("OMNISTORE_RDMA_TEST_PEER_PID")
+	if address == "" || peerPID == "" {
+		t.Skip("requires a dedicated RDMA peer controlled by the test runner")
+	}
+	pid, err := strconv.Atoi(peerPID)
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		t.Fatal("requires a dedicated peer process ID")
+	}
+	peer, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(10 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	call := func(ctx context.Context) error {
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
+			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+	}
+	if err := call(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Signal(syscall.SIGCONT)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	if err := call(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("paused peer call: %v", err)
+	}
+	if err := peer.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	if err := call(context.Background()); err != nil {
+		t.Fatalf("same handle failed after the peer resumed: %v", err)
+	}
+}
 
 func TestLiveReconnectSameClient(t *testing.T) {
 	address := os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINT")

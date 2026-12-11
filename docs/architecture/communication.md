@@ -18,8 +18,8 @@ Monitor client submits cluster business operations over gRPC/TCP.
   and consumes versioned OSD/PG maps. The Monitor persists advertised
   endpoints in its existing metadata store. The SDK reads those maps over
   gRPC; Monitor-to-Monitor coordination remains etcd-native.
-- Data path: SDK routing selects a TCP endpoint, then calls the Omni RPC
-  backend through `DataRPC`. On the OSD, the listener dispatches to the
+- Data path: SDK routing selects the target Shard and passes its typed
+  endpoints to `DataRPC`, which selects the backend. The listener dispatches to the
   owning Shard's service and PG. Replication gets a channel from Connect
   Cache on the owning Shard; it does not operate on sockets or QPs.
 - Layout: shared endpoint and policy live at the `transport/` root;
@@ -27,6 +27,18 @@ Monitor client submits cluster business operations over gRPC/TCP.
   `transport/rpc/`. Backend implementations live under `transport/tcp/`
   and `transport/rdma/`; Monitor and data business logic stay under
   `service/controlplane/` and `service/dataplane/`.
+
+```text
+src/chunkserver/
+  transport/{endpoint.h,policy.h,rpc/,tcp/,rdma/}
+  transport/rdma/{native_client.h,native_client.cc}
+  service/{controlplane/,dataplane/}
+sdk/go/
+  client.go
+  internal/routing/
+  internal/transport/{data_rpc.go,datatcp/,datardma/,monitorgrpc/}
+tests/integration/omnistore/sdk/go/
+```
 
 ## Deployment and compatibility
 
@@ -160,6 +172,21 @@ tombstones after all three OSD processes were killed and restarted on the same
 disks. These runs precede the later Native dial coalescing and stop changes;
 they do not validate those changes.
 
+`go-rdma-dual-restart-current.USm9Om` rebuilt the integration test with
+`go test -buildvcs=false -tags integration,omnistore_rdma -c` and repeated
+the dual-listener run on the final Native and ChunkServer binaries with
+the SDK deadline fix. Forced RDMA Mutable and Immutable operations and
+forced TCP Mutable operations passed. After all three OSDs were killed
+and restarted on the same disks, the forced-RDMA Immutable restart test
+passed its data, range and tombstone assertions.
+
+`go-rdma-auto-matrix.m85SN6` used that same SDK integration binary with
+`OMNISTORE_E2E_DATA_TRANSPORT=auto` on three separate cluster layouts:
+three RDMA-only OSDs, two dual-listener OSDs plus one TCP-only OSD, and
+three TCP-only OSDs without an RDMA device in the test container. Both
+storage modes passed in all three layouts. The saved Monitor JSON maps
+record the actual endpoint types for each run.
+
 After dial coalescing and stop changes, `go-rdma-mixed.hZp6rw` verified a
 Monitor map with two dual-listener OSDs and one TCP-only OSD, then passed
 the Mutable and Immutable SDK integration tests in `auto` mode.
@@ -169,8 +196,17 @@ small, empty and maximum-sized objects, 16 concurrent readers without retry,
 and pre-cancelled object operations. The 5 MiB experiment
 `go-rdma-juicefs.XhsRfD` did not pass the concurrent-read test; the passing
 run used the default 128 MiB OSD payload budget with unchanged assertions.
+`go-rdma-juicefs-current.VYMajl` rebuilt those object tests from JuiceFS
+`893c8803` and the current SDK (including the deadline fix) using
+`go test -buildvcs=false -tags omnistore_rdma -c ./pkg/object`. It reran
+the same forced-RDMA tests with the final Native and ChunkServer binaries.
+The object contract, concurrent reads and cancellation tests all passed.
 The C++ build and all 22 executables listed by `tests/Makefile`'s `unit`
 target passed; the build log is `comm-go-rdma-cpp.K5jFjs/final-unit.log`.
+After the final Native initialization cleanup, the same 22 targets were
+rebuilt with `cmake --build /out -j 4 --target $test_targets` and rerun
+directly from `/out/src/chunkserver/tests`. All passed again in
+`comm-go-rdma-cpp.K5jFjs/current-all-unit.log`.
 `go-rdma-no-device.5g6Mof` verified that a tagged SDK without a verbs device
 can perform both storage modes in `auto` against TCP-only OSDs, but forced
 `rdma` fails at initialization. `go-rdma-close.6LDoHP` paused a connected
@@ -179,6 +215,58 @@ RDMA peer, verified Go cancellation and drained pending calls on close.
 and endpoint after an OSD kill and restart. `go-rdma-juicefs-tcp.krp0yQ`
 passed the full TCP `make integration-juicefs` suite and cleaned up its
 temporary Compose project.
+
+`go-rdma-juicefs-tcp-current.nNyQia` reran `make integration-juicefs`
+with OmniChunkStore `d5197ffe` and JuiceFS `893c8803`. It reused the test
+environment image, built from the mounted JuiceFS and SDK sources, and
+passed the entire TCP suite. Its log records the commits and cluster
+binary hashes. `go-rdma-final.SwHOiR` passed forced-RDMA Mutable and
+Immutable operations, in-flight close, and same-handle reconnect against
+three RDMA-only OSDs built with the final native cleanup changes.
+
+`go-rdma-live-fallback.FSPc6Y` exercised the tagged Go DataRPC with real
+Soft-RoCE and TCP backends. RDMA CM rejected the unused RDMA endpoint,
+the native backend reported `ErrConnect`, and `auto` completed the same
+leader query through the live TCP listener. This checks transport fallback,
+not an injected Monitor endpoint update or a replay of a submitted write.
+
+`go-rdma-live-deadline-fixed.VRglqv` passed the tagged SDK unit tests and
+the paused-peer deadline test: the caller returned `DeadlineExceeded`,
+then the same handle completed another RPC after the peer resumed. The
+test does not trace the precise completion phase of the timed-out RPC.
+The separate diagnostic build in `go-rdma-late-completion.AuMLzc` logged
+the Native callback's deadline comparison and result. `relinked.log`
+shows the warm-up RPC completing on time, the timed-out RPC completing
+successfully after its deadline, and the next RPC completing on time on
+the same handle. The diagnostic logging is not part of the production build.
+`go-rdma-partial-init.DdUdjo/fixed.log` records 16 injected CQ creation
+failures after opening the verbs device and allocating its protection
+domain. Initialization returned `OMNI_RDMA_UNAVAILABLE` with a null handle
+and no increase in open descriptors; four subsequent create/close cycles
+passed in the same process. This tests CQ failure, not every verbs failure.
+
+Run the opt-in Native lifecycle tests from `sdk/go` with the same CGO and
+library settings. Use a disposable three-OSD lab with Mutable pool 1; the
+deadline test sends `SIGSTOP` and `SIGCONT` to the specified test OSD, so
+the test process must share the peer's PID namespace and have permission
+to signal it. Do not point it at a shared or production OSD.
+
+```sh
+OMNISTORE_RDMA_TEST_ENDPOINT="$test_rdma_endpoint" \
+OMNISTORE_RDMA_TEST_PEER_PID="$test_osd_pid" \
+OMNISTORE_RDMA_TEST_REJECT_ENDPOINT="$unused_rdma_endpoint" \
+OMNISTORE_TCP_TEST_ENDPOINT="$test_tcp_endpoint" \
+go test -count=1 -tags omnistore_rdma ./internal/transport/datardma \
+  -run '^TestLive(DialFallsBack|DeadlineThenResume|CloseWhilePeerPaused)$'
+```
+
+`go-rdma-live-regression.6lzHr8/run.log` records all three tests passing
+from the repository source, after both the pure-Go and tagged SDK suites.
+`go-rdma-concurrent-targets.bS3bof/run.log` records three passing runs of
+`TestLiveConcurrentEndpoints` with `OMNISTORE_RDMA_TEST_ENDPOINTS` set to
+the three space-separated RDMA addresses published by the Monitor. Each
+run used one Native handle and started two calls to each of the three
+OSDs concurrently, then closed the handle.
 
 Three-replica Soft-RoCE/AIO: `comm-mixed.7WERrBxx` passed dual listeners,
 forced RDMA replication and TCP Go SDK Mutable data operations. After the
