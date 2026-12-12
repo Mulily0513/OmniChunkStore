@@ -60,7 +60,7 @@ gateway_ready() {
 }
 
 start_gateway() {
-    "$juicefs" gateway --no-usage-report --multi-buckets --cache-size=0 \
+    "$juicefs" gateway --no-usage-report --multi-buckets --keep-etag --cache-size=0 \
         "$gateway_meta" 127.0.0.1:9008 >"$work/gateway-$1.log" 2>&1 &
     process_pid=$!
     wait_ready Gateway gateway_ready
@@ -106,7 +106,8 @@ start_gateway write
 "${aws[@]}" s3 cp --only-show-errors "$work/payload" "s3://$bucket/$key"
 stop_process
 start_gateway read
-test "$("${aws[@]}" s3api head-object --bucket "$bucket" --key "$key" --query ContentLength --output text)" -eq "$(stat -c %s "$work/payload")"
+head_result=$("${aws[@]}" s3api head-object --bucket "$bucket" --key "$key" --output json)
+jq -e --argjson size "$(stat -c %s "$work/payload")" '.ContentLength == $size and (.ETag | type == "string" and length > 2)' <<< "$head_result"
 test "$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --prefix dir/ --query 'Contents[].Key' --output text)" = "$key"
 "${aws[@]}" s3 cp --only-show-errors "s3://$bucket/$key" "$work/download"
 cmp "$work/payload" "$work/download"
