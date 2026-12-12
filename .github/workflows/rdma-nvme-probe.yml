@@ -17,9 +17,9 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
-      - name: Boot a KVM guest and check RXE and PCIe NVMe
+      - name: Run Soft-RoCE traffic and SPDK PCIe NVMe I/O in a KVM guest
         shell: bash
         run: |
           set -euo pipefail
@@ -36,7 +36,7 @@ jobs:
           images=https://cloud-images.ubuntu.com/noble/current
           curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
           awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
-          qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 8G
+          qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
           truncate -s 256M nvme.raw
 
           cat > user-data <<'CLOUD'
@@ -47,15 +47,28 @@ jobs:
               content: |
                 #!/usr/bin/env bash
                 set -euxo pipefail
+                trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
                 export DEBIAN_FRONTEND=noninteractive
-                apt-get update -q
-                apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils pciutils
+                sed -i -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' -e 's|http://security.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' /etc/apt/sources.list.d/ubuntu.sources
+                apt=(apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::https::Timeout=25 -o Acquire::Languages=none -o Dpkg::Use-Pty=0)
+                "${apt[@]}" update -q
+                "${apt[@]}" install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils ibverbs-providers rdmacm-utils pciutils
                 interface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
                 test -n "$interface"
                 modprobe rdma_rxe
                 rdma link add rxe0 type rxe netdev "$interface"
                 rdma link show rxe0/1 | grep -E 'state ACTIVE.*physical_state LINK_UP'
                 ibv_devices | grep -w rxe0
+                ip_address=$(ip -o -4 addr show dev "$interface" scope global | awk 'NR == 1 {split($4, address, "/"); print address[1]}')
+                test -n "$ip_address"
+                timeout 30 rping -s -a "$ip_address" -p 7471 -v >/tmp/rping-server.log 2>&1 &
+                rping_server=$!
+                sleep 1
+                timeout 15 rping -c -a "$ip_address" -p 7471 -C 10 -V -v | tee /tmp/rping-client.log
+                wait "$rping_server"
+                cat /tmp/rping-server.log
+                test "$(grep -c '^server ping data:' /tmp/rping-server.log)" -eq 10
+                echo SOFT_ROCE_TRAFFIC_PASS
                 device=/sys/bus/pci/devices/0000:00:06.0
                 grep -Fx 0x010802 "$device/class"
                 grep -Fx 0x1b36 "$device/vendor"
@@ -66,23 +79,36 @@ jobs:
                 if [[ -L "$device/driver" ]]; then echo "${device##*/}" > "$device/driver/unbind"; fi
                 echo "${device##*/}" > /sys/bus/pci/drivers_probe
                 test "$(basename "$(readlink "$device/driver")")" = vfio-pci
+                "${apt[@]}" install -y --no-install-recommends build-essential git autoconf automake libtool meson ninja-build nasm pkg-config python3-pyelftools libaio-dev libnuma-dev libssl-dev uuid-dev
+                mkdir /opt/spdk
+                cd /opt/spdk
+                git init -q
+                git remote add origin https://github.com/spdk/spdk.git
+                git fetch --depth 1 origin 40a5c2189767d8624461ce1066219124ea17471e
+                git checkout --detach FETCH_HEAD
+                git submodule update --init --depth 1 dpdk isa-l
+                ./configure --disable-tests --disable-unit-tests --disable-apps --disable-werror --without-crypto --without-ocf
+                make -j2
+                echo 128 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
+                test "$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages)" -ge 128
+                ulimit -l unlimited
+                timeout 45 ./build/examples/hello_world -r "trtype:PCIe traddr:${device##*/}" | tee /tmp/spdk-nvme.log
+                grep -Fx 'Hello world!' /tmp/spdk-nvme.log
                 printf '%s\n' RDMA_NVME_RUNNER_PROBE_PASS
+          output: {all: '| tee -a /var/log/cloud-init-output.log /dev/ttyS0'}
           runcmd:
-            - [bash, -c, '/usr/local/bin/check-lab-devices >/dev/ttyS0 2>&1']
-          power_state:
-            mode: poweroff
-            timeout: 60
+            - [/usr/local/bin/check-lab-devices]
           CLOUD
           printf 'instance-id: rdma-nvme-probe\nlocal-hostname: rdma-nvme-probe\n' > meta-data
           cloud-localds seed.img user-data meta-data
-          sudo timeout 600 qemu-system-x86_64 \
-            -machine pc,accel=kvm -cpu host -smp 2 -m 2048 -display none \
-            -serial "file:$PWD/guest-console.log" \
+          sudo timeout 1200 qemu-system-x86_64 \
+            -machine pc,accel=kvm -cpu host -smp 2 -m 3072 -display none \
+            -serial stdio \
             -drive file=guest.qcow2,if=virtio,format=qcow2 \
             -drive file=seed.img,if=virtio,format=raw,readonly=on \
             -nic user,model=e1000 \
             -drive file=nvme.raw,if=none,id=labnvme,format=raw \
-            -device nvme,drive=labnvme,serial=omnilab,addr=06
+            -device nvme,drive=labnvme,serial=omnilab,addr=06 | tee guest-console.log
           grep -xF RDMA_NVME_RUNNER_PROBE_PASS <(tr -d '\r' < guest-console.log)
 
       - name: Upload guest console
