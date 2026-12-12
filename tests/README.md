@@ -90,11 +90,15 @@ make performance-rados
 
 其中：
 
-- `make unit`：编译并运行 C++、Monitor 和 SDK 单元测试；
+- `make unit`：编译并运行 Protocol Check 和 C++、Monitor、CLI、SDK 单元测试；
 - `make integration`：依次运行 OmniStore 和 JuiceFS 集成测试；
 - `make robustness`：顺序运行 Mutable、Immutable 故障恢复测试，各自使用全新 Docker 临时集群；
 - `make performance`：在 8 PG、3 副本的 Docker 集群上运行 JuiceFS benchmark。
 - `make performance-rados`：在 Ceph RADOS Pool 上运行相同参数的 JuiceFS benchmark，作为对照基线。
+
+默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `893c8803db33da86216f68c7b6e37e784fc1ae21`，链接当前 checkout 的 SDK 和原生 RDMA 库。
+
+两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB 和 Chunk 前缀，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
 
 为了方便定位问题，仍然保留两个专项入口：
 

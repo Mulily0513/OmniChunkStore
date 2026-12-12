@@ -1,12 +1,12 @@
 name: OmniChunkStore CI
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
       - master
   pull_request:
-  workflow_dispatch:
 
 concurrency:
   group: omnichunkstore-ci-${{ github.workflow }}-${{ github.ref }}
@@ -15,94 +15,104 @@ concurrency:
 permissions:
   contents: read
 
-env:
-  # GitHub-hosted runners are amd64. The local Docker Desktop setup defaults
-  # to arm64, so select the native CI image explicitly instead of relying on
-  # emulation.
-  OMNISTORAGE_PLATFORM: linux/amd64
-  CMAKE_BUILD_PARALLEL_LEVEL: "2"
-  DOCKER_BUILDKIT: "1"
-  COMPOSE_DOCKER_CLI_BUILD: "1"
-  BUILDKIT_PROGRESS: plain
-
 jobs:
-  protocol:
-    name: Verify checked-in Go protocol bindings
+  tests:
+    name: Unit and JuiceFS integration (Soft-RoCE + SPDK NVMe)
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    timeout-minutes: 55
     steps:
-      - name: Install code generator and Go prerequisites
-        run: |
-          apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git make protobuf-compiler=3.12.4-1ubuntu7.22.04.6
       - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
         with:
-          go-version: '1.25.10'
-          cache-dependency-path: sdk/go/go.sum
-      - run: make proto-check
+          path: OmniChunkStore
+          persist-credentials: false
 
-  unit:
-    name: Unit tests (Docker)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-
-    steps:
-      - name: Check out source
-        uses: actions/checkout@v4
-
-      - name: Check Docker
+      - name: Build once, run Protocol Check and unit tests, and package JuiceFS
+        shell: bash
         run: |
-          docker version
-          docker compose version
+          set -euo pipefail
           df -h .
+          git init -q juicefs
+          git -C juicefs remote add origin https://github.com/Mulily0513/juicefs.git
+          git -C juicefs fetch --depth 1 origin 893c8803db33da86216f68c7b6e37e784fc1ae21
+          git -C juicefs checkout --detach FETCH_HEAD
+          mkdir -p "$RUNNER_TEMP/juicefs-nvme/payload"
+          docker build --tag juicefs-nvme-build --file OmniChunkStore/deploy/docker/images/omnistore-build.Dockerfile OmniChunkStore/deploy/docker
+          docker run --rm --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$RUNNER_TEMP/juicefs-nvme/payload:/output" \
+            juicefs-nvme-build bash -lc '
+              git config --global --add safe.directory /workspace/OmniChunkStore
+              git config --global --add safe.directory /workspace/juicefs
+              bash /workspace/OmniChunkStore/.github/juicefs-nvme/build.sh
+            ' > "$RUNNER_TEMP/juicefs-nvme/build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/juicefs-nvme/build.log"; exit 1; }
+          grep -F '[unit] passed' "$RUNNER_TEMP/juicefs-nvme/build.log"
+          cat "$RUNNER_TEMP/juicefs-nvme/payload/versions.txt"
 
-      - name: Run unit tests
-        run: make unit
-
-      - name: Report Docker disk usage
-        if: always()
+      - name: Boot KVM with three NVMe controllers and run both JuiceFS paths
+        shell: bash
         run: |
-          docker system df || true
+          set -euo pipefail
+          uname -sr
+          nproc
+          free -mh
+          ls -l /dev/kvm
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          cd "$RUNNER_TEMP/juicefs-nvme"
           df -h .
+          aws --version
+          cp -a "$(dirname "$(readlink -f "$(command -v aws)")")" payload/aws-cli-v2
+          install -m 644 "$GITHUB_WORKSPACE"/OmniChunkStore/.github/juicefs-nvme/{guest,juicefs-cluster,juicefs-smoke}.sh payload/
+          genisoimage -quiet -R -V JUICEFS_LAB -o lab.iso payload
 
-  integration:
-    name: Integration tests (Docker)
-    needs: [unit, protocol]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      # A fresh runner must build both the OmniChunkStore binaries and the
-      # JuiceFS integration image instead of reusing a developer's cache.
-      OMNISTORE_TEST_BUILD_IMAGES: "1"
-      OMNISTORE_TEST_BUILD: "1"
-      JUICEFS_REPOSITORY: https://github.com/Mulily0513/juicefs.git
-      JUICEFS_REF: omnistore-integration
+          image=noble-server-cloudimg-amd64.img
+          images=https://cloud-images.ubuntu.com/noble/current
+          curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
+          awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
+          qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
+          disks=()
+          for node in 0 1 2; do
+            disk="nvme-$node.raw"
+            truncate -s 8G "$disk"
+            disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
+          done
 
-    steps:
-      - name: Check out OmniChunkStore
-        uses: actions/checkout@v4
+          cat > user-data <<'CLOUD'
+          #cloud-config
+          write_files:
+            - path: /usr/local/bin/run-juicefs-lab
+              permissions: '0755'
+              content: |
+                #!/usr/bin/env bash
+                set -euo pipefail
+                trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
+                mkdir /mnt/payload /lab
+                mount -o ro /dev/disk/by-label/JUICEFS_LAB /mnt/payload
+                cp -a /mnt/payload/. /lab/
+                bash /lab/guest.sh
+                echo JUICEFS_RDMA_NVME_E2E_PASS >/dev/console
+          runcmd:
+            - [/usr/local/bin/run-juicefs-lab]
+          CLOUD
+          printf 'instance-id: juicefs-rdma-nvme\nlocal-hostname: juicefs-rdma-nvme\n' > meta-data
+          cloud-localds seed.img user-data meta-data
+          sudo timeout 1000 qemu-system-x86_64 \
+            -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
+            -drive file=guest.qcow2,if=virtio,format=qcow2 \
+            -drive file=seed.img,if=virtio,format=raw,readonly=on \
+            -drive file=lab.iso,if=virtio,format=raw,readonly=on \
+            -nic user,model=e1000 "${disks[@]}" | tee guest-console.log
+          tr -d '\r' < guest-console.log > guest-results.log
+          grep -F '[juicefs] FUSE passed' guest-results.log
+          grep -F '[juicefs] Gateway passed' guest-results.log
+          grep -xF JUICEFS_RDMA_NVME_E2E_PASS guest-results.log
 
-      - name: Check Docker and disk space
-        run: |
-          docker version
-          docker compose version
-          df -h .
-
-      - name: Run integration tests
-        run: make integration
-
-      - name: Upload integration diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: omnichunkstore-integration-${{ github.run_id }}
-          path: tests/results/
-          if-no-files-found: warn
+          name: juicefs-rdma-nvme-diagnostics
+          path: |
+            ${{ runner.temp }}/juicefs-nvme/build.log
+            ${{ runner.temp }}/juicefs-nvme/guest-console.log
+            ${{ runner.temp }}/juicefs-nvme/payload/versions.txt
           retention-days: 7
-
-      - name: Report Docker disk usage
-        if: always()
-        run: |
-          docker system df || true
-          df -h .
