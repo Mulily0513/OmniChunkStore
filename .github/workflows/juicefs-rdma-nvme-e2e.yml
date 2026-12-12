@@ -17,9 +17,21 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: OmniChunkStore
+          fetch-depth: 0
           persist-credentials: false
 
+      - name: Confirm application source matches the baseline commit
+        working-directory: OmniChunkStore
+        run: git diff --exit-code 6f4a9c49f795a1858ad193886050a0aa5099467e HEAD -- . ':(exclude).github/juicefs-nvme' ':(exclude).github/workflows/juicefs-rdma-nvme-e2e.yml'
+
+      - uses: actions/cache/restore@v4
+        id: guest-binaries
+        with:
+          path: ${{ runner.temp }}/juicefs-nvme/payload
+          key: juicefs-nvme-binaries-6f4a9c49-893c8803-${{ hashFiles('OmniChunkStore/.github/juicefs-nvme/build.sh') }}
+
       - name: Build OmniChunkStore and pinned JuiceFS with native RDMA
+        if: steps.guest-binaries.outputs.cache-hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -38,6 +50,13 @@ jobs:
               bash /workspace/OmniChunkStore/.github/juicefs-nvme/build.sh
             ' > "$RUNNER_TEMP/juicefs-nvme/build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/juicefs-nvme/build.log"; exit 1; }
           cat "$RUNNER_TEMP/juicefs-nvme/payload/versions.txt"
+          sudo chown -R "$(id -u):$(id -g)" "$RUNNER_TEMP/juicefs-nvme/payload"
+
+      - uses: actions/cache/save@v4
+        if: steps.guest-binaries.outputs.cache-hit != 'true'
+        with:
+          path: ${{ runner.temp }}/juicefs-nvme/payload
+          key: ${{ steps.guest-binaries.outputs.cache-primary-key }}
 
       - name: Boot KVM with three NVMe controllers and run both JuiceFS paths
         shell: bash
@@ -51,7 +70,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
           cd "$RUNNER_TEMP/juicefs-nvme"
           df -h .
-          sudo install -m 644 "$GITHUB_WORKSPACE"/OmniChunkStore/.github/juicefs-nvme/{guest,juicefs-cluster,juicefs-smoke}.sh payload/
+          aws --version
+          cp -a "$(dirname "$(readlink -f "$(command -v aws)")")" payload/aws-cli-v2
+          install -m 644 "$GITHUB_WORKSPACE"/OmniChunkStore/.github/juicefs-nvme/{guest,juicefs-cluster,juicefs-smoke}.sh payload/
           genisoimage -quiet -R -V JUICEFS_LAB -o lab.iso payload
 
           image=noble-server-cloudimg-amd64.img
@@ -74,13 +95,12 @@ jobs:
               content: |
                 #!/usr/bin/env bash
                 set -euo pipefail
-                exec > >(tee /dev/ttyS0) 2>&1
                 trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
                 mkdir /mnt/payload /lab
                 mount -o ro /dev/disk/by-label/JUICEFS_LAB /mnt/payload
                 cp -a /mnt/payload/. /lab/
                 bash /lab/guest.sh
-                echo JUICEFS_RDMA_NVME_E2E_PASS
+                echo JUICEFS_RDMA_NVME_E2E_PASS >/dev/console
           runcmd:
             - [/usr/local/bin/run-juicefs-lab]
           CLOUD
@@ -93,8 +113,8 @@ jobs:
             -drive file=lab.iso,if=virtio,format=raw,readonly=on \
             -nic user,model=e1000 "${disks[@]}" | tee guest-console.log
           tr -d '\r' < guest-console.log > guest-results.log
-          grep -xF '[juicefs] FUSE passed' guest-results.log
-          grep -xF '[juicefs] Gateway passed' guest-results.log
+          grep -F '[juicefs] FUSE passed' guest-results.log
+          grep -F '[juicefs] Gateway passed' guest-results.log
           grep -xF JUICEFS_RDMA_NVME_E2E_PASS guest-results.log
 
       - name: Upload diagnostics

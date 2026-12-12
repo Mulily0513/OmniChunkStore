@@ -5,7 +5,7 @@ export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 sed -i -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' -e 's|http://security.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' /etc/apt/sources.list.d/ubuntu.sources
 apt=(apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::https::Timeout=25 -o Acquire::Languages=none -o Dpkg::Use-Pty=0)
 "${apt[@]}" update -q
-"${apt[@]}" install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils ibverbs-providers rdmacm-utils pciutils redis-server fuse3 awscli jq curl
+"${apt[@]}" install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils ibverbs-providers rdmacm-utils pciutils redis-server fuse3 jq curl
 
 interface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
 ip_address=$(ip -o -4 addr show dev "$interface" scope global | awk 'NR == 1 {split($4, address, "/"); print address[1]}')
@@ -27,6 +27,8 @@ ulimit -l unlimited
 cd /lab
 cat versions.txt
 export LD_LIBRARY_PATH=/lab/lib
+export PATH="/lab/aws-cli-v2:$PATH"
+aws --version
 for binary in bin/{chunkserver,monitor,omnistorectl,juicefs} lib/libomnistore_rdma_native.so; do
     dependencies=$(ldd "$binary" 2>&1) || [[ "$dependencies" == *'not a dynamic executable'* ]]
     if [[ "$dependencies" == *'not found'* ]]; then echo "$dependencies"; exit 1; fi
