@@ -37,7 +37,7 @@ jobs:
           git -C spdk remote add origin https://github.com/spdk/spdk.git
           git -C spdk fetch --depth 1 origin 40a5c2189767d8624461ce1066219124ea17471e
           git -C spdk checkout --detach FETCH_HEAD
-          git -C spdk submodule update --init --depth 1 dpdk isa-l
+          git -C spdk submodule update --init --depth 1 dpdk isa-l isa-l-crypto
           tar -C spdk --exclude=.git -czf payload/spdk.tar.gz .
           genisoimage -quiet -R -V SPDK_SOURCE -o spdk-source.iso payload
 
