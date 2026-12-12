@@ -12,7 +12,7 @@ make monitor omnistorectl
 install -m 755 build/bin/{chunkserver,monitor,omnistorectl} /output/bin/
 native="$PWD/build/src/chunkserver/transport/rdma"
 install -m 755 "$native/libomnistore_rdma_native.so" /output/lib/
-export LD_LIBRARY_PATH="/output/lib:$PWD/build/deps_install/lib:$PWD/build/deps_install/lib64"
+export LD_LIBRARY_PATH="$native:$PWD/build/deps_install/lib:$PWD/build/deps_install/lib64"
 cd /workspace/juicefs
 CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib go build -mod=readonly -p 4 -tags omnistore_rdma -o /output/bin/juicefs .
 
