@@ -94,7 +94,7 @@ jobs:
                 mount -o ro /dev/disk/by-label/SPDK_SOURCE /mnt/spdk-source
                 tar -xzf /mnt/spdk-source/spdk.tar.gz -C /opt/spdk
                 cd /opt/spdk
-                ./configure --disable-tests --disable-unit-tests --disable-apps --disable-werror --without-crypto --without-ocf
+                ./configure --disable-tests --disable-unit-tests --disable-apps --disable-werror --without-crypto --without-ocf --without-nvme-cuse --without-vfio-user --without-xnvme
                 make -j2
                 echo 128 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
                 test "$(cat /sys/kernel/mm/hugepages/hugepages-2048kB/free_hugepages)" -ge 128
