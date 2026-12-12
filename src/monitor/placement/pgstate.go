@@ -13,11 +13,11 @@ package placement
 type PGSTATE uint64
 
 /*
- * PgCreatin: 表示pg处于创建过程中
- * PgActive： 表示pg状态正常
- * PgUndersize：表示pg中处于up状态的osd数量小于副本数量，但大于副本数量的一半
- * PgDown：表示pg中处于up状态的osd数量小于等于副本数量的一半，pg不能处理读写请求
- * PgRemapped： 表示pg重新分布,会触发osd成员变更，触发osd成员变更，到成员变更完成这一阶段处于remapped状态。
+ * PgCreating：PG 正在创建。
+ * PgActive：全部副本符合对应模式的健康条件。
+ * PgUndersize：Mutable 仍有在线多数；Immutable 有 1–2 个 up 且 in 的副本可尝试读取，但无法完成三副本写入。
+ * PgDown：Mutable 没有在线多数；Immutable 没有 up 且 in 的副本。
+ * PgRemapped：Mutable PG 正在变更成员。
  */
 const (
 	PgCreating  = 1 << 0

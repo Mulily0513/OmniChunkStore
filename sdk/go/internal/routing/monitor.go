@@ -141,12 +141,12 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 		}
 		replicas := append([]int32(nil), info.GetOsdid()...)
 		result.PGs = append(result.PGs, PG{
-			Immutable:    mode == monitorpb.PoolMode_IMMUTABLE,
-			PoolID:       poolKey,
-			ID:           info.GetPgid(),
-			State:        uint32(info.GetState()),
-			PrimaryShard: info.GetCoreindex(),
-			Replicas:     replicas,
+			Immutable: mode == monitorpb.PoolMode_IMMUTABLE,
+			PoolID:    poolKey,
+			ID:        info.GetPgid(),
+			State:     uint32(info.GetState()),
+			ShardID:   info.GetCoreindex(),
+			Replicas:  replicas,
 		})
 	}
 	return result, nil

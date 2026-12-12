@@ -37,7 +37,7 @@ metrics:
   - name: omnistore_sdk_stage_duration_seconds
     type: histogram
     labels: [operation, stage, result]
-    meaning: Go SDK placement and data RPC stage duration, including Monitor gRPC dial/RPC and data transport pool wait, connect, frame write/read, and Protobuf marshal/unmarshal stages. Transport stages use bounded read/write/put/stat/list/delete/other operations rather than combining all methods under data_rpc; sub-millisecond buckets expose pool/marshal overhead.
+    meaning: Go SDK placement, Mutable leader_resolution, and data RPC stage duration. Immutable data_rpc samples include each backup attempt or replica RPC. Transport stages include Monitor gRPC dial/RPC and data transport pool wait, connect, frame write/read, and Protobuf marshal/unmarshal, with bounded operation labels.
   - name: omnistore_sdk_object_stage_duration_seconds
     type: histogram
     labels: [operation, stage, size_class, result]

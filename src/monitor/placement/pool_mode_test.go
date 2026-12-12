@@ -37,6 +37,53 @@ func TestImmutableRequiresThreeReplicas(t *testing.T) {
 	}
 }
 
+func TestPgHealthByPoolMode(t *testing.T) {
+	AllOSDInfo.RwMutex.Lock()
+	previous := AllOSDInfo.Osdinfo
+	AllOSDInfo.Osdinfo = map[OSDID]*OSDInfo{
+		1: {IsIn: true, IsUp: true}, 2: {IsIn: true, IsUp: true}, 3: {IsIn: true, IsUp: true},
+	}
+	AllOSDInfo.RwMutex.Unlock()
+	t.Cleanup(func() {
+		AllOSDInfo.RwMutex.Lock()
+		AllOSDInfo.Osdinfo = previous
+		AllOSDInfo.RwMutex.Unlock()
+	})
+
+	members := []int{1, 2, 3}
+	immutable := PGConfig{OsdList: members, PgState: PgActive}
+	mutable := PGConfig{OsdList: members, PgState: PgCreating}
+	for _, step := range []struct {
+		id      OSDID
+		up, in  bool
+		imm, rw PGSTATE
+	}{
+		{3, false, true, PgUndersize, PgCreating | PgUndersize},
+		{2, false, true, PgUndersize, PgCreating | PgDown},
+		{1, true, false, PgDown, PgCreating | PgDown},
+		{2, true, true, PgUndersize, PgCreating | PgUndersize},
+		{3, true, true, PgUndersize, PgCreating},
+		{1, true, true, PgActive, PgCreating},
+	} {
+		osd := AllOSDInfo.Osdinfo[step.id]
+		osd.RwMutex.Lock()
+		osd.IsUp, osd.IsIn = step.up, step.in
+		osd.RwMutex.Unlock()
+		reconcilePgHealth(&immutable, 3, true)
+		reconcilePgHealth(&mutable, 3, false)
+		if immutable.PgState != step.imm || mutable.PgState != step.rw {
+			t.Fatalf("OSD %d up=%v in=%v: Immutable=%v Mutable=%v, want %v/%v", step.id, step.up, step.in,
+				immutable.PgState, mutable.PgState, step.imm, step.rw)
+		}
+		if reconcilePgHealth(&immutable, 3, true) || reconcilePgHealth(&mutable, 3, false) {
+			t.Fatal("an unchanged health snapshot must not trigger another map update")
+		}
+	}
+	if state := pgHealth([]int{1, 1, 2}, 3, true); state != PgUndersize {
+		t.Fatalf("duplicate replica counted toward write availability: %v", state)
+	}
+}
+
 func TestImmutableRejectsMemberChangeCompletion(t *testing.T) {
 	pool := &PoolConfig{Mode: msg.PoolMode_IMMUTABLE, PoolPgMap: PoolPGsConfig{
 		Version: 1, PgMap: map[string]PGConfig{"0": {Version: 1, OsdList: []int{1, 2, 3}}},

@@ -1,5 +1,7 @@
 # TCP 失败回调重入导致 Reactor 自锁
 
+> 历史记录：本文的故障实验使用旧版固定 Primary 协议。当前 [Immutable V1](architecture/immutable-replication.md) 由客户端直接访问副本。
+
 ## 现象与实际证据
 
 性能优化后的故障门禁发现：停止 Immutable PG 的一个必需 Follower 后，

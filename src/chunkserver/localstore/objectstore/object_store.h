@@ -212,7 +212,7 @@ public:
   std::string pg;
   // Metadata views are borrowed until the next mutation on this shard.
   int get_xattr(const std::string&, const char*, std::string_view&) const;
-  void set_xattr(const std::string&, const char*, std::string_view, std::function<void(int)>);
+  void persist_xattr(const std::string&, const char*, std::string_view, std::function<void(int)>);
   void release_payload(const std::string&, std::function<void(int)>);
   int visit_names(const std::function<int(const std::string&)>& visit) const {
       for (const auto& entry : table) {

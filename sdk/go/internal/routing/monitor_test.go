@@ -59,7 +59,7 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 		osd.Shards[2].endpoint(TransportTCP, osd.Address).Port != 12000 {
 		t.Fatalf("unexpected OSD: %+v", osd)
 	}
-	if clusterMap.PGs[0].PrimaryShard != 2 || len(clusterMap.PGs[0].Replicas) != 1 {
+	if clusterMap.PGs[0].ShardID != 2 || len(clusterMap.PGs[0].Replicas) != 1 {
 		t.Fatalf("unexpected PG: %+v", clusterMap.PGs[0])
 	}
 	if clusterMap.PGs[0].Immutable {

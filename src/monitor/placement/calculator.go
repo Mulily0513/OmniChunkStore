@@ -329,10 +329,7 @@ func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig
 			if len(pg.OsdList) != pool.PGSize {
 				return nil, ENoEnoughOsd
 			}
-			pg.UnsetPgState(PgCreating)
-			if !pg.PgInState(PgDown) && !pg.PgInState(PgUndersize) {
-				pg.SetPgState(PgActive)
-			}
+			pg.PgState = pgHealth(pg.OsdList, pool.PGSize, true)
 			poolPGResult.OptimizedPgMap.PgMap[id] = pg
 		}
 	}
@@ -742,7 +739,7 @@ func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 
 		if pool.Mode == msg.PoolMode_IMMUTABLE {
 			pool.RwMutex.Unlock()
-			continue // v1 retains its original replica set and Primary.
+			continue // V1 retains its original replica set and shard.
 		}
 		isRemap := reblancePool(ctx, osdTreeMap, osdNodeMap, pool)
 		if isRemap {
@@ -766,15 +763,14 @@ func Reblance(ctx context.Context, client *etcdapi.EtcdClient) {
 }
 
 func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateSwitch STATESWITCH) {
-	if AllPools.pools == nil {
-		observability.Info(ctx, "AllPoolsConfig nil!")
-		return
-	}
-
-	osdTreeMap, osdNodeMap, terr := GetOSDTree(ctx, true, true)
-	if terr != nil {
-		observability.Error(ctx, "GetOSDTree failed!")
-		return
+	var osdTreeMap *map[Level]*map[string]*BucketTreeNode
+	var osdNodeMap *map[string]OSDTreeNode
+	if stateSwitch == InToOut || stateSwitch == DownToUp {
+		var err error
+		osdTreeMap, osdNodeMap, err = GetOSDTree(ctx, true, true)
+		if err != nil {
+			observability.Error(ctx, "GetOSDTree failed: ", err)
+		}
 	}
 
 	var pool_array []PoolID
@@ -794,155 +790,54 @@ func CheckPgs(ctx context.Context, client *etcdapi.EtcdClient, osdid int, stateS
 		pool.RwMutex.Lock()
 		AllPools.RwMutex.RUnlock()
 
-		if pool.PoolPgMap.PgMap == nil {
+		immutable := pool.Mode == msg.PoolMode_IMMUTABLE
+		if pool.PoolPgMap.PgMap == nil || (!immutable && stateSwitch == OutToIn) {
 			pool.RwMutex.Unlock()
 			continue
 		}
 
 		observability.Info(ctx, "check pool", poolID, ":", pool.Name)
-		if pool.Mode == msg.PoolMode_IMMUTABLE {
-			// Report health without invoking Mutable membership changes.
-			changed := false
-			AllOSDInfo.RwMutex.RLock()
-			for id, pg := range pool.PoolPgMap.PgMap {
-				healthy := len(pg.OsdList) == pool.PGSize
-				for _, node := range pg.OsdList {
-					osd := AllOSDInfo.Osdinfo[OSDID(node)]
-					if osd == nil {
-						healthy = false
-						continue
-					}
-					osd.RwMutex.RLock()
-					healthy = healthy && osd.IsUp && osd.IsIn
-					osd.RwMutex.RUnlock()
-				}
-				state := PGSTATE(PgDown)
-				if healthy {
-					state = PGSTATE(PgActive)
-				}
-				if pg.PgState != state {
-					pg.PgState = state
-					pg.Version++
-					pool.PoolPgMap.PgMap[id] = pg
-					changed = true
-				}
-			}
-			AllOSDInfo.RwMutex.RUnlock()
-			if changed {
-				pool.PoolPgMap.Version++
-			}
-			data, marshalErr := json.Marshal(pool)
-			pool.RwMutex.Unlock()
-			if changed && marshalErr == nil {
-				if err := client.Put(ctx, fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, poolID), string(data)); err != nil {
-					observability.Error(ctx, err)
-				}
-			}
-			continue
-		}
-
 		pgSize := pool.PGSize
 		oldPGs := pool.PoolPgMap.PgMap
 		isRemap := false
 		isPgStateChange := false
 
 		for pgID, pg := range oldPGs {
-			if pg.PgInState(PgRemapped) {
-				if !listContain(pg.OsdList, osdid) && !listContain(pg.NewOsdList, osdid) {
-					//状态变更的osd不在pg的osd列表中
-					continue
-				}
-				observability.Info(ctx, "pg ", poolID, ".", pgID, " is in PgRemapped state.")
-				if !pg.PgInState(PgDown) {
-					if stateSwitch == InToOut {
+			affected := listContain(pg.OsdList, osdid) || (!immutable && pg.PgInState(PgRemapped) && listContain(pg.NewOsdList, osdid))
+			if !affected && !(stateSwitch == OutToIn && osdid == 0) {
+				continue
+			}
+			version := pg.Version
+			if !immutable && osdTreeMap != nil {
+				down, creating := pg.PgInState(PgDown), pg.PgInState(PgCreating)
+				switch {
+				case pg.PgInState(PgRemapped) || (creating && !down):
+					if !down && stateSwitch == InToOut {
 						PushPgTask(pgID, osdid, stateSwitch)
 					}
-				}
-				// else {  //pg处于PgDown状态
-				// pg选出leader后会检查是否继续变更，这里不需要检查是否变更
-				// if stateSwitch == DownToUp  && shouldChange(pg.OsdList, pgSize, osdid) {
-				// PushPgTask(pgID, osdid, stateSwitch)
-				// }
-				// }
-			} else {
-				if !listContain(pg.OsdList, osdid) {
-					//状态变更的osd不在pg的osd列表中
-					continue
-				}
-
-				if pg.PgInState(PgCreating) {
-					//pg is creating
-					if pg.PgInState(PgDown) {
-						if stateSwitch == InToOut {
-							//osd from in to out
-							observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating | PgDown, osd from in to out")
-							pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
-							if ok {
-								//pg处于redistributionPg && PgDown，此时有osd状态有in变为out，pg状态不会变为PgRemapped
-								pgConfig.UnsetPgState(PgRemapped)
-								pgConfig.SetPgState(PgCreating)
-								isRemap = true
-								AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = *pgConfig
-							}
+				case creating && stateSwitch == InToOut,
+					!creating && (!down || stateSwitch == DownToUp && shouldChange(ctx, pg.OsdList, pgSize, osdid)):
+					if next, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID); ok {
+						if creating {
+							next.SetPgState(PgCreating)
 						}
-					} else {
-						if stateSwitch == InToOut {
-							//osd from in to out
-							observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgCreating, osd from in to out")
-							PushPgTask(pgID, osdid, stateSwitch)
-						}
-					}
-				} else if !pg.PgInState(PgDown) {
-					//pg is not down
-					if stateSwitch == InToOut || stateSwitch == DownToUp {
-						//osd from in to out
-						if stateSwitch == InToOut {
-							observability.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from in to out")
-						} else if stateSwitch == DownToUp {
-							observability.Info(ctx, "pg ", poolID, ".", pgID, "not in PgDown, osd from down to up")
-						}
-
-						pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
-						if ok {
-							isRemap = true
-							AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = *pgConfig
-						}
-					}
-				} else if pg.PgInState(PgDown) {
-					//pg is down
-					if stateSwitch == DownToUp && shouldChange(ctx, pg.OsdList, pgSize, osdid) {
-						observability.Info(ctx, "pg ", poolID, ".", pgID, "in PgDown, osd from down to up")
-						pgConfig, ok := redistributionPg(ctx, osdTreeMap, osdNodeMap, poolID, pgID)
-						if ok {
-							isRemap = true
-							AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = *pgConfig
-						}
+						pg = *next
+						isRemap = true
 					}
 				}
 			}
-			if stateSwitch == DownToUp {
-				pgConfig := AllPools.pools[poolID].PoolPgMap.PgMap[pgID]
-				//检查pg状态是否需要变更
-				state := CheckPgState(ctx, pgConfig.OsdList, pool.PGSize)
-				observability.Info(ctx, "pg ", poolID, ".", pgID, " state ", state)
-				if state == 0 {
-					if !pgConfig.PgInState(PgCreating) && !pgConfig.PgInState(PgRemapped) &&
-						(pgConfig.PgInState(PgUndersize) || pgConfig.PgInState(PgDown) || !pgConfig.PgInState(PgActive)) {
-						isPgStateChange = true
-						pgConfig.SetPgState(PgActive)
-					}
-					AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = pgConfig
-				} else if !pgConfig.PgInState(state) {
-					isPgStateChange = true
-					pgConfig.SetPgState(state)
-					AllPools.pools[poolID].PoolPgMap.PgMap[pgID] = pgConfig
+			if reconcilePgHealth(&pg, pgSize, immutable) {
+				if pg.Version == version {
+					pg.Version++
 				}
-				observability.Info(ctx, "pg ", poolID, ".", pgID, " pgstate ", pgConfig.PgState)
+				isPgStateChange = true
+				observability.Info(ctx, "pg ", poolID, ".", pgID, " pgstate ", pg.PgState)
 			}
+			oldPGs[pgID] = pg
 		}
 		if isRemap || isPgStateChange {
-			AllPools.pools[poolID].PoolPgMap.Version++
-			pc_buf, err := json.Marshal(AllPools.pools[poolID])
+			pool.PoolPgMap.Version++
+			pc_buf, err := json.Marshal(pool)
 			pool.RwMutex.Unlock()
 			if err != nil {
 				observability.Error(ctx, err)
@@ -1238,14 +1133,35 @@ func Compare_arry(arr1 []int, arr2 []int) bool {
 }
 
 func CheckPgState(ctx context.Context, osdList []int, pgSize int) PGSTATE {
+	state := pgHealth(osdList, pgSize, false)
+	if state == PgActive {
+		return 0
+	}
+	return state
+}
+
+func reconcilePgHealth(pg *PGConfig, size int, immutable bool) bool {
+	before := pg.PgState
+	state := pgHealth(pg.OsdList, size, immutable)
+	if !immutable && state == PgActive && (pg.PgInState(PgCreating) || pg.PgInState(PgRemapped)) {
+		pg.PgState &^= PgDown | PgUndersize
+	} else {
+		pg.SetPgState(state)
+	}
+	return pg.PgState != before
+}
+
+func pgHealth(osdList []int, pgSize int, immutable bool) PGSTATE {
 	var upNum int
 
 	AllOSDInfo.RwMutex.RLock()
-	for _, id := range osdList {
-		osdInfo, ok := AllOSDInfo.Osdinfo[OSDID(id)]
-		if ok == true {
+	for index, id := range osdList {
+		if immutable && (id <= 0 || listContain(osdList[:index], id)) {
+			continue
+		}
+		if osdInfo := AllOSDInfo.Osdinfo[OSDID(id)]; osdInfo != nil {
 			osdInfo.RwMutex.RLock()
-			if osdInfo.IsUp {
+			if osdInfo.IsUp && (!immutable || osdInfo.IsIn) {
 				upNum++
 			}
 			osdInfo.RwMutex.RUnlock()
@@ -1253,12 +1169,13 @@ func CheckPgState(ctx context.Context, osdList []int, pgSize int) PGSTATE {
 	}
 	AllOSDInfo.RwMutex.RUnlock()
 
-	if upNum > pgSize/2 && upNum < pgSize {
-		return PgUndersize
-	} else if upNum <= pgSize/2 {
+	if (immutable && upNum == 0) || (!immutable && upNum <= pgSize/2) {
 		return PgDown
 	}
-	return 0
+	if upNum < pgSize || (immutable && (pgSize != 3 || len(osdList) != pgSize)) {
+		return PgUndersize
+	}
+	return PgActive
 }
 
 type osdCore struct {

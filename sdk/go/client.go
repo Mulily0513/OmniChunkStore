@@ -154,61 +154,102 @@ func (c *client) checkOpen() error {
 	return nil
 }
 
-func (c *client) execute(ctx context.Context, ref ChunkRef, operationName string, requestBytes uint64,
-	operation func(context.Context, routing.Target) ([]byte, error)) ([]byte, error) {
-	if err := c.checkOpen(); err != nil {
-		return nil, err
-	}
-	if err := validateRef(ref); err != nil {
-		return nil, err
-	}
+func (c *client) observeRequest(ctx context.Context, operation string, requestBytes uint64,
+	responseBytes *uint64, run func(context.Context, *int) error) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	traceCtx, span := c.tracer.Start(ctx, "sdk."+operationName)
+	traceCtx, span := c.tracer.Start(ctx, "sdk."+operation)
 	started := time.Now()
-	attemptsMade := 0
-	excludedOSDs := make(map[int32]struct{})
-	var response []byte
-	var requestErr error
-	defer func() {
-		c.metrics.observe(operationName, started, requestBytes, uint64(len(response)), attemptsMade-1, requestErr)
-		endSpan(span, &requestErr)()
-	}()
-	err := transportretry.Do(traceCtx, c.attempts, func(ctx context.Context) error {
-		attemptsMade++
-		placementCtx, placementSpan := c.tracer.Start(ctx, "sdk.placement")
-		placementStarted := time.Now()
-		target, err := c.routing.ResolveWithExcludedOSDs(placementCtx, ref.PoolID, ref.ChunkID, excludedOSDs)
-		c.metrics.observeStage(operationName, "placement", placementStarted, err)
-		endSpan(placementSpan, &err)()
+	retries := 0
+	err := mapWireError(run(traceCtx, &retries))
+	var size uint64
+	if responseBytes != nil && err == nil {
+		size = *responseBytes
+	}
+	c.metrics.observe(operation, started, requestBytes, size, retries, err)
+	endSpan(span, err)
+	return err
+}
+
+func (c *client) observeStage(ctx context.Context, operation, stage string, run func(context.Context) error) error {
+	ctx, span := c.tracer.Start(ctx, "sdk."+stage)
+	started := time.Now()
+	err := run(ctx)
+	c.metrics.observeStage(operation, stage, started, err)
+	endSpan(span, err)
+	return err
+}
+
+type targetCall func(context.Context, routing.Target) error
+type directCall func(context.Context, routing.Placement, targetCall) (int, error)
+
+func (c *client) execute(ctx context.Context, ref ChunkRef, operation string, size uint64,
+	responseBytes *uint64, call targetCall, direct directCall) error {
+	if err := c.checkOpen(); err != nil {
+		return err
+	}
+	return c.observeRequest(ctx, operation, size, responseBytes, func(ctx context.Context, retries *int) error {
+		place := func(ctx context.Context) (routing.Placement, error) {
+			var placement routing.Placement
+			err := c.observeStage(ctx, operation, "placement", func(ctx context.Context) error {
+				var err error
+				placement, err = c.routing.Place(ctx, ref.PoolID, ref.ChunkID)
+				return err
+			})
+			return placement, err
+		}
+		var placement routing.Placement
+		made := 0
+		err := transportretry.Do(ctx, c.attempts, func(ctx context.Context) error {
+			made++
+			var err error
+			placement, err = place(ctx)
+			return err
+		})
+		if made > 1 {
+			*retries = made - 1
+		}
 		if err != nil {
 			return err
 		}
-
-		dataCtx, dataSpan := c.tracer.Start(ctx, "sdk.data_rpc")
-		dataStarted := time.Now()
-		response, err = operation(dataCtx, target)
-		c.metrics.observeStage(operationName, "data_rpc", dataStarted, err)
-		endSpan(dataSpan, &err)()
-		err = mutable.ClassifyRetry(operationName == "read" || operationName == "stat", err)
-		if transportretry.ShouldRetry(err) {
-			c.routing.Invalidate(ref.PoolID)
+		if placement.Immutable() {
+			if direct == nil {
+				return ErrUnsupported
+			}
+			count, err := direct(ctx, placement, c.observeRPC(operation, call))
+			*retries += count
+			return err
 		}
-		if !target.Immutable && target.OSDID > 0 && mutable.ShouldExcludeOSD(err) {
-			excludedOSDs[target.OSDID] = struct{}{}
+		if call == nil {
+			return ErrUnsupported
 		}
+		count, err := mutable.Execute(ctx, c.routing, ref.PoolID, placement, c.attempts-*retries,
+			operation == "read" || operation == "stat", place,
+			func(ctx context.Context, placement routing.Placement, excluded map[int32]struct{}) (routing.Target, error) {
+				var target routing.Target
+				err := c.observeStage(ctx, operation, "leader_resolution", func(ctx context.Context) error {
+					var err error
+					target, err = c.routing.ResolveLeader(ctx, placement, excluded)
+					return err
+				})
+				return target, err
+			}, c.observeRPC(operation, call))
+		*retries += count
 		return err
 	})
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			requestErr = err
-			return nil, err
-		}
-		requestErr = mapWireError(err)
-		return nil, requestErr
+}
+
+func (c *client) observeRPC(operation string, call targetCall) targetCall {
+	return func(ctx context.Context, target routing.Target) error {
+		return c.observeStage(ctx, operation, "data_rpc", func(ctx context.Context) error {
+			return call(ctx, target)
+		})
 	}
-	return response, nil
+}
+
+func backupRead(ctx context.Context, placement routing.Placement, call targetCall) (int, error) {
+	return immutable.FirstReply(ctx, placement.Replicas(), call)
 }
 
 func (c *client) ReadAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {
@@ -250,7 +291,9 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 	if length == 0 {
 		return nil, nil
 	}
-	read := func(ctx context.Context, target routing.Target, buffer []byte) ([]byte, error) {
+	var body []byte
+	var responseBytes uint64
+	err := c.execute(ctx, ref, "read", uint64(length), &responseBytes, func(ctx context.Context, target routing.Target) error {
 		request := &datapb.ReadRequest{
 			PoolId:      ref.PoolID,
 			PgId:        target.PGID,
@@ -264,81 +307,28 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		}
 		response := &datapb.ReadReply{}
 		var message gogoproto.Message = response
-		if buffer != nil {
-			into := &readReplyInto{destination: buffer[:0]}
+		if destination != nil {
+			into := &readReplyInto{destination: destination[:0]}
 			response = &into.ReadReply
 			message = into
 		}
 		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, message); err != nil {
-			return nil, err
+			return err
 		}
 		if err := readStateError("read", target, response.GetState()); err != nil {
-			return nil, err
+			return err
 		}
-		return response.GetData(), nil
-	}
-	body, err := c.readFromPG(ctx, ref, "read", uint64(length), func(ctx context.Context, target routing.Target) ([]byte, error) {
-		return read(ctx, target, destination)
-	})
+		if uint64(len(response.GetData())) > uint64(length) {
+			return fmt.Errorf("%w: read response is larger than requested range", ErrUnavailable)
+		}
+		body = response.GetData()
+		responseBytes = uint64(len(body))
+		return nil
+	}, backupRead)
 	if err != nil {
 		return nil, err
-	}
-	if uint64(len(body)) > uint64(length) {
-		return nil, fmt.Errorf("%w: read response is larger than requested range", ErrUnavailable)
 	}
 	return body, nil
-}
-
-func (c *client) readFromPG(ctx context.Context, ref ChunkRef, operation string, size uint64,
-	call func(context.Context, routing.Target) ([]byte, error)) ([]byte, error) {
-	if err := c.checkOpen(); err != nil {
-		return nil, err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	isImmutable, err := c.routing.IsImmutable(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		return nil, mapWireError(err)
-	}
-	if !isImmutable {
-		return c.execute(ctx, ref, operation, size, call)
-	}
-	targets, err := c.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		return nil, mapWireError(err)
-	}
-	var body []byte
-	err = firstImmutableReply(ctx, targets, func(ctx context.Context, target routing.Target) error {
-		var callErr error
-		body, callErr = call(ctx, target)
-		return callErr
-	})
-	return body, mapWireError(err)
-}
-
-func firstImmutableReply(ctx context.Context, targets []routing.Target,
-	call func(context.Context, routing.Target) error) error {
-	if err := immutable.ValidateTargets(targets); err != nil {
-		return err
-	}
-	var failure error
-	for _, target := range targets {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		err := call(ctx, target)
-		if err == nil {
-			return nil
-		}
-		if failure == nil || errors.Is(mapWireError(failure), ErrNotFound) || errors.Is(err, ErrCorrupt) {
-			failure = err
-		}
-	}
-	if ctx.Err() != nil {
-		return ctx.Err()
-	}
-	return failure
 }
 
 func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {
@@ -348,16 +338,13 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 	if len(p) == 0 {
 		return 0, nil
 	}
-	_, err := c.execute(ctx, ref, "write", uint64(len(p)), func(ctx context.Context, target routing.Target) ([]byte, error) {
-		if target.Immutable {
-			return nil, ErrUnsupported
-		}
+	err := c.execute(ctx, ref, "write", uint64(len(p)), nil, func(ctx context.Context, target routing.Target) error {
 		state, err := mutable.Write(ctx, c.transport, target, ref.ChunkID, off, p, traceparent(ctx))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return nil, dataStateError("write", state)
-	})
+		return dataStateError("write", state)
+	}, nil)
 	if err != nil {
 		return 0, err
 	}
@@ -368,43 +355,36 @@ func (c *client) PutChunk(ctx context.Context, ref ChunkRef, data []byte) error 
 	if err := validateRange(ref, 0, len(data)); err != nil {
 		return err
 	}
-	if err := c.checkOpen(); err != nil {
-		return err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	isImmutable, err := c.routing.IsImmutable(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		return mapWireError(err)
-	}
-	if !isImmutable {
-		return ErrUnsupported
-	}
-	return c.replicateImmutable(ctx, ref, data, false)
+	return c.execute(ctx, ref, "put", uint64(len(data)), nil, nil, c.replicateImmutable(ref, data, false))
 }
 
-func (c *client) replicateImmutable(ctx context.Context, ref ChunkRef, data []byte, deleting bool) error {
-	targets, err := c.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		return mapWireError(err)
+func (c *client) replicateImmutable(ref ChunkRef, data []byte, deleting bool) directCall {
+	return func(ctx context.Context, placement routing.Placement, _ targetCall) (int, error) {
+		operation := "put"
+		if deleting {
+			operation = "delete"
+		}
+		return immutable.Replicate(ctx, placement.Replicas(), ref.ChunkID, data, deleting, c.attempts,
+			func(ctx context.Context, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
+				return c.observeStage(ctx, operation, "data_rpc", func(ctx context.Context) error {
+					request.Traceparent = traceparent(ctx)
+					state, err := immutable.Send(ctx, c.transport, target, request)
+					if err != nil {
+						return err
+					}
+					return dataStateError(operation, state)
+				})
+			})
 	}
-	err = immutable.Replicate(ctx, targets, ref.ChunkID, data, deleting, traceparent(ctx), c.attempts,
-		func(ctx context.Context, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
-			response := &datapb.WriteReply{}
-			if err := c.transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, response); err != nil {
-				return err
-			}
-			return dataStateError("write", response.GetState())
-		})
-	return mapWireError(err)
 }
 
 func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 	if err := validateRef(ref); err != nil {
 		return ChunkInfo{}, err
 	}
-	stat := func(ctx context.Context, target routing.Target) ([]byte, error) {
+	var info ChunkInfo
+	responseBytes := uint64(4)
+	err := c.execute(ctx, ref, "stat", 0, &responseBytes, func(ctx context.Context, target routing.Target) error {
 		request := &datapb.StatRequest{
 			PoolId:      ref.PoolID,
 			PgId:        target.PGID,
@@ -416,18 +396,15 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 		}
 		response := &datapb.StatReply{}
 		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_stat", request, response); err != nil {
-			return nil, err
+			return err
 		}
 		if err := readStateError("stat", target, response.GetState()); err != nil {
-			return nil, err
+			return err
 		}
-		return encodeSize(response.GetSize_()), nil
-	}
-	body, err := c.readFromPG(ctx, ref, "stat", 0, stat)
-	if err == nil {
-		return ChunkInfo{Size: decodeSize(body)}, nil
-	}
-	return ChunkInfo{}, err
+		info.Size = response.GetSize_()
+		return nil
+	}, backupRead)
+	return info, err
 }
 
 func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker string, limit uint32) (
@@ -441,117 +418,20 @@ func (c *client) ListChunks(ctx context.Context, poolID uint64, prefix, marker s
 	if len(prefix) > int(^uint16(0)) || len(marker) > int(^uint16(0)) {
 		return nil, false, "", ErrInvalidArgument
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	traceCtx, span := c.tracer.Start(ctx, "sdk.list")
-	started := time.Now()
-	attemptsMade := 0
-	var requestErr error
-	defer func() {
-		c.metrics.observe("list", started, 0, 0, attemptsMade-1, requestErr)
-		endSpan(span, &requestErr)()
-	}()
-
-	var entries []ChunkEntry
-	var hasMore bool
-	var nextMarker string
-	err := transportretry.Do(traceCtx, c.attempts, func(ctx context.Context) error {
-		attemptsMade++
-		placementCtx, placementSpan := c.tracer.Start(ctx, "sdk.placement")
-		placementStarted := time.Now()
-		targets, err := c.routing.ListPGs(placementCtx, poolID)
-		c.metrics.observeStage("list", "placement", placementStarted, err)
-		endSpan(placementSpan, &err)()
-		if err != nil {
-			return err
-		}
-
-		page := make([]*datapb.ListReply, 0, len(targets))
-		for _, replicas := range targets {
-			dataStarted := time.Now()
-			dataCtx, dataSpan := c.tracer.Start(ctx, "sdk.data_rpc")
-			list := func(ctx context.Context, target routing.Target) (*datapb.ListReply, error) {
-				request := &datapb.ListRequest{
-					PoolId: poolID, PgId: target.PGID, Prefix: []byte(prefix), Marker: []byte(marker), Limit: limit,
-					Traceparent: traceparent(ctx),
-				}
-				if target.Immutable {
-					request.ImmutableEpoch = immutable.Epoch
-				}
-				response := &datapb.ListReply{}
-				if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_list", request, response); err != nil {
-					return nil, err
-				}
-				return response, readStateError("list", target, response.GetState())
-			}
-			var response *datapb.ListReply
-			var listErr error
-			if len(replicas) == 1 && !replicas[0].Immutable {
-				response, listErr = list(dataCtx, replicas[0])
-			} else {
-				listErr = firstImmutableReply(dataCtx, replicas, func(ctx context.Context, target routing.Target) error {
-					var callErr error
-					response, callErr = list(ctx, target)
-					return callErr
-				})
-			}
-			c.metrics.observeStage("list", "data_rpc", dataStarted, listErr)
-			endSpan(dataSpan, &listErr)()
-			if listErr != nil {
-				c.routing.Invalidate(poolID)
-				return listErr
-			}
-			page = append(page, response)
-		}
-		merged, next, err := mutable.MergeListPages(page, marker, limit)
-		if err != nil {
-			return err
-		}
-		entries = make([]ChunkEntry, 0, len(merged))
-		for _, entry := range merged {
-			entries = append(entries, ChunkEntry{ChunkID: string(entry.GetObjectName()), Size: entry.GetSize_()})
-		}
-		nextMarker = next
-		hasMore = next != ""
-		return nil
-	})
-	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			requestErr = err
-			return nil, false, "", err
-		}
-		requestErr = mapWireError(err)
-		return nil, false, "", requestErr
-	}
-	return entries, hasMore, nextMarker, nil
+	return c.listChunks(ctx, poolID, prefix, marker, limit)
 }
 
 func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 	if err := validateRef(ref); err != nil {
 		return err
 	}
-	if err := c.checkOpen(); err != nil {
-		return err
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	isImmutable, err := c.routing.IsImmutable(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		return mapWireError(err)
-	}
-	if isImmutable {
-		return c.replicateImmutable(ctx, ref, nil, true)
-	}
-	_, err = c.execute(ctx, ref, "delete", 0, func(ctx context.Context, target routing.Target) ([]byte, error) {
+	return c.execute(ctx, ref, "delete", 0, nil, func(ctx context.Context, target routing.Target) error {
 		state, err := mutable.Delete(ctx, c.transport, target, ref.ChunkID, traceparent(ctx))
 		if err != nil {
-			return nil, err
+			return err
 		}
-		return nil, dataStateError("delete", state)
-	})
-	return err
+		return dataStateError("delete", state)
+	}, c.replicateImmutable(ref, nil, true))
 }
 
 const dataRPCService = "osd.rpc_service_osd"
@@ -563,14 +443,12 @@ func readStateError(operation string, target routing.Target, state int32) error 
 	return dataStateError(operation, state)
 }
 
-func endSpan(span trace.Span, err *error) func() {
-	return func() {
-		if err != nil && *err != nil {
-			span.RecordError(*err)
-			span.SetStatus(codes.Error, (*err).Error())
-		}
-		span.End()
+func endSpan(span trace.Span, err error) {
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
 	}
+	span.End()
 }
 
 func traceparent(ctx context.Context) string {
@@ -595,7 +473,7 @@ func dataStateError(operation string, state int32) error {
 	switch operation {
 	case "read":
 		opcode = status.OpReadObject
-	case "write":
+	case "write", "put":
 		opcode = status.OpWriteObject
 	case "stat":
 		opcode = status.OpStatObject
@@ -630,15 +508,4 @@ func dataStateError(operation string, state int32) error {
 		statusCode = status.StatusInternalError
 	}
 	return &status.StatusError{Service: status.ServiceOSD, Opcode: opcode, Status: statusCode}
-}
-
-func encodeSize(size uint32) []byte {
-	return []byte{byte(size), byte(size >> 8), byte(size >> 16), byte(size >> 24)}
-}
-
-func decodeSize(data []byte) uint32 {
-	if len(data) < 4 {
-		return 0
-	}
-	return uint32(data[0]) | uint32(data[1])<<8 | uint32(data[2])<<16 | uint32(data[3])<<24
 }

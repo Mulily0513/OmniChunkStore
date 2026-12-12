@@ -134,11 +134,11 @@ func TestConnectionLimitValidation(t *testing.T) {
 	}
 }
 
-func TestBusyDoesNotExcludePrimary(t *testing.T) {
+func TestBusyDoesNotExcludeLeader(t *testing.T) {
 	for _, state := range []int32{-16, -11} {
 		err := dataStateError("put", state)
 		if !transportretry.ShouldRetry(err) || mutable.ShouldExcludeOSD(err) {
-			t.Fatalf("busy state %d must retry without excluding Primary: %v", state, err)
+			t.Fatalf("busy state %d must retry without excluding the leader: %v", state, err)
 		}
 	}
 	if !mutable.ShouldExcludeOSD(dataStateError("read", -135)) {
@@ -146,7 +146,7 @@ func TestBusyDoesNotExcludePrimary(t *testing.T) {
 	}
 	for _, err := range []error{nil, ErrConflict, context.Canceled, context.DeadlineExceeded} {
 		if mutable.ShouldExcludeOSD(err) {
-			t.Fatalf("non-routing failure must not exclude Primary: %v", err)
+			t.Fatalf("non-routing failure must not exclude the leader: %v", err)
 		}
 	}
 }

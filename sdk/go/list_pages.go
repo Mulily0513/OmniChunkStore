@@ -1,4 +1,4 @@
-package mutable
+package omnistore
 
 import (
 	"fmt"
@@ -7,7 +7,7 @@ import (
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 )
 
-func MergeListPages(pages []*datapb.ListReply, marker string, limit uint32) ([]*datapb.ListEntry, string, error) {
+func mergeListPages(pages []*datapb.ListReply, marker string, limit uint32) ([]*datapb.ListEntry, string, error) {
 	entries := make([]*datapb.ListEntry, 0)
 	seen := make(map[string]struct{})
 	anyMore := false

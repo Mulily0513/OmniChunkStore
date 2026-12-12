@@ -1,5 +1,7 @@
 # Immutable 容量拒绝与恢复验证
 
+> 历史记录：本文的 Primary 准入及测试项不适用于当前 [Immutable V1](architecture/immutable-replication.md)。
+
 ## 发现与根因
 
 元数据合并候选版本的 90 秒持续写/SIGKILL 测试

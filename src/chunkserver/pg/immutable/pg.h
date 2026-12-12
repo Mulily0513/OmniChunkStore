@@ -36,8 +36,8 @@ public:
 
 private:
     int record(const std::string&, osd::immutable_record*) const;
+    int live_record(const std::string&, uint64_t epoch, osd::immutable_record*) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
-    void reclaim(const std::string&, completion);
     void write_payload(const std::string&, std::string_view, completion);
     void verify(const std::string&, const osd::immutable_record&, std::function<void(int, dma_buffer)>);
     void put(const osd::immutable_replica_request&, completion);

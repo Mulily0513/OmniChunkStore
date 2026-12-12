@@ -25,6 +25,16 @@ type Target struct {
 	Immutable bool
 }
 
+type Placement struct {
+	cluster ClusterMap
+	poolID  uint64
+	pg      PG
+}
+
+func (p Placement) Immutable() bool { return p.pg.Immutable }
+
+func (p Placement) Replicas() []Target { return immutableReplicaTargets(p.cluster, p.poolID, p.pg) }
+
 // Client discovers the cluster map through the Monitor protobuf RPC and then
 // asks an OSD for the current PG leader over the shared data-plane Protobuf
 // RPC protocol.
@@ -49,8 +59,9 @@ type cachedMap struct {
 	expires time.Time
 }
 type cachedTarget struct {
-	target  Target
-	expires time.Time
+	target                  Target
+	expires                 time.Time
+	pgMapEpoch, osdMapEpoch uint64
 }
 
 // Invalidate discards placement hints after a retryable data error. Generation
@@ -93,68 +104,29 @@ func New(monitors []string, transport *transport.DataRPC) (*Client, error) {
 }
 
 func (c *Client) Resolve(ctx context.Context, poolID uint64, objectID string) (Target, error) {
-	return c.ResolveWithExcludedOSDs(ctx, poolID, objectID, nil)
+	placement, err := c.Place(ctx, poolID, objectID)
+	if err != nil {
+		return Target{}, err
+	}
+	return c.ResolveLeader(ctx, placement, nil)
 }
 
-// ResolveWithExcludedOSDs resolves a PG leader while ignoring OSDs that have
-// already failed during the current client operation. A follower can
-// temporarily advertise the previous leader while Raft is electing a new
-// one; excluding a target after a failed data RPC prevents the SDK from
-// repeatedly dialing the same stale endpoint.
-func (c *Client) ResolveWithExcludedOSDs(
-	ctx context.Context,
-	poolID uint64,
-	objectID string,
-	excludedOSDs map[int32]struct{},
-) (Target, error) {
+func (c *Client) Place(ctx context.Context, poolID uint64, objectID string) (Placement, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return Target{}, ctx.Err()
-	}
-	if c == nil || len(c.monitors) == 0 {
-		return Target{}, fmt.Errorf("placement client is not configured")
+		return Placement{}, ctx.Err()
 	}
 	if objectID == "" {
-		return Target{}, fmt.Errorf("object id is empty")
+		return Placement{}, fmt.Errorf("object id is empty")
 	}
 	cluster, err := c.clusterMap(ctx, poolID)
 	if err != nil {
-		return Target{}, err
+		return Placement{}, err
 	}
 	pg, err := selectPG(cluster.PGs, poolID, objectID)
 	if err != nil {
-		return Target{}, err
+		return Placement{}, err
 	}
-	return c.resolvePG(ctx, cluster, poolID, pg, excludedOSDs)
-}
-
-func (c *Client) IsImmutable(ctx context.Context, poolID uint64, objectID string) (bool, error) {
-	cluster, err := c.clusterMap(ctx, poolID)
-	if err != nil {
-		return false, err
-	}
-	pg, err := selectPG(cluster.PGs, poolID, objectID)
-	if err != nil {
-		return false, err
-	}
-	return pg.Immutable, nil
-}
-
-func (c *Client) ResolveImmutableReplicas(ctx context.Context, poolID uint64, objectID string) ([]Target, error) {
-	if objectID == "" {
-		return nil, fmt.Errorf("object id is empty")
-	}
-	cluster, err := c.clusterMap(ctx, poolID)
-	if err != nil {
-		return nil, err
-	}
-	pg, err := selectPG(cluster.PGs, poolID, objectID)
-	if err != nil {
-		return nil, err
-	}
-	if !pg.Immutable || len(pg.Replicas) == 0 {
-		return nil, fmt.Errorf("pool %d PG %d has no immutable placement", poolID, pg.ID)
-	}
-	return immutableReplicaTargets(cluster, poolID, pg), nil
+	return Placement{cluster, poolID, pg}, nil
 }
 
 func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target {
@@ -162,7 +134,7 @@ func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target 
 	for _, osdID := range pg.Replicas {
 		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true}
 		if osd, ok := cluster.OSDs[osdID]; ok && osd.Up && osd.In {
-			if shard, ok := osd.Shards[pg.PrimaryShard]; ok {
+			if shard, ok := osd.Shards[pg.ShardID]; ok {
 				target.Endpoints = shard.endpoints(osd.Address)
 			}
 		}
@@ -199,11 +171,12 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error)
 
 	targets := make([][]Target, 0, len(pgs))
 	for _, pg := range pgs {
-		if pg.Immutable {
-			targets = append(targets, immutableReplicaTargets(cluster, poolID, pg))
+		placement := Placement{cluster, poolID, pg}
+		if placement.Immutable() {
+			targets = append(targets, placement.Replicas())
 			continue
 		}
-		target, err := c.resolvePG(ctx, cluster, poolID, pg, nil)
+		target, err := c.ResolveLeader(ctx, placement, nil)
 		if err != nil {
 			// Listing must not silently omit an unavailable PG.  Returning the
 			// error lets the caller retry after placement converges.
@@ -214,15 +187,10 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error)
 	return targets, nil
 }
 
-func (c *Client) resolvePG(
-	ctx context.Context,
-	cluster ClusterMap,
-	poolID uint64,
-	pg PG,
-	excludedOSDs map[int32]struct{},
-) (Target, error) {
+func (c *Client) ResolveLeader(ctx context.Context, placement Placement, excludedOSDs map[int32]struct{}) (Target, error) {
+	cluster, poolID, pg := placement.cluster, placement.poolID, placement.pg
 	if pg.Immutable {
-		return Target{PoolID: poolID, PGID: uint64(pg.ID), Immutable: true}, nil
+		return Target{}, fmt.Errorf("pool %d PG %d is immutable and has no leader", poolID, pg.ID)
 	}
 	key := pgKey{poolID, uint64(pg.ID)}
 	c.mu.Lock()
@@ -230,7 +198,8 @@ func (c *Client) resolvePG(
 	cached, ok := c.leaders[key]
 	c.mu.Unlock()
 	_, excluded := excludedOSDs[cached.target.OSDID]
-	if ok && !excluded && time.Now().Before(cached.expires) && containsReplica(pg.Replicas, cached.target.OSDID) {
+	if ok && !excluded && time.Now().Before(cached.expires) && cached.pgMapEpoch == cluster.PGMapEpoch &&
+		cached.osdMapEpoch == cluster.OSDMapEpoch && containsReplica(pg.Replicas, cached.target.OSDID) {
 		return cached.target, nil
 	}
 	var lastErr error
@@ -242,7 +211,7 @@ func (c *Client) resolvePG(
 		if !ok || !osd.Up || !osd.In {
 			continue
 		}
-		shard, ok := osd.Shards[pg.PrimaryShard]
+		shard, ok := osd.Shards[pg.ShardID]
 		if !ok || !c.transport.Supports(shard.endpoints(osd.Address)) {
 			shard, ok = firstShard(osd.Shards, func(shard Shard) bool {
 				return c.transport.Supports(shard.endpoints(osd.Address))
@@ -282,7 +251,7 @@ func (c *Client) resolvePG(
 		var endpoints []Endpoint
 		var typed bool
 		if leader, ok := cluster.OSDs[leaderID]; ok {
-			if leaderShard, ok := leader.Shards[pg.PrimaryShard]; ok {
+			if leaderShard, ok := leader.Shards[pg.ShardID]; ok {
 				typed = leaderShard.TypedEndpoints
 				if typed || shard.TypedEndpoints {
 					endpoints = leaderShard.endpoints(leader.Address)
@@ -302,7 +271,7 @@ func (c *Client) resolvePG(
 			if c.leaders == nil {
 				c.leaders = make(map[pgKey]cachedTarget)
 			}
-			c.leaders[key] = cachedTarget{target, time.Now().Add(routeCacheTTL)}
+			c.leaders[key] = cachedTarget{target, time.Now().Add(routeCacheTTL), cluster.PGMapEpoch, cluster.OSDMapEpoch}
 		}
 		c.mu.Unlock()
 		return target, nil
@@ -341,12 +310,18 @@ func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, err
 	if ctx != nil && ctx.Err() != nil {
 		return ClusterMap{}, ctx.Err()
 	}
+	if c == nil {
+		return ClusterMap{}, fmt.Errorf("placement client is not configured")
+	}
 	c.mu.Lock()
 	generation := c.generation
 	cached, ok := c.maps[poolID]
 	c.mu.Unlock()
 	if ok && time.Now().Before(cached.expires) {
 		return cached.cluster, nil
+	}
+	if len(c.monitors) == 0 {
+		return ClusterMap{}, fmt.Errorf("placement client is not configured")
 	}
 	cluster, err := c.fetchClusterMap(ctx, poolID)
 	if err != nil {

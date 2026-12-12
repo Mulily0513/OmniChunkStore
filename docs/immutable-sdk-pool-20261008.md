@@ -1,5 +1,7 @@
 # Immutable 客户端连接池诊断与对照（2026-10-08）
 
+> 历史记录：本文的副本路由描述针对旧版本；当前契约见 [Immutable V1](architecture/immutable-replication.md)。
+
 ## 结论
 
 SDK 的连接池等待确实可观，但扩大连接池只改善部分读取，不能视为全面提速。

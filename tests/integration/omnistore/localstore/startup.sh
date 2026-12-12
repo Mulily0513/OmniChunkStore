@@ -120,3 +120,6 @@ LOGSTORE_TEST_PHASE=trim-fault run_localstore > "$result_dir/logstore-trim-fault
 LOGSTORE_TEST_PHASE=kv-write run_localstore > "$result_dir/kv-write.log" 2>&1
 LOGSTORE_TEST_PHASE=kv-read run_localstore > "$result_dir/kv-read.log" 2>&1
 echo "[localstore] LogStore fault injection and KV checkpoint restart passed"
+timeout 60 "$repo_root/build/src/chunkserver/tests/test_immutable" --no-huge -s 2048 \
+    -m "[${OMNISTORE_CORE_ID:-0}]" --json "$scratch/logstore.json" > "$result_dir/immutable-repair.log" 2>&1
+echo "[localstore] Immutable repair write/flush fault injection passed"

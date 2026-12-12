@@ -1285,16 +1285,25 @@ void complete_object_metadata(void* arg, int rc) {
     std::unique_ptr<std::function<void(int)>> done(static_cast<std::function<void(int)>*>(arg));
     (*done)(rc);
 }
+
+void persist_object_metadata(spdk_blob* blob, std::function<void(int)> done) {
+    const auto shard = core_sharded::get_core_sharded().this_shard_id();
+    spdk_blob_sync_md(blob, complete_object_metadata,
+        new std::function<void(int)>([shard, done = std::move(done)](int rc) mutable {
+            if (rc) return done(rc);
+            storage_flush(shard, std::move(done));
+        }));
+}
 }
 
-void object_store::set_xattr(const std::string& name, const char* key, std::string_view value,
+void object_store::persist_xattr(const std::string& name, const char* key, std::string_view value,
                              std::function<void(int)> done) {
     const auto it = table.find(name);
     if (it == table.end()) { done(-ENOENT); return; }
     auto* blob = it->second.origin.blob;
     const auto rc = spdk_blob_set_xattr(blob, key, value.data(), value.size());
     if (rc) { done(rc); return; }
-    spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
+    persist_object_metadata(blob, std::move(done));
 }
 
 void object_store::release_payload(const std::string& name, std::function<void(int)> done) {
@@ -1302,12 +1311,11 @@ void object_store::release_payload(const std::string& name, std::function<void(i
     if (it == table.end()) { done(-ENOENT); return; }
     auto* blob = it->second.origin.blob;
     if (!spdk_blob_get_num_clusters(blob)) {
-        spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
-        return;
+        return persist_object_metadata(blob, std::move(done));
     }
     spdk_blob_resize(blob, 0, complete_object_metadata,
         new std::function<void(int)>([blob, done = std::move(done)](int rc) mutable {
             if (rc) { done(rc); return; }
-            spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
+            persist_object_metadata(blob, std::move(done));
         }));
 }

@@ -48,16 +48,10 @@ int pg::record(const std::string& name, osd::immutable_record* out) const {
 }
 
 void pg::persist(const std::string& name, const osd::immutable_record& record, completion done) {
-    _objects.set_xattr(name, "immutable_record", record.SerializeAsString(),
-      [self = shared_from_this(), done = std::move(done)](int rc) mutable {
-          if (rc) {
-              self->freeze();
-              return done(rc);
-          }
-          storage_flush(self->_shard, [self, done = std::move(done)](int rc) {
-              if (rc) self->freeze();
-              done(rc);
-          });
+    _objects.persist_xattr(name, "immutable_record", record.SerializeAsString(),
+      [self = shared_from_this(), done = std::move(done)](int rc) {
+          if (rc) self->freeze();
+          done(rc);
       });
 }
 
@@ -110,16 +104,10 @@ void pg::put(const osd::immutable_replica_request& request, completion done) {
         });
     };
     if (rc) return write(std::move(done));
-    verify(name, value, [write = std::move(write), done = std::move(done)](int result, dma_buffer) mutable {
-        if (result != -EILSEQ) return done(result);
-        write(std::move(done));
-    });
-}
-
-void pg::reclaim(const std::string& name, completion done) {
-    _objects.release_payload(name, [self = shared_from_this(), done = std::move(done)](int rc) mutable {
-        if (rc) return done(rc);
-        storage_flush(self->_shard, std::move(done));
+    verify(name, value, [shard = _shard, write = std::move(write), done = std::move(done)](int result, dma_buffer) mutable {
+        if (result == -EILSEQ) return write(std::move(done));
+        if (result) return done(result);
+        storage_flush(shard, std::move(done));
     });
 }
 
@@ -127,7 +115,7 @@ void pg::remove(const std::string& name, completion done) {
     osd::immutable_record value;
     const auto rc = record(name, &value);
     if (rc && rc != -ENOENT && rc != -ENODATA) return done(rc);
-    if (!rc && value.state() == osd::immutable_record::DELETED) return reclaim(name, std::move(done));
+    if (!rc && value.state() == osd::immutable_record::DELETED) return _objects.release_payload(name, std::move(done));
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_state(osd::immutable_record::DELETED);
@@ -135,7 +123,7 @@ void pg::remove(const std::string& name, completion done) {
         if (rc) return done(rc);
         self->persist(name, value, [self, name, done = std::move(done)](int rc) mutable {
             if (rc) return done(rc);
-            self->reclaim(name, std::move(done));
+            self->_objects.release_payload(name, std::move(done));
         });
     };
     if (rc == -ENOENT) return write_payload(name, {}, std::move(tombstone));
@@ -161,12 +149,17 @@ void pg::replica(const osd::immutable_replica_request& request, completion done)
     remove(name, std::move(finish));
 }
 
-int pg::stat(const std::string& name, uint64_t epoch, uint32_t* size) const {
+int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_record* value) const {
     if (const auto rc = status(epoch)) return rc;
     if (_mutations.contains(name)) return -EAGAIN;
+    const auto rc = record(name, value);
+    if (rc == -ENODATA || (!rc && value->state() == osd::immutable_record::DELETED)) return -ENOENT;
+    return rc;
+}
+
+int pg::stat(const std::string& name, uint64_t epoch, uint32_t* size) const {
     osd::immutable_record value;
-    const auto rc = record(name, &value);
-    if (rc == -ENODATA || (!rc && value.state() == osd::immutable_record::DELETED)) return -ENOENT;
+    const auto rc = live_record(name, epoch, &value);
     if (rc) return rc;
     *size = value.size();
     return 0;
@@ -174,14 +167,12 @@ int pg::stat(const std::string& name, uint64_t epoch, uint32_t* size) const {
 
 void pg::read(const osd::read_request* request, osd::read_reply* response, google::protobuf::Closure* done,
               google::protobuf::RpcController* controller) {
-    uint32_t size{};
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
-    if (const auto rc = stat(request->object_name(), request->immutable_epoch(), &size)) return finish(rc);
     osd::immutable_record value;
-    if (const auto rc = record(request->object_name(), &value)) return finish(rc);
+    if (const auto rc = live_record(request->object_name(), request->immutable_epoch(), &value)) return finish(rc);
     ++_readers[request->object_name()];
     verify(request->object_name(), value,
-      [self = shared_from_this(), request, response, finish, size, controller](int rc, dma_buffer payload) {
+      [self = shared_from_this(), request, response, finish, size = value.size(), controller](int rc, dma_buffer payload) {
           auto complete = [self, finish](int result) {
               finish(result);
               self->finish_stop();

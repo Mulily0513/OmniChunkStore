@@ -240,14 +240,19 @@ func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 func TestLeaderHintRespectsExclusionAndPoolInvalidation(t *testing.T) {
 	c := &Client{monitors: []string{"unused"}, maps: make(map[uint64]cachedMap), leaders: make(map[pgKey]cachedTarget)}
 	target := Target{PoolID: 1, PGID: 0, OSDID: 1, Endpoints: []Endpoint{{TransportTCP, "127.0.0.1", 14000}}}
-	c.leaders[pgKey{1, 0}] = cachedTarget{target, time.Now().Add(time.Second)}
-	c.leaders[pgKey{2, 0}] = cachedTarget{Target{PoolID: 2}, time.Now().Add(time.Second)}
+	c.leaders[pgKey{1, 0}] = cachedTarget{target: target, expires: time.Now().Add(time.Second)}
+	c.leaders[pgKey{2, 0}] = cachedTarget{target: Target{PoolID: 2}, expires: time.Now().Add(time.Second)}
 	pg := PG{PoolID: 1, ID: 0, Replicas: []int32{1}}
-	if got, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, nil); err != nil || !reflect.DeepEqual(got, target) {
+	placement := Placement{poolID: 1, pg: pg}
+	if got, err := c.ResolveLeader(context.Background(), placement, nil); err != nil || !reflect.DeepEqual(got, target) {
 		t.Fatalf("cached target = %+v, %v", got, err)
 	}
-	if _, err := c.resolvePG(context.Background(), ClusterMap{}, 1, pg, map[int32]struct{}{1: {}}); err == nil {
+	if _, err := c.ResolveLeader(context.Background(), placement, map[int32]struct{}{1: {}}); err == nil {
 		t.Fatal("excluded leader hint was reused")
+	}
+	placement.cluster.OSDMapEpoch++
+	if _, err := c.ResolveLeader(context.Background(), placement, nil); err == nil {
+		t.Fatal("leader hint from another map was reused")
 	}
 	c.Invalidate(1)
 	if _, ok := c.leaders[pgKey{1, 0}]; ok {

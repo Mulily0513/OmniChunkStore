@@ -141,6 +141,9 @@ private:
         uint64_t generation{};
     };
     instance* find_pg(routed_shard shard, uint64_t pool, uint64_t pg);
+    template<typename Run, typename Fail, typename Observe = std::nullptr_t>
+    void with_pg(uint64_t pool, uint64_t pg, int missing, int unavailable,
+                 Run run, Fail fail, Observe observe = nullptr);
     std::shared_ptr<raft_server_t> find_peer_raft(routed_shard shard, uint64_t pool, uint64_t pg);
     std::unique_ptr<mutable_runtime> _mutable;
     std::shared_ptr<connect_cache> _connections;

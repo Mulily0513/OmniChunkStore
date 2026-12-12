@@ -8,6 +8,8 @@ import (
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/status"
+	"omnistorage/sdk/go/internal/transport"
 )
 
 func TestReplicateWaitsForEveryMember(t *testing.T) {
@@ -19,7 +21,7 @@ func TestReplicateWaitsForEveryMember(t *testing.T) {
 		result := make(chan error, 1)
 		failure := errors.New("third replica did not acknowledge")
 		go func() {
-			result <- Replicate(ctx, targets, "chunk", []byte("payload"), false, "", 1,
+			_, err := Replicate(ctx, targets, "chunk", []byte("payload"), false, 1,
 				func(ctx context.Context, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
 					if request.TargetOsd != target.OSDID || request.Epoch != Epoch || request.Operation != datapb.ImmutableReplicaRequest_PUT {
 						t.Errorf("unexpected replica request: %+v", request)
@@ -38,6 +40,7 @@ func TestReplicateWaitsForEveryMember(t *testing.T) {
 						return nil
 					}
 				})
+			result <- err
 		}()
 		seen := map[int32]bool{}
 		for range targets {
@@ -70,5 +73,30 @@ func TestRejectDuplicateReplica(t *testing.T) {
 	targets := []routing.Target{{OSDID: 1, Immutable: true}, {OSDID: 2, Immutable: true}, {OSDID: 2, Immutable: true}}
 	if err := ValidateTargets(targets); err == nil {
 		t.Fatal("accepted duplicate replica IDs")
+	}
+}
+
+func TestFirstReplyDistinguishesAbsenceFromReplicaFailure(t *testing.T) {
+	targets := []routing.Target{{OSDID: 1, Immutable: true}, {OSDID: 2, Immutable: true}, {OSDID: 3, Immutable: true}}
+	missing := &status.StatusError{Status: status.StatusNotFound}
+	for _, test := range []struct {
+		name  string
+		errs  [3]error
+		want  error
+		tries int
+	}{
+		{"absent everywhere", [3]error{missing, missing, missing}, missing, 2},
+		{"absent and unreachable", [3]error{missing, transport.ErrNoEndpoint, missing}, transport.ErrNoEndpoint, 2},
+		{"corrupt and unreachable", [3]error{transport.ErrNoEndpoint, status.ErrCorrupt, missing}, status.ErrCorrupt, 2},
+		{"backup succeeds", [3]error{missing, nil, transport.ErrNoEndpoint}, nil, 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			count, err := FirstReply(context.Background(), targets, func(_ context.Context, target routing.Target) error {
+				return test.errs[target.OSDID-1]
+			})
+			if count != test.tries || !errors.Is(err, test.want) {
+				t.Fatalf("fallback retries=%d, error=%v; want %d, %v", count, err, test.tries, test.want)
+			}
+		})
 	}
 }

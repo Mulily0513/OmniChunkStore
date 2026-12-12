@@ -1,5 +1,7 @@
 # JuiceFS Immutable / RADOS 同版本对比（2026-10-06 09:23–09:34）
 
+> 历史记录：本文基准使用固定 Primary 版本，不代表当前 [Immutable V1](architecture/immutable-replication.md) 的性能。
+
 ## 结论
 
 两侧各三次 bench，共六次，全部成功；这里使用逐指标三轮中位数。

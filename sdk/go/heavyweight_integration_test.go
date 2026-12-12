@@ -12,6 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
+
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
@@ -26,7 +29,9 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if err != nil || pool == 0 {
 		t.Fatal("set OMNISTORE_IMMUTABLE_TEST_POOL to the isolated pool ID")
 	}
-	client, err := New(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 4})
+	registry := prometheus.NewRegistry()
+	client, err := New(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 4,
+		MetricsRegisterer: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,16 +108,43 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	}
 	testLiveStaleEpoch(t, ctx, client, ref, payload)
 	testLivePartialPut(t, ctx, client, ref, payload)
+	checkLiveSDKMetrics(t, client)
+}
+
+func checkLiveSDKMetrics(t *testing.T, public Client) {
+	t.Helper()
+	metrics := public.(*client).metrics
+	for _, operation := range []string{"put", "read", "stat", "list", "delete"} {
+		request := &dto.Metric{}
+		if err := metrics.requests.WithLabelValues(operation, "ok").Write(request); err != nil || request.GetCounter().GetValue() < 1 {
+			t.Errorf("no successful SDK request metric for %q: %v", operation, err)
+		}
+		metric := metrics.stageDuration.WithLabelValues(operation, "data_rpc", "ok")
+		var stage dto.Metric
+		if err := metric.(prometheus.Histogram).Write(&stage); err != nil || stage.GetHistogram().GetSampleCount() < 1 {
+			t.Errorf("no SDK data RPC samples for %q: %v", operation, err)
+		}
+	}
+}
+
+func liveReplicaTargets(t *testing.T, ctx context.Context, routes *routing.Client, ref ChunkRef) []routing.Target {
+	t.Helper()
+	placement, err := routes.Place(ctx, ref.PoolID, ref.ChunkID)
+	if err != nil || !placement.Immutable() {
+		t.Fatalf("resolve immutable %q: %v", ref.ChunkID, err)
+	}
+	targets := placement.Replicas()
+	if len(targets) != 3 {
+		t.Fatalf("expected three members, got %v", targets)
+	}
+	return targets
 }
 
 func testLivePartialPut(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
 	t.Helper()
 	sdk := public.(*client)
 	ref.ChunkID += "-partial"
-	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil || len(targets) != 3 {
-		t.Fatalf("placement: %v, %v", targets, err)
-	}
+	targets := liveReplicaTargets(t, ctx, sdk.routing, ref)
 	put := func(target routing.Target, data []byte) int32 {
 		t.Helper()
 		digest := sha256.Sum256(data)
@@ -193,10 +225,7 @@ func TestLiveImmutableChecksumRepair(t *testing.T) {
 		t.Fatalf("unknown checksum phase %q", phase)
 	}
 	sdk := public.(*client)
-	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
-	if err != nil || len(targets) != 3 {
-		t.Fatalf("placement: %v, %v", targets, err)
-	}
+	targets := liveReplicaTargets(t, ctx, sdk.routing, ref)
 	corruptID, err := strconv.ParseInt(os.Getenv("OMNISTORE_IMMUTABLE_CORRUPT_OSD"), 10, 32)
 	if err != nil {
 		t.Fatal(err)
@@ -247,10 +276,7 @@ func testLiveImmutablePagination(t *testing.T, ctx context.Context, public Clien
 			}
 			continue
 		}
-		targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-		if err != nil || len(targets) == 0 {
-			t.Fatalf("resolve %q: %v", ref.ChunkID, err)
-		}
+		targets := liveReplicaTargets(t, ctx, sdk.routing, ref)
 		pgs[uint64(targets[0].PGID)] = true
 		expected = append(expected, ref.ChunkID)
 	}
@@ -320,7 +346,7 @@ func TestLiveMutableCachedLeaderFailover(t *testing.T) {
 		t.Fatalf("initial write: %d, %v", count, err)
 	}
 	routes := sdk.(*client).routing
-	leader, err := routes.ResolveWithExcludedOSDs(ctx, pool, ref.ChunkID, nil)
+	leader, err := routes.Resolve(ctx, pool, ref.ChunkID)
 	if err != nil || leader.Immutable || leader.OSDID <= 0 {
 		t.Fatalf("resolve cached leader: %+v, %v", leader, err)
 	}
@@ -387,10 +413,7 @@ func testLiveStaleEpoch(t *testing.T, ctx context.Context, public Client, ref Ch
 	if err := public.PutChunk(ctx, ref, payload); err != nil {
 		t.Fatal(err)
 	}
-	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	targets := liveReplicaTargets(t, ctx, sdk.routing, ref)
 	staleEpoch := uint64(0)
 	for _, target := range targets {
 		request := &datapb.ImmutableReplicaRequest{PoolId: ref.PoolID, PgId: target.PGID,

@@ -145,6 +145,13 @@ func osdIsUp(osdid int) (bool, bool) {
 
 func (task *OsdTask) Process(ctx context.Context, client *etcdapi.EtcdClient) {
 	observability.Info(ctx, "osd: ", task.osdid, " stateSwitch: ", task.stateSwitch)
+	if task.stateSwitch == OutToIn {
+		placement.CheckPgs(ctx, client, task.osdid, task.stateSwitch)
+		if !CState.NoReblance {
+			placement.Reblance(ctx, client)
+		}
+		return
+	}
 	isUp, exists := osdIsUp(task.osdid)
 	if !exists {
 		observability.Warn(ctx, "skip stale OSD task for unknown osd ", task.osdid)
@@ -159,16 +166,7 @@ func (task *OsdTask) Process(ctx context.Context, client *etcdapi.EtcdClient) {
 		return
 	}
 
-	if task.stateSwitch == UpToDown {
-		// OSD failure reconciliation may update every PG and persist a large
-		// pool map.  Keep it out of CheckOsdHeartbeat so a slow etcd write
-		// cannot prevent a recovered OSD from being promoted back to up.
-		placement.ProcessOsdDown(ctx, client, task.osdid)
-	} else if task.stateSwitch == OutToIn {
-		placement.Reblance(ctx, client)
-	} else {
-		placement.CheckPgs(ctx, client, task.osdid, task.stateSwitch)
-	}
+	placement.CheckPgs(ctx, client, task.osdid, task.stateSwitch)
 }
 
 // export the cluster status to prometheus, called by monitor
@@ -341,12 +339,10 @@ func outToInHandler(ctx context.Context, client *etcdapi.EtcdClient, osdId int) 
 			if err != nil {
 				observability.Error(ctx, "save unprocessed event to etcd failed.")
 				CSUnprocessedEvent.OutToIn = false
-				osdTaskQueue.Enqueue(OsdTask{osdid: osdId, stateSwitch: OutToIn})
 			}
 		}
-	} else {
-		osdTaskQueue.Enqueue(OsdTask{osdid: osdId, stateSwitch: OutToIn})
 	}
+	osdTaskQueue.Enqueue(OsdTask{osdid: osdId, stateSwitch: OutToIn})
 }
 
 // when a new osd is applied, we append it to AllOSDInfo.Osdinfo, and put it into etcd
@@ -874,7 +870,7 @@ func CheckOsdHeartbeat(ctx context.Context, client *etcdapi.EtcdClient) {
 				if hi.lastHeartBeat.Add(osdDownInterval).Before(time.Now()) {
 					info.IsUp = false
 					isChange = true
-					// Do not reconcile PGs inline here.  ProcessOsdDown performs
+					// Do not reconcile PGs inline here. The queued task performs
 					// etcd I/O while holding placement state and may take longer
 					// than one heartbeat interval.  Queue it so the heartbeat
 					// checker remains responsive to a recovered OSD.

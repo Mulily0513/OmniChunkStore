@@ -1,5 +1,7 @@
 # Immutable 性能优化记录
 
+> 历史记录：本文测试的是固定 Primary 版本，不代表当前 [Immutable V1](architecture/immutable-replication.md) 的架构或性能。
+
 ## 测试环境与结论边界
 
 2026-10-06 在同一 Docker Desktop 主机上顺序执行 `make performance` 和

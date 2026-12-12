@@ -1,6 +1,14 @@
 package status
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+var (
+	ErrCorrupt     = errors.New("omnistore: chunk checksum or metadata is corrupt")
+	ErrUnsupported = errors.New("omnistore: operation is not supported")
+)
 
 // These status values are shared by the Protobuf RPC clients and the public
 // SDK error mapping. They are application statuses, not a second wire format.

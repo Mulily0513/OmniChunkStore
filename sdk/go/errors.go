@@ -19,10 +19,10 @@ var (
 	ErrUnavailable     = errors.New("omnistore: unavailable")
 	ErrOutOfRange      = errors.New("omnistore: chunk range out of bounds")
 	ErrInvalidArgument = errors.New("omnistore: invalid argument")
-	ErrUnsupported     = errors.New("omnistore: operation is not supported")
+	ErrUnsupported     = status.ErrUnsupported
 	ErrConflict        = errors.New("omnistore: chunk ID already belongs to different content")
 	ErrDeleted         = errors.New("omnistore: chunk ID has been permanently deleted")
-	ErrCorrupt         = errors.New("omnistore: chunk checksum or metadata is corrupt")
+	ErrCorrupt         = status.ErrCorrupt
 	ErrUnknownOutcome  = transport.ErrUnknownOutcome
 )
 

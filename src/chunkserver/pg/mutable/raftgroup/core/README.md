@@ -226,8 +226,8 @@ errors and subsequent connection refusals in Soft-RoCE. The default is now
 8192 entries and explicit configuration still overrides it. The retransmission
 fixture still logged a shutdown deadline with an outstanding RPC after the
 injected peer crash; this is not a clean-shutdown result for all RDMA paths.
-The default TCP suite has passed on multiple candidates but intermittently
-times out when probing an immutable primary after killing a replica. The TCP
+The TCP suite at the time passed on multiple candidates but intermittently
+timed out when probing the then-current Immutable primary after killing a replica. The TCP
 connector already performs a blocking connect poll on the owner shard (the
 fixture allows five seconds). During the campaign-candidate fault injection,
 one-second `/proc` wait-channel samples found each surviving OSD's reactor

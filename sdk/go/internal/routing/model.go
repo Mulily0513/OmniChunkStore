@@ -59,10 +59,10 @@ func (s Shard) endpoint(transport Transport, legacyHost string) Endpoint {
 }
 
 type PG struct {
-	PoolID       int32
-	ID           int32
-	State        uint32
-	PrimaryShard uint32
-	Replicas     []int32
-	Immutable    bool
+	PoolID    int32
+	ID        int32
+	State     uint32
+	ShardID   uint32
+	Replicas  []int32
+	Immutable bool
 }
