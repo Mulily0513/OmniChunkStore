@@ -26,7 +26,7 @@ message CreatePoolRequest{
     string failuredomain = 4;
     string root = 5;
     PoolMode mode = 6;
-    int32 immutable_min_copy = 7;
+    reserved 7;
 }
 
 
@@ -129,7 +129,7 @@ message PGInfo {
     uint32 newcoreindex = 6;
     repeated int32 newosdid = 7;
     PoolMode mode = 8;
-    int32 immutable_min_copy = 9;
+    reserved 9;
 }
 
 message PGInfos {

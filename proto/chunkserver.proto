@@ -25,19 +25,17 @@ message write_request {
 }
 
 message immutable_replica_request {
-    enum Phase { PHASE_UNSPECIFIED = 0; reserved 1 to 6; DECISION_VERIFY = 7; DECISION_COMMIT = 8; DECISION_RESERVE = 9; DECISION_PREPARE = 10; DECISION_PUBLISH = 11; DECISION_PUBLISH_MEMBER = 12; DECISION_REMOVE = 13; DECISION_REMOVE_MEMBER = 14; DECISION_REPAIR_SOURCE = 15; DECISION_VALIDATE_READ = 16; }
+    enum Operation { UNSPECIFIED = 0; reserved 1 to 16; PUT = 17; DELETE = 18; }
     uint64 pool_id = 1;
     uint64 pg_id = 2;
     bytes object_name = 3;
     bytes data = 4;
-    Phase phase = 5;
+    Operation operation = 5;
     uint64 epoch = 6;
-    int32 primary = 7;
+    reserved 7, 10 to 12;
     bytes sha256 = 8;
     string traceparent = 9;
-    uint32 expected_size = 10;
-    int32 repair_target = 11;
-    int32 member_target = 12;
+    int32 target_osd = 13;
 }
 
 message write_reply {
@@ -51,7 +49,7 @@ message read_request {
     uint64 offset = 4;
     uint64 length = 5;
     string traceparent = 6;
-    uint64 immutable_backup_epoch = 7;
+    uint64 immutable_epoch = 7;
 }
 
 message read_reply {
@@ -76,6 +74,7 @@ message stat_request {
     uint64 pg_id = 2;
     bytes object_name = 3;
     string traceparent = 4;
+    uint64 immutable_epoch = 5;
 }
 
 message stat_reply {
@@ -90,6 +89,7 @@ message list_request {
     bytes marker = 4;
     uint32 limit = 5;
     string traceparent = 6;
+    uint64 immutable_epoch = 7;
 }
 
 message list_entry {

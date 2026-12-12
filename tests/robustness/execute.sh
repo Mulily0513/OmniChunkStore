@@ -108,8 +108,7 @@ case "$fault_kind" in
     storage-restart) fault_storage_restart "$fault_service" ;;
 esac
 
-# Immutable does not elect another Primary. Its original fixed members must
-# return before validation; no Mutable/Raft recovery assumptions are imported.
+# Immutable writes require all original members. Wait for them before validation.
 wait_for_osd_ready 1 2 3
 wait_for_active_pg
 wait "$workload_pid"

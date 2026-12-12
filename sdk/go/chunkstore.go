@@ -40,9 +40,11 @@ type ChunkStore interface {
 	WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error)
 }
 
-// ImmutableChunkStore creates new identities, never modifies existing data.
-// Repeating the same ID and content is idempotent; different content conflicts.
-// Deleted IDs cannot be reused. This interface deliberately excludes WriteAt.
+// ImmutableChunkStore is a COW backing store. Each globally unique ID has one
+// writer and is never reused. Retry Put with exactly the original content.
+// Put and Delete require durable acknowledgements from all three replicas.
+// Failed operations can leave partial effects visible to Read, Stat and List.
+// The caller controls publication and orphan collection; List is not a snapshot.
 type ImmutableChunkStore interface {
 	ChunkAccess
 	PutChunk(ctx context.Context, ref ChunkRef, data []byte) error

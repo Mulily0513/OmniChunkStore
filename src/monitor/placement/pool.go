@@ -53,13 +53,12 @@ type PoolPGsConfig struct {
 // TODO: use OSDID, not string. It requires parse change.
 // type PGConfig []int
 type PGConfig struct {
-	immutableMinCopy int
-	Version          int64   `json:"version,omitempty"`
-	PgState          PGSTATE `json:"pgstate,omitempty"`
-	CoreIndex        uint32  `json:"coreindex,omitempty"`
-	OsdList          []int   `json:"osdlist,omitempty"`
-	NewCoreIndex     uint32  `json:"newcoreindex,omitempty"`
-	NewOsdList       []int   `json:"newosdlist,omitempty"`
+	Version      int64   `json:"version,omitempty"`
+	PgState      PGSTATE `json:"pgstate,omitempty"`
+	CoreIndex    uint32  `json:"coreindex,omitempty"`
+	OsdList      []int   `json:"osdlist,omitempty"`
+	NewCoreIndex uint32  `json:"newcoreindex,omitempty"`
+	NewOsdList   []int   `json:"newosdlist,omitempty"`
 }
 
 // PoolID defines pool ID.
@@ -85,16 +84,15 @@ func (domain FailureDomain) IsValid() bool {
 // PoolConfig for each pool in /config/pools.
 // use string for id too
 type PoolConfig struct {
-	Mode             msg.PoolMode `json:"mode,omitempty"`
-	RwMutex          sync.RWMutex
-	Poolid           int           `json:"poolid,omitempty"`
-	Name             string        `json:"name,omitempty"`
-	PGSize           int           `json:"pg_size,omitempty"`
-	ImmutableMinCopy int           `json:"immutable_min_copy,omitempty"`
-	PGCount          int           `json:"pg_count,omitempty"`
-	FailureDomain    string        `json:"failure_domain,omitempty"`
-	Root             string        `json:"root,omitempty"`
-	PoolPgMap        PoolPGsConfig `json:"poolpgmap,omitempty"`
+	Mode          msg.PoolMode `json:"mode,omitempty"`
+	RwMutex       sync.RWMutex
+	Poolid        int           `json:"poolid,omitempty"`
+	Name          string        `json:"name,omitempty"`
+	PGSize        int           `json:"pg_size,omitempty"`
+	PGCount       int           `json:"pg_count,omitempty"`
+	FailureDomain string        `json:"failure_domain,omitempty"`
+	Root          string        `json:"root,omitempty"`
+	PoolPgMap     PoolPGsConfig `json:"poolpgmap,omitempty"`
 }
 
 type PoolsInfo struct {
@@ -366,12 +364,12 @@ func ProcessOsdDown(ctx context.Context, client *etcdapi.EtcdClient, osdid int) 
 	// printAllPool(ctx)
 }
 
-func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string, mode msg.PoolMode, minCopy int) (int32, error) {
+func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, name string, size int, pc int, fd string, root string, mode msg.PoolMode) (int32, error) {
 	if mode != msg.PoolMode_MUTABLE && mode != msg.PoolMode_IMMUTABLE {
 		return -1, EInternalError
 	}
-	if minCopy < 0 || minCopy > size || (minCopy != 0 && mode != msg.PoolMode_IMMUTABLE) {
-		return -1, EInternalError
+	if mode == msg.PoolMode_IMMUTABLE && size != 3 {
+		return -1, fmt.Errorf("immutable pools require exactly three replicas")
 	}
 	AllPools.RwMutex.Lock()
 	for _, pc := range AllPools.pools {
@@ -387,15 +385,14 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 	//pgs of the pool is created by RecheckPgs
 	ppgc := PoolPGsConfig{Version: 1, PgMap: make(map[string]PGConfig)}
 	poolConf := &PoolConfig{
-		ImmutableMinCopy: minCopy,
-		Mode:             mode,
-		Poolid:           int(pid),
-		Name:             name,
-		PGSize:           size,
-		PGCount:          pc,
-		FailureDomain:    fd,
-		Root:             root,
-		PoolPgMap:        ppgc,
+		Mode:          mode,
+		Poolid:        int(pid),
+		Name:          name,
+		PGSize:        size,
+		PGCount:       pc,
+		FailureDomain: fd,
+		Root:          root,
+		PoolPgMap:     ppgc,
 	}
 
 	AllPools.pools[PoolID(pid)] = poolConf
@@ -464,6 +461,10 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 	if ok {
 		poolConf.RwMutex.Lock()
 		AllPools.RwMutex.RUnlock()
+		if poolConf.Mode == msg.PoolMode_IMMUTABLE {
+			poolConf.RwMutex.Unlock()
+			return fmt.Errorf("immutable PGs do not elect leaders")
+		}
 
 		if pgConf, gok := poolConf.PoolPgMap.PgMap[pgIdStr]; gok {
 			if pgConf.PgInState(PgCreating) {
@@ -475,10 +476,6 @@ func ProcessLeaderBeElected(ctx context.Context, client *etcdapi.EtcdClient, lea
 				pgConf.Version++
 				observability.Info(ctx, "pg", poolId, ".", pgId, " in PgCreating.")
 			} else if pgConf.PgInState(PgRemapped) {
-				if poolConf.Mode == msg.PoolMode_IMMUTABLE {
-					poolConf.RwMutex.Unlock()
-					return fmt.Errorf("immutable PG membership changes are not supported")
-				}
 				//pg remap过程中，leader down掉或切换，导致remap中断
 				if Compare_arry(pgConf.OsdList, osdList) {
 					outNum := getPgOsdOutNum(ctx, osdList, poolConf.PGSize)
@@ -756,15 +753,14 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:             ppc.Mode,
-					ImmutableMinCopy: int32(ppc.ImmutableMinCopy),
-					Pgid:             int32(pgidToi),
-					Version:          pc.Version,
-					State:            int32(pc.PgState),
-					Coreindex:        pc.CoreIndex,
-					Osdid:            osdlist,
-					Newcoreindex:     pc.NewCoreIndex,
-					Newosdid:         newOsdlist,
+					Mode:         ppc.Mode,
+					Pgid:         int32(pgidToi),
+					Version:      pc.Version,
+					State:        int32(pc.PgState),
+					Coreindex:    pc.CoreIndex,
+					Osdid:        osdlist,
+					Newcoreindex: pc.NewCoreIndex,
+					Newosdid:     newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 				gpmr.Pgs[int32(pid)] = pginfos
@@ -807,15 +803,14 @@ func ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int64, discoverNe
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:             ppc.Mode,
-					ImmutableMinCopy: int32(ppc.ImmutableMinCopy),
-					Pgid:             int32(pgidToi),
-					Version:          pc.Version,
-					State:            int32(pc.PgState),
-					Coreindex:        pc.CoreIndex,
-					Osdid:            osdlist,
-					Newcoreindex:     pc.NewCoreIndex,
-					Newosdid:         newOsdlist,
+					Mode:         ppc.Mode,
+					Pgid:         int32(pgidToi),
+					Version:      pc.Version,
+					State:        int32(pc.PgState),
+					Coreindex:    pc.CoreIndex,
+					Osdid:        osdlist,
+					Newcoreindex: pc.NewCoreIndex,
+					Newosdid:     newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 			}

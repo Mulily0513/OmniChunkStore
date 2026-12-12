@@ -37,11 +37,6 @@ void make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg
     create_disk_log(bs, channel, std::move(pg), std::move(done), arg, shard_id, blob_type::log);
 }
 
-void make_immutable_decision_log(spdk_blob_store* bs, spdk_io_channel* channel, std::string pg,
-                                 make_disklog_complete done, void* arg, uint32_t shard_id) {
-    create_disk_log(bs, channel, std::move(pg), std::move(done), arg, shard_id, blob_type::immutable_decision_log);
-}
-
 disk_log* make_disk_log(spdk_blob_store* bs, spdk_io_channel* channel, spdk_blob* blob) {
     return new disk_log(localstore::log_store::adopt(bs, channel, blob));
 }

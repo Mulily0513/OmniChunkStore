@@ -112,8 +112,8 @@ func TestDockerImmutablePool(t *testing.T) {
 	if err != nil || more || len(entries) != 8 {
 		t.Fatalf("list: %d, %v, %v", len(entries), more, err)
 	}
-	// Independent clients racing for one ID must not both create different
-	// values successfully. Same-value concurrent retries must remain idempotent.
+	// Different-content racing writers violate the COW contract. Local
+	// conflicts prevent two successful broadcasts, but need not pick a winner.
 	other, err := omnistore.New(omnistore.Config{
 		Monitors: immutableMonitors(), DialTimeout: 2 * time.Second,
 		DataTransport:  os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
@@ -148,12 +148,8 @@ func TestDockerImmutablePool(t *testing.T) {
 				t.Fatalf("concurrent same-ID Put: %v", err)
 			}
 		}
-		want := 1
-		if same {
-			want = 2
-		}
-		if succeeded != want {
-			t.Fatalf("same-ID Put successes=%d, want %d", succeeded, want)
+		if (same && succeeded != 2) || (!same && succeeded > 1) {
+			t.Fatalf("same payload=%t: Put successes=%d", same, succeeded)
 		}
 		buf := make([]byte, 16)
 		n, err := client.ReadAt(ctx, ref, 0, buf)
@@ -214,7 +210,7 @@ func TestDockerImmutableUnavailable(t *testing.T) {
 		t.Skip("runner must first stop one OSD")
 	}
 	client, err := omnistore.New(omnistore.Config{
-		Monitors:    immutableMonitors(),
+		Monitors: immutableMonitors(), DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout: time.Second, RequestTimeout: time.Second, MaxRetries: 1,
 	})
 	if err != nil {
@@ -224,53 +220,34 @@ func TestDockerImmutableUnavailable(t *testing.T) {
 	// Keep probe retries in the loop below so each failure reports the
 	// original RPC error before SDK routing excludes the failed target.
 	probeClient, err := omnistore.New(omnistore.Config{
-		Monitors:    immutableMonitors(),
+		Monitors: immutableMonitors(), DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout: time.Second, RequestTimeout: time.Second, MaxRetries: 0,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer probeClient.Close()
-	// Confirm the control plane and surviving Primary are reachable. Otherwise
-	// a Monitor timeout could make this data-replication test pass vacuously.
+	// Confirm surviving replicas are reachable and serve acknowledged data.
 	probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-	_, probeErr := probeClient.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: "restart-proof"})
+	got, probeErr := probeClient.ReadChunk(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: "restart-proof"}, 0, 7)
 	probeCancel()
-	if probeErr != nil {
-		t.Fatalf("surviving Primary/control plane must remain reachable: %v", probeErr)
+	if probeErr != nil || string(got) != "durable" {
+		t.Fatalf("backup read while a replica is down: %q, %v", got, probeErr)
 	}
 	for _, id := range []string{"unavailable-a", "unavailable-b", "unavailable-c", "unavailable-d"} {
-		probeCtx, probeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-		// A failed replication can overlap transport reconnects. Require an
-		// actual NotFound response from this ID's surviving Primary, rather than
-		// treating the last failed peer dial as evidence that it is unreachable.
-		// Keep this bounded; a persistently unavailable Primary still fails.
-		attempts := 0
-		for {
-			attempts++
-			_, probeErr = probeClient.Stat(probeCtx, omnistore.ChunkRef{PoolID: 2, ChunkID: id})
-			if errors.Is(probeErr, omnistore.ErrNotFound) ||
-				(!errors.Is(probeErr, omnistore.ErrUnavailable) && !errors.Is(probeErr, context.DeadlineExceeded)) ||
-				probeCtx.Err() != nil {
-				break
-			}
-			t.Logf("Primary probe %s attempt %d: %v", id, attempts, probeErr)
-			select {
-			case <-probeCtx.Done():
-			case <-time.After(100 * time.Millisecond):
-			}
-		}
-		probeCancel()
-		if !errors.Is(probeErr, omnistore.ErrNotFound) {
-			t.Fatalf("Primary for %s must be reachable before failed replication: %v", id, probeErr)
-		}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := client.PutChunk(ctx, omnistore.ChunkRef{PoolID: 2, ChunkID: id}, []byte(id))
+		ref := omnistore.ChunkRef{PoolID: 2, ChunkID: id}
+		_, probeErr := probeClient.Stat(ctx, ref)
+		if !errors.Is(probeErr, omnistore.ErrUnavailable) && !errors.Is(probeErr, omnistore.ErrUnknownOutcome) {
+			cancel()
+			t.Fatalf("missing on reachable replicas is not global absence: %v", probeErr)
+		}
+		err := client.PutChunk(ctx, ref, []byte(id))
 		cancel()
 		if err == nil {
 			t.Fatalf("Put %s reported success while a required replica was stopped", id)
 		}
-		if !errors.Is(err, omnistore.ErrUnavailable) && !errors.Is(err, context.DeadlineExceeded) {
+		if !errors.Is(err, omnistore.ErrUnavailable) && !errors.Is(err, omnistore.ErrUnknownOutcome) && !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("unexpected failure for %s: %v", id, err)
 		}
 	}
@@ -325,7 +302,7 @@ func TestDockerImmutableRestart(t *testing.T) {
 	ref := omnistore.ChunkRef{PoolID: 2, ChunkID: "restart-proof"}
 	buf := make([]byte, len("durable"))
 	if n, err := client.ReadAt(ctx, ref, 0, buf); err != nil || n != len(buf) || string(buf) != "durable" {
-		t.Fatalf("published data after crash: %q, %d, %v", buf, n, err)
+		t.Fatalf("acknowledged data after crash: %q, %d, %v", buf, n, err)
 	}
 	if err := client.PutChunk(ctx, ref, []byte("durable")); err != nil {
 		t.Fatal(err)

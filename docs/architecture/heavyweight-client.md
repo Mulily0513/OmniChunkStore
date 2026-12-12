@@ -1,49 +1,23 @@
-# Heavyweight Client
-
-One SDK serves both pool types. Monitor owns cluster membership, topology,
-pool configuration and placement; it is not in the object decision or
-payload path. The SDK caches placement, discovers the current PG leader and
-selects an advertised TCP or RDMA endpoint according to its transport policy.
+# Heavyweight Client V1
 
 ```text
-                         Monitor (pool map and OSD endpoints)
-                           ^
-                           | discovery
-Application ── Go SDK ─────┴── Mutable leader ───── Multi-Raft ── replicas
-                 │                    └──────────── LocalStore
-                 ├──────────── Immutable leader ─── Decision Raft (metadata)
-                 └── direct Prepare ── Immutable PG replicas ── LocalStore (payload)
+Monitor + etcd ── Pool / PG / OSD map ── SDK placement cache
+                                              │
+JuiceFS COW ── Go SDK ── DataRPC TCP/RDMA ─────┤
+                                              ├─ Mutable leader → Multi-Raft → LocalStore
+                                              └─ Immutable OSD × 3 → local PG → LocalStore
 ```
 
-| API | Mutable pool | Immutable pool |
-| --- | --- | --- |
-| `WriteAt` | Range write through the PG leader | Unsupported |
-| `PutChunk` | Unsupported | Reserve, direct Prepare, Commit, leader Publish |
-| `ReadChunk`, `ReadChunkInto` | Read through the PG leader | Leader read, with a leader-validated backup path |
-| `Stat` | PG leader | PG leader checks the decision and local published record |
-| `ListChunks` | Merge leader pages across PGs | Same merge, with visibility checked by each Decision Raft leader |
-| `Delete` | Mutable Raft mutation | Durable Decision Raft delete intent and asynchronous replica cleanup |
+| Module | Responsibility |
+| --- | --- |
+| `src/monitor/placement` | Authoritative pool mode, PG placement and OSD map. No per-Chunk records, allocation or commit RPC. |
+| `sdk/go/internal/routing`, `internal/transport` | Shared placement cache, typed endpoints, TCP/RDMA selection, connection health and retry. Leader discovery is Mutable only. |
+| `sdk/go/internal/immutable` | One fixed placement per mutation; send to all members directly and require three distinct durable acknowledgements. |
+| `src/chunkserver/pg/immutable` | Local create/checksum, reads, tombstones, fixed epoch and recovery. No consensus or peer RPC. |
+| `src/chunkserver/localstore` | Shard-owned BlobStore, local Chunk-to-blob index and durable data/metadata IO. |
 
-The two pool types share transport, routing and the public API, not their write
-protocols. `PutChunk` is create-only: replaying the same size and digest is
-idempotent, a different identity conflicts, and a tombstoned ID cannot be
-reused. The SDK does not own long-lived publication, repair or delete duties.
-See [Immutable replication](immutable-replication.md) for the persistence and
-recovery details.
+Immutable `PutChunk` and `Delete` do not contact Monitor when the placement is cached. An SDK cache miss fetches only the cluster map. The immutable data path has no Primary, Leader or Decision Raft. `WriteAt` is Mutable only; `PutChunk` is Immutable only. See [Immutable replication](immutable-replication.md) for the storage contract.
 
-## Provisioning and verification
+Pangu's [FAST '23 paper](https://www.usenix.org/conference/fast23/presentation/li-qiang-deployed) motivates client-side direct replication and backup reads, and [NSDI '21](https://www.usenix.org/conference/nsdi21/presentation/gao) describes its RDMA storage path. V1 borrows those boundaries, not Pangu's complete protocol: V1 uses fixed three-of-three acknowledgement, no Chasing, no per-Chunk Master metadata, and delegates file publication to JuiceFS's COW metadata engine.
 
-Use the same revision of SDK, Monitor and OSD in a fresh development cluster.
-Create Immutable pools with `omnistorectl pool create --mode immutable` and
-choose `--immutable-min-copy` if the default of all replicas is not intended.
-There is no import, migration, backfill, or fallback to a Monitor-owned object
-protocol. An old Immutable disk without Decision Raft is rejected, not
-converted or reformatted automatically.
-
-For a fresh three-replica cluster, `TestLiveHeavyweightPublicAPI` exercises the
-public API including duplicate and conflicting writes, range reads, list,
-delete, stale-epoch rejection, and empty and 4 MiB objects.
-`TestLiveImmutableDecisionRaftSDK` adds explicit Decision Raft coverage, with
-opt-in phases for restart, leader changes, incomplete publication, MinCopy and
-tombstone replay. Set the test fixture variables documented in those tests;
-ordinary `go test` skips live cluster cases when no fixture is configured.
+`TestLiveHeavyweightPublicAPI` and `make integration-omnistore` exercise actual OSDs. `make integration-juicefs` exercises the adapter and file path. Use new test disks and matching SDK, Monitor and OSD builds. Historical test reports about the old protocols do not cover V1.

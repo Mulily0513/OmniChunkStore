@@ -307,6 +307,9 @@ func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig
 	}
 
 	observability.Info(ctx, "osdNodeMap size:", len(*osdNodeMap), ", PGSize:", optimizeCfg.PGSize)
+	if pool.Mode == msg.PoolMode_IMMUTABLE && optimizeCfg.PGSize != pool.PGSize {
+		return nil, ENoEnoughOsd
+	}
 	if len(*osdNodeMap) < (optimizeCfg.PGSize/2+1) || optimizeCfg.PGSize == 0 {
 		observability.Error(ctx, "Too few osd nodes.")
 		return nil, ENoEnoughOsd
@@ -321,7 +324,18 @@ func CreatePgs(ctx context.Context, client *etcdapi.EtcdClient, pool *PoolConfig
 		return nil, EPgDistributionError
 	}
 
-	// observability.Warn(ctx, "pool", pool.Poolid, ":", pool.Name, "result:", poolPGResult)
+	if pool.Mode == msg.PoolMode_IMMUTABLE {
+		for id, pg := range poolPGResult.OptimizedPgMap.PgMap {
+			if len(pg.OsdList) != pool.PGSize {
+				return nil, ENoEnoughOsd
+			}
+			pg.UnsetPgState(PgCreating)
+			if !pg.PgInState(PgDown) && !pg.PgInState(PgUndersize) {
+				pg.SetPgState(PgActive)
+			}
+			poolPGResult.OptimizedPgMap.PgMap[id] = pg
+		}
+	}
 	return &poolPGResult.OptimizedPgMap.PgMap, nil
 }
 

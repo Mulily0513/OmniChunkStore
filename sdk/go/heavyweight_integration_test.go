@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/routing"
 )
 
 func TestLiveHeavyweightPublicAPI(t *testing.T) {
@@ -61,6 +63,9 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if err := client.Delete(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
+	if err := client.Delete(ctx, ref); err != nil {
+		t.Fatalf("repeat delete: %v", err)
+	}
 	if _, err := client.Stat(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stat after delete: %v", err)
 	}
@@ -71,7 +76,6 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if os.Getenv("OMNISTORE_IMMUTABLE_TEST_CROSS_PG") == "1" {
 		testLiveImmutablePagination(t, ctx, client, ref, payload)
 	}
-	testLiveConflictingPuts(t, ctx, client, monitor, ref)
 	for _, size := range []int{0, 4 << 20} {
 		t.Run(fmt.Sprintf("immutable-size-%d", size), func(t *testing.T) {
 			boundary := ref
@@ -98,6 +102,132 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 		})
 	}
 	testLiveStaleEpoch(t, ctx, client, ref, payload)
+	testLivePartialPut(t, ctx, client, ref, payload)
+}
+
+func testLivePartialPut(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
+	t.Helper()
+	sdk := public.(*client)
+	ref.ChunkID += "-partial"
+	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("placement: %v, %v", targets, err)
+	}
+	put := func(target routing.Target, data []byte) int32 {
+		t.Helper()
+		digest := sha256.Sum256(data)
+		request := &datapb.ImmutableReplicaRequest{PoolId: ref.PoolID, PgId: target.PGID,
+			ObjectName: []byte(ref.ChunkID), Epoch: immutable.Epoch, TargetOsd: target.OSDID,
+			Operation: datapb.ImmutableReplicaRequest_PUT, Data: data, Sha256: digest[:]}
+		reply := &datapb.WriteReply{}
+		if err := sdk.transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil {
+			t.Fatal(err)
+		}
+		return reply.GetState()
+	}
+	check := func(target routing.Target, want int32) {
+		t.Helper()
+		request := &datapb.ReadRequest{PoolId: ref.PoolID, PgId: target.PGID,
+			ObjectName: []byte(ref.ChunkID), Length: uint64(len(payload)), ImmutableEpoch: immutable.Epoch}
+		reply := &datapb.ReadReply{}
+		err := sdk.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, reply)
+		if err != nil || reply.GetState() != want || (want == 0 && !bytes.Equal(reply.GetData(), payload)) {
+			t.Fatalf("OSD %d read: state %d, payload %q, err %v", target.OSDID, reply.GetState(), reply.GetData(), err)
+		}
+	}
+	if state := put(targets[2], payload); state != 0 {
+		t.Fatalf("single replica Put: %d", state)
+	}
+	check(targets[0], -int32(syscall.ENOENT))
+	check(targets[1], -int32(syscall.ENOENT))
+	check(targets[2], 0)
+	if state := put(targets[2], []byte("conflicting local payload")); state != -int32(syscall.EEXIST) {
+		t.Fatalf("local identity conflict: %d", state)
+	}
+	if got, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("backup read of partial Put: %q, %v", got, err)
+	}
+	if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+		t.Fatalf("retry partial Put: %v", err)
+	}
+	for _, target := range targets {
+		check(target, 0)
+	}
+	if err := sdk.Delete(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		check(target, -int32(syscall.ENOENT))
+		if state := put(target, payload); state != -int32(syscall.ESTALE) {
+			t.Fatalf("OSD %d accepted late Put: %d", target.OSDID, state)
+		}
+	}
+}
+
+func TestLiveImmutableChecksumRepair(t *testing.T) {
+	phase := os.Getenv("OMNISTORE_IMMUTABLE_CHECKSUM_PHASE")
+	if phase == "" {
+		t.Skip("requires an isolated disk corruption fixture")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := New(Config{Monitors: []string{os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")},
+		DataTransport: liveHeavyweightTransport(), MaxRetries: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	ref := ChunkRef{PoolID: pool, ChunkID: "v1-checksum-repair"}
+	payload := []byte("immutable-v1-checksum-fixture-f1e28053-9a59-4f69-a7a8-88b2d42c1dd1")
+	if phase == "seed" {
+		if err := public.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	if phase != "repair" {
+		t.Fatalf("unknown checksum phase %q", phase)
+	}
+	sdk := public.(*client)
+	targets, err := sdk.routing.ResolveImmutableReplicas(ctx, pool, ref.ChunkID)
+	if err != nil || len(targets) != 3 {
+		t.Fatalf("placement: %v, %v", targets, err)
+	}
+	corruptID, err := strconv.ParseInt(os.Getenv("OMNISTORE_IMMUTABLE_CORRUPT_OSD"), 10, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corrupt routing.Target
+	for _, target := range targets {
+		if target.OSDID == int32(corruptID) {
+			corrupt = target
+		}
+	}
+	if corrupt.OSDID == 0 {
+		t.Fatal("corrupted OSD is not a member")
+	}
+	readLocal := func(want int32) {
+		t.Helper()
+		request := &datapb.ReadRequest{PoolId: pool, PgId: corrupt.PGID,
+			ObjectName: []byte(ref.ChunkID), Length: uint64(len(payload)), ImmutableEpoch: immutable.Epoch}
+		reply := &datapb.ReadReply{}
+		err := sdk.transport.CallProto(ctx, corrupt.Endpoints, dataRPCService, "process_read", request, reply)
+		if err != nil || reply.GetState() != want || (want == 0 && !bytes.Equal(reply.GetData(), payload)) {
+			t.Fatalf("corrupted OSD read: state %d, payload %q, err %v", reply.GetState(), reply.GetData(), err)
+		}
+	}
+	readLocal(-int32(syscall.EILSEQ))
+	if got, err := public.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("surviving copy: %q, %v", got, err)
+	}
+	if err := public.PutChunk(ctx, ref, payload); err != nil {
+		t.Fatalf("repair by same-content replay: %v", err)
+	}
+	readLocal(0)
 }
 
 func testLiveImmutablePagination(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
@@ -108,33 +238,6 @@ func testLiveImmutablePagination(t *testing.T, ctx context.Context, public Clien
 	pgs := make(map[uint64]bool)
 	for index := 0; index < 64 && (len(expected) < 3 || len(pgs) < 2); index++ {
 		ref.ChunkID = fmt.Sprintf("%s%02d", prefix, index)
-		if index == 1 {
-			leader, err := sdk.routing.Resolve(ctx, ref.PoolID, ref.ChunkID)
-			if err != nil {
-				t.Fatal(err)
-			}
-			targets, err := sdk.routing.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
-			if err != nil || len(targets) == 0 {
-				t.Fatalf("resolve reservation placement: %+v, %v", targets, err)
-			}
-			digest := sha256.Sum256(payload)
-			request := &datapb.ImmutableReplicaRequest{PoolId: ref.PoolID, PgId: leader.PGID,
-				ObjectName: []byte(ref.ChunkID), Epoch: immutablePlacementEpoch, Primary: targets[0].OSDID,
-				Sha256: digest[:], ExpectedSize: uint32(len(payload))}
-			for _, phase := range []datapb.ImmutableReplicaRequest_Phase{
-				datapb.ImmutableReplicaRequest_DECISION_RESERVE, datapb.ImmutableReplicaRequest_DECISION_PREPARE,
-			} {
-				request.Phase = phase
-				if phase == datapb.ImmutableReplicaRequest_DECISION_PREPARE {
-					request.Data = payload
-				}
-				reply := &datapb.WriteReply{}
-				if err := sdk.transport.CallProto(ctx, leader.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil || reply.GetState() != 0 {
-					t.Fatalf("%s unpublished object: state=%d, %v", phase, reply.GetState(), err)
-				}
-			}
-			continue
-		}
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
 			t.Fatal(err)
 		}
@@ -277,52 +380,6 @@ func testLiveMutablePool(t *testing.T, ctx context.Context, client Client, ref C
 	}
 }
 
-func testLiveConflictingPuts(t *testing.T, ctx context.Context, first Client, monitor string, ref ChunkRef) {
-	t.Helper()
-	second, err := New(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 4})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer second.Close()
-	ref.ChunkID += "-concurrent"
-	type result struct {
-		payload string
-		err     error
-	}
-	start := make(chan struct{})
-	results := make(chan result, 2)
-	for index, writer := range []Client{first, second} {
-		payload := fmt.Sprintf("writer-%d", index)
-		go func(writer Client, payload string) {
-			<-start
-			results <- result{payload: payload, err: writer.PutChunk(ctx, ref, []byte(payload))}
-		}(writer, payload)
-	}
-	close(start)
-	var winner string
-	conflicts := 0
-	for attempt := 0; attempt < 2; attempt++ {
-		outcome := <-results
-		switch {
-		case outcome.err == nil:
-			winner = outcome.payload
-		case errors.Is(outcome.err, ErrConflict):
-			conflicts++
-		default:
-			t.Errorf("unexpected put error for %q: %v", outcome.payload, outcome.err)
-		}
-	}
-	if winner == "" || conflicts != 1 {
-		t.Fatalf("expected one successful writer and one conflict, got winner=%q conflicts=%d", winner, conflicts)
-	}
-	for _, reader := range []Client{first, second} {
-		body, err := reader.ReadChunk(ctx, ref, 0, uint32(len(winner)))
-		if err != nil || string(body) != winner {
-			t.Fatalf("expected committed winner %q, got %q, %v", winner, body, err)
-		}
-	}
-}
-
 func testLiveStaleEpoch(t *testing.T, ctx context.Context, public Client, ref ChunkRef, payload []byte) {
 	t.Helper()
 	sdk := public.(*client)
@@ -334,10 +391,10 @@ func testLiveStaleEpoch(t *testing.T, ctx context.Context, public Client, ref Ch
 	if err != nil {
 		t.Fatal(err)
 	}
-	staleEpoch := uint64(immutablePlacementEpoch - 1)
+	staleEpoch := uint64(0)
 	for _, target := range targets {
 		request := &datapb.ImmutableReplicaRequest{PoolId: ref.PoolID, PgId: target.PGID,
-			ObjectName: []byte(ref.ChunkID), Epoch: staleEpoch, Primary: targets[0].OSDID, Phase: datapb.ImmutableReplicaRequest_DECISION_REMOVE}
+			ObjectName: []byte(ref.ChunkID), Epoch: staleEpoch, TargetOsd: target.OSDID, Operation: datapb.ImmutableReplicaRequest_DELETE}
 		reply := &datapb.WriteReply{}
 		if err := sdk.transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd", "process_immutable_replica", request, reply); err != nil || reply.GetState() != -int32(syscall.EAGAIN) {
 			t.Fatalf("OSD %d stale-epoch removal: state=%d, %v", target.OSDID, reply.GetState(), err)

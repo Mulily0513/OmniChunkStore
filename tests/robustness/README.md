@@ -99,11 +99,10 @@ OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness-mutable
 这是受控单故障 smoke 测试，不是完整线性一致性、掉电持久性或生产可用性认证。
 已有 Mutable 模型也不等于多客户端并发覆盖的线性一致性检查。
 
-Immutable 当前不支持自动换 Primary、丢盘补副本或在线成员变更。恢复测试保留
+Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变更。恢复测试保留
 原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。
-精确 PREPARE/PUBLISH 崩溃点、Flush 失败、受控 ENOSPC、数据损坏和反复随机故障
-仍需后续补充。
+此入口不覆盖精确的本地数据/元数据刷盘崩溃窗口、Flush 失败、受控 ENOSPC 或反复随机故障。
 
 ## 本轮验证记录
 

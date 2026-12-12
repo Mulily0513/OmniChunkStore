@@ -15,10 +15,6 @@ target_link_options(test_object_destroy PRIVATE
 add_executable(test_immutable test_immutable.cc)
 target_link_libraries(test_immutable PRIVATE immutable_pg)
 
-add_executable(test_immutable_decision test_immutable_decision.cc)
-target_include_directories(test_immutable_decision PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/..)
-target_link_libraries(test_immutable_decision PRIVATE immutable_pg)
-add_test(NAME immutable_decision COMMAND test_immutable_decision)
 
 add_executable(test_monitor_reconnect test_monitor_reconnect.cc)
 target_link_libraries(test_monitor_reconnect PRIVATE omnistore_monitor_client)

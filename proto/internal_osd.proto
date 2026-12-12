@@ -16,17 +16,15 @@ package osd;
 import "node_msg.proto";
 import "chunkserver.proto";
 
-// Persisted Decision Raft PG configuration.
 message immutable_config {
     repeated int32 members = 1;
     uint64 epoch = 2;
-    bool requires_decision_raft = 3;
-    bool decision_bootstrap_pending = 4;
-    int32 immutable_min_copy = 5;
+    reserved 3 to 5;
+    uint32 format = 6;
 }
 
 message immutable_record {
-    enum State { PREPARED = 0; PUBLISHED = 1; DELETED = 2; }
+    enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; }
     State state = 1;
     bytes sha256 = 2;
     uint32 size = 3;

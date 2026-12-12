@@ -114,7 +114,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 	})
 
 	var name, failureDomain, mode string
-	var pgCount, pgSize, minCopy int32
+	var pgCount, pgSize int32
 	create := &cobra.Command{
 		Use:   "create",
 		Short: "Create a pool",
@@ -129,8 +129,8 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if pgCount <= 0 || pgSize <= 0 {
 				return fmt.Errorf("--pg-count and --pg-size must be greater than zero")
 			}
-			if minCopy < 0 || minCopy > pgSize || (minCopy != 0 && mode != "immutable") {
-				return fmt.Errorf("--immutable-min-copy requires an immutable pool and must be between zero and --pg-size")
+			if mode == "immutable" && pgSize != 3 {
+				return fmt.Errorf("immutable pools require --pg-size=3")
 			}
 			client, err := clientFromOptions(opts)
 			if err != nil {
@@ -140,7 +140,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if mode == "immutable" {
 				poolMode = msg.PoolMode_IMMUTABLE
 			}
-			response, err := client.createPool(cmd.Context(), name, pgCount, pgSize, minCopy, failureDomain, poolMode)
+			response, err := client.createPool(cmd.Context(), name, pgCount, pgSize, failureDomain, poolMode)
 			if err != nil {
 				return err
 			}
@@ -155,7 +155,6 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 	create.Flags().StringVar(&mode, "mode", "mutable", "pool semantics: mutable or immutable")
 	create.Flags().Int32Var(&pgCount, "pg-count", 0, "number of placement groups")
 	create.Flags().Int32Var(&pgSize, "pg-size", 3, "replica count per placement group")
-	create.Flags().Int32Var(&minCopy, "immutable-min-copy", 0, "minimum durable copies for immutable writes (0 requires all replicas)")
 	create.Flags().StringVar(&failureDomain, "failure-domain", "osd", "failure domain")
 	pool.AddCommand(create)
 

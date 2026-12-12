@@ -83,7 +83,6 @@ public:
     // Samples the current SPDK data thread. Only one thread samples the bdev.
     // SPDK owns the counters; this method only exports the latest deltas.
     void observe_spdk(bool sample_bdev = true) noexcept;
-    void observe_immutable_prepare_copy(uint64_t bytes) noexcept;
     void observe_rdma_shared_payload_mrs(uint64_t count) noexcept;
     void set_dma_buffer_pool_sampler(std::function<void()> sampler);
     void observe_dma_buffer_pool(uint32_t shard, uint64_t capacity_bytes,
@@ -98,7 +97,6 @@ private:
 // The data path is created after SPDK starts and is torn down asynchronously.
 // A process-local pointer keeps instrumentation optional without threading a
 // metrics object through every PG/Raft callback.
-void observe_immutable_prepare_copy(uint64_t bytes) noexcept;
 void set_global(Metrics* metrics) noexcept;
 void observe_request(const char* operation,
                      uint64_t elapsed_us,

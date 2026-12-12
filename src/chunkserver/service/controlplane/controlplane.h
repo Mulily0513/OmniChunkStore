@@ -62,7 +62,7 @@ private:
     bool process_osd_map(const msg::GetOsdMapResponse&);
     void reconcile_pg(int pool, const msg::PGInfo&);
     void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision,
-                           std::vector<pg::osd_info_t> peers, bool immutable, int32_t min_copy, callback done);
+                           std::vector<pg::osd_info_t> peers, bool immutable, callback done);
     template<class Request, class Reply>
     void dispatch_management(const Request*, Reply*, google::protobuf::Closure*);
     void remove_pg(int pool, uint64_t pg);

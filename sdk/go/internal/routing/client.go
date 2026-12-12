@@ -171,7 +171,7 @@ func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target 
 	return targets
 }
 
-func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Target, error) {
+func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -197,15 +197,19 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Target, error) {
 	}
 	sort.Slice(pgs, func(i, j int) bool { return pgs[i].ID < pgs[j].ID })
 
-	targets := make([]Target, 0, len(pgs))
+	targets := make([][]Target, 0, len(pgs))
 	for _, pg := range pgs {
+		if pg.Immutable {
+			targets = append(targets, immutableReplicaTargets(cluster, poolID, pg))
+			continue
+		}
 		target, err := c.resolvePG(ctx, cluster, poolID, pg, nil)
 		if err != nil {
 			// Listing must not silently omit an unavailable PG.  Returning the
 			// error lets the caller retry after placement converges.
 			return nil, err
 		}
-		targets = append(targets, target)
+		targets = append(targets, []Target{target})
 	}
 	return targets, nil
 }
@@ -217,6 +221,9 @@ func (c *Client) resolvePG(
 	pg PG,
 	excludedOSDs map[int32]struct{},
 ) (Target, error) {
+	if pg.Immutable {
+		return Target{PoolID: poolID, PGID: uint64(pg.ID), Immutable: true}, nil
+	}
 	key := pgKey{poolID, uint64(pg.ID)}
 	c.mu.Lock()
 	generation := c.generation
@@ -289,8 +296,7 @@ func (c *Client) resolvePG(
 			lastErr = fmt.Errorf("pool %d PG %d: leader %d: %w", poolID, pg.ID, leaderID, transport.ErrNoEndpoint)
 			continue
 		}
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints,
-			Immutable: pg.Immutable}
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints}
 		c.mu.Lock()
 		if generation == c.generation {
 			if c.leaders == nil {

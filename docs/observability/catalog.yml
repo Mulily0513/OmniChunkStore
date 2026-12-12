@@ -73,16 +73,11 @@ metrics:
     meaning: >-
       ChunkServer duration for bounded stages such as dispatch, lock, logical-size lookup,
       Raft wait/apply, AppendEntries RPC, follower queue/preparation/log I/O, rolling-blob
-      submission/completion, localstore and backend I/O. Immutable replication has
-      prepare/publish/remove stages; immutable_prepare exposes checksum, buffer_copy,
-      data_write, data_flush, record_sync and record_flush on each replica.
+      submission/completion, localstore and backend I/O.
       Write initial_metadata_sync measures binding a pooled blob's name/size in the
-      ordinary write path; metadata_staged measures only the in-memory binding in
-      Immutable prepare, whose xattrs become durable with PREPARED record_sync/flush.
+      ordinary write path; metadata_staged measures the in-memory binding for an
+      Immutable local Put before the data and local record flushes.
       Blob_create/blob_open cover pool misses, and metadata_sync covers later size updates.
-      Immutable_publish/immutable_remove expose record_sync; reads expose buffer_allocate,
-      checksum and response_copy, or response_handoff when an immutable buffer's ownership
-      moves to the native Protobuf TCP frame without copying into a string.
       TCP response_serialize measures ByteSizeLong, frame
       allocation/header construction and native Protobuf serialization at service completion.
       response_queue_wait is serialized frame enqueue to writer dequeue, after serialization;

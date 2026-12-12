@@ -10,7 +10,6 @@
 #include <unistd.h>
 
 namespace {
-constexpr int pg_creating = 1 << 0;
 constexpr int pg_remapped = 1 << 4;
 
 bool has_member(const google::protobuf::RepeatedField<int32_t>& members, int id) {
@@ -330,27 +329,18 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
     const auto found = local.find(pg);
     const bool exists = found != local.end();
     const bool remapped = (info.state() & pg_remapped) != 0;
+    const bool immutable = info.mode() == msg::IMMUTABLE;
+    if (immutable && remapped) {
+        _pools.at(pool).failed = true;
+        return;
+    }
     const bool current_member = has_member(info.osdid(), _id);
     if (!current_member && !(remapped && has_member(info.newosdid(), _id))) {
         if (exists && info.version() >= found->second.version) remove_pg(pool, pg);
         return;
     }
-    const bool immutable = info.mode() == msg::IMMUTABLE;
-    const bool announce = immutable && (info.state() & pg_creating) &&
-      !info.osdid().empty() && info.osdid().Get(0) == _id;
     if (exists && found->second.version > info.version()) return;
-    if (exists && found->second.active && found->second.version == info.version()) {
-        if (announce) {
-            ++_pools.at(pool).pending;
-            ++_pg_operations;
-            notify_leader({_id, static_cast<uint64_t>(pool), pg, found->second.osds, {}},
-              [this, pool](int rc) {
-                  --_pg_operations;
-                  finish_pool(pool, rc);
-              });
-        }
-        return;
-    }
+    if (exists && found->second.active && found->second.version == info.version()) return;
 
     auto current = members(info.osdid(), info.coreindex());
     if (!current) {
@@ -362,30 +352,27 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
     ++_pg_operations;
     const auto& applied_members = remapped && exists ? info.newosdid() : info.osdid();
     pg::pg_info_type target{pg, info.version(), true, {applied_members.begin(), applied_members.end()}};
-    auto done = [this, pool, pg, target = std::move(target), announce](int rc) mutable {
-        post([this, pool, pg, target = std::move(target), announce, rc]() mutable {
-            auto finish = [this, pool](int result) {
-                --_pg_operations;
-                finish_pool(pool, result);
-            };
-            if (rc) return finish(rc);
-            auto& applied = _pools.at(pool).local.insert_or_assign(pg, std::move(target)).first->second;
-            if (announce && !_quiescing) {
-                return notify_leader({_id, static_cast<uint64_t>(pool), pg, applied.osds, {}}, std::move(finish));
-            }
-            finish(0);
+    auto done = [this, pool, pg, target = std::move(target)](int rc) mutable {
+        post([this, pool, pg, target = std::move(target), rc]() mutable {
+            --_pg_operations;
+            if (!rc) _pools.at(pool).local.insert_or_assign(pg, std::move(target));
+            finish_pool(pool, rc);
         });
     };
     if (!exists) {
-        start_pg_creation(pool, pg, info.coreindex(), 0, std::move(*current), immutable,
-                          info.immutable_min_copy(), std::move(done));
+        start_pg_creation(pool, pg, info.coreindex(), 0, std::move(*current), immutable, std::move(done));
+        return;
+    }
+    if (immutable) {
+        _pm->refresh_pg_peer_endpoints(pool, pg, info.coreindex(), std::move(*current),
+          [done = std::move(done)](void*, int rc) mutable { done(rc); }, nullptr);
         return;
     }
 
     auto next = remapped ? members(info.newosdid(), info.coreindex()) :
                            std::optional<std::vector<pg::osd_info_t>>{};
     if (remapped && !next) return done(-ENODEV);
-    if (next && !immutable) {
+    if (next) {
         // Recovery may need to reach peers in either configuration before activation.
         auto& refresh = *current;
         for (const auto& peer : *next) {
@@ -414,7 +401,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
 }
 
 void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision,
-                                      std::vector<pg::osd_info_t> peers, bool immutable, int32_t min_copy, callback done) {
+                                      std::vector<pg::osd_info_t> peers, bool immutable, callback done) {
     const auto key = std::pair{pool, pg};
     if (!_creating.insert(key).second) return done(-EBUSY);
     _pm->create_partition(pool, pg, shard, std::move(peers), revision,
@@ -423,14 +410,14 @@ void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
             _creating.erase(key);
             done(rc);
         });
-      }, nullptr, immutable, min_copy);
+      }, nullptr, immutable);
 }
 
 void controlplane::create_pg(uint64_t pool, uint64_t pg, int64_t revision, callback done) {
     post([this, pool, pg, revision, done = std::move(done)]() mutable {
         if (_quiescing) return done(-ESHUTDOWN);
         if (_pm->contains(pool, pg)) return done(0);
-        start_pg_creation(pool, pg, 0, revision, {}, false, 0, std::move(done));
+        start_pg_creation(pool, pg, 0, revision, {}, false, std::move(done));
     });
 }
 

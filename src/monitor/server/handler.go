@@ -35,7 +35,7 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 
 		cperr := msg.CreatePoolErrorCode_createPoolOk
 
-		pid, err := placement.ProcessCreatePoolMessage(ctx, client, pn, int(ps), int(pc), fd, root, payload.CreatePoolRequest.GetMode(), int(payload.CreatePoolRequest.GetImmutableMinCopy()))
+		pid, err := placement.ProcessCreatePoolMessage(ctx, client, pn, int(ps), int(pc), fd, root, payload.CreatePoolRequest.GetMode())
 		if err != nil {
 			if err == placement.EPoolAlreadyExists {
 				cperr = msg.CreatePoolErrorCode_poolNameExists

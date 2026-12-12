@@ -28,20 +28,9 @@ docker compose "${compose_args[@]}" run --rm --no-deps \
   omnistore-build \
   bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration ./...'
 
-# Both PGs have three replicas. Choose a node that is not either fixed Primary,
-# so this tests replication failure rather than merely an unreachable Primary.
-pg_map="$(docker compose "${compose_args[@]}" run --rm -T --no-deps \
-  "${env_args[@]}" omnistore-build \
-  bash -lc '/workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pg list')"
-printf '[go-sdk] placement before fault:\n%s\n' "$pg_map"
-follower="$(awk '/^2\./ { row=$0; sub(/^.*\[/, "", row); sub(/[^0-9].*$/, "", row); primary[row]=1; count++ }
-  END { if (count != 2) exit 1; for (node=1; node<=3; node++) if (!primary[node]) { print node; exit } exit 1 }' <<< "$pg_map")"
-survivors=()
-for node in 1 2 3; do
-  [[ "$node" == "$follower" ]] || survivors+=("omnistore-osd-$node")
-done
-echo "[go-sdk] stop required follower OSD $follower: no Put may report success"
-docker compose "${compose_args[@]}" kill -s SIGKILL "omnistore-osd-$follower"
+survivors=(omnistore-osd-1 omnistore-osd-2)
+echo "[go-sdk] stop required replica OSD 3: no Put may report success"
+docker compose "${compose_args[@]}" kill -s SIGKILL omnistore-osd-3
 if docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" -e OMNISTORE_IMMUTABLE_UNAVAILABLE_CHECK=1 \
   omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableUnavailable$' ./..."; then

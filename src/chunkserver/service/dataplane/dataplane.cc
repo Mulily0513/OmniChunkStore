@@ -71,7 +71,7 @@ void dataplane::process_stat(google::protobuf::RpcController*,
         complete(-EINVAL, 0);
         return;
     }
-    _pm->stat(request->pool_id(), request->pg_id(), request->object_name(), std::move(complete));
+    _pm->stat(request->pool_id(), request->pg_id(), request->object_name(), request->immutable_epoch(), std::move(complete));
 }
 
 void dataplane::process_list(google::protobuf::RpcController*,
@@ -100,7 +100,7 @@ void dataplane::process_list(google::protobuf::RpcController*,
         return;
     }
     _pm->list(request->pool_id(), request->pg_id(), request->prefix(), request->marker(),
-              request->limit(), std::move(complete));
+              request->limit(), request->immutable_epoch(), std::move(complete));
 }
 
 void dataplane::get_leader(google::protobuf::RpcController* controller,

@@ -170,14 +170,6 @@ struct Metrics::Impl {
           .Name("omnistore_chunkserver_spdk_bdev_io_time_microseconds")
           .Help("Cumulative SPDK bdev I/O time in microseconds.")
           .Register(*registry))
-      , immutable_prepare_copy_bytes(&prometheus::BuildCounter()
-          .Name("omnistore_chunkserver_immutable_prepare_copy_bytes_total")
-          .Help("Immutable Prepare payload bytes copied from protobuf into Runtime DMA memory.")
-          .Register(*registry).Add({}))
-      , immutable_prepare_copies(&prometheus::BuildCounter()
-          .Name("omnistore_chunkserver_immutable_prepare_copies_total")
-          .Help("Immutable Prepare payload copies into Runtime DMA memory.")
-          .Register(*registry).Add({}))
       , rdma_shared_payload_mrs(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_rdma_shared_payload_mrs")
           .Help("Active RDMA registrations of shared Runtime payload regions.")
@@ -237,8 +229,6 @@ struct Metrics::Impl {
     prometheus::Family<prometheus::Gauge>* spdk_reactor_idle_tsc;
     prometheus::Family<prometheus::Gauge>* spdk_bdev_queue_depth;
     prometheus::Family<prometheus::Gauge>* spdk_bdev_io_time_us;
-    prometheus::Counter* immutable_prepare_copy_bytes;
-    prometheus::Counter* immutable_prepare_copies;
     prometheus::Gauge* rdma_shared_payload_mrs;
     prometheus::Family<prometheus::Gauge>* dma_pool_capacity;
     prometheus::Family<prometheus::Gauge>* dma_pool_free;
@@ -633,17 +623,6 @@ void Metrics::observe_dma_buffer_pool(const uint32_t shard,
         }).Set(static_cast<double>(allocation_failures));
     } catch (...) {
     }
-}
-
-void Metrics::observe_immutable_prepare_copy(uint64_t bytes) noexcept {
-    if (!_impl || !bytes) return;
-    _impl->immutable_prepare_copy_bytes->Increment(static_cast<double>(bytes));
-    _impl->immutable_prepare_copies->Increment();
-}
-
-void observe_immutable_prepare_copy(uint64_t bytes) noexcept {
-    if (auto* metrics = global_metrics.load(std::memory_order_acquire))
-        metrics->observe_immutable_prepare_copy(bytes);
 }
 
 void set_global(Metrics* metrics) noexcept {

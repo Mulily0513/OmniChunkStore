@@ -24,27 +24,16 @@ func TestPoolModePersistence(t *testing.T) {
 
 func TestRejectUnknownPoolMode(t *testing.T) {
 	// Must reject before any mutation or access to the metadata client.
-	if _, err := ProcessCreatePoolMessage(context.Background(), nil, "invalid", 3, 2, "osd", "", msg.PoolMode(99), 0); err == nil {
+	if _, err := ProcessCreatePoolMessage(context.Background(), nil, "invalid", 3, 2, "osd", "", msg.PoolMode(99)); err == nil {
 		t.Fatal("unknown pool mode accepted")
 	}
 }
 
-func TestRejectInvalidImmutableMinCopyBeforePoolCreation(t *testing.T) {
-	for _, test := range []struct {
-		name    string
-		mode    msg.PoolMode
-		minimum int
-	}{
-		{"negative", msg.PoolMode_IMMUTABLE, -1},
-		{"above replica count", msg.PoolMode_IMMUTABLE, 4},
-		{"mutable pool", msg.PoolMode_MUTABLE, 2},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			poolID, err := ProcessCreatePoolMessage(context.Background(), nil, "invalid", 3, 2, "osd", "", test.mode, test.minimum)
-			if err == nil || poolID != -1 {
-				t.Fatalf("invalid min copy accepted: pool=%d, err=%v", poolID, err)
-			}
-		})
+func TestImmutableRequiresThreeReplicas(t *testing.T) {
+	for _, size := range []int{1, 2, 4} {
+		if poolID, err := ProcessCreatePoolMessage(context.Background(), nil, "invalid", size, 2, "osd", "", msg.PoolMode_IMMUTABLE); err == nil || poolID != -1 {
+			t.Fatalf("accepted %d replicas: pool=%d, err=%v", size, poolID, err)
+		}
 	}
 }
 

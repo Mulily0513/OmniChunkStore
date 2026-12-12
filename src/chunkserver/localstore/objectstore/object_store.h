@@ -62,12 +62,10 @@ public:
              uint64_t offset, char* buf, uint64_t len,
              object_rw_complete cb_fn, void* arg);
 
-  // Immutable prepare only: stage complete bytes, not a durable/public write.
-  // For a pooled blob, name/size stay dirty until the caller first flushes
-  // data, then syncs its PREPARED record together with these xattrs and flushes
-  // metadata. The caller must exclude writes to already published objects.
-  void write_unpublished(std::string object_name, char* buf, uint64_t len,
-                         object_rw_complete cb_fn, void* arg);
+  // Stage payload bytes without syncing the object's xattrs. The caller owns
+  // per-object exclusion and the subsequent data and metadata flushes.
+  void write_staged(std::string object_name, char* buf, uint64_t len,
+                    object_rw_complete cb_fn, void* arg);
 
   void delete_object(std::string object_name,
                      object_rw_complete cb_fn, void* arg);

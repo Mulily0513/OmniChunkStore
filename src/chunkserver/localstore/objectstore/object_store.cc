@@ -167,8 +167,8 @@ void object_store::write(std::string object_name,
     readwrite(std::move(object_name), offset, buf, len, cb_fn, arg, 0);
 }
 
-void object_store::write_unpublished(std::string object_name, char* buf, uint64_t len,
-                                    object_rw_complete cb_fn, void* arg) {
+void object_store::write_staged(std::string object_name, char* buf, uint64_t len,
+                                object_rw_complete cb_fn, void* arg) {
   if (len == 0 || len > blob_size) { cb_fn(arg, -EINVAL); return; }
   auto it = table.find(object_name);
   omnistore_blob blob;
@@ -177,7 +177,6 @@ void object_store::write_unpublished(std::string object_name, char* buf, uint64_
   auto& pool = global_blob_pool(shard_id);
   if (it != table.end() && it->second.origin.blob != nullptr &&
       it->second.origin.blobid != 0) {
-    // A retry of an incomplete creation still has no immutable record.
     blob = it->second.origin;
   } else if (pool.has_free_blob()) {
     pooled = true;
@@ -203,8 +202,6 @@ void object_store::write_unpublished(std::string object_name, char* buf, uint64_
     it = table.try_emplace(object_name).first;
     it->second.origin = blob;
   }
-  // This length is only in-memory staging state, not a visibility/ACK gate.
-  // Avoid rw_done syncing size independently of the caller's PREPARED record.
   it->second.logical_size = static_cast<uint32_t>(len);
   blob_readwrite(this, blob.blob, channel, std::move(object_name), 0, buf, len,
                  std::move(cb_fn), arg, false);
@@ -1304,7 +1301,10 @@ void object_store::release_payload(const std::string& name, std::function<void(i
     const auto it = table.find(name);
     if (it == table.end()) { done(-ENOENT); return; }
     auto* blob = it->second.origin.blob;
-    if (!spdk_blob_get_num_clusters(blob)) { done(0); return; }
+    if (!spdk_blob_get_num_clusters(blob)) {
+        spdk_blob_sync_md(blob, complete_object_metadata, new std::function<void(int)>(std::move(done)));
+        return;
+    }
     spdk_blob_resize(blob, 0, complete_object_metadata,
         new std::function<void(int)>([blob, done = std::move(done)](int rc) mutable {
             if (rc) { done(rc); return; }
