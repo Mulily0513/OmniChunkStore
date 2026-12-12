@@ -229,13 +229,18 @@ log, and shard-local KV. It runs on the existing shard executor without
 adding a thread. Existing PGs are not automatically migrated; a fenced
 migration that preserves tombstones and pending work remains open.
 
-A cutover must persist a per-PG migration fence before exporting decisions.
+The current Monitor migration fence is pool-scoped; exports are PG-scoped.
 A point-in-time etcd range read is not a write fence: legacy CAS operations
 compare per-object revisions, so they can still succeed after that range read.
 The fenced transaction boundary must cover reservations, commits, delete and
 repair acknowledgements, including their List index updates. OSDs also need
 to refuse new legacy mutations and drain admitted operations before export.
 Old binaries that do not honor these fences cannot participate in cutover.
+The existing in-memory PG freeze is not proof of either drain or restart-safe
+isolation. Also, the legacy List backfill can insert index entries without
+decision rows, so a decision export alone is not a complete object inventory.
+A cutover must reconcile these published objects against replica inventory
+and verify their identities, or fail closed before activation.
 
 Import must map states by meaning, not numeric value: Monitor encodes Deleted
 before Deleting, while Decision Raft encodes Deleting before Deleted. Keep
@@ -248,6 +253,12 @@ an object ID is reusable. Reject unknown states and wrong placement rather than
 silently dropping records. A durable import and validation barrier on the
 new Raft group must precede activation; interruption before that barrier leaves
 the PG fenced, not writable through either authority.
+
+The single-node SPDK/AIO recovery fixture verified the import persistence
+boundary: it killed the process after applying an imported tombstone, reopened
+the same disk without formatting, recovered the tombstone and exactly two
+pending publish duties, then rejected a conflicting reservation and applied a
+new one. This does not verify production cutover or multi-replica import.
 
 The adapter needs separate application and proposal outcomes. In
 `raft_apply.cc`, `finish_apply` treats a nonzero result as an unapplied

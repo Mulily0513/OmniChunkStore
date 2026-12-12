@@ -54,6 +54,19 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
     _connections(std::move(connections)), _payload_pool(std::move(payload_pool)) {
     _objects.set_pg(std::to_string(pool) + "." + std::to_string(id));
     _objects.load(std::move(objects));
+    const void* marker = nullptr;
+    size_t size = 0;
+    if (!_config.requires_decision_raft() &&
+        spdk_blob_get_xattr_value(_config_blob, legacy_migration_fence, &marker, &size) == 0) {
+        _legacy_migration_fenced = true;
+        freeze();
+        _migration_fence_durable = size == 1 && *static_cast<const char*>(marker) == 1;
+    }
+}
+
+void pg::stage_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft) {
+    _staged_decisions = std::move(store);
+    _decision_raft = std::move(raft);
 }
 
 int pg::status() const {
@@ -464,6 +477,18 @@ void pg::read(const osd::read_request* request, osd::read_reply* response,
         response->set_state(rc);
         done->Run();
       }, nullptr);
+}
+
+int pg::visit_fenced_legacy_records(
+    const std::function<int(const std::string&, const osd::immutable_record&)>& visit) const {
+    if (!visit || _config.requires_decision_raft() || _decisions) return -EINVAL;
+    if (!_migration_fence_durable || !_replica_busy.empty()) return -EAGAIN;
+    return _objects.visit_names([&](const std::string& name) {
+        osd::immutable_record value;
+        const auto rc = record(name, &value);
+        if (rc) return rc;
+        return visit(name, value);
+    });
 }
 
 int pg::list(const std::string& prefix, const std::string& marker, uint32_t limit,

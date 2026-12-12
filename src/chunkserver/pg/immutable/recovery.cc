@@ -2,6 +2,7 @@
 #include "pg/types.h"
 #include "pg/blob_types.h"
 #include "pg.h"
+#include "decision_store.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "runtime/utils.h"
@@ -83,20 +84,48 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
 }
 
 void pg::persist_decision_activation(std::function<void(int)> complete) {
+    if (has_legacy_migration_fence()) return complete(-EAGAIN);
     if (!_config.decision_bootstrap_pending()) return complete(0);
     auto active = _config;
     active.clear_decision_bootstrap_pending();
-    const auto bytes = active.SerializeAsString();
+    persist_config(std::move(active), [self = shared_from_this(), complete = std::move(complete)](int result) {
+        if (!result) self->_frozen = false;
+        complete(result);
+    });
+}
+
+void pg::persist_migration_activation(const decision_store& store, uint64_t fence_revision,
+                                      const std::array<unsigned char, 32>& digest, completion complete) {
+    if (!_migration_fence_durable || _migration_fence_syncing || !_replica_busy.empty()) return complete(-EAGAIN);
+    if (_staged_decisions && _staged_decisions.get() != &store) return complete(-EINVAL);
+    const std::span<const int32_t> members(_config.members().data(), _config.members_size());
+    const auto minimum = _config.immutable_min_copy() ? static_cast<size_t>(_config.immutable_min_copy()) : members.size();
+    if (!store.matches_placement(_pool, _id, _config.epoch(), members, minimum) ||
+        !store.has_durable_migration_seal(fence_revision, digest)) return complete(-EINVAL);
+    auto active = _config;
+    active.set_requires_decision_raft(true);
+    active.clear_decision_bootstrap_pending();
+    _migration_fence_syncing = true;
+    persist_config(std::move(active), [self = shared_from_this(), complete = std::move(complete)](int result) {
+        self->_migration_fence_syncing = false;
+        if (!result) self->_legacy_migration_fenced = false;
+        if (!result && self->_staged_decisions) {
+            self->_decisions = std::move(self->_staged_decisions);
+            self->_frozen = false;
+        }
+        complete(result);
+    });
+}
+
+void pg::persist_config(osd::immutable_config config, completion complete) {
+    const auto bytes = config.SerializeAsString();
     const auto result = spdk_blob_set_xattr(_config_blob, "immutable_config", bytes.data(), bytes.size());
     if (result) return complete(result);
     auto* callback = new std::function<void(int)>(
-      [this, active = std::move(active), complete = std::move(complete)](int result) mutable {
+      [self = shared_from_this(), config = std::move(config), complete = std::move(complete)](int result) mutable {
           if (result) return complete(result);
-          storage_flush(_shard, [this, active = std::move(active), complete = std::move(complete)](int result) mutable {
-              if (!result) {
-                  _config = std::move(active);
-                  _frozen = false;
-              }
+          storage_flush(self->_shard, [self, config = std::move(config), complete = std::move(complete)](int result) mutable {
+              if (!result) self->_config = std::move(config);
               complete(result);
           });
       });
@@ -106,6 +135,30 @@ void pg::persist_decision_activation(std::function<void(int)> complete) {
     }, callback);
 }
 
+void pg::fence_legacy_migration(completion complete) {
+    if (_config.requires_decision_raft() || _decisions) return complete(-EINVAL);
+    if (_migration_fence_durable) return complete(0);
+    _legacy_migration_fenced = true;
+    freeze();
+    if (!_replica_busy.empty() || _migration_fence_syncing) return complete(-EAGAIN);
+    constexpr char marker = 1;
+    const auto rc = spdk_blob_set_xattr(_config_blob, legacy_migration_fence, &marker, sizeof(marker));
+    if (rc) return complete(rc);
+    _migration_fence_syncing = true;
+    auto* callback = new completion([self = shared_from_this(), complete = std::move(complete)](int result) mutable {
+        auto finished = [self, complete = std::move(complete)](int result) mutable {
+            self->_migration_fence_syncing = false;
+            self->_migration_fence_durable = result == 0;
+            complete(result);
+        };
+        if (result) return finished(result);
+        storage_flush(self->_shard, std::move(finished));
+    });
+    spdk_blob_sync_md(_config_blob, [](void* arg, int result) {
+        std::unique_ptr<completion> callback(static_cast<completion*>(arg));
+        (*callback)(result);
+    }, callback);
+}
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,

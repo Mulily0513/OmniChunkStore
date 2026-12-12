@@ -2,14 +2,79 @@ package placement
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 
 	"monitor/metadata"
 )
+
+type migrationReplicaState uint8
+
+const (
+	migrationPrepared migrationReplicaState = iota
+	migrationPublished
+	migrationDeleted
+)
+
+type migrationReplicaRecord struct {
+	State  migrationReplicaState
+	Epoch  uint64
+	Size   uint32
+	Digest [32]byte
+}
+
+func reconcileImmutableMigrationRecord(epoch uint64, members []int32, decision *immutableDecision,
+	replicas map[int32]migrationReplicaRecord) ([]byte, error) {
+	var identity *migrationReplicaRecord
+	var published, deleted bool
+	for member, replica := range replicas {
+		allowed := false
+		for _, expected := range members {
+			allowed = allowed || member == expected
+		}
+		if !allowed || replica.Epoch != epoch || replica.Size > 4<<20 || replica.State > migrationDeleted {
+			return nil, fmt.Errorf("invalid immutable inventory record from member %d", member)
+		}
+		if replica.State == migrationDeleted {
+			deleted = true
+			continue
+		}
+		if identity != nil && (identity.Size != replica.Size || identity.Digest != replica.Digest) {
+			return nil, fmt.Errorf("conflicting immutable replica identities")
+		}
+		copy := replica
+		identity = &copy
+		published = published || replica.State == migrationPublished
+	}
+	if decision == nil {
+		switch {
+		case deleted && identity == nil:
+			decision = &immutableDecision{Epoch: epoch, State: immutableDeleted}
+		case published && !deleted:
+			decision = &immutableDecision{Epoch: epoch, State: immutableCommitted, Size: identity.Size, Digest: identity.Digest}
+		default:
+			return nil, fmt.Errorf("legacy immutable object has no unambiguous decision")
+		}
+	} else {
+		if decision.State != immutableDeleted && identity != nil &&
+			(decision.Size != identity.Size || decision.Digest != identity.Digest) {
+			return nil, fmt.Errorf("immutable replica identity differs from Monitor decision")
+		}
+		if decision.State == immutableCommitted && (identity == nil || deleted) {
+			return nil, fmt.Errorf("committed immutable decision has missing or deleted payload")
+		}
+		if decision.State == immutableReserved && (published || deleted) {
+			return nil, fmt.Errorf("reserved immutable decision has published or deleted replicas")
+		}
+	}
+	return encodeMigratedImmutableDecision(*decision, epoch, members)
+}
 
 func encodeMigratedImmutableDecision(decision immutableDecision, epoch uint64, members []int32) ([]byte, error) {
 	if epoch == 0 || decision.Epoch != epoch || decision.Size > 4<<20 || len(members) == 0 {
@@ -56,19 +121,111 @@ func encodeMigratedImmutableDecision(decision immutableDecision, epoch uint64, m
 	return encoded, nil
 }
 
+type immutableMigrationRecord struct {
+	Object string
+	Value  []byte
+}
+
+type immutableMigrationManifest struct {
+	Pool, PG, Epoch uint64
+	FenceRevision   int64
+	Members         []int32
+	Records         []immutableMigrationRecord
+	Digest          [32]byte
+}
+
+func (manifest immutableMigrationManifest) contentDigest() [32]byte {
+	digest := sha256.New()
+	_, _ = digest.Write([]byte("omnistore/immutable-migration/v1\x00"))
+	writeUint64 := func(value uint64) {
+		var encoded [8]byte
+		binary.LittleEndian.PutUint64(encoded[:], value)
+		_, _ = digest.Write(encoded[:])
+	}
+	for _, value := range []uint64{manifest.Pool, manifest.PG, manifest.Epoch, uint64(manifest.FenceRevision), uint64(len(manifest.Members))} {
+		writeUint64(value)
+	}
+	for _, member := range manifest.Members {
+		writeUint64(uint64(member))
+	}
+	writeUint64(uint64(len(manifest.Records)))
+	for _, record := range manifest.Records {
+		writeUint64(uint64(len(record.Object)))
+		_, _ = digest.Write([]byte(record.Object))
+		writeUint64(uint64(len(record.Value)))
+		_, _ = digest.Write(record.Value)
+	}
+	var result [32]byte
+	copy(result[:], digest.Sum(nil))
+	return result
+}
+
+func persistImmutableMigrationAuthorization(ctx context.Context, store *metadata.EtcdClient,
+	manifest immutableMigrationManifest, sealedMembers map[int32][32]byte) error {
+	if manifest.Pool == 0 || manifest.FenceRevision <= 0 || manifest.Digest != manifest.contentDigest() {
+		return fmt.Errorf("invalid immutable migration manifest")
+	}
+	if _, err := encodeMigratedImmutableDecision(immutableDecision{Epoch: manifest.Epoch, State: immutableReserved},
+		manifest.Epoch, manifest.Members); err != nil {
+		return err
+	}
+	if len(sealedMembers) != len(manifest.Members) {
+		return fmt.Errorf("immutable migration requires a durable seal from every member")
+	}
+	for _, member := range manifest.Members {
+		if digest, exists := sealedMembers[member]; !exists || digest != manifest.Digest {
+			return fmt.Errorf("missing or conflicting immutable migration seal for member %d", member)
+		}
+	}
+	key := fmt.Sprintf("/immutable-migration-authorizations/%d/%d", manifest.Pool, manifest.PG)
+	value := fmt.Sprintf("%d/%d/%s", manifest.Epoch, manifest.FenceRevision, hex.EncodeToString(manifest.Digest[:]))
+	stored, err := store.PutOnceAtRevision(ctx, immutableMigrationFence(manifest.Pool), manifest.FenceRevision, key, value)
+	if err != nil {
+		return err
+	}
+	if !stored {
+		return fmt.Errorf("immutable migration fence changed or authorization conflicts")
+	}
+	return nil
+}
+
 func exportFencedImmutableDecisions(ctx context.Context, store *metadata.EtcdClient, pool, pg, epoch uint64,
-	members []int32, appendRecord func(string, []byte) error) error {
-	if pool == 0 || appendRecord == nil {
+	members []int32, inventories map[int32]map[string]migrationReplicaRecord,
+	fenceRevision int64, deliver func(immutableMigrationManifest) error) error {
+	if pool == 0 || deliver == nil {
 		return fmt.Errorf("invalid immutable decision export")
+	}
+	if _, err := encodeMigratedImmutableDecision(immutableDecision{Epoch: epoch, State: immutableReserved}, epoch, members); err != nil {
+		return err
 	}
 	fence := immutableMigrationFence(pool)
 	_, revision, err := store.GetVersioned(ctx, fence)
 	if err != nil {
 		return err
 	}
-	if revision == 0 {
-		return fmt.Errorf("immutable export requires a migration fence")
+	if revision == 0 || revision != fenceRevision {
+		return fmt.Errorf("immutable export requires the original migration fence")
 	}
+	if len(inventories) != len(members) {
+		return fmt.Errorf("immutable export requires an inventory from every member")
+	}
+	byObject := make(map[string]map[int32]migrationReplicaRecord)
+	for _, member := range members {
+		inventory, exists := inventories[member]
+		if !exists {
+			return fmt.Errorf("missing immutable inventory for member %d", member)
+		}
+		for name, record := range inventory {
+			if len(name) == 0 || len(name) > 4096 {
+				return fmt.Errorf("invalid immutable inventory object name")
+			}
+			if byObject[name] == nil {
+				byObject[name] = make(map[int32]migrationReplicaRecord)
+			}
+			byObject[name][member] = record
+		}
+	}
+	records := make(map[string][]byte)
 	prefix := immutableDecisionKey(pool, pg, "")
 	for after := ""; ; {
 		rows, err := store.GetPrefixPage(ctx, prefix, after, 128)
@@ -79,27 +236,52 @@ func exportFencedImmutableDecisions(ctx context.Context, store *metadata.EtcdCli
 			break
 		}
 		for _, row := range rows {
-			name, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(row.Key, prefix))
-			if err != nil || len(name) == 0 || len(name) > 4096 {
+			encodedName := strings.TrimPrefix(row.Key, prefix)
+			name, err := base64.RawURLEncoding.DecodeString(encodedName)
+			if err != nil || len(name) == 0 || len(name) > 4096 || base64.RawURLEncoding.EncodeToString(name) != encodedName {
 				return fmt.Errorf("invalid immutable migration object key")
 			}
 			var decision immutableDecision
 			if err := json.Unmarshal([]byte(row.Value), &decision); err != nil {
 				return err
 			}
-			encoded, err := encodeMigratedImmutableDecision(decision, epoch, members)
+			object := string(name)
+			encoded, err := reconcileImmutableMigrationRecord(epoch, members, &decision, byObject[object])
 			if err != nil {
-				return err
+				return fmt.Errorf("reconcile immutable object %q: %w", object, err)
 			}
-			if err := appendRecord(string(name), encoded); err != nil {
-				return err
-			}
+			records[object] = encoded
+			delete(byObject, object)
 			after = row.Key
 		}
 	}
+	for object, replicas := range byObject {
+		encoded, err := reconcileImmutableMigrationRecord(epoch, members, nil, replicas)
+		if err != nil {
+			return fmt.Errorf("reconcile immutable object %q: %w", object, err)
+		}
+		records[object] = encoded
+	}
+	names := make([]string, 0, len(records))
+	for name := range records {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	manifest := immutableMigrationManifest{
+		Pool: pool, PG: pg, Epoch: epoch, FenceRevision: revision,
+		Members: append([]int32(nil), members...),
+		Records: make([]immutableMigrationRecord, 0, len(records)),
+	}
+	for _, name := range names {
+		manifest.Records = append(manifest.Records, immutableMigrationRecord{Object: name, Value: records[name]})
+	}
+	manifest.Digest = manifest.contentDigest()
 	_, current, err := store.GetVersioned(ctx, fence)
-	if err == nil && current != revision {
+	if err != nil {
+		return err
+	}
+	if current != revision {
 		return fmt.Errorf("immutable migration fence changed during export")
 	}
-	return err
+	return deliver(manifest)
 }

@@ -325,15 +325,26 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		const exportPool = poolID + 2
 		const pg = 3
 		members := []int32{3, 5, 7}
+		inventories := map[int32]map[string]migrationReplicaRecord{
+			3: {"published-without-row": {State: migrationPublished, Epoch: 1, Size: 7}},
+			5: nil, 7: nil,
+		}
 		seen := make(map[string]byte)
-		collect := func(name string, record []byte) error {
-			if _, present := seen[name]; present || len(record) < 38 {
-				return fmt.Errorf("duplicate or short export record for %q", name)
+		var exported immutableMigrationManifest
+		collect := func(manifest immutableMigrationManifest) error {
+			exported = manifest
+			if manifest.Pool != exportPool || manifest.PG != pg || manifest.Epoch != 1 || manifest.FenceRevision == 0 {
+				return fmt.Errorf("incorrect manifest identity")
 			}
-			seen[name] = record[1]
+			for index, record := range manifest.Records {
+				if len(record.Value) < 38 || index > 0 && manifest.Records[index-1].Object >= record.Object {
+					return fmt.Errorf("unsorted, duplicate or short export record for %q", record.Object)
+				}
+				seen[record.Object] = record.Value[1]
+			}
 			return nil
 		}
-		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, collect); err == nil {
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, inventories, 0, collect); err == nil {
 			t.Fatal("export accepted an unfenced pool")
 		}
 		for index := 0; index < 130; index++ {
@@ -350,18 +361,61 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		if stored, err := store.CompareAndPut(ctx, fence, 0, "fenced"); err != nil || !stored {
 			t.Fatalf("install export fence: stored=%t, err=%v", stored, err)
 		}
-		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, collect); err != nil || len(seen) != 130 || seen["object/129"] != 4 {
-			t.Fatalf("export: count=%d, tombstone=%d, err=%v", len(seen), seen["object/129"], err)
-		}
 		_, revision, err := store.GetVersioned(ctx, fence)
 		if err != nil || revision == 0 {
 			t.Fatalf("read export fence: revision=%d, err=%v", revision, err)
 		}
-		err = exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, func(string, []byte) error {
-			_, err := store.CompareAndPut(ctx, fence, revision, "replaced")
-			return err
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg+1, 0, members, inventories, revision, collect); err == nil {
+			t.Fatal("empty export accepted a zero placement epoch")
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg+1, 1, []int32{3, 3}, inventories, revision, collect); err == nil {
+			t.Fatal("empty export accepted duplicate placement members")
+		}
+		aliasKey := immutableDecisionKey(exportPool, pg+1, "") + "YR"
+		if stored, err := store.CompareAndPut(ctx, aliasKey, 0, `{"Epoch":1,"State":1}`); err != nil || !stored {
+			t.Fatalf("seed aliased key: stored=%t, err=%v", stored, err)
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg+1, 1, members, inventories, revision, collect); err == nil || !strings.Contains(err.Error(), "object key") {
+			t.Fatalf("export accepted noncanonical object key: %v", err)
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, nil, revision, collect); err == nil || len(seen) != 0 {
+			t.Fatalf("export accepted incomplete inventories: %v", err)
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, inventories, revision, collect); err != nil || len(seen) != 131 || seen["object/129"] != 4 || seen["published-without-row"] != 2 {
+			t.Fatalf("export: count=%d, tombstone=%d, err=%v", len(seen), seen["object/129"], err)
+		}
+		seals := map[int32][32]byte{3: exported.Digest, 5: exported.Digest}
+		if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err == nil {
+			t.Fatal("authorized migration with a missing seal")
+		}
+		seals[7] = [32]byte{1}
+		if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err == nil {
+			t.Fatal("authorized migration with a conflicting seal")
+		}
+		seals[7] = exported.Digest
+		for attempt := 0; attempt < 2; attempt++ {
+			if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err != nil {
+				t.Fatalf("authorize attempt %d: %v", attempt, err)
+			}
+		}
+		conflicting := exported
+		conflicting.Records = nil
+		conflicting.Digest = conflicting.contentDigest()
+		otherSeals := map[int32][32]byte{3: conflicting.Digest, 5: conflicting.Digest, 7: conflicting.Digest}
+		if err := persistImmutableMigrationAuthorization(ctx, store, conflicting, otherSeals); err == nil {
+			t.Fatal("overwrote the migration authorization")
+		}
+		if stored, err := store.CompareAndPut(ctx, fence, revision, "replaced"); err != nil || !stored {
+			t.Fatalf("replace export fence: stored=%t, err=%v", stored, err)
+		}
+		if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err == nil {
+			t.Fatal("authorized migration after the original fence was replaced")
+		}
+		err = exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, inventories, revision, func(immutableMigrationManifest) error {
+			t.Fatal("delivered a manifest for a replaced fence")
+			return nil
 		})
-		if err == nil || !strings.Contains(err.Error(), "fence changed") {
+		if err == nil || !strings.Contains(err.Error(), "original migration fence") {
 			t.Fatalf("export accepted replaced fence: %v", err)
 		}
 	})

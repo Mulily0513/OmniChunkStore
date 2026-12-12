@@ -208,6 +208,21 @@ func (c *EtcdClient) CompareAndPutDerived(ctx context.Context, sourceKey string,
 	return c.compareAndMutate(ctx, sourceKey, sourceRevision, fences, clientv3.OpPut(key, value))
 }
 
+func (c *EtcdClient) PutOnceAtRevision(ctx context.Context, sourceKey string, sourceRevision int64, key, value string) (bool, error) {
+	if sourceRevision <= 0 || sourceKey == key {
+		return false, fmt.Errorf("invalid source revision for conditional metadata write")
+	}
+	source := clientv3.Compare(clientv3.ModRevision(sourceKey), "=", sourceRevision)
+	result, err := c.client.Txn(ctx).If(source, clientv3.Compare(clientv3.Version(key), "=", 0)).
+		Then(clientv3.OpPut(key, value)).Commit()
+	if err != nil || result.Succeeded {
+		return err == nil && result.Succeeded, err
+	}
+	result, err = c.client.Txn(ctx).If(source, clientv3.Compare(clientv3.Value(key), "=", value)).
+		Then(clientv3.OpGet(key)).Commit()
+	return err == nil && result.Succeeded, err
+}
+
 func (c *EtcdClient) CompareAndPutIndexed(ctx context.Context, key string, expectedRevision int64, value, indexKey string, indexValue *string, fences ...string) (bool, error) {
 	index := clientv3.OpDelete(indexKey)
 	if indexValue != nil {

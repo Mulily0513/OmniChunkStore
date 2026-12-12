@@ -104,7 +104,9 @@ void mutable_runtime::create_decision(uint32_t shard, uint64_t pool, uint64_t id
                                       std::vector<pg::osd_info_t> peers,
                                       std::shared_ptr<immutable::pg> instance,
                                       utils::complete_fun done, void* arg,
-                                      spdk_blob* bootstrap_log) {
+                                      spdk_blob* bootstrap_log, bool stage_migration) {
+    if (stage_migration ? !instance->can_stage_migration() : instance->has_legacy_migration_fence())
+        return done(arg, -EAGAIN);
     if (!instance->matches(peers) || find_raft(shard, pool, id)) return done(arg, -EINVAL);
     for (const auto& peer : peers) {
         const auto endpoint = peer.sharded_ports.find(shard);
@@ -119,15 +121,23 @@ void mutable_runtime::create_decision(uint32_t shard, uint64_t pool, uint64_t id
     if (const auto rc = store->recover(); rc) return done(arg, rc);
     crash_after_decision_bootstrap_step("config");
     auto initialize = [this, shard, pool, id, peers = std::move(peers), instance = std::move(instance), store,
-       done = std::move(done), &kv](void* arg, disk_log* log, int rc) mutable {
+       done = std::move(done), &kv, stage_migration](void* arg, disk_log* log, int rc) mutable {
           if (rc) return done(arg, rc);
           crash_after_decision_bootstrap_step("log");
           const auto init_result = _group->create_pg(std::make_shared<immutable::decision_state_machine>(store),
                                                     shard, pool, id, std::move(peers), log, nullptr, true);
           if (init_result) return done(arg, init_result);
           auto raft = find_raft(shard, pool, id);
-          kv.on_pending_commit([raft, instance, store, done = std::move(done), arg](int result) {
+          kv.on_pending_commit([raft, instance, store, done = std::move(done), arg, stage_migration](int result) {
               if (result) return done(arg, result);
+              if (stage_migration) {
+                  instance->stage_decision_raft(store, raft);
+                  raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
+                      if (auto partition = weak.lock()) partition->resume_decision_work();
+                  });
+                  raft->active_raft();
+                  return done(arg, 0);
+              }
               crash_after_decision_bootstrap_step("membership");
               instance->persist_decision_activation([raft, instance, store, done = std::move(done), arg](int result) {
                   if (result) return done(arg, result);
@@ -156,7 +166,10 @@ void mutable_runtime::create_decision(uint32_t shard, uint64_t pool, uint64_t id
 }
 
 void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* blob,
-                                    std::shared_ptr<immutable::pg> instance, utils::complete_fun done, void* arg) {
+                                    std::shared_ptr<immutable::pg> instance, utils::complete_fun done, void* arg,
+                                    bool stage_migration) {
+    if (stage_migration ? !instance->can_stage_migration() : instance->has_legacy_migration_fence())
+        return done(arg, -EAGAIN);
     const auto& config = instance->config();
     const std::span<const int32_t> members(config.members().data(), config.members_size());
     const auto minimum = config.immutable_min_copy() ? static_cast<size_t>(config.immutable_min_copy()) : members.size();
@@ -167,7 +180,7 @@ void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, 
     auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
     _group->load_pg(std::make_shared<immutable::decision_state_machine>(store), shard, pool, id,
       log, [this, shard, pool, id, expected = std::vector<int32_t>(members.begin(), members.end()),
-            instance = std::move(instance), store, done = std::move(done)](void* arg, int rc) mutable {
+            instance = std::move(instance), store, done = std::move(done), stage_migration](void* arg, int rc) mutable {
           if (rc) return done(arg, rc);
           auto raft = find_raft(shard, pool, id);
           if (!raft) return done(arg, -ENOENT);
@@ -176,6 +189,14 @@ void mutable_runtime::load_decision(uint32_t shard, uint64_t pool, uint64_t id, 
           std::sort(expected.begin(), expected.end());
           std::sort(actual.begin(), actual.end());
           if (actual != expected || !membership.get_new_node_ids().empty()) return done(arg, -EUCLEAN);
+          if (stage_migration) {
+              instance->stage_decision_raft(store, raft);
+              raft->set_background_work([weak = std::weak_ptr<immutable::pg>(instance)] {
+                  if (auto partition = weak.lock()) partition->resume_decision_work();
+              });
+              raft->active_raft();
+              return done(arg, 0);
+          }
           instance->persist_decision_activation(
             [raft, instance, store, done = std::move(done), arg](int result) mutable {
                 if (result) return done(arg, result);

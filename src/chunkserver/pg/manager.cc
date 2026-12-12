@@ -514,6 +514,12 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
             SPDK_ERRLOG("Decision bootstrap test hiding active log for PG %lu.%lu\n", pool_id, pg_id);
             decision_log = nullptr;
         }
+        if (instance->has_legacy_migration_fence() && decision_log &&
+            !_mutable->has_decision_membership(shard_id, pool_id, pg_id)) {
+            _instances[shard_id].emplace(pg_key{pool_id, pg_id},
+              registry_entry{instance, false, generation(pool_id, pg_id), true, decision_log});
+            return cb_fn(arg, 0);
+        }
         if (instance->config().requires_decision_raft() &&
             instance->config().decision_bootstrap_pending() &&
             (!decision_log || !_mutable->has_decision_membership(shard_id, pool_id, pg_id))) {
@@ -537,7 +543,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         if (!decision_log)
             return publish(arg, instance->config().requires_decision_raft() ? -EUCLEAN : 0);
         return _mutable->load_decision(shard_id, pool_id, pg_id, decision_log, instance,
-                                      std::move(publish), arg);
+                                      std::move(publish), arg, instance->has_legacy_migration_fence());
     }
     if (decision_log) return cb_fn(arg, -EUCLEAN);
     _mutable->restore(shard_id, pool_id, pg_id, blob, std::move(objects), _events,

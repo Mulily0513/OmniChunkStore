@@ -22,8 +22,12 @@ public:
         if (has_snapshot()) return done(arg, -EBUSY);
         _outgoing = _store->snapshot_records();
         for (auto& [object, _] : _outgoing) object.insert(0, "o");
-        const auto count = std::to_string(_outgoing.size());
-        _outgoing.emplace_back("manifest", count);
+        auto manifest = std::to_string(_outgoing.size());
+        if (auto seal = _store->snapshot_migration_seal()) {
+            manifest.push_back('\n');
+            manifest.append(*seal);
+        }
+        _outgoing.emplace_back("manifest", std::move(manifest));
         _cursor = 0;
         done(arg, 0);
     }
@@ -63,7 +67,10 @@ public:
 
     int prepare_snapshot_install(raft_index_t index, raft_term_t term) override {
         if (index <= 0 || term <= 0) return -EINVAL;
-        if (_receive_index != index || _receive_term != term) _expected_records.reset();
+        if (_receive_index != index || _receive_term != term) {
+            _expected_records.reset();
+            _expected_seal.reset();
+        }
         _receive_index = index;
         _receive_term = term;
         return 0;
@@ -77,12 +84,22 @@ public:
         if (!size || size > length - 2) return done(arg, -EINVAL);
         const std::string_view value(buffer + 2, size);
         if (name == "manifest") {
+            const auto separator = value.find('\n');
+            const auto count_text = value.substr(0, separator);
+            std::optional<std::string> seal;
+            if (separator != std::string_view::npos) {
+                const auto bytes = value.substr(separator + 1);
+                if (bytes.size() != 41 || bytes.front() != '\x03') return done(arg, -EINVAL);
+                seal.emplace(bytes);
+            }
             size_t count{};
-            const auto end = value.data() + value.size();
-            const auto parsed = std::from_chars(value.data(), end, count);
-            if (parsed.ec != std::errc{} || parsed.ptr != end || (_expected_records && *_expected_records != count))
+            const auto end = count_text.data() + count_text.size();
+            const auto parsed = std::from_chars(count_text.data(), end, count);
+            if (parsed.ec != std::errc{} || parsed.ptr != end ||
+                (_expected_records && (*_expected_records != count || _expected_seal != seal)))
                 return done(arg, -EINVAL);
             _expected_records = count;
+            _expected_seal = std::move(seal);
             return done(arg, 0);
         }
         if (!name.starts_with('o')) return done(arg, -EINVAL);
@@ -93,7 +110,7 @@ public:
     void finish_snapshot_install(raft_index_t index, raft_term_t term, stm_complete done, void* arg) override {
         if (index != _receive_index || term != _receive_term || !_expected_records) return done(arg, -EINVAL);
         _store->publish_snapshot(index, term, *_expected_records,
-          [done = std::move(done), arg](int rc) { done(arg, rc); });
+          [done = std::move(done), arg](int rc) { done(arg, rc); }, _expected_seal);
     }
 
 private:
@@ -103,6 +120,7 @@ private:
     raft_index_t _receive_index{};
     raft_term_t _receive_term{};
     std::optional<size_t> _expected_records;
+    std::optional<std::string> _expected_seal;
 };
 
 }

@@ -121,6 +121,20 @@ void pg::resume_decision_work() {
     });
 }
 
+void pg::import_staged_migration(uint64_t fence_revision, std::vector<std::pair<std::string, std::string>> records,
+                                 const std::array<unsigned char, 32>& digest, completion complete) {
+    auto raft = _decision_raft.lock();
+    if (!can_stage_migration() || !_staged_decisions || !raft) return complete(-EAGAIN);
+    import_migration_records(std::move(raft), _staged_decisions, _config.epoch(), fence_revision,
+                             std::move(records), digest, std::move(complete));
+}
+
+void pg::activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest,
+                                  completion complete) {
+    if (!can_stage_migration() || !_staged_decisions || _decision_raft.expired()) return complete(-EAGAIN);
+    persist_migration_activation(*_staged_decisions, fence_revision, digest, std::move(complete));
+}
+
 void pg::begin_delete(std::string_view object, completion done) {
     if (!_decisions) return done(-ENOTSUP);
     if (_frozen) return done(-EAGAIN);
