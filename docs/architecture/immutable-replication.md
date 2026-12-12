@@ -254,6 +254,23 @@ silently dropping records. A durable import and validation barrier on the
 new Raft group must precede activation; interruption before that barrier leaves
 the PG fenced, not writable through either authority.
 
+Do not migrate an existing production pool with the current release. Leave
+its PGs on the legacy authority and use a newly created pool for Decision
+Raft. The pool fence must remain in place throughout a future in-place
+cutover: activating one PG is not permission to reopen legacy mutations or
+publish new pool routing. After the first activation, recovery must resume
+the same cutover, not remove the fence and retry with a different manifest.
+A rollback to binaries that ignore the fence is not safe.
+
+The Monitor authorization lookup checks the original fence revision and the
+exact PG, epoch and manifest digest in one etcd transaction. The OSD can
+retry a completed local activation using its durable seal after restart.
+These checks are not yet joined by an authenticated production control
+path. The single-disk `localstore_demo_test` fixture exercised fence, stage,
+activate and verify without reformatting between boots (exit codes
+137, 137, 137, 0), including matching and stale activation retries.
+It does not prove a coordinated multi-replica cutover.
+
 The single-node SPDK/AIO recovery fixture verified the import persistence
 boundary: it killed the process after applying an imported tombstone, reopened
 the same disk without formatting, recovered the tombstone and exactly two

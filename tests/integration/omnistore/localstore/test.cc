@@ -34,6 +34,7 @@ SPDK_LOG_REGISTER_COMPONENT(osd)
 #include "pg/mutable/raftgroup/raft.h"
 
 #include <csignal>
+#include <thread>
 #include <unistd.h>
 #include "runtime/md5.h"
 
@@ -480,32 +481,84 @@ static void test_staged_migration(std::shared_ptr<immutable::pg> partition, std:
             }, nullptr, nullptr, true);
         }
         if (!g_decision_raft_log) return spdk_app_stop(-ENOENT);
-        const bool staged = phase == "activate";
-        test->runtime.load_decision(0, 1, 2, g_decision_raft_log, test->partition, [test, staged](void*, int rc) {
+        const bool stop_during_activation = phase == "activate-stop";
+        const bool staged = phase == "activate" || stop_during_activation;
+        test->runtime.load_decision(0, 1, 2, g_decision_raft_log, test->partition, [test, staged, stop_during_activation](void*, int rc) {
             if (rc) return spdk_app_stop(rc);
+            const auto authorize = [](uint64_t pool, uint64_t pg, uint64_t epoch, uint64_t,
+                                      auto, auto complete) {
+                complete(pool == 1 && pg == 2 && epoch == 1 ? 0 : -EACCES);
+            };
             if (staged) {
                 if (test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
                     return spdk_app_stop(-EIO);
-                return test->partition->activate_staged_migration(42, test->digest, [test](int rc) {
-                    if (rc || !test->partition->uses_decision_raft()) return spdk_app_stop(-EIO);
-                    std::fprintf(stderr, "recovered staged Raft activated after seal validation\n");
+                auto unauthorized = std::make_shared<int>(-EINPROGRESS);
+                test->partition->activate_staged_migration(42, test->digest, {},
+                    [unauthorized](int result) { *unauthorized = result; });
+                if (*unauthorized != -EACCES || test->partition->config().requires_decision_raft() ||
+                    test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
+                    return spdk_app_stop(-EIO);
+                auto mismatched = test->digest;
+                mismatched.front() ^= 1;
+                auto rejected = std::make_shared<int>(-EINPROGRESS);
+                test->partition->activate_staged_migration(42, mismatched, authorize, [rejected](int result) { *rejected = result; });
+                if (*rejected != -EINVAL || test->partition->config().requires_decision_raft() ||
+                    test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
+                    return spdk_app_stop(-EIO);
+                if (stop_during_activation) {
+                    auto activated = std::make_shared<int>(-EINPROGRESS);
+                    test->partition->activate_staged_migration(42, test->digest, authorize,
+                        [activated](int result) { *activated = result; });
+                    if (*activated != -EINPROGRESS) return spdk_app_stop(-EIO);
+                    return test->partition->stop([test, activated](int result) {
+                        if (result || *activated != 0 || !test->partition->config().requires_decision_raft() ||
+                            test->partition->status() != -EAGAIN)
+                            return spdk_app_stop(-EIO);
+                        std::fprintf(stderr, "PG close drained the pending migration activation\n");
+                        if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
+                    });
+                }
+                const auto* owner = spdk_get_thread();
+                const auto authorize_off_shard = [authorize](auto pool, auto pg, auto epoch, auto revision,
+                                                             auto digest, auto complete) {
+                    std::thread([authorize, pool, pg, epoch, revision, digest, complete = std::move(complete)]() mutable {
+                        authorize(pool, pg, epoch, revision, digest, std::move(complete));
+                    }).join();
+                };
+                return test->partition->activate_staged_migration(42, test->digest, authorize_off_shard, [test, owner](int rc) {
+                    if (rc || spdk_get_thread() != owner || !test->partition->uses_decision_raft()) return spdk_app_stop(-EIO);
+                    std::fprintf(stderr, "staged Raft activated on its owner after off-shard authorization\n");
                     if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
                 });
             }
             if (!test->partition->uses_decision_raft() || !test->partition->config().requires_decision_raft())
                 return spdk_app_stop(-EIO);
+            auto repeated = std::make_shared<int>(-EINPROGRESS);
+            test->partition->activate_staged_migration(42, test->digest, authorize, [repeated](int result) { *repeated = result; });
+            if (*repeated != 0) return spdk_app_stop(-EIO);
+            auto stale = std::make_shared<int>(-EINPROGRESS);
+            test->partition->activate_staged_migration(43, test->digest, authorize, [stale](int result) { *stale = result; });
+            if (*stale != -EINVAL) return spdk_app_stop(-EIO);
             std::fprintf(stderr, "restarted migrated PG attached its Decision Raft\n");
-            test->runtime.stop(0, [test](void*, int rc) {
+            immutable::completion late_reply;
+            auto late_result = std::make_shared<int>(-EINPROGRESS);
+            test->partition->activate_staged_migration(42, test->digest,
+                [&late_reply](auto, auto, auto, auto, auto, auto complete) { late_reply = std::move(complete); },
+                [late_result](int result) { *late_result = result; });
+            if (!late_reply || *late_result != -EINPROGRESS) return spdk_app_stop(-EIO);
+            test->partition->stop([test, late_reply = std::move(late_reply), late_result](int rc) {
                 if (rc) return spdk_app_stop(rc);
-                test->partition->stop([test](int rc) {
+                late_reply(0);
+                if (*late_result != -ESHUTDOWN) return spdk_app_stop(-EIO);
+                test->runtime.stop(0, [test](void*, int rc) {
                     if (rc) return spdk_app_stop(rc);
                     storage_fini([test](void*, int rc) {
                         delete test;
                         core_sharded::stop_all();
                         spdk_app_stop(rc);
                     }, nullptr);
-                });
-            }, nullptr);
+                }, nullptr);
+            });
         }, nullptr, staged);
     }, nullptr);
 }

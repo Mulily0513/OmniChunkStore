@@ -72,6 +72,20 @@ func reconcileImmutableMigrationRecord(epoch uint64, members []int32, decision *
 		if decision.State == immutableReserved && (published || deleted) {
 			return nil, fmt.Errorf("reserved immutable decision has published or deleted replicas")
 		}
+		if decision.State == immutableDeleted && identity != nil {
+			return nil, fmt.Errorf("deleted immutable decision still has live replicas")
+		}
+		if decision.State == immutableDeleting {
+			pending := make(map[int32]bool, len(decision.PendingDelete))
+			for _, member := range decision.PendingDelete {
+				pending[member] = true
+			}
+			for member, replica := range replicas {
+				if replica.State != migrationDeleted && !pending[member] {
+					return nil, fmt.Errorf("immutable replica %d still has data after acknowledging deletion", member)
+				}
+			}
+		}
 	}
 	return encodeMigratedImmutableDecision(*decision, epoch, members)
 }
@@ -177,8 +191,7 @@ func persistImmutableMigrationAuthorization(ctx context.Context, store *metadata
 			return fmt.Errorf("missing or conflicting immutable migration seal for member %d", member)
 		}
 	}
-	key := fmt.Sprintf("/immutable-migration-authorizations/%d/%d", manifest.Pool, manifest.PG)
-	value := fmt.Sprintf("%d/%d/%s", manifest.Epoch, manifest.FenceRevision, hex.EncodeToString(manifest.Digest[:]))
+	key, value := immutableMigrationAuthorization(manifest.Pool, manifest.PG, manifest.Epoch, manifest.FenceRevision, manifest.Digest)
 	stored, err := store.PutOnceAtRevision(ctx, immutableMigrationFence(manifest.Pool), manifest.FenceRevision, key, value)
 	if err != nil {
 		return err
@@ -187,6 +200,20 @@ func persistImmutableMigrationAuthorization(ctx context.Context, store *metadata
 		return fmt.Errorf("immutable migration fence changed or authorization conflicts")
 	}
 	return nil
+}
+
+func immutableMigrationAuthorization(pool, pg, epoch uint64, fenceRevision int64, digest [32]byte) (string, string) {
+	return fmt.Sprintf("/immutable-migration-authorizations/%d/%d", pool, pg),
+		fmt.Sprintf("%d/%d/%s", epoch, fenceRevision, hex.EncodeToString(digest[:]))
+}
+
+func checkImmutableMigrationAuthorization(ctx context.Context, store *metadata.EtcdClient, pool, pg, epoch uint64,
+	fenceRevision int64, digest [32]byte) (bool, error) {
+	if pool == 0 || epoch == 0 || fenceRevision <= 0 {
+		return false, fmt.Errorf("invalid immutable migration authorization scope")
+	}
+	key, value := immutableMigrationAuthorization(pool, pg, epoch, fenceRevision, digest)
+	return store.MatchesAtRevision(ctx, immutableMigrationFence(pool), fenceRevision, key, value)
 }
 
 func exportFencedImmutableDecisions(ctx context.Context, store *metadata.EtcdClient, pool, pg, epoch uint64,

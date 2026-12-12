@@ -47,7 +47,10 @@ public:
     void stage_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft);
     void import_staged_migration(uint64_t fence_revision, std::vector<std::pair<std::string, std::string>> records,
                                  const std::array<unsigned char, 32>& digest, completion complete);
-    void activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest, completion complete);
+    using migration_authorizer = std::function<void(uint64_t pool, uint64_t pg, uint64_t epoch, uint64_t fence_revision,
+                                                     std::array<unsigned char, 32> digest, completion complete)>;
+    void activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest,
+                                   const migration_authorizer& authorize, completion complete);
     void freeze() { _frozen = true; }
     void use_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft) {
         _decisions = std::move(store);
@@ -71,6 +74,8 @@ public:
 private:
     static constexpr auto legacy_migration_fence = "immutable_legacy_migration_fence";
     void persist_config(osd::immutable_config config, completion complete);
+    void stop_storage(completion done);
+    void finish_migration_sync(completion complete, int result);
     void send(int, std::shared_ptr<osd::immutable_replica_request>, completion);
     int record(const std::string&, osd::immutable_record*) const;
     int verify_prepared(const osd::immutable_replica_request&) const;
@@ -90,8 +95,10 @@ private:
     // Async read pins prevent reclamation without serializing immutable readers.
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};
+    bool _stopping{false};
     bool _legacy_migration_fenced{false};
     bool _migration_fence_syncing{false};
+    completion _stop_after_migration_sync;
     bool _migration_fence_durable{false};
     std::shared_ptr<const decision_store> _decisions;
     std::shared_ptr<const decision_store> _staged_decisions;

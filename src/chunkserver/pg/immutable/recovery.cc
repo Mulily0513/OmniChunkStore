@@ -96,6 +96,7 @@ void pg::persist_decision_activation(std::function<void(int)> complete) {
 
 void pg::persist_migration_activation(const decision_store& store, uint64_t fence_revision,
                                       const std::array<unsigned char, 32>& digest, completion complete) {
+    if (_stopping) return complete(-ESHUTDOWN);
     if (!_migration_fence_durable || _migration_fence_syncing || !_replica_busy.empty()) return complete(-EAGAIN);
     if (_staged_decisions && _staged_decisions.get() != &store) return complete(-EINVAL);
     const std::span<const int32_t> members(_config.members().data(), _config.members_size());
@@ -106,14 +107,13 @@ void pg::persist_migration_activation(const decision_store& store, uint64_t fenc
     active.set_requires_decision_raft(true);
     active.clear_decision_bootstrap_pending();
     _migration_fence_syncing = true;
-    persist_config(std::move(active), [self = shared_from_this(), complete = std::move(complete)](int result) {
-        self->_migration_fence_syncing = false;
+    persist_config(std::move(active), [self = shared_from_this(), complete = std::move(complete)](int result) mutable {
         if (!result) self->_legacy_migration_fenced = false;
         if (!result && self->_staged_decisions) {
             self->_decisions = std::move(self->_staged_decisions);
-            self->_frozen = false;
+            if (!self->_stopping) self->_frozen = false;
         }
-        complete(result);
+        self->finish_migration_sync(std::move(complete), result);
     });
 }
 
@@ -136,6 +136,7 @@ void pg::persist_config(osd::immutable_config config, completion complete) {
 }
 
 void pg::fence_legacy_migration(completion complete) {
+    if (_stopping) return complete(-ESHUTDOWN);
     if (_config.requires_decision_raft() || _decisions) return complete(-EINVAL);
     if (_migration_fence_durable) return complete(0);
     _legacy_migration_fenced = true;
@@ -147,9 +148,8 @@ void pg::fence_legacy_migration(completion complete) {
     _migration_fence_syncing = true;
     auto* callback = new completion([self = shared_from_this(), complete = std::move(complete)](int result) mutable {
         auto finished = [self, complete = std::move(complete)](int result) mutable {
-            self->_migration_fence_syncing = false;
             self->_migration_fence_durable = result == 0;
-            complete(result);
+            self->finish_migration_sync(std::move(complete), result);
         };
         if (result) return finished(result);
         storage_flush(self->_shard, std::move(finished));

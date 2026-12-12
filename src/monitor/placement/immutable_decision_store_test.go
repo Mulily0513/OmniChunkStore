@@ -384,6 +384,13 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, inventories, revision, collect); err != nil || len(seen) != 131 || seen["object/129"] != 4 || seen["published-without-row"] != 2 {
 			t.Fatalf("export: count=%d, tombstone=%d, err=%v", len(seen), seen["object/129"], err)
 		}
+		checkAuthorization := func(manifest immutableMigrationManifest) (bool, error) {
+			return checkImmutableMigrationAuthorization(ctx, store, manifest.Pool, manifest.PG, manifest.Epoch,
+				manifest.FenceRevision, manifest.Digest)
+		}
+		if authorized, err := checkAuthorization(exported); err != nil || authorized {
+			t.Fatalf("before authorization: authorized=%t, err=%v", authorized, err)
+		}
 		seals := map[int32][32]byte{3: exported.Digest, 5: exported.Digest}
 		if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err == nil {
 			t.Fatal("authorized migration with a missing seal")
@@ -398,15 +405,34 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 				t.Fatalf("authorize attempt %d: %v", attempt, err)
 			}
 		}
+		if authorized, err := checkAuthorization(exported); err != nil || !authorized {
+			t.Fatalf("after authorization: authorized=%t, err=%v", authorized, err)
+		}
 		conflicting := exported
 		conflicting.Records = nil
 		conflicting.Digest = conflicting.contentDigest()
+		wrongPG := exported
+		wrongPG.PG++
+		wrongPG.Digest = wrongPG.contentDigest()
+		wrongEpoch := exported
+		wrongEpoch.Epoch++
+		wrongEpoch.Digest = wrongEpoch.contentDigest()
+		for label, candidate := range map[string]immutableMigrationManifest{
+			"different manifest": conflicting, "different PG": wrongPG, "different epoch": wrongEpoch,
+		} {
+			if authorized, err := checkAuthorization(candidate); err != nil || authorized {
+				t.Fatalf("%s: authorized=%t, err=%v", label, authorized, err)
+			}
+		}
 		otherSeals := map[int32][32]byte{3: conflicting.Digest, 5: conflicting.Digest, 7: conflicting.Digest}
 		if err := persistImmutableMigrationAuthorization(ctx, store, conflicting, otherSeals); err == nil {
 			t.Fatal("overwrote the migration authorization")
 		}
 		if stored, err := store.CompareAndPut(ctx, fence, revision, "replaced"); err != nil || !stored {
 			t.Fatalf("replace export fence: stored=%t, err=%v", stored, err)
+		}
+		if authorized, err := checkAuthorization(exported); err != nil || authorized {
+			t.Fatalf("after fence replacement: authorized=%t, err=%v", authorized, err)
 		}
 		if err := persistImmutableMigrationAuthorization(ctx, store, exported, seals); err == nil {
 			t.Fatal("authorized migration after the original fence was replaced")

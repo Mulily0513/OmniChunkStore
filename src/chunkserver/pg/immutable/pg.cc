@@ -523,7 +523,24 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
 }
 
 void pg::stop(completion done) {
+    if (_stopping) return done(-EALREADY);
+    _stopping = true;
     freeze();
+    if (_migration_fence_syncing) {
+        _stop_after_migration_sync = std::move(done);
+        return;
+    }
+    stop_storage(std::move(done));
+}
+
+void pg::finish_migration_sync(completion complete, int result) {
+    _migration_fence_syncing = false;
+    auto stop = std::move(_stop_after_migration_sync);
+    complete(result);
+    if (stop) stop_storage(std::move(stop));
+}
+
+void pg::stop_storage(completion done) {
     _objects.stop([self = shared_from_this(), done = std::move(done)](void*, int rc) mutable {
         if (rc) { done(rc); return; }
         auto* callback = new completion(std::move(done));

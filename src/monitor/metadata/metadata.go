@@ -218,7 +218,11 @@ func (c *EtcdClient) PutOnceAtRevision(ctx context.Context, sourceKey string, so
 	if err != nil || result.Succeeded {
 		return err == nil && result.Succeeded, err
 	}
-	result, err = c.client.Txn(ctx).If(source, clientv3.Compare(clientv3.Value(key), "=", value)).
+	return c.MatchesAtRevision(ctx, sourceKey, sourceRevision, key, value)
+}
+
+func (c *EtcdClient) MatchesAtRevision(ctx context.Context, sourceKey string, sourceRevision int64, key, value string) (bool, error) {
+	result, err := c.client.Txn(ctx).If(clientv3.Compare(clientv3.ModRevision(sourceKey), "=", sourceRevision), clientv3.Compare(clientv3.Version(key), ">", 0), clientv3.Compare(clientv3.Value(key), "=", value)).
 		Then(clientv3.OpGet(key)).Commit()
 	return err == nil && result.Succeeded, err
 }

@@ -130,9 +130,25 @@ void pg::import_staged_migration(uint64_t fence_revision, std::vector<std::pair<
 }
 
 void pg::activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest,
-                                  completion complete) {
-    if (!can_stage_migration() || !_staged_decisions || _decision_raft.expired()) return complete(-EAGAIN);
-    persist_migration_activation(*_staged_decisions, fence_revision, digest, std::move(complete));
+                                  const migration_authorizer& authorize, completion complete) {
+    if (_stopping) return complete(-ESHUTDOWN);
+    if (!authorize) return complete(-EACCES);
+    const auto epoch = _config.epoch();
+    authorize(_pool, _id, epoch, fence_revision, digest,
+        [self = shared_from_this(), epoch, fence_revision, digest, complete = std::move(complete)](int result) mutable {
+            auto on_owner = [self, epoch, fence_revision, digest, complete, result]() mutable {
+                if (result) return complete(result);
+                if (self->_stopping) return complete(-ESHUTDOWN);
+                if (self->_config.epoch() != epoch || self->_decision_raft.expired()) return complete(-EAGAIN);
+                if (self->_decisions && self->_config.requires_decision_raft()) {
+                    return complete(self->_decisions->has_durable_migration_seal(fence_revision, digest) ? 0 : -EINVAL);
+                }
+                if (!self->can_stage_migration() || !self->_staged_decisions) return complete(-EAGAIN);
+                self->persist_migration_activation(*self->_staged_decisions, fence_revision, digest, std::move(complete));
+            };
+            const auto dispatched = core_sharded::get_core_sharded().invoke_on(self->_shard, std::move(on_owner));
+            if (dispatched) complete(dispatched);
+        });
 }
 
 void pg::begin_delete(std::string_view object, completion done) {

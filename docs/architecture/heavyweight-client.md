@@ -740,3 +740,22 @@ leader in a three-replica TCP/AIO cluster. The same client recovered the
 acknowledged contents on its second read call. Read and Stat may retry an
 ambiguous transport outcome after refreshing Mutable routing; writes and
 deletes still do not replay ambiguous operations.
+
+### Decision Raft regression on the migration worktree
+
+The server, Monitor, CLI, SDK and JuiceFS test clients were rebuilt from
+`23abbf6f` plus the migration authorization and activation-retry changes.
+The earlier runs above remain historical evidence, not results from this build.
+
+| Three-replica AIO case | Result and lab directory under `../.cache/` |
+| --- | --- |
+| TCP: recover a published replica rolled back to before the write | Pass, `current-ack-loss-tcp.1XMFCY` |
+| RDMA-only Soft-RoCE: the same replica rollback and repair | Pass, `current-ack-loss-rxe.ISVpVx` |
+| Mixed `auto`: one SDK accesses Mutable and all Immutable PGs | Pass, `current-dual-pool.r6DvUL` |
+| Mixed `auto`: TCP-only member offline, MinCopy write, all replicas restart and repair | Pass, `current-mincopy-auto.pNoykT` |
+| JuiceFS TCP Object and Filesystem | Pass, `current-juicefs-tcp.IdMWIU` |
+| JuiceFS RDMA-only Soft-RoCE Object | Pass, `current-juicefs-rxe.9FCQMc` |
+
+These runs cover newly created pools. They do not prove a coordinated
+legacy pool cutover or physical RDMA/NVMe behavior. For the legacy pool
+compatibility boundary, see `immutable-replication.md`.

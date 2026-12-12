@@ -45,6 +45,8 @@ func TestReconcileImmutableMigrationRecord(t *testing.T) {
 	reserved := immutableDecision{Epoch: 1, State: immutableReserved, Size: 42, Digest: published.Digest}
 	committed := reserved
 	committed.State = immutableCommitted
+	tombstone := immutableDecision{Epoch: 1, State: immutableDeleted}
+	deleting := immutableDecision{Epoch: 1, State: immutableDeleting, Size: 42, Digest: published.Digest, PendingDelete: []int32{5}}
 	for _, testcase := range []struct {
 		name     string
 		decision *immutableDecision
@@ -58,6 +60,10 @@ func TestReconcileImmutableMigrationRecord(t *testing.T) {
 		{"conflicting digests", nil, map[int32]migrationReplicaRecord{3: published, 5: conflicting}, 0},
 		{"published and deleted", nil, map[int32]migrationReplicaRecord{3: published, 5: deleted}, 0},
 		{"committed but no source", &committed, nil, 0},
+		{"completed delete with stale payload", &tombstone, map[int32]migrationReplicaRecord{3: published}, 0},
+		{"completed delete with tombstone", &tombstone, map[int32]migrationReplicaRecord{3: deleted}, 4},
+		{"pending delete with stale acknowledged member", &deleting, map[int32]migrationReplicaRecord{3: published}, 0},
+		{"pending delete with outstanding copy", &deleting, map[int32]migrationReplicaRecord{3: deleted, 5: published}, 3},
 	} {
 		record, err := reconcileImmutableMigrationRecord(1, members, testcase.decision, testcase.replicas)
 		if (testcase.state == 0) != (err != nil) || err == nil && record[1] != testcase.state {
