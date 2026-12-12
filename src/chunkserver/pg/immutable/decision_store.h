@@ -92,8 +92,9 @@ public:
 
     auto snapshot_records() const { return _table.snapshot_records(); }
 
-    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor) const {
-        return _ready && !_pending ? _table.next_duty(cursor) : std::nullopt;
+    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor,
+                                           bool audit = false) const {
+        return _ready && !_pending ? _table.next_duty(cursor, audit) : std::nullopt;
     }
 
     int check_reservation(uint64_t epoch, std::string_view object, decision_identity identity) const {

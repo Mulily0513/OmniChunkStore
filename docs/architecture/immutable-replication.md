@@ -83,6 +83,73 @@ a demonstrated catch-up gap, not necessarily every cause of the earlier
 intermittent cleanup timeout. Mutable cached-leader failover on the same OSD
 build passed readback and subsequent writes (`mutable-catchup-regression.vVUxh4`).
 
+A separate three-replica TCP/AIO run deleted an object with one replica offline,
+waited for that replica's cleanup acknowledgement after rejoin, then replayed
+the original payload using `DECISION_PREPARE` on all three replicas. Each returned
+`ESTALE`; public Read returned not found and Put rejected reuse of the ID
+(`decision-replay-deleted.L685ML/result.log`). This verifies a late repair arrival
+after cleanup, not deletion overlapping an already in-flight repair write.
+
+A separate TCP/AIO fault-injection run paused the returning replica after repair
+payload and PREPARED metadata were durable, but before the Prepare completion
+released the replica lock. Delete committed and applied on that replica while
+the completion was held. On release the member was never acknowledged as
+published, cleanup was acknowledged, and replay plus public Read/Put checks
+passed (`decision-repair-overlap.iWdi9R/result.log`). This covers the held
+completion window, not a stall inside the device write itself.
+The same schedule passed on three strict Soft-RoCE/AIO replicas with the
+current native RDMA SDK test binary. The returning replica released the barrier
+after applying Delete and acknowledged cleanup, not publication; all three
+replicas rejected replay (`decision-repair-overlap-rxe.kl0WJ0/result.log`).
+This is software RDMA coverage, not physical hardware validation.
+
+The leader alternates pending duties with probes of already acknowledged members.
+A definite missing record triggers the existing committed-identity repair and
+publication path; an unreachable member or an identity mismatch does not.
+The cursor is an in-memory scheduling hint, not durable state.
+In a three-replica TCP/AIO run, one member first acknowledged publication and
+passed direct byte-for-byte readback. Its disk was then rolled back to before
+the write and all three OSDs restarted, preserving both surviving disks.
+Without a client rewrite, the rolled-back member acknowledged publication again
+and passed direct readback; public SDK Read also passed
+(`decision-acknowledged-loss.FVUF3r/result.log`). This does not cover digest
+scrubbing or repair of an existing corrupt record.
+The same rollback and restart schedule passed on three strict Soft-RoCE/AIO
+replicas with the native Go RDMA backend. The rolled-back member acknowledged
+publication again; direct member readback and public SDK Read both passed
+without a client rewrite (`decision-acknowledged-loss-rxe.xrlmwn/result.log`).
+
+### Decision Raft backup read
+
+Separate payload retrieval from the visibility decision. A backup payload RPC
+may fetch only a locally published, checksum-verified object on a member of the
+requested placement epoch. It is an internal candidate retrieval operation,
+not an alternative implementation of the public Read or Stat RPC. A locally
+applied Commit cannot authorize a public read: the follower may have missed a
+Delete that already returned to the caller.
+
+After receiving a candidate, the SDK must ask the current Decision Raft leader
+to validate the candidate's full digest and logical size against the committed
+identity for that epoch. This check is metadata-only and must use the existing
+leader read gate; it must not require the leader's local payload to be healthy.
+A successful final check is the read's linearization point. A deleted or
+uncommitted decision, stale placement, or unavailable authority must not return
+candidate data. The SDK can retry leader discovery but must not fall back to
+legacy Monitor authority. The initial implementation can transfer and verify
+the complete object before slicing the requested range, including empty objects.
+
+Acceptance needs both an unavailable leader payload with live Raft authority
+and a Delete committed between candidate retrieval and final validation.
+The three-replica TCP/AIO integration test injected an ordinary-read checksum
+failure in the SDK transport wrapper, then verified a real follower range read
+with leader validation. A second read committed a real Delete after candidate
+retrieval but before validation and returned no bytes with `ErrNotFound`
+(`decision-backup-delete.2L6Xvi/result.log`). This does not simulate physical
+disk corruption.
+The same range-read and intervening Delete assertions passed on three strict
+Soft-RoCE/AIO replicas with the native Go RDMA backend and no TCP fallback
+(`decision-backup-delete-rxe.ImFwgh/result.log`).
+
 ### Legacy Monitor authority
 
 1. The SDK resolves the authoritative replica set and reserves the identity.
@@ -161,6 +228,26 @@ Decision Raft uses `pg_group`, a dedicated decision state machine, a disk
 log, and shard-local KV. It runs on the existing shard executor without
 adding a thread. Existing PGs are not automatically migrated; a fenced
 migration that preserves tombstones and pending work remains open.
+
+A cutover must persist a per-PG migration fence before exporting decisions.
+A point-in-time etcd range read is not a write fence: legacy CAS operations
+compare per-object revisions, so they can still succeed after that range read.
+The fenced transaction boundary must cover reservations, commits, delete and
+repair acknowledgements, including their List index updates. OSDs also need
+to refuse new legacy mutations and drain admitted operations before export.
+Old binaries that do not honor these fences cannot participate in cutover.
+
+Import must map states by meaning, not numeric value: Monitor encodes Deleted
+before Deleting, while Decision Raft encodes Deleting before Deleted. Keep
+reserved identities reserved. Preserve committed identities and conservatively
+verify publication on every member; a legacy repair acknowledgement does not
+replace a Decision Raft publication check. Preserve deleting objects as
+non-visible with cleanup pending, and preserve completed tombstones even when
+they have no payload. Neither absent data nor a missing List index means that
+an object ID is reusable. Reject unknown states and wrong placement rather than
+silently dropping records. A durable import and validation barrier on the
+new Raft group must precede activation; interruption before that barrier leaves
+the PG fenced, not writable through either authority.
 
 The adapter needs separate application and proposal outcomes. In
 `raft_apply.cc`, `finish_apply` treats a nonzero result as an unapplied

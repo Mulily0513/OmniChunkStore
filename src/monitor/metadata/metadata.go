@@ -200,34 +200,43 @@ func (c *EtcdClient) GetPrefixPage(ctx context.Context, prefix, after string, li
 	return entries, nil
 }
 
-func (c *EtcdClient) CompareAndPut(ctx context.Context, key string, expectedRevision int64, value string) (bool, error) {
-	return c.compareAndPut(ctx, key, expectedRevision, value)
+func (c *EtcdClient) CompareAndPut(ctx context.Context, key string, expectedRevision int64, value string, fences ...string) (bool, error) {
+	return c.compareAndMutate(ctx, key, expectedRevision, fences, clientv3.OpPut(key, value))
 }
 
-func (c *EtcdClient) CompareAndPutDerived(ctx context.Context, sourceKey string, sourceRevision int64, key, value string) (bool, error) {
-	result, err := c.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(sourceKey), "=", sourceRevision)).
-		Then(clientv3.OpPut(key, value)).Commit()
-	if err != nil {
-		return false, err
-	}
-	return result.Succeeded, nil
+func (c *EtcdClient) CompareAndPutDerived(ctx context.Context, sourceKey string, sourceRevision int64, key, value string, fences ...string) (bool, error) {
+	return c.compareAndMutate(ctx, sourceKey, sourceRevision, fences, clientv3.OpPut(key, value))
 }
 
-func (c *EtcdClient) CompareAndPutIndexed(ctx context.Context, key string, expectedRevision int64, value, indexKey string, indexValue *string) (bool, error) {
+func (c *EtcdClient) CompareAndPutIndexed(ctx context.Context, key string, expectedRevision int64, value, indexKey string, indexValue *string, fences ...string) (bool, error) {
 	index := clientv3.OpDelete(indexKey)
 	if indexValue != nil {
 		index = clientv3.OpPut(indexKey, *indexValue)
 	}
-	return c.compareAndPut(ctx, key, expectedRevision, value, index)
+	return c.compareAndMutate(ctx, key, expectedRevision, fences, clientv3.OpPut(key, value), index)
 }
 
-func (c *EtcdClient) compareAndPut(ctx context.Context, key string, expectedRevision int64, value string, extra ...clientv3.Op) (bool, error) {
-	result, err := c.client.Txn(ctx).
-		If(clientv3.Compare(clientv3.ModRevision(key), "=", expectedRevision)).
-		Then(append([]clientv3.Op{clientv3.OpPut(key, value)}, extra...)...).Commit()
+func (c *EtcdClient) compareAndMutate(ctx context.Context, key string, expectedRevision int64, fences []string, ops ...clientv3.Op) (bool, error) {
+	conditions := []clientv3.Cmp{clientv3.Compare(clientv3.ModRevision(key), "=", expectedRevision)}
+	var inspect []clientv3.Op
+	for _, fence := range fences {
+		conditions = append(conditions, clientv3.Compare(clientv3.Version(fence), "=", 0))
+		inspect = append(inspect, clientv3.OpGet(fence))
+	}
+	txn := c.client.Txn(ctx).If(conditions...).Then(ops...)
+	if len(inspect) != 0 {
+		txn = txn.Else(inspect...)
+	}
+	result, err := txn.Commit()
 	if err != nil {
 		return false, err
+	}
+	if !result.Succeeded {
+		for _, response := range result.Responses {
+			if len(response.GetResponseRange().Kvs) != 0 {
+				return false, fmt.Errorf("metadata mutation fenced")
+			}
+		}
 	}
 	return result.Succeeded, nil
 }

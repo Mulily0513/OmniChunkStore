@@ -124,7 +124,7 @@ struct decision_raft_test {
             }, &test);
             return SPDK_POLLER_BUSY;
         }
-        const unsigned limit = test.restarting ? 3 : 5;
+        const unsigned limit = test.restarting ? 3 : 6;
         if (!test.raft->raft_is_leader() || test.waiting || test.submitted == limit) return SPDK_POLLER_IDLE;
         const auto step = test.submitted++;
         test.waiting = true;
@@ -139,6 +139,15 @@ struct decision_raft_test {
             command.operation = operation::acknowledge_publish;
             command.member = 1;
         }
+        std::string imported;
+        if (step == 5) {
+            imported.resize(38);
+            imported[0] = 2;
+            imported[1] = 4;
+            command.operation = operation::import_record;
+            command.object = "imported";
+            command.imported_record = imported;
+        }
         auto completed = [&test, step](int rc) {
             if (rc != (step == 1 ? -EEXIST : 0)) return spdk_app_stop(-EIO);
             if (test.paired) {
@@ -151,8 +160,8 @@ struct decision_raft_test {
                 test.waiting = false;
                 return;
             }
-            if (step == 4) {
-                std::fprintf(stderr, "Raft committed the decision and one publish acknowledgement\n");
+            if (step == 5) {
+                std::fprintf(stderr, "Raft committed the decision, one publish acknowledgement and an imported tombstone\n");
                 if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
                 return;
             }
@@ -215,12 +224,15 @@ static void test_decision_raft(kvstore& kv) {
     if (rc) return spdk_app_stop(rc);
     if (!g_mkfs) {
         const auto records = store->snapshot_records();
-        if (records.size() != 2 || records.front().first != "first") return spdk_app_stop(-EIO);
+        if (records.size() != 3 || records.front().first != "first" || records[1].first != "imported") return spdk_app_stop(-EIO);
         const auto record = immutable::decision::decode_record(7, members, records.front().second);
         const std::array<int32_t, 2> remaining{2, 3};
         if (!record || record->status() != immutable::decision::state::committed ||
             !std::ranges::equal(record->pending_publish(), remaining)) return spdk_app_stop(-EIO);
-        std::fprintf(stderr, "recovered exactly the two pending publish duties\n");
+        const auto tombstone = immutable::decision::decode_record(7, members, records[1].second);
+        if (!tombstone || tombstone->status() != immutable::decision::state::deleted)
+            return spdk_app_stop(-EIO);
+        std::fprintf(stderr, "recovered exactly the two pending publish duties and the imported tombstone\n");
     }
     auto start = [store, paired, seed_node, node, peers](void*, disk_log* log, int result) mutable {
           if (result) return spdk_app_stop(result);

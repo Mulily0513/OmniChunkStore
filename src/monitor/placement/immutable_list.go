@@ -114,7 +114,7 @@ func backfillImmutableDecisions(ctx context.Context, store *metadata.EtcdClient,
 					return fmt.Errorf("invalid committed immutable size for key %q", row.Key)
 				}
 				size := strconv.FormatUint(uint64(decision.Size), 10)
-				stored, err := store.CompareAndPutDerived(ctx, row.Key, revision, immutableListKey(pool, string(name)), size)
+				stored, err := store.CompareAndPutDerived(ctx, row.Key, revision, immutableListKey(pool, string(name)), size, immutableMigrationFence(pool))
 				if err != nil {
 					return err
 				}
@@ -156,7 +156,7 @@ func backfillPublishedImmutable(ctx context.Context, store *metadata.EtcdClient,
 		if size > 4<<20 {
 			return fmt.Errorf("invalid committed immutable size")
 		}
-		stored, err := store.CompareAndPutDerived(ctx, key, revision, immutableListKey(pool, entry.Name), strconv.FormatUint(uint64(size), 10))
+		stored, err := store.CompareAndPutDerived(ctx, key, revision, immutableListKey(pool, entry.Name), strconv.FormatUint(uint64(size), 10), immutableMigrationFence(pool))
 		if stored || err != nil {
 			return err
 		}

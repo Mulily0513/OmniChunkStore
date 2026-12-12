@@ -1061,6 +1061,7 @@ void pg_manager::process(const osd::immutable_replica_request* request,
             response->set_state(rc); done->Run();
         };
         if (request->phase() == osd::immutable_replica_request::DECISION_COMMIT ||
+            request->phase() == osd::immutable_replica_request::DECISION_VALIDATE_READ ||
             request->phase() == osd::immutable_replica_request::DECISION_RESERVE ||
             request->phase() == osd::immutable_replica_request::DECISION_PUBLISH_MEMBER ||
             request->phase() == osd::immutable_replica_request::DECISION_REMOVE_MEMBER) {

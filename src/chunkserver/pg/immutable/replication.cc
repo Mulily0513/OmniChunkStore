@@ -68,9 +68,12 @@ void pg::resume_decision_work() {
     const auto now = spdk_get_ticks();
     if (now < _next_duty_at) return;
     _next_duty_at = now + spdk_get_ticks_hz();
-    const auto duty = _decisions->next_duty(_duty_cursor);
+    _audit_turn = !_audit_turn;
+    auto duty = _audit_turn ? _decisions->next_duty(_audit_cursor, true) : std::nullopt;
+    const bool audit = duty.has_value();
+    if (!duty) duty = _decisions->next_duty(_duty_cursor);
     if (!duty) return;
-    _duty_cursor = duty->key;
+    (audit ? _audit_cursor : _duty_cursor) = duty->key;
     osd::immutable_replica_request request;
     request.set_pool_id(_pool);
     request.set_pg_id(_id);
@@ -89,8 +92,7 @@ void pg::resume_decision_work() {
     if (trace_duty)
         SPDK_NOTICELOG("Immutable PG %lu.%lu starting decision duty on member %d remove=%d\n",
                       _pool, _id, duty->key.second, duty->remove);
-    decide(request, _decision_raft.lock(), [self = shared_from_this(), member = duty->key.second,
-                                          remove = duty->remove, trace_duty](int rc) {
+    auto complete = [self = shared_from_this(), member = duty->key.second, remove = duty->remove, trace_duty](int rc) {
         self->_duty_inflight = false;
         if (trace_duty && rc)
             SPDK_NOTICELOG("Immutable PG %lu.%lu decision duty on member %d failed: %d\n",
@@ -99,6 +101,23 @@ void pg::resume_decision_work() {
             SPDK_NOTICELOG("Immutable PG %lu.%lu acknowledged %s on member %d\n",
                            self->_pool, self->_id, remove ? "cleanup" : "publication", member);
         }
+    };
+    if (!audit) return decide(request, _decision_raft.lock(), std::move(complete));
+    auto probe = std::make_shared<osd::immutable_replica_request>(request);
+    probe->set_phase(osd::immutable_replica_request::DECISION_VERIFY);
+    const auto raft = _decision_raft.lock();
+    const auto term = raft->raft_get_current_term();
+    send(duty->key.second, std::move(probe),
+      [self = shared_from_this(), raft, term, request = std::move(request), complete = std::move(complete)](int rc) mutable {
+        if (rc != -ENOENT) {
+            self->_duty_inflight = false;
+            return;
+        }
+        if (!raft->owns_leader_completion(term)) {
+            self->_duty_inflight = false;
+            return;
+        }
+        self->decide(request, raft, std::move(complete));
     });
 }
 
@@ -123,6 +142,11 @@ void pg::decide(const osd::immutable_replica_request& request,
     decision_identity identity;
     std::copy(request.sha256().begin(), request.sha256().end(), identity.digest.begin());
     identity.size = request.expected_size();
+    if (request.phase() == osd::immutable_replica_request::DECISION_VALIDATE_READ) {
+        if (const auto rc = status(); rc) return done(rc);
+        if (const auto rc = _decisions->read_status(request.object_name()); rc) return done(rc);
+        return done(_decisions->check_committed(request.epoch(), request.object_name(), identity));
+    }
     if (request.phase() == osd::immutable_replica_request::DECISION_RESERVE) {
         return submit_decision(*raft, {decision_operation::reserve, request.epoch(),
                                        request.object_name(), identity}, std::move(done));

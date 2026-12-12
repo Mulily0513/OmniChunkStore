@@ -270,7 +270,7 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 	}); err == nil {
 		t.Fatal("late repair completion overwrote the pending delete")
 	}
-	if stored, err := persistImmutableRepairAudit(ctx, store, key, auditRevision, audit); err != nil || stored {
+	if stored, err := persistImmutableRepairAudit(ctx, store, poolID, key, auditRevision, audit); err != nil || stored {
 		t.Fatalf("stale repair audit CAS: stored=%t, err=%v", stored, err)
 	}
 	deletingRepair, found, err := getImmutableDecision(ctx, store, poolID, 0, repairObject, 1)
@@ -288,6 +288,83 @@ func TestImmutableDecisionStoreSerializesConflictingReservations(t *testing.T) {
 		t.Fatalf("repair tombstone not preserved: %+v, %t, %v", deletedRepair, found, err)
 	}
 
+	t.Run("migration fence rejects a previously read revision", func(t *testing.T) {
+		const object = "migration-fence-fixture"
+		const fencedPool = poolID + 1
+		decisionKey := immutableDecisionKey(fencedPool, 0, object)
+		indexKey := immutableListKey(fencedPool, object)
+		if stored, err := store.CompareAndPut(ctx, decisionKey, 0, "original"); err != nil || !stored {
+			t.Fatalf("seed decision: stored=%t, err=%v", stored, err)
+		}
+		_, revision, err := store.GetVersioned(ctx, decisionKey)
+		if err != nil || revision == 0 {
+			t.Fatalf("read decision: revision=%d, err=%v", revision, err)
+		}
+		fence := immutableMigrationFence(fencedPool)
+		if stored, err := store.CompareAndPut(ctx, fence, 0, "fenced"); err != nil || !stored {
+			t.Fatalf("install fence: stored=%t, err=%v", stored, err)
+		}
+		if stored, err := store.CompareAndPut(ctx, decisionKey, revision, "late", fence); err == nil || stored {
+			t.Fatalf("late decision CAS: stored=%t, err=%v", stored, err)
+		}
+		indexValue := "9"
+		if stored, err := store.CompareAndPutIndexed(ctx, decisionKey, revision, "late", indexKey, &indexValue, fence); err == nil || stored {
+			t.Fatalf("late indexed CAS: stored=%t, err=%v", stored, err)
+		}
+		if stored, err := store.CompareAndPutDerived(ctx, decisionKey, revision, indexKey, indexValue, fence); err == nil || stored {
+			t.Fatalf("late index backfill: stored=%t, err=%v", stored, err)
+		}
+		if value, current, err := store.GetVersioned(ctx, decisionKey); err != nil || value != "original" || current != revision {
+			t.Fatalf("fenced mutation changed decision: value=%q, revision=%d, err=%v", value, current, err)
+		}
+		if _, current, err := store.GetVersioned(ctx, indexKey); err != nil || current != 0 {
+			t.Fatalf("fenced mutation created index: revision=%d, err=%v", current, err)
+		}
+	})
+	t.Run("export fenced records across pages", func(t *testing.T) {
+		const exportPool = poolID + 2
+		const pg = 3
+		members := []int32{3, 5, 7}
+		seen := make(map[string]byte)
+		collect := func(name string, record []byte) error {
+			if _, present := seen[name]; present || len(record) < 38 {
+				return fmt.Errorf("duplicate or short export record for %q", name)
+			}
+			seen[name] = record[1]
+			return nil
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, collect); err == nil {
+			t.Fatal("export accepted an unfenced pool")
+		}
+		for index := 0; index < 130; index++ {
+			name := fmt.Sprintf("object/%03d", index)
+			value := `{"Epoch":1,"State":1}`
+			if index == 129 {
+				value = `{"Epoch":1,"State":3}`
+			}
+			if stored, err := store.CompareAndPut(ctx, immutableDecisionKey(exportPool, pg, name), 0, value); err != nil || !stored {
+				t.Fatalf("seed %q: stored=%t, err=%v", name, stored, err)
+			}
+		}
+		fence := immutableMigrationFence(exportPool)
+		if stored, err := store.CompareAndPut(ctx, fence, 0, "fenced"); err != nil || !stored {
+			t.Fatalf("install export fence: stored=%t, err=%v", stored, err)
+		}
+		if err := exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, collect); err != nil || len(seen) != 130 || seen["object/129"] != 4 {
+			t.Fatalf("export: count=%d, tombstone=%d, err=%v", len(seen), seen["object/129"], err)
+		}
+		_, revision, err := store.GetVersioned(ctx, fence)
+		if err != nil || revision == 0 {
+			t.Fatalf("read export fence: revision=%d, err=%v", revision, err)
+		}
+		err = exportFencedImmutableDecisions(ctx, store, exportPool, pg, 1, members, func(string, []byte) error {
+			_, err := store.CompareAndPut(ctx, fence, revision, "replaced")
+			return err
+		})
+		if err == nil || !strings.Contains(err.Error(), "fence changed") {
+			t.Fatalf("export accepted replaced fence: %v", err)
+		}
+	})
 	const changedObject = "placement-changed-during-verify"
 	if _, err := updateImmutableDecision(ctx, store, poolID, 0, changedObject, identity, false, nil, nil); err != nil {
 		t.Fatal(err)

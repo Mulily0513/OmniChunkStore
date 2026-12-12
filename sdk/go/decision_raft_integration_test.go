@@ -158,7 +158,36 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 			t.Fatalf("ReadChunk after leader failure: %q, %v", body, err)
 		}
 		return
+	case "backup-delete":
+		testDecisionBackupDelete(t, ctx, sdk.(*client), ref, payload)
+		return
 	case "verify-live":
+		if member := os.Getenv("OMNISTORE_IMMUTABLE_RAFT_FIXTURE_VERIFY_MEMBER"); member != "" {
+			id, err := strconv.Atoi(member)
+			if err != nil || id < 1 || id > 3 {
+				t.Fatalf("invalid fixture member %q", member)
+			}
+			targets, err := routes.ResolveImmutableReplicas(ctx, ref.PoolID, ref.ChunkID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, target := range targets {
+				if target.OSDID != int32(id) {
+					continue
+				}
+				request := &datapb.ReadRequest{PoolId: ref.PoolID, PgId: target.PGID,
+					ObjectName: []byte(ref.ChunkID), Length: uint64(len(payload)), ImmutableBackupEpoch: immutablePlacementEpoch}
+				reply := &datapb.ReadReply{}
+				if err := sdk.(*client).transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, reply); err != nil {
+					t.Fatalf("read repaired member %d: %v", id, err)
+				}
+				if reply.GetState() != 0 || !bytes.Equal(reply.GetData(), payload) {
+					t.Fatalf("member %d readback: state=%d, payload=%q", id, reply.GetState(), reply.GetData())
+				}
+				return
+			}
+			t.Fatalf("fixture member %d not in placement", id)
+		}
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(body, payload) {
 			t.Fatalf("ReadChunk after restart: %q, %v", body, err)
 		}
@@ -244,6 +273,70 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 			t.Fatalf("ListChunks after Delete: %+v, more=%t, marker=%q, %v", entries, more, marker, err)
 		}
 	}
+}
+
+func testDecisionBackupDelete(t *testing.T, ctx context.Context, sdk *client, ref ChunkRef, payload []byte) {
+	t.Helper()
+	if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+		t.Fatal(err)
+	}
+	defer sdk.transport.Close()
+	fault := &decisionBackupFault{}
+	switch liveHeavyweightTransport() {
+	case "tcp":
+		fault.Backend = datatcp.New(time.Second, time.Second, 0)
+		sdk.transport = transport.NewDataRPC(fault, nil)
+	case "rdma":
+		backend, err := datardma.New(time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fault.Backend = backend
+		sdk.transport = transport.NewDataRPC(nil, fault)
+	default:
+		t.Fatal("requires an explicit TCP or RDMA fixture")
+	}
+	var body []byte
+	var err error
+	for attempt := 0; attempt < 30; attempt++ {
+		body, err = sdk.ReadChunk(ctx, ref, 1, uint32(len(payload)-2))
+		if err == nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if err != nil || !bytes.Equal(body, payload[1:len(payload)-1]) || fault.validations == 0 {
+		t.Fatalf("validated backup range read: %q, %v, validations=%d", body, err, fault.validations)
+	}
+	fault.beforeValidation = func(ctx context.Context) error { return sdk.Delete(ctx, ref) }
+	body, err = sdk.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+	if fault.beforeValidation != nil || fault.deleteErr != nil || !errors.Is(err, ErrNotFound) || len(body) != 0 {
+		t.Fatalf("delete between backup fetch and validation: %q, %v, delete=%v", body, err, fault.deleteErr)
+	}
+}
+
+type decisionBackupFault struct {
+	transport.Backend
+	beforeValidation func(context.Context) error
+	validations      int
+	deleteErr        error
+}
+
+func (fault *decisionBackupFault) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	if read, ok := request.(*datapb.ReadRequest); ok && read.GetImmutableBackupEpoch() == 0 {
+		response.(*datapb.ReadReply).State = -int32(syscall.EILSEQ)
+		return nil
+	}
+	if op, ok := request.(*datapb.ImmutableReplicaRequest); ok && op.GetPhase() == datapb.ImmutableReplicaRequest_DECISION_VALIDATE_READ {
+		fault.validations++
+		if hook := fault.beforeValidation; hook != nil {
+			fault.beforeValidation = nil
+			if fault.deleteErr = hook(ctx); fault.deleteErr != nil {
+				return fault.deleteErr
+			}
+		}
+	}
+	return fault.Backend.CallProto(ctx, address, service, method, request, response)
 }
 
 type skipRaftPrepare struct {

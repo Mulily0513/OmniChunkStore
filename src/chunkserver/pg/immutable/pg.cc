@@ -291,9 +291,18 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
             self->freeze(); // A failed metadata sync can leave dirty in-memory state.
         done(rc);
     };
+    if (decision_prepare) {
+        prepare(*request, [self = shared_from_this(), name, finish = std::move(finish)](int rc) {
+            if (!rc && self->_decisions->has_delete_intent(name)) {
+                finish(-ESTALE, false);
+                return;
+            }
+            finish(rc);
+        });
+        return;
+    }
     if (request->phase() == osd::immutable_replica_request::PREPARE ||
-        request->phase() == osd::immutable_replica_request::CLIENT_PREPARE ||
-        request->phase() == osd::immutable_replica_request::DECISION_PREPARE) {
+        request->phase() == osd::immutable_replica_request::CLIENT_PREPARE) {
         prepare(*request, std::move(finish)); return;
     }
     osd::immutable_record value;
@@ -364,10 +373,13 @@ int replica_status(bool frozen, const osd::immutable_config& config,
            request.primary() != config.members(0) ? -EAGAIN : 0;
 }
 
-int pg::stat(const std::string& name, uint32_t* size) const {
+int pg::stat(const std::string& name, uint32_t* size, uint64_t backup_epoch) const {
     if (_frozen) return -EAGAIN;
+    if (backup_epoch && (!_decisions || backup_epoch != _config.epoch())) return -EAGAIN;
     if (_decisions) {
-        if (const auto rc = status(); rc) return rc;
+        if (!backup_epoch) {
+            if (const auto rc = status(); rc) return rc;
+        }
         if (const auto rc = _decisions->read_status(name); rc) return rc;
     }
     const bool secondary = _node != primary();
@@ -395,7 +407,7 @@ int pg::stat(const std::string& name, uint32_t* size) const {
 void pg::read(const osd::read_request* request, osd::read_reply* response,
               google::protobuf::Closure* done, google::protobuf::RpcController* controller) {
     uint32_t size = 0;
-    int rc = stat(request->object_name(), &size);
+    int rc = stat(request->object_name(), &size, request->immutable_backup_epoch());
     if (rc) { response->set_state(rc); done->Run(); return; }
     if (request->offset() >= size || request->length() == 0) {
         response->set_state(0); done->Run(); return;

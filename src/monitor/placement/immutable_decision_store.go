@@ -15,6 +15,10 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func immutableMigrationFence(pool uint64) string {
+	return fmt.Sprintf("/immutable-migration-fences/%d", pool)
+}
+
 func immutableListKey(pool uint64, object string) string {
 	return fmt.Sprintf("/immutable-list/%d/%s", pool, object)
 }
@@ -223,7 +227,7 @@ func completeImmutableRepair(ctx context.Context, store *metadata.EtcdClient, po
 		if err != nil {
 			return err
 		}
-		if stored, err := store.CompareAndPut(ctx, key, revision, string(value)); stored || err != nil {
+		if stored, err := store.CompareAndPut(ctx, key, revision, string(value), immutableMigrationFence(pool)); stored || err != nil {
 			return err
 		}
 	}
@@ -282,9 +286,9 @@ func persistImmutableDecision(ctx context.Context, store *metadata.EtcdClient, p
 		var stored bool
 		if commit {
 			size := strconv.FormatUint(uint64(next.Size), 10)
-			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), &size)
+			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), &size, immutableMigrationFence(pool))
 		} else {
-			stored, err = store.CompareAndPut(ctx, key, revision, string(value))
+			stored, err = store.CompareAndPut(ctx, key, revision, string(value), immutableMigrationFence(pool))
 		}
 		if err != nil {
 			return immutableDecision{}, err

@@ -159,7 +159,7 @@ private:
     std::vector<int32_t> _pending_publish;
 };
 
-enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete, acknowledge_publish };
+enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete, acknowledge_publish, import_record };
 
 struct decision_command {
     decision_operation operation;
@@ -168,6 +168,7 @@ struct decision_command {
     decision_identity identity{};
     std::span<const int32_t> verified{};
     int32_t member{};
+    std::string_view imported_record{};
 };
 
 struct decision_duty {
@@ -186,14 +187,18 @@ public:
         return record == _objects.end() ? decision::state::absent : record->second.status();
     }
 
-    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor) const {
+    std::optional<decision_duty> next_duty(const std::pair<std::string, int32_t>& cursor,
+                                           bool audit = false) const {
         using key_ref = std::pair<std::string_view, int32_t>;
         std::optional<key_ref> first, next;
         const key_ref after{cursor.first, cursor.second};
         for (const auto& [object, record] : _objects) {
-            const auto members = record.status() == decision::state::deleting
-              ? record.pending_delete() : record.pending_publish();
+            if (audit && record.status() != decision::state::committed) continue;
+            const auto pending = record.pending_publish();
+            const auto members = audit ? std::span<const int32_t>(_members)
+              : record.status() == decision::state::deleting ? record.pending_delete() : pending;
             for (const auto member : members) {
+                if (audit && std::find(pending.begin(), pending.end(), member) != pending.end()) continue;
                 const key_ref key{object, member};
                 if (!first || key < *first) first = key;
                 if (key > after && (!next || key < *next)) next = key;
@@ -231,9 +236,25 @@ public:
         case decision_operation::acknowledge_publish:
             result = next.acknowledge_publish(command.epoch, command.identity, command.member, _members);
             break;
+        case decision_operation::import_record:
+            return stage_import(command.epoch, command.object, command.imported_record, std::forward<Accept>(accept));
         }
         if (result == 0) accept(std::move(object), std::move(next));
         return result;
+    }
+
+    template <typename Accept>
+    int stage_import(uint64_t epoch, std::string_view object, std::string_view encoded, Accept&& accept) const {
+        if (!epoch || epoch != _epoch) return -ESTALE;
+        if (object.empty() || object.size() > 4096 || encoded.empty() || encoded.front() != 2)
+            return -EINVAL;
+        auto imported = decision::decode_record(_epoch, _members, encoded);
+        if (!imported) return -EINVAL;
+        auto existing = _objects.find(std::string(object));
+        if (existing != _objects.end())
+            return existing->second.encode_record() == encoded ? 0 : -EEXIST;
+        accept(std::string(object), std::move(*imported));
+        return 0;
     }
 
     void install(std::string object, decision record) {

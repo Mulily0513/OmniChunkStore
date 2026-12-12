@@ -56,9 +56,9 @@ func changeImmutableDelete(ctx context.Context, store *metadata.EtcdClient, pool
 		}
 		var stored bool
 		if next.State == immutableDeleted {
-			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), nil)
+			stored, err = store.CompareAndPutIndexed(ctx, key, revision, string(value), immutableListKey(pool, object), nil, immutableMigrationFence(pool))
 		} else {
-			stored, err = store.CompareAndPut(ctx, key, revision, string(value))
+			stored, err = store.CompareAndPut(ctx, key, revision, string(value), immutableMigrationFence(pool))
 		}
 		if stored || err != nil {
 			return next, err

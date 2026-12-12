@@ -127,15 +127,15 @@ func auditImmutableReplica(ctx context.Context, store *metadata.EtcdClient, veri
 		}
 	}
 	if len(decision.PendingRepair) != 0 {
-		_, _ = persistImmutableRepairAudit(ctx, store, key, revision, decision)
+		_, _ = persistImmutableRepairAudit(ctx, store, pool, key, revision, decision)
 	}
 	return key
 }
 
-func persistImmutableRepairAudit(ctx context.Context, store *metadata.EtcdClient, key string, revision int64, decision immutableDecision) (bool, error) {
+func persistImmutableRepairAudit(ctx context.Context, store *metadata.EtcdClient, pool uint64, key string, revision int64, decision immutableDecision) (bool, error) {
 	value, err := json.Marshal(decision)
 	if err != nil {
 		return false, err
 	}
-	return store.CompareAndPut(ctx, key, revision, string(value))
+	return store.CompareAndPut(ctx, key, revision, string(value), immutableMigrationFence(pool))
 }

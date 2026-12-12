@@ -49,7 +49,7 @@ public:
     void repair_decision_member(std::shared_ptr<raft_server_t> raft, int64_t term,
                                 std::shared_ptr<osd::immutable_replica_request> request,
                                 decision_identity identity, int target, int source_index, completion done);
-    int stat(const std::string&, uint32_t*) const;
+    int stat(const std::string&, uint32_t*, uint64_t backup_epoch = 0) const;
     int list(const std::string&, const std::string&, uint32_t,
              std::vector<object_store::object_info>*, bool*) const;
     void stop(completion);
@@ -77,6 +77,8 @@ private:
     std::shared_ptr<const decision_store> _decisions;
     std::weak_ptr<raft_server_t> _decision_raft;
     std::pair<std::string, int32_t> _duty_cursor;
+    std::pair<std::string, int32_t> _audit_cursor;
+    bool _audit_turn{};
     uint64_t _next_duty_at{};
     bool _duty_inflight{};
 };

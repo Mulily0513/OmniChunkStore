@@ -34,7 +34,7 @@ message write_request {
 }
 
 message immutable_replica_request {
-    enum Phase { PREPARE = 0; PUBLISH = 1; REMOVE = 2; VERIFY = 3; CLIENT_PREPARE = 4; CLIENT_PUBLISH = 5; REPAIR_SOURCE = 6; DECISION_VERIFY = 7; DECISION_COMMIT = 8; DECISION_RESERVE = 9; DECISION_PREPARE = 10; DECISION_PUBLISH = 11; DECISION_PUBLISH_MEMBER = 12; DECISION_REMOVE = 13; DECISION_REMOVE_MEMBER = 14; DECISION_REPAIR_SOURCE = 15; }
+    enum Phase { PREPARE = 0; PUBLISH = 1; REMOVE = 2; VERIFY = 3; CLIENT_PREPARE = 4; CLIENT_PUBLISH = 5; REPAIR_SOURCE = 6; DECISION_VERIFY = 7; DECISION_COMMIT = 8; DECISION_RESERVE = 9; DECISION_PREPARE = 10; DECISION_PUBLISH = 11; DECISION_PUBLISH_MEMBER = 12; DECISION_REMOVE = 13; DECISION_REMOVE_MEMBER = 14; DECISION_REPAIR_SOURCE = 15; DECISION_VALIDATE_READ = 16; }
     uint64 pool_id = 1;
     uint64 pg_id = 2;
     bytes object_name = 3;
@@ -60,6 +60,7 @@ message read_request {
     uint64 offset = 4;
     uint64 length = 5;
     string traceparent = 6;
+    uint64 immutable_backup_epoch = 7;
 }
 
 message read_reply {
