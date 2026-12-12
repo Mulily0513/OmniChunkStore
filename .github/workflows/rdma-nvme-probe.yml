@@ -32,6 +32,15 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
 
+          mkdir -p spdk payload
+          git -C spdk init -q
+          git -C spdk remote add origin https://github.com/spdk/spdk.git
+          git -C spdk fetch --depth 1 origin 40a5c2189767d8624461ce1066219124ea17471e
+          git -C spdk checkout --detach FETCH_HEAD
+          git -C spdk submodule update --init --depth 1 dpdk isa-l
+          tar -C spdk --exclude=.git -czf payload/spdk.tar.gz .
+          genisoimage -quiet -R -V SPDK_SOURCE -o spdk-source.iso payload
+
           image=noble-server-cloudimg-amd64.img
           images=https://cloud-images.ubuntu.com/noble/current
           curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
@@ -48,7 +57,7 @@ jobs:
                 #!/usr/bin/env bash
                 set -euxo pipefail
                 trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
-                export DEBIAN_FRONTEND=noninteractive
+                export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
                 sed -i -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' -e 's|http://security.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' /etc/apt/sources.list.d/ubuntu.sources
                 apt=(apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::https::Timeout=25 -o Acquire::Languages=none -o Dpkg::Use-Pty=0)
                 "${apt[@]}" update -q
@@ -79,14 +88,12 @@ jobs:
                 if [[ -L "$device/driver" ]]; then echo "${device##*/}" > "$device/driver/unbind"; fi
                 echo "${device##*/}" > /sys/bus/pci/drivers_probe
                 test "$(basename "$(readlink "$device/driver")")" = vfio-pci
-                "${apt[@]}" install -y --no-install-recommends build-essential git autoconf automake libtool meson ninja-build nasm pkg-config python3-pyelftools libaio-dev libnuma-dev libssl-dev uuid-dev
+                "${apt[@]}" install -y --no-install-recommends build-essential autoconf automake libtool meson ninja-build nasm pkg-config python3-pyelftools libaio-dev libnuma-dev libssl-dev uuid-dev
                 mkdir /opt/spdk
+                mkdir /mnt/spdk-source
+                mount -o ro /dev/disk/by-label/SPDK_SOURCE /mnt/spdk-source
+                tar -xzf /mnt/spdk-source/spdk.tar.gz -C /opt/spdk
                 cd /opt/spdk
-                git init -q
-                git remote add origin https://github.com/spdk/spdk.git
-                git fetch --depth 1 origin 40a5c2189767d8624461ce1066219124ea17471e
-                git checkout --detach FETCH_HEAD
-                git submodule update --init --depth 1 dpdk isa-l
                 ./configure --disable-tests --disable-unit-tests --disable-apps --disable-werror --without-crypto --without-ocf
                 make -j2
                 echo 128 > /sys/kernel/mm/hugepages/hugepages-2048kB/nr_hugepages
@@ -94,8 +101,7 @@ jobs:
                 ulimit -l unlimited
                 timeout 45 ./build/examples/hello_world -r "trtype:PCIe traddr:${device##*/}" | tee /tmp/spdk-nvme.log
                 grep -Fx 'Hello world!' /tmp/spdk-nvme.log
-                printf '%s\n' RDMA_NVME_RUNNER_PROBE_PASS
-          output: {all: '| tee -a /var/log/cloud-init-output.log /dev/ttyS0'}
+                printf '%s\n' RDMA_NVME_RUNNER_PROBE_PASS >/dev/console
           runcmd:
             - [/usr/local/bin/check-lab-devices]
           CLOUD
@@ -106,6 +112,7 @@ jobs:
             -serial stdio \
             -drive file=guest.qcow2,if=virtio,format=qcow2 \
             -drive file=seed.img,if=virtio,format=raw,readonly=on \
+            -drive file=spdk-source.iso,if=virtio,format=raw,readonly=on \
             -nic user,model=e1000 \
             -drive file=nvme.raw,if=none,id=labnvme,format=raw \
             -device nvme,drive=labnvme,serial=omnilab,addr=06 | tee guest-console.log
