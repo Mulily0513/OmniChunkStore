@@ -672,16 +672,18 @@ replication_action core::advance_replication(raft_node_id_t peer, peer_progress&
             progress.probe_from(retry_index(current, _log.last()));
         return recovering || (first > 1 && first - 1 > current)
                  ? replication_action::retry : replication_action::report_failure;
-    case replication_reply::accepted:
+    case replication_reply::accepted: {
         if (current < 0 || current > _log.last())
             return replication_action::invalid;
-        if (current < progress.matched() || (!recovering && current == progress.matched()))
+        const bool behind = heartbeat && current < _log.stable();
+        if (current < progress.matched() || (!recovering && !behind && current == progress.matched()))
             return replication_action::ignore;
         progress.probe_from(current + 1);
         progress.record_durable(current);
-        if (recovering)
+        if (recovering || behind)
             return replication_action::retry;
         return heartbeat ? replication_action::ignore : replication_action::check_commit;
+    }
     case replication_reply::needs_snapshot:
         break;
     }

@@ -112,8 +112,12 @@ func putWithRaft(ctx context.Context, routes *routing.Client, dataRPC *transport
 	if err := callLeader(datapb.ImmutableReplicaRequest_DECISION_RESERVE); err != nil {
 		return fmt.Errorf("reserve through Raft: %w", err)
 	}
-	if err := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_DECISION_PREPARE); err != nil {
-		return fmt.Errorf("prepare Raft replicas: %w", err)
+	prepareErr := replicate(ctx, dataRPC, targets, epoch, object, payload, digest, size, datapb.ImmutableReplicaRequest_DECISION_PREPARE)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if prepareErr != nil && !canVerifyAfterPrepare(prepareErr) {
+		return fmt.Errorf("prepare Raft replicas: %w", prepareErr)
 	}
 	if err := callLeader(datapb.ImmutableReplicaRequest_DECISION_COMMIT); err != nil {
 		return fmt.Errorf("commit through Raft: %w", err)
@@ -275,11 +279,25 @@ func replicateCount(ctx context.Context, dataRPC *transport.DataRPC, targets []r
 	for range targets {
 		if err := <-results; err == nil {
 			succeeded++
-		} else if firstErr == nil {
+		} else if firstErr == nil || (phase == datapb.ImmutableReplicaRequest_DECISION_PREPARE &&
+			canVerifyAfterPrepare(firstErr) && !canVerifyAfterPrepare(err)) {
 			firstErr = err
 		}
 	}
 	return succeeded, firstErr
+}
+
+func canVerifyAfterPrepare(err error) bool {
+	if errors.Is(err, transport.ErrUnknownOutcome) {
+		return false
+	}
+	if errors.Is(err, transport.ErrConnect) || errors.Is(err, transport.ErrNoEndpoint) ||
+		errors.Is(err, datardma.ErrNotSent) {
+		return true
+	}
+	var reply *status.StatusError
+	return errors.As(err, &reply) && reply.Service == status.ServiceOSD &&
+		reply.Status == status.StatusRetryLater
 }
 
 func callReplica(ctx context.Context, dataRPC *transport.DataRPC, target routing.Target, request *datapb.ImmutableReplicaRequest) error {

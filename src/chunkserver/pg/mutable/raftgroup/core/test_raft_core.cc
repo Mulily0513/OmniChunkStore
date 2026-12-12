@@ -472,9 +472,15 @@ static void test_replication_replies()
             "a delayed success cannot rewind the probe during recovery");
     require(step(replication_reply::accepted, 4, 5, true) == replication_action::retry,
             "a recovery probe at the current match can resume dispatch");
-    require(step(replication_reply::accepted, 4, 5) == replication_action::ignore &&
-            step(replication_reply::accepted, 6, 6, false, true) == replication_action::ignore &&
-            progress.matched() == 6, "duplicates and heartbeat responses do not trigger commit directly");
+    require(step(replication_reply::accepted, 4, 5) == replication_action::ignore,
+            "duplicate append responses do not trigger commit");
+    require(step(replication_reply::accepted, 6, 5, false, true) == replication_action::retry &&
+            progress.matched() == 5 && progress.next() == 6,
+            "a reconnected peer confirming its old prefix must catch up without a new proposal");
+    require(step(replication_reply::accepted, 6, 6, false, true) == replication_action::retry &&
+            progress.matched() == 6 && progress.next() == 7, "heartbeat can resume a partial catch-up");
+    require(step(replication_reply::accepted, 9, 8, false, true) == replication_action::ignore,
+            "a caught-up heartbeat does not trigger commit directly");
     require(step(replication_reply::needs_snapshot, 0, 0) == replication_action::send_snapshot &&
             progress.matched() == 0, "partial installation invalidates the old durable match");
     require(leader.begin_snapshot_transfer(2, 4) &&

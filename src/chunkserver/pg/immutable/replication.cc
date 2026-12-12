@@ -18,6 +18,10 @@ struct rpc_call {
     uint32_t shard;
     completion done;
     void complete() {
+        if (std::getenv("OMNISTORE_TEST_TRACE_DECISION_DUTY") &&
+            (controller.Failed() || response.state()))
+            SPDK_NOTICELOG("Immutable replica %s RPC: transport=%s state=%d\n",
+                           request->Phase_Name(request->phase()).c_str(), controller.ErrorText().c_str(), response.state());
         int rc = controller.Failed() ? -EAGAIN : response.state();
         auto callback = std::move(done);
         core_sharded::get_core_sharded().invoke_on(shard,
@@ -28,7 +32,12 @@ struct rpc_call {
 void pg::send(int node, std::shared_ptr<osd::immutable_replica_request> op, completion done) {
     if (node == _node) { replica(op.get(), [op, done = std::move(done)](int rc) { done(rc); }); return; }
     auto connection = _connections->get_connect(_shard, node);
-    if (!connection) { done(-EAGAIN); return; }
+    if (!connection) {
+        if (std::getenv("OMNISTORE_TEST_TRACE_DECISION_DUTY"))
+            SPDK_NOTICELOG("Immutable replica %s: no connection to member %d\n",
+                           op->Phase_Name(op->phase()).c_str(), node);
+        return done(-EAGAIN);
+    }
     auto* call = new rpc_call{{}, {}, std::move(op), std::move(connection), _shard, std::move(done)};
     osd::internal_rpc_service_osd_Stub stub(call->connection.get());
     stub.process_immutable_replica(&call->controller, call->request.get(), &call->response,
@@ -48,7 +57,9 @@ void pg::repair_decision_member(std::shared_ptr<raft_server_t> raft, int64_t ter
                             done = std::move(done)](int result) mutable {
         if (!result) return done(0);
         self->repair_decision_member(std::move(raft), term, std::move(request), identity, target,
-                                     source_index + 1, std::move(done));
+          source_index + 1, [result, done = std::move(done)](int next) mutable {
+              done(next == -ENOENT && (result == -EAGAIN || result == -EBUSY) ? result : next);
+          });
     });
 }
 
@@ -144,7 +155,7 @@ void pg::decide(const osd::immutable_replica_request& request,
                                      acknowledge = std::move(acknowledge)](int result) mutable {
             if (result != -ENOENT || removing) return acknowledge(result);
             auto repair = std::make_shared<osd::immutable_replica_request>(*verify);
-            repair->set_phase(osd::immutable_replica_request::REPAIR_SOURCE);
+            repair->set_phase(osd::immutable_replica_request::DECISION_REPAIR_SOURCE);
             repair->set_repair_target(target);
             self->repair_decision_member(raft, term, std::move(repair), identity, target, 0,
               [self, raft, term, verify, identity, target, acknowledge = std::move(acknowledge)](int result) mutable {

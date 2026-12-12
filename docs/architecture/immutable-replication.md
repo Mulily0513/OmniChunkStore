@@ -22,9 +22,15 @@ operations with readers. Tombstones remain after their payload is reclaimed.
 The SDK discovers the authority through `get_leader`. For a Decision Raft
 PG, it reserves the identity at the leader, sends Prepare with payload
 directly to every member, and asks the leader to commit. The leader verifies
-every durable replica before proposing Commit. Raft replicates metadata,
-not the payload. This path requires all payload copies; the legacy pool
-MinCopy setting does not enable partial-copy Decision Raft commits.
+durable replicas independently of client acknowledgements before proposing
+Commit. Raft replicates metadata, not the payload. The PG persists its
+Monitor-provided MinCopy at creation; zero means the entire placement.
+A successful Commit requires both the configured number of matching durable
+payloads and a Raft quorum for the decision. Success also waits for publication
+on the serving leader. Unfinished members remain durable publication duties.
+A missing payload can be copied directly from a remote OSD that has applied
+the same committed decision; this path does not query the legacy Monitor CAS
+table. If a source has not caught up yet, publication can retry.
 After Commit, a Publish retry uses the same identity, including after a
 leader change. Raft failures never trigger fallback to Monitor CAS.
 
@@ -32,6 +38,50 @@ Read, Stat, and Delete use the leader. A committed delete intent hides
 the object and fences republication. Persisted per-member work is retried
 after failover. List merges leader pages for all-Raft pools; mixed
 authority pools return unavailable rather than an incomplete list.
+
+Three-replica TCP/AIO validation with MinCopy=2 rejected a single durable
+payload while the Raft quorum remained online. With two durable payloads and
+the leader's Prepare withheld, it recovered the payload remotely and read
+back exact bytes from the same leader (`decision-mincopy-gate.4G5iT0`).
+Strict Soft-RoCE/AIO accepted a write with one OSD stopped, then acknowledged
+publication on that member after it restarted and read back exact bytes
+(`decision-mincopy-rxe.Ue9XPO`). After repair, restarting Monitor and all
+three OSDs on the same disks recovered the object; Delete and a subsequent
+same-identity Put rejection also passed (`restart-result.log`).
+In a separate TCP/AIO run (`decision-pending-restart.5kq2r4`), the SDK
+completed a write with the third OSD offline. Both surviving OSDs were
+then killed before the third member's publication acknowledgment. After
+all three restarted on the same disks, the leader completed pending
+publication and the SDK read back exact bytes without another write.
+The same pending-publication crash window passed with strict Soft-RoCE/AIO
+(`decision-pending-rxe.D1dDRL`) and mixed Auto (`decision-mincopy-auto.tsPuxW`,
+two dual-transport OSDs and one TCP-only OSD). Monitor stayed online in all
+three pending-publication runs. On a fresh mixed cluster, a single native Auto
+SDK instance passed Mutable write/stat/read/delete and Immutable Decision Raft
+put/conflict/read/stat/list/delete, including rejection of a Put after Delete
+(`decision-dual-pool.aLmw91`).
+
+JuiceFS linked the workspace SDK and used a real three-replica Decision Raft
+pool. TCP Object and FileSystem integration passed (`decision-juicefs-tcp.5lLrAk`).
+Strict Soft-RoCE Object integration passed encrypted I/O, empty/small/max-size
+objects, 16-way reads with retries disabled, and cancellation
+(`decision-juicefs-rdma-ready.lMunwJ`). The first RDMA run waited only for the
+leader of PG 1.2 and failed on initial PG readiness and concurrent reads
+(`decision-juicefs-rdma.doJjVJ`); neither failure reproduced when the same
+binary ran after all three PGs elected leaders. That does not independently
+explain the first concurrent-read failure. These binaries predate the final
+SDK `UnknownOutcome` classification guard.
+
+TCP/AIO with the heartbeat catch-up fix passed Delete while the third replica
+was offline after a MinCopy=2 write. The returning member acknowledged cleanup
+without acknowledging publication; the object remained unreadable and the same
+ID could not be recreated (`decision-delete-catchup.Je0YAB`). The standalone
+Raft Core test fails on the previous implementation when a peer acknowledges
+only its old durable prefix and no new proposal arrives. The fixed core
+dispatches replication without committing on the heartbeat itself. This fixes
+a demonstrated catch-up gap, not necessarily every cause of the earlier
+intermittent cleanup timeout. Mutable cached-leader failover on the same OSD
+build passed readback and subsequent writes (`mutable-catchup-regression.vVUxh4`).
 
 ### Legacy Monitor authority
 

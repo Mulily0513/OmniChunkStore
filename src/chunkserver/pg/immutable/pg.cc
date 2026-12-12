@@ -236,11 +236,19 @@ int pg::verify_prepared(const osd::immutable_replica_request& request) const {
 }
 
 void pg::replica(const osd::immutable_replica_request* request, completion done) {
-    if (const int rc = replica_status(_frozen, _config, *request, bool(_decisions))) { done(rc); return; }
+    const bool trace_remove = request->phase() == osd::immutable_replica_request::DECISION_REMOVE &&
+                              std::getenv("OMNISTORE_TEST_TRACE_DECISION_DUTY");
+    if (const int rc = replica_status(_frozen, _config, *request, bool(_decisions))) {
+        if (trace_remove)
+            SPDK_NOTICELOG("Immutable PG %lu.%lu remove fenced: frozen=%d decision=%d epoch=%lu requested=%lu\n",
+                           _pool, _id, _frozen, bool(_decisions), _config.epoch(), request->epoch());
+        return done(rc);
+    }
     if (request->object_name().empty() || request->object_name().size() > 4096 ||
         !osd::immutable_replica_request_Phase_IsValid(request->phase())) { done(-EINVAL); return; }
     auto name = request->object_name();
-    if (request->phase() == osd::immutable_replica_request::REPAIR_SOURCE) {
+    if (request->phase() == osd::immutable_replica_request::REPAIR_SOURCE ||
+        request->phase() == osd::immutable_replica_request::DECISION_REPAIR_SOURCE) {
         repair_source(*request, std::move(done)); return;
     }
     if (request->phase() == osd::immutable_replica_request::VERIFY ||
@@ -267,7 +275,14 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     if (_readers.contains(name)) { done(-EBUSY); return; }
     if (request->phase() == osd::immutable_replica_request::DECISION_REMOVE) {
         if (!request->data().empty()) return done(-EINVAL);
-        if (!_decisions->has_delete_intent(name)) return done(-EAGAIN);
+        if (!_decisions->has_delete_intent(name)) {
+            if (trace_remove) {
+                const auto raft = _decision_raft.lock();
+                SPDK_NOTICELOG("Immutable PG %lu.%lu remove awaiting intent: raft=%d index=%ld\n",
+                               _pool, _id, bool(raft), raft ? raft->raft_get_current_idx() : 0L);
+            }
+            return done(-EAGAIN);
+        }
     }
     if (!_replica_busy.insert(name).second) { done(-EBUSY); return; }
     auto finish = [self = shared_from_this(), name, done = std::move(done)](int rc, bool mutation = true) {
@@ -339,9 +354,9 @@ int replica_status(bool frozen, const osd::immutable_config& config,
     const bool decision_phase = request.phase() == osd::immutable_replica_request::DECISION_VERIFY ||
                                 request.phase() == osd::immutable_replica_request::DECISION_PREPARE ||
                                 request.phase() == osd::immutable_replica_request::DECISION_PUBLISH ||
-                                request.phase() == osd::immutable_replica_request::DECISION_REMOVE;
-    if (request.phase() != osd::immutable_replica_request::REPAIR_SOURCE &&
-        decision_backed != decision_phase) return -EAGAIN;
+                                request.phase() == osd::immutable_replica_request::DECISION_REMOVE ||
+                                request.phase() == osd::immutable_replica_request::DECISION_REPAIR_SOURCE;
+    if (decision_backed != decision_phase) return -EAGAIN;
     // -ESTALE is exposed as ErrDeleted by the SDK and must only describe a
     // durable per-Chunk tombstone. A frozen PG (e.g. after ENOSPC), outdated
     // epoch or wrong Primary must reject the request without claiming deletion.
