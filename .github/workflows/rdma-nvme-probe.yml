@@ -1,0 +1,94 @@
+name: RDMA and NVMe runner probe
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - ci/rdma-nvme-probe
+    paths:
+      - .github/workflows/rdma-nvme-probe.yml
+  pull_request:
+    paths:
+      - .github/workflows/rdma-nvme-probe.yml
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Boot a KVM guest and check RXE and PCIe NVMe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir rdma-nvme-probe
+          cd rdma-nvme-probe
+          uname -sr
+          lscpu
+          ls -l /dev/kvm
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+
+          image=noble-server-cloudimg-amd64.img
+          images=https://cloud-images.ubuntu.com/noble/current
+          curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
+          awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
+          qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 8G
+          truncate -s 256M nvme.raw
+
+          cat > user-data <<'CLOUD'
+          #cloud-config
+          write_files:
+            - path: /usr/local/bin/check-lab-devices
+              permissions: '0755'
+              content: |
+                #!/usr/bin/env bash
+                set -euxo pipefail
+                export DEBIAN_FRONTEND=noninteractive
+                apt-get update -q
+                apt-get install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils pciutils
+                interface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
+                test -n "$interface"
+                modprobe rdma_rxe
+                rdma link add rxe0 type rxe netdev "$interface"
+                rdma link show rxe0/1 | grep -E 'state ACTIVE.*physical_state LINK_UP'
+                ibv_devices | grep -w rxe0
+                device=/sys/bus/pci/devices/0000:00:06.0
+                grep -Fx 0x010802 "$device/class"
+                grep -Fx 0x1b36 "$device/vendor"
+                modprobe vfio enable_unsafe_noiommu_mode=1
+                test "$(cat /sys/module/vfio/parameters/enable_unsafe_noiommu_mode)" = Y
+                modprobe vfio-pci
+                echo vfio-pci > "$device/driver_override"
+                if [[ -L "$device/driver" ]]; then echo "${device##*/}" > "$device/driver/unbind"; fi
+                echo "${device##*/}" > /sys/bus/pci/drivers_probe
+                test "$(basename "$(readlink "$device/driver")")" = vfio-pci
+                printf '%s\n' RDMA_NVME_RUNNER_PROBE_PASS
+          runcmd:
+            - [bash, -c, '/usr/local/bin/check-lab-devices >/dev/ttyS0 2>&1']
+          power_state:
+            mode: poweroff
+            timeout: 60
+          CLOUD
+          printf 'instance-id: rdma-nvme-probe\nlocal-hostname: rdma-nvme-probe\n' > meta-data
+          cloud-localds seed.img user-data meta-data
+          sudo timeout 600 qemu-system-x86_64 \
+            -machine pc,accel=kvm -cpu host -smp 2 -m 2048 -display none \
+            -serial "file:$PWD/guest-console.log" \
+            -drive file=guest.qcow2,if=virtio,format=qcow2 \
+            -drive file=seed.img,if=virtio,format=raw,readonly=on \
+            -nic user,model=e1000 \
+            -drive file=nvme.raw,if=none,id=labnvme,format=raw \
+            -device nvme,drive=labnvme,serial=omnilab,addr=06
+          grep -xF RDMA_NVME_RUNNER_PROBE_PASS <(tr -d '\r' < guest-console.log)
+
+      - name: Upload guest console
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdma-nvme-guest-console
+          path: ${{ runner.temp }}/rdma-nvme-probe/guest-console.log
+          if-no-files-found: warn
