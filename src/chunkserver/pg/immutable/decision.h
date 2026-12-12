@@ -52,7 +52,7 @@ public:
     static std::optional<decision> decode_record(uint64_t epoch, std::span<const int32_t> members,
                                                   std::string_view bytes) {
         constexpr size_t header_size = 38;
-        if (!epoch || bytes.size() < header_size || (bytes[0] != 1 && bytes[0] != 2) ||
+        if (!epoch || bytes.size() < header_size || bytes[0] != 2 ||
             (bytes.size() - header_size) % 4 != 0 || (bytes.size() - header_size) / 4 > members.size())
             return std::nullopt;
         auto status = static_cast<unsigned char>(bytes[1]);
@@ -60,10 +60,9 @@ public:
             return std::nullopt;
         decision record(epoch);
         record._state = static_cast<state>(status);
-        const bool legacy = bytes[0] == 1;
         const bool has_members = bytes.size() > header_size;
         if ((!has_members && record._state == state::deleting) ||
-            (has_members && record._state != state::deleting && (legacy || record._state != state::committed)))
+            (has_members && record._state != state::deleting && record._state != state::committed))
             return std::nullopt;
         bytes.remove_prefix(2);
         auto read = [&]() {
@@ -88,8 +87,6 @@ public:
                 return std::nullopt;
             pending.push_back(static_cast<int32_t>(member));
         }
-        if (legacy && record._state == state::committed)
-            pending.assign(members.begin(), members.end());
         return record;
     }
 
@@ -159,7 +156,7 @@ private:
     std::vector<int32_t> _pending_publish;
 };
 
-enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete, acknowledge_publish, import_record };
+enum class decision_operation { reserve, commit, begin_delete, acknowledge_delete, acknowledge_publish };
 
 struct decision_command {
     decision_operation operation;
@@ -168,7 +165,6 @@ struct decision_command {
     decision_identity identity{};
     std::span<const int32_t> verified{};
     int32_t member{};
-    std::string_view imported_record{};
 };
 
 struct decision_duty {
@@ -236,25 +232,9 @@ public:
         case decision_operation::acknowledge_publish:
             result = next.acknowledge_publish(command.epoch, command.identity, command.member, _members);
             break;
-        case decision_operation::import_record:
-            return stage_import(command.epoch, command.object, command.imported_record, std::forward<Accept>(accept));
         }
         if (result == 0) accept(std::move(object), std::move(next));
         return result;
-    }
-
-    template <typename Accept>
-    int stage_import(uint64_t epoch, std::string_view object, std::string_view encoded, Accept&& accept) const {
-        if (!epoch || epoch != _epoch) return -ESTALE;
-        if (object.empty() || object.size() > 4096 || encoded.empty() || encoded.front() != 2)
-            return -EINVAL;
-        auto imported = decision::decode_record(_epoch, _members, encoded);
-        if (!imported) return -EINVAL;
-        auto existing = _objects.find(std::string(object));
-        if (existing != _objects.end())
-            return existing->second.encode_record() == encoded ? 0 : -EEXIST;
-        accept(std::string(object), std::move(*imported));
-        return 0;
     }
 
     void install(std::string object, decision record) {

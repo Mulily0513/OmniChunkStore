@@ -362,16 +362,3 @@ func (c *monitorClient) pgReplicas(ctx context.Context, id int32) (*msg.GetPgOsd
 	}
 	return nil, unexpectedResponse(response, "PG replica placement")
 }
-
-func (c *monitorClient) backfillListIndex(ctx context.Context, poolID uint64) error {
-	response, err := c.request(ctx, &msg.Request{Union: &msg.Request_ImmutableListBackfillRequest{
-		ImmutableListBackfillRequest: &msg.ImmutableListBackfillRequest{PoolId: poolID},
-	}})
-	if err != nil {
-		return err
-	}
-	if !response.GetImmutableListBackfillResponse().GetReady() {
-		return unexpectedResponse(response, "pool backfill-list-index")
-	}
-	return nil
-}

@@ -424,11 +424,7 @@ func ProcessCreatePoolMessage(ctx context.Context, client *etcdapi.EtcdClient, n
 
 	key := fmt.Sprintf("%s%d", config.ConfigPoolsKeyPrefix, pid)
 
-	if mode == msg.PoolMode_IMMUTABLE {
-		err = client.NewTxn().Put(key, string(pc_buf)).Put(immutableListReadyKey(uint64(pid)), "1").Commit(ctx)
-	} else {
-		err = client.Put(ctx, key, string(pc_buf))
-	}
+	err = client.Put(ctx, key, string(pc_buf))
 	if err != nil {
 		delete(AllPools.pools, PoolID(pid))
 		poolConf.RwMutex.Unlock()

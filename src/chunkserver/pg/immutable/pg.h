@@ -4,7 +4,6 @@
 #include "localstore/objectstore/object_store.h"
 #include "runtime/memory/dma_buffer_pool.h"
 #include "transport/generated/internal_osd.pb.h"
-#include <array>
 #include <memory>
 #include <map>
 #include <set>
@@ -32,25 +31,9 @@ public:
        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     const osd::immutable_config& config() const { return _config; }
     void persist_decision_activation(std::function<void(int)> complete);
-    void persist_migration_activation(const decision_store& store, uint64_t fence_revision,
-                                      const std::array<unsigned char, 32>& digest, completion complete);
-    void fence_legacy_migration(completion complete);
-    int visit_fenced_legacy_records(
-        const std::function<int(const std::string&, const osd::immutable_record&)>& visit) const;
     int primary() const { return _config.members(0); }
     int status() const;
     bool uses_decision_raft() const { return bool(_decisions); }
-    bool has_legacy_migration_fence() const { return _legacy_migration_fenced; }
-    bool can_stage_migration() const {
-        return _legacy_migration_fenced && _migration_fence_durable && !_migration_fence_syncing && !_decisions;
-    }
-    void stage_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft);
-    void import_staged_migration(uint64_t fence_revision, std::vector<std::pair<std::string, std::string>> records,
-                                 const std::array<unsigned char, 32>& digest, completion complete);
-    using migration_authorizer = std::function<void(uint64_t pool, uint64_t pg, uint64_t epoch, uint64_t fence_revision,
-                                                     std::array<unsigned char, 32> digest, completion complete)>;
-    void activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest,
-                                   const migration_authorizer& authorize, completion complete);
     void freeze() { _frozen = true; }
     void use_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft) {
         _decisions = std::move(store);
@@ -72,10 +55,6 @@ public:
     void stop(completion);
     static std::string digest(std::string_view);
 private:
-    static constexpr auto legacy_migration_fence = "immutable_legacy_migration_fence";
-    void persist_config(osd::immutable_config config, completion complete);
-    void stop_storage(completion done);
-    void finish_migration_sync(completion complete, int result);
     void send(int, std::shared_ptr<osd::immutable_replica_request>, completion);
     int record(const std::string&, osd::immutable_record*) const;
     int verify_prepared(const osd::immutable_replica_request&) const;
@@ -95,13 +74,7 @@ private:
     // Async read pins prevent reclamation without serializing immutable readers.
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};
-    bool _stopping{false};
-    bool _legacy_migration_fenced{false};
-    bool _migration_fence_syncing{false};
-    completion _stop_after_migration_sync;
-    bool _migration_fence_durable{false};
     std::shared_ptr<const decision_store> _decisions;
-    std::shared_ptr<const decision_store> _staged_decisions;
     std::weak_ptr<raft_server_t> _decision_raft;
     std::pair<std::string, int32_t> _duty_cursor;
     std::pair<std::string, int32_t> _audit_cursor;
@@ -115,7 +88,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete,
-            bool requires_decision_raft = false, int32_t min_copy = 0);
+            int32_t min_copy);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<connect_cache> connections,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,

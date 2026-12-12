@@ -17,15 +17,11 @@
 // #include "spdk/blob_bdev.h"
 // #include "spdk/blob.h"
 #include "spdk/log.h"
-
-SPDK_LOG_REGISTER_COMPONENT(osd)
 #include "spdk/string.h"
 #include "localstore/core/blob_manager.h"
-#include "localstore/objectstore/blob_recovery.h"
 #include "localstore/storage_manager.h"
 #include "pg/mutable/raftgroup/disk_log.h"
 #include "pg/mutable/raftgroup/pg_group.h"
-#include "pg/mutable/runtime.h"
 #include "pg/immutable/decision_proposal.h"
 #include "pg/immutable/pg.h"
 #include "runtime/memory/dma_buffer_pool.h"
@@ -34,7 +30,6 @@ SPDK_LOG_REGISTER_COMPONENT(osd)
 #include "pg/mutable/raftgroup/raft.h"
 
 #include <csignal>
-#include <thread>
 #include <unistd.h>
 #include "runtime/md5.h"
 
@@ -95,7 +90,6 @@ struct decision_raft_test {
     explicit decision_raft_test(int node) : group(node, nullptr, 20, 100, 150) {}
     pg_group_t group;
     std::shared_ptr<raft_server_t> raft;
-    std::shared_ptr<immutable::decision_store> store;
     unsigned submitted{};
     bool waiting{};
     bool restarting{};
@@ -107,21 +101,6 @@ struct decision_raft_test {
 
     static int poll(void* arg) {
         auto& test = *static_cast<decision_raft_test*>(arg);
-        if (std::getenv("OMNISTORE_EMPTY_MIGRATION")) {
-            if (!test.raft->raft_is_leader() || test.waiting) return SPDK_POLLER_IDLE;
-            test.waiting = true;
-            const auto digest = test.store->migration_content_digest(42, {});
-            if (!digest || test.store->has_durable_migration_seal(42, *digest)) {
-                spdk_app_stop(-EIO);
-                return SPDK_POLLER_BUSY;
-            }
-            immutable::import_migration_records(test.raft, test.store, 7, 42, {}, *digest, [](int result) {
-                if (result) return spdk_app_stop(result);
-                std::fprintf(stderr, "empty migration seal is durable\n");
-                if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-            });
-            return SPDK_POLLER_BUSY;
-        }
         if (!test.delayed_verifications.empty() && test.raft->raft_is_leader() &&
             test.raft->raft_get_current_term() > test.verification_term) {
             auto callbacks = std::move(test.delayed_verifications);
@@ -145,7 +124,7 @@ struct decision_raft_test {
             }, &test);
             return SPDK_POLLER_BUSY;
         }
-        const unsigned limit = test.restarting ? 3 : 6;
+        const unsigned limit = test.restarting ? 3 : 9;
         if (!test.raft->raft_is_leader() || test.waiting || test.submitted == limit) return SPDK_POLLER_IDLE;
         const auto step = test.submitted++;
         test.waiting = true;
@@ -160,6 +139,14 @@ struct decision_raft_test {
             command.operation = operation::acknowledge_publish;
             command.member = 1;
         }
+        if (step == 5) {
+            command.operation = operation::begin_delete;
+            command.object = "removed";
+        } else if (step > 5) {
+            command.operation = operation::acknowledge_delete;
+            command.object = "removed";
+            command.member = step - 5;
+        }
         auto completed = [&test, step](int rc) {
             if (rc != (step == 1 ? -EEXIST : 0)) return spdk_app_stop(-EIO);
             if (test.paired) {
@@ -172,8 +159,8 @@ struct decision_raft_test {
                 test.waiting = false;
                 return;
             }
-            if (step == 5) {
-                std::fprintf(stderr, "Raft committed the decision, one publish acknowledgement and an imported tombstone\n");
+            if (step == 8) {
+                std::fprintf(stderr, "Raft committed the decision, one publish acknowledgement and a tombstone\n");
                 if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
                 return;
             }
@@ -183,7 +170,7 @@ struct decision_raft_test {
             if (!test.checked_stale_verification) {
                 test.verification_term = test.raft->raft_get_current_term();
                 immutable::commit_verified(test.raft, command.epoch, std::string(command.object), identity,
-                  members, members.size(), [&test](int32_t, auto done) { test.delayed_verifications.push_back(std::move(done)); },
+                  members, 2, [&test](int32_t, auto done) { test.delayed_verifications.push_back(std::move(done)); },
                   [&test](int rc) {
                       if (rc != err::PG_NOT_LEADER) return spdk_app_stop(-EIO);
                       test.checked_stale_verification = true;
@@ -195,24 +182,13 @@ struct decision_raft_test {
                 return SPDK_POLLER_BUSY;
             }
             immutable::commit_verified(test.raft, command.epoch, std::string(command.object), identity,
-              members, members.size(), [](int32_t member, auto done) { done(member == 3 ? -EAGAIN : 0); },
+              members, 2, [](int32_t member, auto done) { done(member == 1 ? 0 : -EAGAIN); },
               [raft = test.raft, epoch = command.epoch, object = std::string(command.object), identity,
                members, completed = std::move(completed)](int rc) mutable {
                   if (rc != -EAGAIN) return spdk_app_stop(-EIO);
-                  immutable::commit_verified(raft, epoch, std::move(object), identity, members, members.size(),
+                  immutable::commit_verified(raft, epoch, std::move(object), identity, std::move(members), 2,
                     [](int32_t, auto done) { done(0); }, std::move(completed));
               });
-        } else if (step == 5) {
-            auto records = test.store->snapshot_records();
-            std::string imported(38, '\0');
-            imported[0] = 2;
-            imported[1] = 4;
-            records.emplace_back("imported", std::move(imported));
-            std::sort(records.begin(), records.end());
-            const auto digest = test.store->migration_content_digest(42, records);
-            if (!digest) { spdk_app_stop(-EIO); return SPDK_POLLER_BUSY; }
-            immutable::import_migration_records(test.raft, test.store, command.epoch, 42,
-                                                std::move(records), *digest, std::move(completed));
         } else {
             immutable::submit_decision(*test.raft, command, std::move(completed));
         }
@@ -246,19 +222,8 @@ static void test_decision_raft(kvstore& kv) {
     const auto rc = store->recover();
     if (rc) return spdk_app_stop(rc);
     if (!g_mkfs) {
-        if (std::getenv("OMNISTORE_EMPTY_MIGRATION")) {
-            const auto digest = store->migration_content_digest(42, {});
-            if (!digest || !store->snapshot_records().empty() || !store->has_durable_migration_seal(42, *digest) ||
-                store->has_durable_migration_seal(43, *digest)) return spdk_app_stop(-EIO);
-            std::fprintf(stderr, "recovered empty migration seal with zero records\n");
-            storage_fini([](void*, int result) {
-                core_sharded::stop_all();
-                spdk_app_stop(result);
-            }, nullptr);
-            return;
-        }
         const auto records = store->snapshot_records();
-        if (records.size() != 3 || records.front().first != "first" || records[1].first != "imported") return spdk_app_stop(-EIO);
+        if (records.size() != 3 || records.front().first != "first" || records[1].first != "removed") return spdk_app_stop(-EIO);
         const auto record = immutable::decision::decode_record(7, members, records.front().second);
         const std::array<int32_t, 2> remaining{2, 3};
         if (!record || record->status() != immutable::decision::state::committed ||
@@ -266,27 +231,12 @@ static void test_decision_raft(kvstore& kv) {
         const auto tombstone = immutable::decision::decode_record(7, members, records[1].second);
         if (!tombstone || tombstone->status() != immutable::decision::state::deleted)
             return spdk_app_stop(-EIO);
-        const std::array<unsigned char, 32> expected_digest{
-            0xec, 0x2c, 0x9f, 0xa9, 0x3a, 0x67, 0x08, 0x09,
-            0x92, 0x7a, 0xe9, 0x24, 0xf2, 0xd2, 0x36, 0xc5,
-            0xb3, 0xba, 0xc9, 0x39, 0xef, 0x89, 0xdf, 0x72,
-            0xe1, 0x80, 0xe9, 0xff, 0x50, 0xaa, 0xa8, 0x9d,
-        };
-        if (store->durable_migration_digest(42) != expected_digest ||
-            !store->has_durable_migration_seal(42, expected_digest) ||
-            store->has_durable_migration_seal(43, expected_digest) ||
-            store->durable_migration_digest(43) == expected_digest ||
-            store->durable_migration_digest(0)) {
-            return spdk_app_stop(-EIO);
-        }
-        std::fprintf(stderr, "recovered decision state matches the migration digest\n");
-        std::fprintf(stderr, "recovered exactly the two pending publish duties and the imported tombstone\n");
+        std::fprintf(stderr, "recovered exactly the two pending publish duties and the tombstone\n");
     }
     auto start = [store, paired, seed_node, node, peers](void*, disk_log* log, int result) mutable {
           if (result) return spdk_app_stop(result);
           auto* test = new decision_raft_test(node);
           test->paired = paired;
-          test->store = store;
           auto machine = std::make_shared<immutable::decision_state_machine>(store);
           if (!seed_node) peers.resize(1);
           auto poll_ready = [test](void*, int rc) {
@@ -329,7 +279,7 @@ static void test_decision_raft(kvstore& kv) {
                       void* arg, disk_log* log, int rc) mutable { start(arg, log, rc); };
                   make_immutable_decision_log(global_blobstore(0), global_io_channel(0), "1.2",
                                               std::move(keep_alive), nullptr, 0);
-              });
+              }, 0);
             return;
         }
         make_immutable_decision_log(global_blobstore(0), global_io_channel(0), "1.2", std::move(start), nullptr, 0);
@@ -369,16 +319,8 @@ static void test_decision_snapshot(const std::shared_ptr<immutable::decision_sto
         return;
     }
     if (phase == "publish" && !g_mkfs && records.empty()) {
-        const auto first = record.encode_record();
         if (record.begin_delete(7, members)) return spdk_app_stop(-EIO);
-        auto manifest = std::string("2");
-        if (std::getenv("OMNISTORE_SNAPSHOT_MIGRATION_SEAL")) {
-            const auto digest = store->migration_content_digest(42, {{"first", first}, {"second", record.encode_record()}});
-            if (!digest) return spdk_app_stop(-EIO);
-            manifest.push_back('\n');
-            manifest += immutable::decision_store::migration_seal(42, *digest);
-        }
-        deliver("manifest", std::move(manifest), [receiver, deliver, bytes = record.encode_record(), crash](int rc) {
+        deliver("manifest", "2", [receiver, deliver, bytes = record.encode_record(), crash](int rc) {
             if (rc) return spdk_app_stop(rc);
             receiver->finish_snapshot_install(index, term, [receiver, deliver, bytes, crash](void*, int partial_rc) {
                 if (partial_rc != -EINVAL) return spdk_app_stop(-EIO);
@@ -397,11 +339,6 @@ static void test_decision_snapshot(const std::shared_ptr<immutable::decision_sto
         auto deleting = immutable::decision::decode_record(7, members, records[1].second);
         if (!deleting || deleting->status() != immutable::decision::state::deleting)
             return spdk_app_stop(-EIO);
-        if (std::getenv("OMNISTORE_SNAPSHOT_MIGRATION_SEAL")) {
-            const auto digest = store->migration_content_digest(42, records);
-            if (!digest || !store->has_durable_migration_seal(42, *digest)) return spdk_app_stop(-EIO);
-            std::fprintf(stderr, "migration seal recovered with snapshot generation\n");
-        }
         std::fprintf(stderr, "complete published snapshot recovered\n");
         immutable::decision_state_machine sender(store);
         int result = -EIO;
@@ -428,280 +365,7 @@ static void test_decision_snapshot(const std::shared_ptr<immutable::decision_sto
     spdk_app_stop(-EINVAL);
 }
 
-struct staged_migration_test {
-    mutable_runtime runtime{1, nullptr, 20, 100, 150};
-    std::shared_ptr<immutable::pg> partition;
-    immutable::decision_store::migration_records records;
-    immutable::decision_store::migration_digest digest;
-    spdk_poller* poller{};
-
-    static int import_when_leader(void* arg) {
-        auto& test = *static_cast<staged_migration_test*>(arg);
-        auto raft = test.runtime.find_raft(0, 1, 2);
-        if (!raft || !raft->raft_is_leader()) return SPDK_POLLER_IDLE;
-        spdk_poller_unregister(&test.poller);
-        test.partition->import_staged_migration(42, std::move(test.records), test.digest, [](int rc) {
-            if (rc) return spdk_app_stop(rc);
-            std::fprintf(stderr, "staged Raft imported and sealed the manifest\n");
-            if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-        });
-        return SPDK_POLLER_BUSY;
-    }
-};
-
-static void test_staged_migration(std::shared_ptr<immutable::pg> partition, std::string_view phase) {
-    const std::array<int32_t, 1> members{1};
-    auto encoding = immutable::decision_store::create(*global_storage(0).kvs(), 1, 2, 1, members, 1);
-    immutable::decision_identity identity;
-    const auto checksum = immutable::pg::digest("payload");
-    std::copy(checksum.begin(), checksum.end(), identity.digest.begin());
-    identity.size = 7;
-    immutable::decision record(1);
-    if (record.reserve(1, identity)) return spdk_app_stop(-EIO);
-    immutable::decision_store::migration_records records{{"admitted", record.encode_record()}};
-    const auto digest = encoding->migration_content_digest(42, records);
-    if (!digest) return spdk_app_stop(-EIO);
-    auto* test = new staged_migration_test;
-    test->partition = std::move(partition);
-    test->records = std::move(records);
-    test->digest = *digest;
-    test->runtime.start([test, phase](void*, int rc) {
-        if (rc) return spdk_app_stop(rc);
-        if (phase == "stage") {
-            std::vector<::pg::osd_info_t> peers(1);
-            peers.front().node_id = 1;
-            peers.front().address = "127.0.0.1";
-            peers.front().sharded_ports[0].port = 12345;
-            return test->runtime.create_decision(0, 1, 2, std::move(peers), test->partition, [test](void*, int rc) {
-                if (rc) return spdk_app_stop(rc);
-                if (test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
-                    return spdk_app_stop(-EIO);
-                test->poller = spdk_poller_register(staged_migration_test::import_when_leader, test, 1000);
-                if (!test->poller) spdk_app_stop(-ENOMEM);
-            }, nullptr, nullptr, true);
-        }
-        if (!g_decision_raft_log) return spdk_app_stop(-ENOENT);
-        const bool stop_during_activation = phase == "activate-stop";
-        const bool staged = phase == "activate" || stop_during_activation;
-        test->runtime.load_decision(0, 1, 2, g_decision_raft_log, test->partition, [test, staged, stop_during_activation](void*, int rc) {
-            if (rc) return spdk_app_stop(rc);
-            const auto authorize = [](uint64_t pool, uint64_t pg, uint64_t epoch, uint64_t,
-                                      auto, auto complete) {
-                complete(pool == 1 && pg == 2 && epoch == 1 ? 0 : -EACCES);
-            };
-            if (staged) {
-                if (test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
-                    return spdk_app_stop(-EIO);
-                auto unauthorized = std::make_shared<int>(-EINPROGRESS);
-                test->partition->activate_staged_migration(42, test->digest, {},
-                    [unauthorized](int result) { *unauthorized = result; });
-                if (*unauthorized != -EACCES || test->partition->config().requires_decision_raft() ||
-                    test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
-                    return spdk_app_stop(-EIO);
-                auto mismatched = test->digest;
-                mismatched.front() ^= 1;
-                auto rejected = std::make_shared<int>(-EINPROGRESS);
-                test->partition->activate_staged_migration(42, mismatched, authorize, [rejected](int result) { *rejected = result; });
-                if (*rejected != -EINVAL || test->partition->config().requires_decision_raft() ||
-                    test->partition->uses_decision_raft() || test->partition->status() != -EAGAIN)
-                    return spdk_app_stop(-EIO);
-                if (stop_during_activation) {
-                    auto activated = std::make_shared<int>(-EINPROGRESS);
-                    test->partition->activate_staged_migration(42, test->digest, authorize,
-                        [activated](int result) { *activated = result; });
-                    if (*activated != -EINPROGRESS) return spdk_app_stop(-EIO);
-                    return test->partition->stop([test, activated](int result) {
-                        if (result || *activated != 0 || !test->partition->config().requires_decision_raft() ||
-                            test->partition->status() != -EAGAIN)
-                            return spdk_app_stop(-EIO);
-                        std::fprintf(stderr, "PG close drained the pending migration activation\n");
-                        if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-                    });
-                }
-                const auto* owner = spdk_get_thread();
-                const auto authorize_off_shard = [authorize](auto pool, auto pg, auto epoch, auto revision,
-                                                             auto digest, auto complete) {
-                    std::thread([authorize, pool, pg, epoch, revision, digest, complete = std::move(complete)]() mutable {
-                        authorize(pool, pg, epoch, revision, digest, std::move(complete));
-                    }).join();
-                };
-                return test->partition->activate_staged_migration(42, test->digest, authorize_off_shard, [test, owner](int rc) {
-                    if (rc || spdk_get_thread() != owner || !test->partition->uses_decision_raft()) return spdk_app_stop(-EIO);
-                    std::fprintf(stderr, "staged Raft activated on its owner after off-shard authorization\n");
-                    if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-                });
-            }
-            if (!test->partition->uses_decision_raft() || !test->partition->config().requires_decision_raft())
-                return spdk_app_stop(-EIO);
-            auto repeated = std::make_shared<int>(-EINPROGRESS);
-            test->partition->activate_staged_migration(42, test->digest, authorize, [repeated](int result) { *repeated = result; });
-            if (*repeated != 0) return spdk_app_stop(-EIO);
-            auto stale = std::make_shared<int>(-EINPROGRESS);
-            test->partition->activate_staged_migration(43, test->digest, authorize, [stale](int result) { *stale = result; });
-            if (*stale != -EINVAL) return spdk_app_stop(-EIO);
-            std::fprintf(stderr, "restarted migrated PG attached its Decision Raft\n");
-            immutable::completion late_reply;
-            auto late_result = std::make_shared<int>(-EINPROGRESS);
-            test->partition->activate_staged_migration(42, test->digest,
-                [&late_reply](auto, auto, auto, auto, auto, auto complete) { late_reply = std::move(complete); },
-                [late_result](int result) { *late_result = result; });
-            if (!late_reply || *late_result != -EINPROGRESS) return spdk_app_stop(-EIO);
-            test->partition->stop([test, late_reply = std::move(late_reply), late_result](int rc) {
-                if (rc) return spdk_app_stop(rc);
-                late_reply(0);
-                if (*late_result != -ESHUTDOWN) return spdk_app_stop(-EIO);
-                test->runtime.stop(0, [test](void*, int rc) {
-                    if (rc) return spdk_app_stop(rc);
-                    storage_fini([test](void*, int rc) {
-                        delete test;
-                        core_sharded::stop_all();
-                        spdk_app_stop(rc);
-                    }, nullptr);
-                }, nullptr);
-            });
-        }, nullptr, staged);
-    }, nullptr);
-}
-
-static spdk_blob* g_legacy_fence_partition{};
-static std::vector<localstore::object_blob_index> g_legacy_objects(1);
-
-static void test_legacy_migration_fence() {
-    auto payload = std::make_shared<runtime::memory::dma_buffer_pool>(
-      runtime::memory::dma_buffer_pool::config{.owner_shard = 0, .numa_node = -1,
-        .block_size = 4096, .block_count = 1, .alignment = 4096, .name = "legacy_fence_fixture"});
-    if (!payload->init()) return spdk_app_stop(-ENOMEM);
-    if (g_mkfs) {
-        std::vector<::pg::osd_info_t> peers(1);
-        peers.front().node_id = 1;
-        immutable::create(1, 0, 1, 2, peers, nullptr, std::move(payload),
-          [](int rc, std::shared_ptr<immutable::pg> partition) {
-              if (rc) return spdk_app_stop(rc);
-              if (partition->status() != 0) return spdk_app_stop(-EIO);
-              osd::immutable_replica_request request;
-              request.set_object_name("admitted");
-              request.set_primary(1);
-              request.set_epoch(1);
-              request.set_phase(osd::immutable_replica_request::CLIENT_PREPARE);
-              request.set_data("payload");
-              request.set_expected_size(request.data().size());
-              request.set_sha256(immutable::pg::digest(request.data()));
-              auto waiting_for_drain = std::make_shared<bool>(false);
-              partition->replica(&request, [partition, waiting_for_drain](int result) {
-                  if (result || !*waiting_for_drain) return spdk_app_stop(-EIO);
-                  partition->fence_legacy_migration([partition](int result) {
-                      if (result) return spdk_app_stop(result);
-                      unsigned count = 0;
-                      const auto rc = partition->visit_fenced_legacy_records([&count](const auto& name, const auto& record) {
-                          ++count;
-                          return name == "admitted" && record.state() == osd::immutable_record::PREPARED &&
-                                 record.sha256() == immutable::pg::digest("payload") ? 0 : -EIO;
-                      });
-                      if (rc || count != 1) return spdk_app_stop(-EIO);
-                      std::fprintf(stderr, "fenced inventory preserved the admitted record identity\n");
-                      std::fprintf(stderr, "legacy migration fence is durable after draining the admitted write\n");
-                      if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-                  });
-              });
-              partition->fence_legacy_migration([waiting_for_drain](int result) {
-                  if (result != -EAGAIN) return spdk_app_stop(-EIO);
-                  *waiting_for_drain = true;
-              });
-              request.set_object_name("not-admitted");
-              partition->replica(&request, [](int result) {
-                  if (result != -EAGAIN) spdk_app_stop(-EIO);
-              });
-          });
-        return;
-    }
-    if (!g_legacy_fence_partition) return spdk_app_stop(-ENOENT);
-    std::shared_ptr<immutable::pg> partition;
-    auto objects = g_legacy_objects.front().extract("1.2");
-    if (objects.empty()) return spdk_app_stop(-ENOENT);
-    const auto rc = immutable::restore(1, 0, 1, 2, g_legacy_fence_partition, std::move(objects.mapped()), nullptr,
-                                       std::move(payload), &partition);
-    if (rc) return spdk_app_stop(rc);
-    if (const auto* phase = std::getenv("OMNISTORE_STAGED_MIGRATION"))
-        return test_staged_migration(std::move(partition), phase);
-    if (const auto* phase = std::getenv("OMNISTORE_MIGRATION_ACTIVATION")) {
-        const std::array<int32_t, 1> members{1};
-        auto& kv = *global_storage(0).kvs();
-        auto store = immutable::decision_store::create(kv, 1, 2, 1, members, 1);
-        if (const auto result = store->recover()) return spdk_app_stop(result);
-        if (std::string_view(phase) == "verify") {
-            const auto digest = store->durable_migration_digest(42);
-            if (!digest || !store->has_durable_migration_seal(42, *digest) ||
-                !partition->config().requires_decision_raft() || partition->has_legacy_migration_fence())
-                return spdk_app_stop(-EIO);
-            std::fprintf(stderr, "migrated authority configuration recovered with its seal\n");
-            return partition->stop([](int result) {
-                if (result) return spdk_app_stop(result);
-                storage_fini([](void*, int rc) { core_sharded::stop_all(); spdk_app_stop(rc); }, nullptr);
-            });
-        }
-        if (std::string_view(phase) != "activate" || partition->config().requires_decision_raft())
-            return spdk_app_stop(-EIO);
-        immutable::decision_identity identity;
-        const auto checksum = immutable::pg::digest("payload");
-        std::copy(checksum.begin(), checksum.end(), identity.digest.begin());
-        identity.size = 7;
-        raft::entry proposal;
-        proposal.index = 1;
-        proposal.metadata = *immutable::encode_decision({immutable::decision_operation::reserve, 1, "admitted", identity});
-        store->apply(proposal, new decision_test_complete([store, partition, &kv](int io, int result) {
-            if (io || result) return spdk_app_stop(io ? io : result);
-            const auto digest = store->durable_migration_digest(42);
-            if (!digest) return spdk_app_stop(-EIO);
-            partition->persist_migration_activation(*store, 42, *digest, [](int rc) {
-                if (rc != -EINVAL) spdk_app_stop(-EIO);
-            });
-            raft::entry seal;
-            seal.index = 2;
-            seal.metadata = immutable::decision_store::migration_seal(42, *digest);
-            store->apply(seal, new decision_test_complete([store, partition, digest](int io, int result) {
-                if (io || result) return spdk_app_stop(io ? io : result);
-                partition->persist_migration_activation(*store, 42, *digest, [partition](int rc) {
-                    if (rc || partition->status() != -EAGAIN) return spdk_app_stop(-EIO);
-                    std::fprintf(stderr, "migrated authority configuration persisted without serving legacy writes\n");
-                    if (::kill(::getpid(), SIGKILL) != 0) spdk_app_stop(-errno);
-                });
-            }));
-            kv.commit([](void*, int rc) { if (rc) spdk_app_stop(rc); }, nullptr);
-        }));
-        kv.commit([](void*, int rc) { if (rc) spdk_app_stop(rc); }, nullptr);
-        return;
-    }
-    unsigned count = 0;
-    const auto inventory_rc = partition->visit_fenced_legacy_records([&count](const auto& name, const auto& record) {
-        ++count;
-        return name == "admitted" && record.state() == osd::immutable_record::PREPARED &&
-               record.sha256() == immutable::pg::digest("payload") ? 0 : -EIO;
-    });
-    if (inventory_rc || count != 1) return spdk_app_stop(-EIO);
-    std::fprintf(stderr, "recovered fenced inventory preserved the admitted record identity\n");
-    int activation_result = 0;
-    partition->persist_decision_activation([&activation_result](int result) {
-        activation_result = result;
-    });
-    if (activation_result != -EAGAIN) return spdk_app_stop(-EIO);
-    std::fprintf(stderr, "recovered migration fence rejected ordinary decision activation\n");
-    osd::immutable_replica_request request;
-    request.set_object_name("blocked");
-    request.set_primary(1);
-    request.set_epoch(1);
-    request.set_phase(osd::immutable_replica_request::CLIENT_PREPARE);
-    partition->replica(&request, [partition](int result) {
-        if (result != -EAGAIN) return spdk_app_stop(-EIO);
-        std::fprintf(stderr, "recovered legacy migration fence rejected a replica write\n");
-        partition->stop([](int result) {
-            if (result) return spdk_app_stop(result);
-            storage_fini([](void*, int rc) { core_sharded::stop_all(); spdk_app_stop(rc); }, nullptr);
-        });
-    });
-}
-
 static void test_decision_recovery(kvstore& kv) {
-    if (std::getenv("OMNISTORE_LEGACY_MIGRATION_FENCE")) return test_legacy_migration_fence();
     if (std::getenv("OMNISTORE_DECISION_RAFT")) return test_decision_raft(kv);
     const std::array<int32_t, 3> members{1, 2, 3};
     auto store = immutable::decision_store::create(kv, 1, 2, 7, members, 2);
@@ -881,16 +545,7 @@ hello_start(void *arg)
             if (!bdev) return spdk_app_stop(-ENODEV);
             g_bs_space = {{0, spdk_bdev_get_num_blocks(bdev) * spdk_bdev_get_block_size(bdev)}};
             blob_scan_handlers handlers;
-            if (std::getenv("OMNISTORE_LEGACY_MIGRATION_FENCE")) {
-                localstore::register_object_blob_recovery(handlers, g_legacy_objects);
-                handlers.emplace(blob_type::immutable_pg, blob_scan_handler{true, [](uint32_t shard, spdk_blob* blob) {
-                    const auto attributes = log_xattr::parse_xattr(blob);
-                    if (shard != 0 || !attributes || attributes->pg != "1.2" || g_legacy_fence_partition) return -EINVAL;
-                    g_legacy_fence_partition = blob;
-                    return 0;
-                }});
-            }
-            if (std::getenv("OMNISTORE_DECISION_RAFT") || std::getenv("OMNISTORE_STAGED_MIGRATION")) {
+            if (std::getenv("OMNISTORE_DECISION_RAFT")) {
                 handlers.emplace(blob_type::immutable_decision_log, blob_scan_handler{true, [](uint32_t shard, spdk_blob* blob) {
                     const auto attributes = log_xattr::parse_xattr(blob);
                     if (shard != 0 || !attributes || attributes->pg != "1.2" || g_decision_raft_log) return -EINVAL;

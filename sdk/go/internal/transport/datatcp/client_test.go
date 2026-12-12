@@ -129,8 +129,8 @@ func TestCallProtoWaitersDoNotMarshal(t *testing.T) {
 	})
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
-	err = client.CallProto(ctx, address, "osd.rpc_service_osd", "process_put",
-		&datapb.PutRequest{Data: make([]byte, 4<<20)}, &datapb.WriteReply{})
+	err = client.CallProto(ctx, address, "osd.rpc_service_osd", "process_write",
+		&datapb.WriteRequest{Data: make([]byte, 4<<20)}, &datapb.WriteReply{})
 	if !errors.Is(err, context.DeadlineExceeded) || marshaled || len(client.wireBuffers) != 0 {
 		t.Fatalf("waiter marshaled before admission: err=%v marshaled=%v idle=%d", err, marshaled, len(client.wireBuffers))
 	}
@@ -258,7 +258,7 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 
 func TestRPCMetricOperationIsBounded(t *testing.T) {
 	for method, want := range map[string]string{
-		"process_read": "read", "process_write": "write", "process_put": "put",
+		"process_read": "read", "process_write": "write",
 		"process_stat": "stat", "process_list": "list", "process_delete": "delete",
 		"client-specific-chunk-100": "other", "client-specific-chunk-200": "other", "": "other",
 	} {
@@ -275,9 +275,9 @@ func TestRPCObjectBytesUsePayloadNotWireSize(t *testing.T) {
 		want    uint64
 	}{
 		{"process_read", &datapb.ReadRequest{ObjectName: []byte("long-name"), Length: 4 * 1024 * 1024}, 4 * 1024 * 1024},
-		{"process_put", &datapb.PutRequest{Data: make([]byte, 128*1024)}, 128 * 1024},
+		{"process_write", &datapb.WriteRequest{Data: make([]byte, 128*1024)}, 128 * 1024},
 		{"process_write", &datapb.WriteRequest{Data: []byte("value")}, 5},
-		{"process_read", &datapb.PutRequest{Data: []byte("wrong-type")}, 0},
+		{"process_read", &datapb.WriteRequest{Data: []byte("wrong-type")}, 0},
 		{"unbounded-client-method", &datapb.ReadRequest{Length: 123}, 0},
 		{"process_read", &datapb.ReadRequest{}, 0},
 	} {

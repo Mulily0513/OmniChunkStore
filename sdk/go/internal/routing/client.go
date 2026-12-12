@@ -18,12 +18,11 @@ import (
 
 // Target is the resolved Protobuf data endpoint for one PG request.
 type Target struct {
-	PoolID                uint64
-	PGID                  uint64
-	OSDID                 int32
-	Endpoints             []Endpoint
-	Immutable             bool
-	ImmutableDecisionRaft bool
+	PoolID    uint64
+	PGID      uint64
+	OSDID     int32
+	Endpoints []Endpoint
+	Immutable bool
 }
 
 // Client discovers the cluster map through the Monitor protobuf RPC and then
@@ -108,22 +107,6 @@ func (c *Client) ResolveWithExcludedOSDs(
 	objectID string,
 	excludedOSDs map[int32]struct{},
 ) (Target, error) {
-	return c.resolveObject(ctx, poolID, objectID, excludedOSDs, false)
-}
-
-func (c *Client) ResolveRead(ctx context.Context, poolID uint64, objectID string,
-	excludedOSDs map[int32]struct{},
-) (Target, error) {
-	return c.resolveObject(ctx, poolID, objectID, excludedOSDs, true)
-}
-
-func (c *Client) resolveObject(
-	ctx context.Context,
-	poolID uint64,
-	objectID string,
-	excludedOSDs map[int32]struct{},
-	allowImmutableReplica bool,
-) (Target, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return Target{}, ctx.Err()
 	}
@@ -140,21 +123,6 @@ func (c *Client) resolveObject(
 	pg, err := selectPG(cluster.PGs, poolID, objectID)
 	if err != nil {
 		return Target{}, err
-	}
-	if allowImmutableReplica && pg.Immutable {
-		leader, err := c.resolvePG(ctx, cluster, poolID, pg, nil)
-		if err != nil || leader.ImmutableDecisionRaft {
-			return leader, err
-		}
-		for _, target := range immutableReplicaTargets(cluster, poolID, pg) {
-			if _, excluded := excludedOSDs[target.OSDID]; excluded {
-				continue
-			}
-			if c.transport.Supports(target.Endpoints) {
-				return target, nil
-			}
-		}
-		return Target{}, &MonitorError{Status: status.StatusOSDDown}
 	}
 	return c.resolvePG(ctx, cluster, poolID, pg, excludedOSDs)
 }
@@ -322,7 +290,7 @@ func (c *Client) resolvePG(
 			continue
 		}
 		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints,
-			Immutable: pg.Immutable, ImmutableDecisionRaft: pg.Immutable && response.GetImmutableDecisionRaft()}
+			Immutable: pg.Immutable}
 		c.mu.Lock()
 		if generation == c.generation {
 			if c.leaders == nil {
@@ -406,36 +374,6 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 		return ClusterMap{}, err
 	}
 	return result.(ClusterMap), nil
-}
-
-func (c *Client) QueryImmutableDecision(ctx context.Context, poolID, pgID, epoch uint64, objectID string) (*monitorpb.ImmutableDecisionResult, error) {
-	if poolID == 0 || epoch == 0 || objectID == "" {
-		return nil, fmt.Errorf("invalid immutable decision query")
-	}
-	request := &monitorpb.Request{Union: &monitorpb.Request_ImmutableDecisionQuery{
-		ImmutableDecisionQuery: &monitorpb.ImmutableDecisionQuery{
-			PoolId: poolID, PgId: pgID, PlacementEpoch: epoch, ObjectId: []byte(objectID),
-		},
-	}}
-	result, err := queryMonitor(ctx, c, request, func(response *monitorpb.Response) (interface{}, error) {
-		decision := response.GetImmutableDecisionResult()
-		if decision == nil {
-			return nil, fmt.Errorf("monitor did not return an immutable decision")
-		}
-		switch decision.GetState() {
-		case monitorpb.ImmutableDecisionResult_MISSING:
-			return decision, nil
-		case monitorpb.ImmutableDecisionResult_RESERVED, monitorpb.ImmutableDecisionResult_COMMITTED, monitorpb.ImmutableDecisionResult_DELETED:
-			if decision.GetPlacementEpoch() == epoch && len(decision.GetSha256()) == 32 {
-				return decision, nil
-			}
-		}
-		return nil, fmt.Errorf("invalid immutable decision for placement epoch %d", epoch)
-	})
-	if err != nil {
-		return nil, err
-	}
-	return result.(*monitorpb.ImmutableDecisionResult), nil
 }
 
 func queryMonitor(ctx context.Context, c *Client, request *monitorpb.Request, decode func(*monitorpb.Response) (interface{}, error)) (interface{}, error) {

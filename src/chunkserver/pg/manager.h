@@ -81,7 +81,6 @@ public:
         int32_t id{-1};
         uint32_t shard{};
         bool retry_missing_address{};
-        bool immutable_decision_raft{};
     };
     void locate_leader(uint64_t pool_id, uint64_t pg_id,
                        std::function<void(leader_location)> done);
@@ -89,7 +88,6 @@ public:
     void process(const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*);
     void process(std::unique_ptr<osd::write_request>, osd::write_reply*, google::protobuf::Closure*);
     void process(const osd::write_request*, osd::write_reply*, google::protobuf::Closure*);
-    void process(const osd::put_request*, osd::write_reply*, google::protobuf::Closure*);
     void process(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,
                  google::protobuf::RpcController*);
     void process(const osd::delete_request*, osd::delete_reply*, google::protobuf::Closure*);

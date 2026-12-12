@@ -16,7 +16,7 @@ package osd;
 import "node_msg.proto";
 import "chunkserver.proto";
 
-// Persisted fixed-membership configuration for the first Immutable version.
+// Persisted Decision Raft PG configuration.
 message immutable_config {
     repeated int32 members = 1;
     uint64 epoch = 2;
@@ -31,7 +31,7 @@ message immutable_record {
     bytes sha256 = 2;
     uint32 size = 3;
     uint64 epoch = 4;
-    bool client_prepared = 5;
+    reserved 5;
 }
 
 message write_cmd {

@@ -43,8 +43,6 @@ func rpcOperation(method string) string {
 		return "read"
 	case "process_write":
 		return "write"
-	case "process_put":
-		return "put"
 	case "process_stat":
 		return "stat"
 	case "process_list":
@@ -65,7 +63,7 @@ func rpcObjectBytes(method string, request gogoproto.Message) uint64 {
 		if r, ok := request.(interface{ GetLength() uint64 }); ok {
 			return r.GetLength()
 		}
-	case "process_write", "process_put":
+	case "process_write":
 		if r, ok := request.(interface{ GetData() []byte }); ok {
 			return uint64(len(r.GetData()))
 		}

@@ -176,8 +176,7 @@ void pg_manager::create_pg(
             (*existing)->freeze();
             return cb_fn(arg, -ENOTSUP);
         }
-        if (existing && (*existing)->config().requires_decision_raft() &&
-            !(*existing)->uses_decision_raft()) {
+        if (existing && !(*existing)->uses_decision_raft()) {
             if (!it->second.resume_decision_bootstrap) return cb_fn(arg, -EIO);
             auto instance = *existing;
             auto* bootstrap_log = it->second.bootstrap_log;
@@ -213,7 +212,7 @@ void pg_manager::create_pg(
                     if (result) instance->freeze();
                     complete(result, std::move(instance));
                 }, nullptr);
-          }, true, min_copy);
+          }, min_copy);
     } else {
         _mutable->create(shard_id, pool_id, pg_id, std::move(osds), _events, std::move(complete));
     }
@@ -510,18 +509,11 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
         if (rc) return cb_fn(arg, rc);
         const auto* fault = std::getenv("OMNISTORE_TEST_DECISION_BOOTSTRAP_CRASH");
         if (fault && std::string_view(fault) == "hide-active-log" && decision_log &&
-            instance->config().requires_decision_raft() && !instance->config().decision_bootstrap_pending()) {
+            !instance->config().decision_bootstrap_pending()) {
             SPDK_ERRLOG("Decision bootstrap test hiding active log for PG %lu.%lu\n", pool_id, pg_id);
             decision_log = nullptr;
         }
-        if (instance->has_legacy_migration_fence() && decision_log &&
-            !_mutable->has_decision_membership(shard_id, pool_id, pg_id)) {
-            _instances[shard_id].emplace(pg_key{pool_id, pg_id},
-              registry_entry{instance, false, generation(pool_id, pg_id), true, decision_log});
-            return cb_fn(arg, 0);
-        }
-        if (instance->config().requires_decision_raft() &&
-            instance->config().decision_bootstrap_pending() &&
+        if (instance->config().decision_bootstrap_pending() &&
             (!decision_log || !_mutable->has_decision_membership(shard_id, pool_id, pg_id))) {
             instance->freeze();
             _instances[shard_id].emplace(pg_key{pool_id, pg_id},
@@ -541,9 +533,9 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
             cb_fn(arg, 0);
         };
         if (!decision_log)
-            return publish(arg, instance->config().requires_decision_raft() ? -EUCLEAN : 0);
+            return publish(arg, -EUCLEAN);
         return _mutable->load_decision(shard_id, pool_id, pg_id, decision_log, instance,
-                                      std::move(publish), arg, instance->has_legacy_migration_fence());
+                                      std::move(publish), arg);
     }
     if (decision_log) return cb_fn(arg, -EUCLEAN);
     _mutable->restore(shard_id, pool_id, pg_id, blob, std::move(objects), _events,
@@ -672,7 +664,7 @@ int pg_manager::delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&&
 
 void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_id, pm_complete cb_fn, void *arg){
     if (auto instance = get_immutable_pg(shard_id, pool_id, pg_id)) {
-        if (instance->config().requires_decision_raft() && !instance->uses_decision_raft())
+        if (!instance->uses_decision_raft())
             return cb_fn(arg, -EAGAIN);
         if (auto raft = find_peer_raft(shard_id, pool_id, pg_id)) raft->active_raft();
         cb_fn(arg, 0);
@@ -927,11 +919,7 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
             return;
         }
 
-        if constexpr (std::is_same_v<request_type, osd::put_request>) {
-            response->set_state(-ENOTSUP); done->Run();
-        } else {
-            pg->process(request, response, done);
-        }
+        pg->process(request, response, done);
         observe_dispatch(0);
       });
     if (dispatch_rc != 0) {
@@ -944,11 +932,6 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
 }
 
 void pg_manager::process(const osd::write_request* request, osd::write_reply* response,
-                         google::protobuf::Closure* done) {
-    dispatch(request, response, done);
-}
-
-void pg_manager::process(const osd::put_request* request, osd::write_reply* response,
                          google::protobuf::Closure* done) {
     dispatch(request, response, done);
 }
@@ -1156,16 +1139,11 @@ void pg_manager::locate_leader(uint64_t pool_id, uint64_t pg_id,
     const auto rc = _shard.invoke_on(shard, [this, shard, pool_id, pg_id, done] {
         auto* entry = find_pg(shard, pool_id, pg_id);
         if (!entry) return done({err::PG_NOT_FOUND});
-        if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(entry)) {
-            if ((*pg)->uses_decision_raft()) {
-                const auto raft = find_peer_raft(shard, pool_id, pg_id);
-                const auto leader = raft ? raft->raft_get_current_leader() : -1;
-                if (leader <= 0) return done({err::PG_LEADER_UNAVAILABLE});
-                return done({0, leader, shard, true, true});
-            }
-            auto state = (*pg)->status();
-            if (state == err::PG_NOT_LEADER) state = 0;
-            return done({state, (*pg)->primary(), shard, true});
+        if (std::holds_alternative<std::shared_ptr<immutable::pg>>(*entry)) {
+            const auto raft = find_peer_raft(shard, pool_id, pg_id);
+            const auto leader = raft ? raft->raft_get_current_leader() : -1;
+            if (leader <= 0) return done({err::PG_LEADER_UNAVAILABLE});
+            return done({0, leader, shard, true});
         }
         if (auto* pg = std::get_if<std::shared_ptr<mutable_pg>>(entry)) {
             return done({0, (*pg)->leader_id(), shard});

@@ -81,60 +81,7 @@ static void test_record_recovery() {
     require(recovered && recovered->reserve(7, identity) == -ESTALE);
 }
 
-static void test_stage_import() {
-    const std::array<int32_t, 3> members{3, 5, 7};
-    immutable::decision_table table(7, members, 2);
-    using state = immutable::decision::state;
-    std::string tombstone(38, '\0');
-    tombstone[0] = 2;
-    tombstone[1] = 4;
-    size_t installed = 0;
-    auto accept = [&](std::string object, immutable::decision record) {
-        ++installed;
-        require(table.status(object) == state::absent);
-        table.install(std::move(object), std::move(record));
-    };
-    require(table.stage_import(6, "deleted", tombstone, accept) == -ESTALE);
-    require(table.stage_import(7, "deleted", tombstone.substr(0, 37), accept) == -EINVAL);
-    require(table.stage_import(7, "deleted", tombstone, accept) == 0);
-    require(table.status("deleted") == state::deleted);
-    require(table.stage_import(7, "deleted", tombstone, accept) == 0 && installed == 1);
-    tombstone[1] = 1;
-    require(table.stage_import(7, "deleted", tombstone, accept) == -EEXIST && installed == 1);
-}
-
-static void test_apply_import() {
-    const std::array<int32_t, 3> members{3, 5, 7};
-    immutable::decision_table table(7, members, 2);
-    using state = immutable::decision::state;
-    std::string tombstone(38, '\0');
-    tombstone[0] = 2;
-    tombstone[1] = 4;
-    immutable::decision_command command{immutable::decision_operation::import_record, 7, "imported"};
-    command.imported_record = tombstone;
-    raft::entry entry;
-    entry.index = 3;
-    entry.metadata = *immutable::encode_decision(command);
-    for (int failure : {-EIO, 0}) {
-        apply_result result;
-        immutable::apply_decision(table, entry, 0, new capture_apply(result),
-          [&](auto index, std::string object, immutable::decision record, state_machine_apply* complete) {
-              require(index == 3 && table.status(object) == state::absent);
-              if (!failure) table.install(std::move(object), std::move(record));
-              complete->complete(failure);
-          });
-        require(result.io == failure && table.status("imported") == (failure ? state::absent : state::deleted));
-    }
-    apply_result duplicate;
-    ++entry.index;
-    immutable::apply_decision(table, entry, 0, new capture_apply(duplicate),
-      [](auto&&...) { require(false); });
-    require(duplicate.io == 0 && duplicate.proposal == 0);
-}
-
 int main() {
-    test_stage_import();
-    test_apply_import();
     test_apply_boundary();
     test_record_recovery();
     immutable::decision record(7);
@@ -162,8 +109,7 @@ int main() {
     require(recovered_commit && std::ranges::equal(recovered_commit->pending_publish(), std::span(members).subspan(1)));
     auto legacy_commit = record.encode_record().substr(0, 38);
     legacy_commit[0] = 1;
-    auto recovered_legacy = immutable::decision::decode_record(7, members, legacy_commit);
-    require(recovered_legacy && std::ranges::equal(recovered_legacy->pending_publish(), members));
+    require(!immutable::decision::decode_record(7, members, legacy_commit));
     require(record.acknowledge_delete(7, 1) == -EINVAL);
     require(record.begin_delete(6, members) == -ESTALE);
     require(record.begin_delete(7, duplicate) == -EINVAL);

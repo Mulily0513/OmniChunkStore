@@ -6,8 +6,12 @@
 package osd
 
 import (
+	context "context"
 	fmt "fmt"
 	proto "github.com/gogo/protobuf/proto"
+	grpc "google.golang.org/grpc"
+	codes "google.golang.org/grpc/codes"
+	status "google.golang.org/grpc/status"
 	io "io"
 	math "math"
 	math_bits "math/bits"
@@ -27,13 +31,7 @@ const _ = proto.GoGoProtoPackageIsVersion3 // please upgrade the proto package
 type ImmutableReplicaRequest_Phase int32
 
 const (
-	ImmutableReplicaRequest_PREPARE                 ImmutableReplicaRequest_Phase = 0
-	ImmutableReplicaRequest_PUBLISH                 ImmutableReplicaRequest_Phase = 1
-	ImmutableReplicaRequest_REMOVE                  ImmutableReplicaRequest_Phase = 2
-	ImmutableReplicaRequest_VERIFY                  ImmutableReplicaRequest_Phase = 3
-	ImmutableReplicaRequest_CLIENT_PREPARE          ImmutableReplicaRequest_Phase = 4
-	ImmutableReplicaRequest_CLIENT_PUBLISH          ImmutableReplicaRequest_Phase = 5
-	ImmutableReplicaRequest_REPAIR_SOURCE           ImmutableReplicaRequest_Phase = 6
+	ImmutableReplicaRequest_PHASE_UNSPECIFIED       ImmutableReplicaRequest_Phase = 0
 	ImmutableReplicaRequest_DECISION_VERIFY         ImmutableReplicaRequest_Phase = 7
 	ImmutableReplicaRequest_DECISION_COMMIT         ImmutableReplicaRequest_Phase = 8
 	ImmutableReplicaRequest_DECISION_RESERVE        ImmutableReplicaRequest_Phase = 9
@@ -47,13 +45,7 @@ const (
 )
 
 var ImmutableReplicaRequest_Phase_name = map[int32]string{
-	0:  "PREPARE",
-	1:  "PUBLISH",
-	2:  "REMOVE",
-	3:  "VERIFY",
-	4:  "CLIENT_PREPARE",
-	5:  "CLIENT_PUBLISH",
-	6:  "REPAIR_SOURCE",
+	0:  "PHASE_UNSPECIFIED",
 	7:  "DECISION_VERIFY",
 	8:  "DECISION_COMMIT",
 	9:  "DECISION_RESERVE",
@@ -67,13 +59,7 @@ var ImmutableReplicaRequest_Phase_name = map[int32]string{
 }
 
 var ImmutableReplicaRequest_Phase_value = map[string]int32{
-	"PREPARE":                 0,
-	"PUBLISH":                 1,
-	"REMOVE":                  2,
-	"VERIFY":                  3,
-	"CLIENT_PREPARE":          4,
-	"CLIENT_PUBLISH":          5,
-	"REPAIR_SOURCE":           6,
+	"PHASE_UNSPECIFIED":       0,
 	"DECISION_VERIFY":         7,
 	"DECISION_COMMIT":         8,
 	"DECISION_RESERVE":        9,
@@ -91,87 +77,7 @@ func (x ImmutableReplicaRequest_Phase) String() string {
 }
 
 func (ImmutableReplicaRequest_Phase) EnumDescriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{2, 0}
-}
-
-// Complete, create-only write. Never routed through the Mutable Raft path.
-type PutRequest struct {
-	PoolId               uint64   `protobuf:"varint,1,opt,name=pool_id,json=poolId,proto3" json:"pool_id,omitempty"`
-	PgId                 uint64   `protobuf:"varint,2,opt,name=pg_id,json=pgId,proto3" json:"pg_id,omitempty"`
-	ObjectName           []byte   `protobuf:"bytes,3,opt,name=object_name,json=objectName,proto3" json:"object_name,omitempty"`
-	Data                 []byte   `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
-	Traceparent          string   `protobuf:"bytes,5,opt,name=traceparent,proto3" json:"traceparent,omitempty"`
-	XXX_NoUnkeyedLiteral struct{} `json:"-"`
-	XXX_unrecognized     []byte   `json:"-"`
-	XXX_sizecache        int32    `json:"-"`
-}
-
-func (m *PutRequest) Reset()         { *m = PutRequest{} }
-func (m *PutRequest) String() string { return proto.CompactTextString(m) }
-func (*PutRequest) ProtoMessage()    {}
-func (*PutRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{0}
-}
-func (m *PutRequest) XXX_Unmarshal(b []byte) error {
-	return m.Unmarshal(b)
-}
-func (m *PutRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
-	if deterministic {
-		return xxx_messageInfo_PutRequest.Marshal(b, m, deterministic)
-	} else {
-		b = b[:cap(b)]
-		n, err := m.MarshalToSizedBuffer(b)
-		if err != nil {
-			return nil, err
-		}
-		return b[:n], nil
-	}
-}
-func (m *PutRequest) XXX_Merge(src proto.Message) {
-	xxx_messageInfo_PutRequest.Merge(m, src)
-}
-func (m *PutRequest) XXX_Size() int {
-	return m.Size()
-}
-func (m *PutRequest) XXX_DiscardUnknown() {
-	xxx_messageInfo_PutRequest.DiscardUnknown(m)
-}
-
-var xxx_messageInfo_PutRequest proto.InternalMessageInfo
-
-func (m *PutRequest) GetPoolId() uint64 {
-	if m != nil {
-		return m.PoolId
-	}
-	return 0
-}
-
-func (m *PutRequest) GetPgId() uint64 {
-	if m != nil {
-		return m.PgId
-	}
-	return 0
-}
-
-func (m *PutRequest) GetObjectName() []byte {
-	if m != nil {
-		return m.ObjectName
-	}
-	return nil
-}
-
-func (m *PutRequest) GetData() []byte {
-	if m != nil {
-		return m.Data
-	}
-	return nil
-}
-
-func (m *PutRequest) GetTraceparent() string {
-	if m != nil {
-		return m.Traceparent
-	}
-	return ""
+	return fileDescriptor_5e8288f460907ec8, []int{1, 0}
 }
 
 type WriteRequest struct {
@@ -191,7 +97,7 @@ func (m *WriteRequest) Reset()         { *m = WriteRequest{} }
 func (m *WriteRequest) String() string { return proto.CompactTextString(m) }
 func (*WriteRequest) ProtoMessage()    {}
 func (*WriteRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{1}
+	return fileDescriptor_5e8288f460907ec8, []int{0}
 }
 func (m *WriteRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -284,7 +190,7 @@ func (m *ImmutableReplicaRequest) Reset()         { *m = ImmutableReplicaRequest
 func (m *ImmutableReplicaRequest) String() string { return proto.CompactTextString(m) }
 func (*ImmutableReplicaRequest) ProtoMessage()    {}
 func (*ImmutableReplicaRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{2}
+	return fileDescriptor_5e8288f460907ec8, []int{1}
 }
 func (m *ImmutableReplicaRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -345,7 +251,7 @@ func (m *ImmutableReplicaRequest) GetPhase() ImmutableReplicaRequest_Phase {
 	if m != nil {
 		return m.Phase
 	}
-	return ImmutableReplicaRequest_PREPARE
+	return ImmutableReplicaRequest_PHASE_UNSPECIFIED
 }
 
 func (m *ImmutableReplicaRequest) GetEpoch() uint64 {
@@ -408,7 +314,7 @@ func (m *WriteReply) Reset()         { *m = WriteReply{} }
 func (m *WriteReply) String() string { return proto.CompactTextString(m) }
 func (*WriteReply) ProtoMessage()    {}
 func (*WriteReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{3}
+	return fileDescriptor_5e8288f460907ec8, []int{2}
 }
 func (m *WriteReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -461,7 +367,7 @@ func (m *ReadRequest) Reset()         { *m = ReadRequest{} }
 func (m *ReadRequest) String() string { return proto.CompactTextString(m) }
 func (*ReadRequest) ProtoMessage()    {}
 func (*ReadRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{4}
+	return fileDescriptor_5e8288f460907ec8, []int{3}
 }
 func (m *ReadRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -551,7 +457,7 @@ func (m *ReadReply) Reset()         { *m = ReadReply{} }
 func (m *ReadReply) String() string { return proto.CompactTextString(m) }
 func (*ReadReply) ProtoMessage()    {}
 func (*ReadReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{5}
+	return fileDescriptor_5e8288f460907ec8, []int{4}
 }
 func (m *ReadReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -608,7 +514,7 @@ func (m *DeleteRequest) Reset()         { *m = DeleteRequest{} }
 func (m *DeleteRequest) String() string { return proto.CompactTextString(m) }
 func (*DeleteRequest) ProtoMessage()    {}
 func (*DeleteRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{6}
+	return fileDescriptor_5e8288f460907ec8, []int{5}
 }
 func (m *DeleteRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -677,7 +583,7 @@ func (m *DeleteReply) Reset()         { *m = DeleteReply{} }
 func (m *DeleteReply) String() string { return proto.CompactTextString(m) }
 func (*DeleteReply) ProtoMessage()    {}
 func (*DeleteReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{7}
+	return fileDescriptor_5e8288f460907ec8, []int{6}
 }
 func (m *DeleteReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -734,7 +640,7 @@ func (m *StatRequest) Reset()         { *m = StatRequest{} }
 func (m *StatRequest) String() string { return proto.CompactTextString(m) }
 func (*StatRequest) ProtoMessage()    {}
 func (*StatRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{8}
+	return fileDescriptor_5e8288f460907ec8, []int{7}
 }
 func (m *StatRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -803,7 +709,7 @@ func (m *StatReply) Reset()         { *m = StatReply{} }
 func (m *StatReply) String() string { return proto.CompactTextString(m) }
 func (*StatReply) ProtoMessage()    {}
 func (*StatReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{9}
+	return fileDescriptor_5e8288f460907ec8, []int{8}
 }
 func (m *StatReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -862,7 +768,7 @@ func (m *ListRequest) Reset()         { *m = ListRequest{} }
 func (m *ListRequest) String() string { return proto.CompactTextString(m) }
 func (*ListRequest) ProtoMessage()    {}
 func (*ListRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{10}
+	return fileDescriptor_5e8288f460907ec8, []int{9}
 }
 func (m *ListRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -945,7 +851,7 @@ func (m *ListEntry) Reset()         { *m = ListEntry{} }
 func (m *ListEntry) String() string { return proto.CompactTextString(m) }
 func (*ListEntry) ProtoMessage()    {}
 func (*ListEntry) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{11}
+	return fileDescriptor_5e8288f460907ec8, []int{10}
 }
 func (m *ListEntry) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1001,7 +907,7 @@ func (m *ListReply) Reset()         { *m = ListReply{} }
 func (m *ListReply) String() string { return proto.CompactTextString(m) }
 func (*ListReply) ProtoMessage()    {}
 func (*ListReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{12}
+	return fileDescriptor_5e8288f460907ec8, []int{11}
 }
 func (m *ListReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1065,7 +971,7 @@ func (m *GetLeaderRequest) Reset()         { *m = GetLeaderRequest{} }
 func (m *GetLeaderRequest) String() string { return proto.CompactTextString(m) }
 func (*GetLeaderRequest) ProtoMessage()    {}
 func (*GetLeaderRequest) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{13}
+	return fileDescriptor_5e8288f460907ec8, []int{12}
 }
 func (m *GetLeaderRequest) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1109,21 +1015,20 @@ func (m *GetLeaderRequest) GetPgId() uint64 {
 }
 
 type GetLeaderReply struct {
-	State                 int32    `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
-	LeaderId              int32    `protobuf:"varint,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
-	LeaderAddr            []byte   `protobuf:"bytes,3,opt,name=leader_addr,json=leaderAddr,proto3" json:"leader_addr,omitempty"`
-	LeaderPort            int32    `protobuf:"varint,4,opt,name=leader_port,json=leaderPort,proto3" json:"leader_port,omitempty"`
-	ImmutableDecisionRaft bool     `protobuf:"varint,5,opt,name=immutable_decision_raft,json=immutableDecisionRaft,proto3" json:"immutable_decision_raft,omitempty"`
-	XXX_NoUnkeyedLiteral  struct{} `json:"-"`
-	XXX_unrecognized      []byte   `json:"-"`
-	XXX_sizecache         int32    `json:"-"`
+	State                int32    `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
+	LeaderId             int32    `protobuf:"varint,2,opt,name=leader_id,json=leaderId,proto3" json:"leader_id,omitempty"`
+	LeaderAddr           []byte   `protobuf:"bytes,3,opt,name=leader_addr,json=leaderAddr,proto3" json:"leader_addr,omitempty"`
+	LeaderPort           int32    `protobuf:"varint,4,opt,name=leader_port,json=leaderPort,proto3" json:"leader_port,omitempty"`
+	XXX_NoUnkeyedLiteral struct{} `json:"-"`
+	XXX_unrecognized     []byte   `json:"-"`
+	XXX_sizecache        int32    `json:"-"`
 }
 
 func (m *GetLeaderReply) Reset()         { *m = GetLeaderReply{} }
 func (m *GetLeaderReply) String() string { return proto.CompactTextString(m) }
 func (*GetLeaderReply) ProtoMessage()    {}
 func (*GetLeaderReply) Descriptor() ([]byte, []int) {
-	return fileDescriptor_5e8288f460907ec8, []int{14}
+	return fileDescriptor_5e8288f460907ec8, []int{13}
 }
 func (m *GetLeaderReply) XXX_Unmarshal(b []byte) error {
 	return m.Unmarshal(b)
@@ -1180,16 +1085,8 @@ func (m *GetLeaderReply) GetLeaderPort() int32 {
 	return 0
 }
 
-func (m *GetLeaderReply) GetImmutableDecisionRaft() bool {
-	if m != nil {
-		return m.ImmutableDecisionRaft
-	}
-	return false
-}
-
 func init() {
 	proto.RegisterEnum("osd.ImmutableReplicaRequest_Phase", ImmutableReplicaRequest_Phase_name, ImmutableReplicaRequest_Phase_value)
-	proto.RegisterType((*PutRequest)(nil), "osd.put_request")
 	proto.RegisterType((*WriteRequest)(nil), "osd.write_request")
 	proto.RegisterType((*ImmutableReplicaRequest)(nil), "osd.immutable_replica_request")
 	proto.RegisterType((*WriteReply)(nil), "osd.write_reply")
@@ -1209,129 +1106,327 @@ func init() {
 func init() { proto.RegisterFile("chunkserver.proto", fileDescriptor_5e8288f460907ec8) }
 
 var fileDescriptor_5e8288f460907ec8 = []byte{
-	// 1017 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xc4, 0x56, 0x51, 0x6f, 0xe3, 0x44,
-	0x10, 0xc6, 0x49, 0x9c, 0xa4, 0x93, 0xa4, 0x71, 0xb7, 0xbd, 0x36, 0x97, 0x93, 0x4a, 0xe4, 0xe3,
-	0x21, 0xbc, 0x54, 0xa2, 0x70, 0x15, 0x42, 0xbc, 0xa4, 0xad, 0x11, 0x96, 0x9a, 0xb6, 0xda, 0xf6,
-	0x2a, 0xf1, 0x64, 0x6d, 0xed, 0x6d, 0x63, 0x6a, 0xc7, 0xcb, 0x7a, 0x03, 0xd7, 0x7b, 0x01, 0x7e,
-	0x01, 0x12, 0xbf, 0x81, 0x47, 0xfe, 0x03, 0xaf, 0x3c, 0xf2, 0x13, 0x50, 0x25, 0xf8, 0x15, 0x3c,
-	0xa0, 0x5d, 0xaf, 0x13, 0x27, 0x21, 0x07, 0x3a, 0xe9, 0x8e, 0xb7, 0x9d, 0x6f, 0x66, 0x76, 0xbe,
-	0x19, 0xcf, 0xcc, 0x1a, 0x36, 0xfc, 0xd1, 0x64, 0x7c, 0x97, 0x52, 0xfe, 0x35, 0xe5, 0x7b, 0x8c,
-	0x27, 0x22, 0x41, 0xe5, 0x24, 0x0d, 0xec, 0x1f, 0x0d, 0x68, 0xb0, 0x89, 0xf0, 0x38, 0xfd, 0x6a,
-	0x42, 0x53, 0x81, 0x76, 0xa0, 0xc6, 0x92, 0x24, 0xf2, 0xc2, 0xa0, 0x63, 0xf4, 0x8c, 0x7e, 0x05,
-	0x57, 0xa5, 0xe8, 0x06, 0x68, 0x13, 0x4c, 0x76, 0x2b, 0xe1, 0x92, 0x82, 0x2b, 0xec, 0xd6, 0x0d,
-	0xd0, 0xbb, 0xd0, 0x48, 0xae, 0xbf, 0xa4, 0xbe, 0xf0, 0xc6, 0x24, 0xa6, 0x9d, 0x72, 0xcf, 0xe8,
-	0x37, 0x31, 0x64, 0xd0, 0x29, 0x89, 0x29, 0x42, 0x50, 0x09, 0x88, 0x20, 0x9d, 0x8a, 0xd2, 0xa8,
-	0x33, 0xea, 0x41, 0x43, 0x70, 0xe2, 0x53, 0x46, 0x38, 0x1d, 0x8b, 0x8e, 0xd9, 0x33, 0xfa, 0x6b,
-	0xb8, 0x08, 0xd9, 0x3f, 0x1b, 0xd0, 0xfa, 0x86, 0x87, 0x82, 0xbe, 0x29, 0x5a, 0xdb, 0x50, 0x4d,
-	0x6e, 0x6e, 0x52, 0x2a, 0x14, 0xb1, 0x0a, 0xd6, 0xd2, 0x94, 0xae, 0xb9, 0x9a, 0x6e, 0x75, 0x99,
-	0xee, 0x5f, 0x26, 0x3c, 0x0e, 0xe3, 0x78, 0x22, 0xc8, 0x75, 0x24, 0x29, 0xb3, 0x28, 0xf4, 0xc9,
-	0xdb, 0xac, 0xe8, 0x27, 0x60, 0xb2, 0x11, 0x49, 0xa9, 0xe2, 0xbd, 0xbe, 0xff, 0xde, 0x5e, 0x92,
-	0x06, 0x7b, 0x2b, 0x19, 0xed, 0x9d, 0x4b, 0x5b, 0x9c, 0xb9, 0xa0, 0x2d, 0x30, 0x29, 0x4b, 0xfc,
-	0x91, 0x4a, 0xac, 0x82, 0x33, 0x01, 0x75, 0xa0, 0xc6, 0x78, 0x18, 0x13, 0x7e, 0xdf, 0xa9, 0xf5,
-	0x8c, 0xbe, 0x89, 0x73, 0x51, 0x96, 0x2e, 0x1d, 0x91, 0xfd, 0x67, 0x07, 0x9d, 0xba, 0x62, 0xa0,
-	0xa5, 0xc5, 0x32, 0xad, 0x2d, 0x95, 0x09, 0x3d, 0x85, 0x16, 0x7d, 0xc1, 0xa8, 0x2f, 0x68, 0xe0,
-	0xa5, 0xe1, 0x4b, 0xda, 0x81, 0x9e, 0xd1, 0x6f, 0xe1, 0x66, 0x0e, 0x5e, 0x84, 0x2f, 0xa9, 0x34,
-	0xe2, 0x94, 0x91, 0x90, 0x7b, 0x82, 0xf0, 0x5b, 0x2a, 0x3a, 0x0d, 0x15, 0xbe, 0x99, 0x81, 0x97,
-	0x0a, 0x93, 0x46, 0x31, 0x8d, 0xaf, 0xe9, 0xd4, 0xa8, 0x99, 0x19, 0x65, 0x60, 0x66, 0x64, 0xff,
-	0x59, 0x02, 0x53, 0x65, 0x8a, 0x1a, 0x50, 0x3b, 0xc7, 0xce, 0xf9, 0x00, 0x3b, 0xd6, 0x3b, 0x4a,
-	0x78, 0x7e, 0x78, 0xe2, 0x5e, 0x7c, 0x6e, 0x19, 0x08, 0xa0, 0x8a, 0x9d, 0xe1, 0xd9, 0x95, 0x63,
-	0x95, 0xe4, 0xf9, 0xca, 0xc1, 0xee, 0x67, 0x5f, 0x58, 0x65, 0x84, 0x60, 0xfd, 0xe8, 0xc4, 0x75,
-	0x4e, 0x2f, 0xbd, 0xdc, 0xb1, 0x52, 0xc4, 0xb4, 0xbf, 0x89, 0x36, 0xa0, 0x25, 0xf5, 0x2e, 0xf6,
-	0x2e, 0xce, 0x9e, 0xe3, 0x23, 0xc7, 0xaa, 0xa2, 0x4d, 0x68, 0x1f, 0x3b, 0x47, 0xee, 0x85, 0x7b,
-	0x76, 0xea, 0xe9, 0xfb, 0x6a, 0x73, 0xe0, 0xd1, 0xd9, 0x70, 0xe8, 0x5e, 0x5a, 0x75, 0xb4, 0x05,
-	0xd6, 0x14, 0xc4, 0xce, 0x85, 0x83, 0xaf, 0x1c, 0x6b, 0x6d, 0x0e, 0xcd, 0x83, 0xc3, 0x3c, 0xaa,
-	0xc3, 0x37, 0xd0, 0x13, 0xd8, 0x59, 0x44, 0xbd, 0xa1, 0x33, 0x3c, 0x74, 0xb0, 0xd5, 0x9c, 0x8b,
-	0xa9, 0x93, 0x6c, 0xa1, 0x2e, 0x6c, 0x2f, 0x80, 0xb9, 0xc3, 0xfa, 0x82, 0xae, 0x98, 0x55, 0x7b,
-	0x4e, 0x77, 0x35, 0x38, 0x71, 0x8f, 0x07, 0x97, 0x8e, 0x87, 0x9d, 0xc1, 0xb1, 0x65, 0xd9, 0x4f,
-	0xa1, 0x91, 0x0f, 0x2b, 0x8b, 0xee, 0x65, 0x43, 0xa5, 0x82, 0x08, 0xaa, 0xba, 0xdd, 0xc4, 0x99,
-	0x60, 0xff, 0x61, 0x40, 0x93, 0x53, 0x12, 0xbc, 0xed, 0x89, 0xde, 0x86, 0x6a, 0x44, 0xc7, 0xb7,
-	0x62, 0xa4, 0x66, 0xa3, 0x82, 0xb5, 0xf4, 0xef, 0x53, 0x8d, 0x3e, 0x82, 0xed, 0xd9, 0x08, 0x5d,
-	0x13, 0xff, 0x6e, 0xc2, 0xbc, 0x6c, 0x52, 0x6a, 0xea, 0xa6, 0xad, 0xa9, 0xf6, 0x50, 0x29, 0x1d,
-	0xa9, 0xb3, 0x0f, 0x00, 0x74, 0x9a, 0x2b, 0x6b, 0x31, 0x1d, 0xe1, 0xd2, 0x6c, 0x84, 0xed, 0xef,
-	0x0d, 0x58, 0x0f, 0x68, 0x44, 0xdf, 0xdc, 0xce, 0x5b, 0xc8, 0xb8, 0xb2, 0xbc, 0xc7, 0x0e, 0xa0,
-	0x39, 0xa5, 0xb0, 0x9a, 0xbd, 0x05, 0xe5, 0x54, 0x70, 0x4d, 0x5e, 0x1e, 0xed, 0x6f, 0xa1, 0x29,
-	0x55, 0xff, 0x27, 0x71, 0xd0, 0x04, 0x5e, 0x59, 0x74, 0xb5, 0x74, 0x4a, 0x6a, 0xe9, 0xa8, 0xb3,
-	0xfd, 0x93, 0x01, 0xcd, 0x28, 0x4c, 0x5f, 0x97, 0xf9, 0x36, 0x54, 0x19, 0xa7, 0x37, 0xe1, 0x0b,
-	0x4d, 0x5a, 0x4b, 0x12, 0x8f, 0x09, 0xbf, 0xa3, 0x5c, 0x2f, 0x69, 0x2d, 0x49, 0x62, 0x51, 0x18,
-	0x87, 0xd9, 0x93, 0xd7, 0xc2, 0x99, 0xf0, 0x1f, 0xde, 0x97, 0x01, 0x80, 0x62, 0x49, 0xc7, 0x82,
-	0xdf, 0x2f, 0xd6, 0xcb, 0xf8, 0xa7, 0x17, 0x62, 0x29, 0xd3, 0x91, 0xbe, 0xe2, 0x55, 0x15, 0x7a,
-	0x1f, 0x6a, 0x32, 0x42, 0x48, 0xd3, 0x4e, 0xa9, 0x57, 0xee, 0x37, 0xf6, 0xdb, 0xea, 0x1d, 0x99,
-	0x85, 0xc6, 0xb9, 0x1e, 0x3d, 0x86, 0xfa, 0x88, 0xa4, 0x5e, 0x9c, 0xf0, 0xec, 0x83, 0xd5, 0x71,
-	0x6d, 0x44, 0xd2, 0x61, 0xc2, 0xa9, 0x7d, 0x08, 0xe8, 0x96, 0x0a, 0x2f, 0xa2, 0x24, 0xa0, 0xfc,
-	0xf5, 0x0a, 0x6b, 0xff, 0x62, 0x80, 0x35, 0x77, 0xc9, 0x6a, 0xd2, 0x4f, 0x60, 0x4d, 0x5b, 0xe9,
-	0x3b, 0x4c, 0x5c, 0xcf, 0x80, 0xac, 0xb5, 0xb4, 0x92, 0x04, 0x01, 0xcf, 0x5b, 0x2b, 0x83, 0x06,
-	0x41, 0xc0, 0x0b, 0x06, 0x2c, 0xe1, 0x59, 0x6b, 0x99, 0xb9, 0xc1, 0x79, 0xc2, 0x05, 0x3a, 0x80,
-	0x9d, 0xd9, 0x12, 0x08, 0xa8, 0x1f, 0xa6, 0x61, 0x32, 0xf6, 0x38, 0xb9, 0xc9, 0x3e, 0x62, 0x1d,
-	0x3f, 0x9a, 0xaa, 0x8f, 0xb5, 0x16, 0x93, 0x1b, 0xb1, 0xff, 0x43, 0x19, 0xda, 0x9c, 0xf9, 0x9e,
-	0xfc, 0xe1, 0x0a, 0x7d, 0xea, 0x25, 0x69, 0x80, 0x3e, 0x80, 0x06, 0xe3, 0x89, 0x4f, 0xd3, 0xd4,
-	0x63, 0x13, 0x81, 0x2c, 0x55, 0xdd, 0xc2, 0xbf, 0x57, 0x37, 0x43, 0x8a, 0xbb, 0xf4, 0x19, 0xb4,
-	0x72, 0x17, 0x05, 0x23, 0x34, 0x67, 0xb2, 0xca, 0x6d, 0x1f, 0x9a, 0xb9, 0x9b, 0x5c, 0x46, 0x68,
-	0x43, 0x59, 0x14, 0xd7, 0x6f, 0xb7, 0x5d, 0x84, 0xa4, 0xcf, 0xc7, 0xb0, 0x9e, 0xfb, 0x64, 0x4b,
-	0x00, 0x6d, 0x2a, 0x93, 0xf9, 0xa5, 0xd4, 0xdd, 0x98, 0x07, 0x17, 0xa2, 0xc9, 0x6f, 0xa2, 0xa3,
-	0x15, 0x37, 0x82, 0x8e, 0x56, 0x98, 0xd1, 0x82, 0x8f, 0xec, 0x2f, 0xed, 0x53, 0x9c, 0xc5, 0x6e,
-	0xbb, 0x08, 0x49, 0x9f, 0x4f, 0x01, 0x66, 0x4d, 0x81, 0x76, 0x94, 0x7a, 0xb9, 0xd5, 0xba, 0x8f,
-	0x96, 0x15, 0x2c, 0xba, 0x3f, 0x6c, 0xff, 0xfa, 0xb0, 0x6b, 0xfc, 0xf6, 0xb0, 0x6b, 0xfc, 0xfe,
-	0xb0, 0x6b, 0x7c, 0x67, 0x18, 0xd7, 0x55, 0xf5, 0x17, 0xfc, 0xe1, 0xdf, 0x01, 0x00, 0x00, 0xff,
-	0xff, 0x1f, 0x7c, 0x77, 0x59, 0x1a, 0x0b, 0x00, 0x00,
+	// 956 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xc4, 0x56, 0x41, 0x6f, 0xe3, 0x44,
+	0x14, 0xc6, 0xa9, 0x9d, 0xa4, 0x2f, 0x4e, 0xe3, 0x4e, 0xbb, 0xad, 0x37, 0x2b, 0x95, 0xc8, 0xcb,
+	0x21, 0x5c, 0x7a, 0x28, 0x6c, 0x85, 0x10, 0x97, 0xb4, 0xf5, 0x6a, 0x8d, 0x36, 0x6d, 0x34, 0x69,
+	0x2b, 0x71, 0xb2, 0x26, 0xf6, 0x34, 0x31, 0xb5, 0x63, 0x33, 0x9e, 0xc2, 0x76, 0x2f, 0xc0, 0x0f,
+	0xe0, 0xca, 0x2f, 0xe0, 0xb8, 0x3f, 0x84, 0x23, 0x3f, 0x80, 0x03, 0xaa, 0xc4, 0xff, 0x40, 0x33,
+	0xb6, 0x53, 0x3b, 0xa1, 0x0b, 0x5a, 0x69, 0xe1, 0xe6, 0xf7, 0xbd, 0xf7, 0xe6, 0x7d, 0xef, 0xcd,
+	0x7b, 0xcf, 0x03, 0x9b, 0xde, 0xec, 0x66, 0x7e, 0x9d, 0x52, 0xf6, 0x2d, 0x65, 0xfb, 0x09, 0x8b,
+	0x79, 0x8c, 0xd6, 0xe2, 0xd4, 0xb7, 0xde, 0x28, 0xd0, 0xfe, 0x8e, 0x05, 0x9c, 0xba, 0x8c, 0x7e,
+	0x73, 0x43, 0x53, 0x8e, 0x76, 0xa1, 0x91, 0xc4, 0x71, 0xe8, 0x06, 0xbe, 0xa9, 0xf4, 0x94, 0xbe,
+	0x8a, 0xeb, 0x42, 0x74, 0x7c, 0xb4, 0x05, 0x5a, 0x32, 0x15, 0x70, 0x4d, 0xc2, 0x6a, 0x32, 0x75,
+	0x7c, 0xf4, 0x21, 0xb4, 0xe2, 0xc9, 0xd7, 0xd4, 0xe3, 0xee, 0x9c, 0x44, 0xd4, 0x5c, 0xeb, 0x29,
+	0x7d, 0x1d, 0x43, 0x06, 0x9d, 0x92, 0x88, 0xa2, 0x1d, 0xa8, 0xc7, 0x57, 0x57, 0x29, 0xe5, 0xa6,
+	0x9a, 0x9d, 0x96, 0x49, 0x08, 0x81, 0xea, 0x13, 0x4e, 0x4c, 0x4d, 0x7a, 0xc8, 0x6f, 0xd4, 0x83,
+	0x16, 0x67, 0xc4, 0xa3, 0x09, 0x61, 0x74, 0xce, 0xcd, 0x7a, 0x4f, 0xe9, 0xaf, 0xe3, 0x32, 0x64,
+	0xbd, 0xd1, 0xe0, 0x71, 0x10, 0x45, 0x37, 0x9c, 0x4c, 0x42, 0x41, 0x39, 0x09, 0x03, 0x8f, 0xbc,
+	0x2f, 0xea, 0x05, 0x45, 0xb5, 0x44, 0xf1, 0x73, 0xd0, 0x92, 0x19, 0x49, 0xa9, 0xe4, 0xbd, 0x71,
+	0xf0, 0xd1, 0x7e, 0x9c, 0xfa, 0xfb, 0x0f, 0x32, 0xda, 0x1f, 0x09, 0x5b, 0x9c, 0xb9, 0xa0, 0x6d,
+	0xd0, 0x68, 0x12, 0x7b, 0x33, 0x99, 0x98, 0x8a, 0x33, 0x01, 0x99, 0xd0, 0x48, 0x58, 0x10, 0x11,
+	0x76, 0x6b, 0x36, 0x7a, 0x4a, 0x5f, 0xc3, 0x85, 0x28, 0x4a, 0x97, 0xce, 0xc8, 0xc1, 0xb3, 0x43,
+	0xb3, 0x29, 0x19, 0xe4, 0xd2, 0x72, 0x99, 0xd6, 0x57, 0xca, 0x84, 0x9e, 0x42, 0x9b, 0xbe, 0x4a,
+	0xa8, 0xc7, 0xa9, 0xef, 0xa6, 0xc1, 0x6b, 0x6a, 0x42, 0x4f, 0xe9, 0xb7, 0xb1, 0x5e, 0x80, 0xe3,
+	0xe0, 0x35, 0x15, 0x46, 0x8c, 0x26, 0x24, 0x60, 0x2e, 0x27, 0x6c, 0x4a, 0xb9, 0xd9, 0x92, 0xe1,
+	0xf5, 0x0c, 0x3c, 0x97, 0x98, 0x30, 0x8a, 0x68, 0x34, 0xa1, 0x0b, 0x23, 0x3d, 0x33, 0xca, 0xc0,
+	0xcc, 0xc8, 0xfa, 0xb9, 0x06, 0x9a, 0xcc, 0x14, 0x3d, 0x82, 0xcd, 0xd1, 0x8b, 0xc1, 0xd8, 0x76,
+	0x2f, 0x4e, 0xc7, 0x23, 0xfb, 0xd8, 0x79, 0xee, 0xd8, 0x27, 0xc6, 0x07, 0x68, 0x0b, 0x3a, 0x27,
+	0xf6, 0xb1, 0x33, 0x76, 0xce, 0x4e, 0xdd, 0x4b, 0x1b, 0x3b, 0xcf, 0xbf, 0x32, 0x1a, 0x15, 0xf0,
+	0xf8, 0x6c, 0x38, 0x74, 0xce, 0x8d, 0x26, 0xda, 0x06, 0x63, 0x01, 0x62, 0x7b, 0x6c, 0xe3, 0x4b,
+	0xdb, 0x58, 0xaf, 0xa0, 0x23, 0x6c, 0x8f, 0x06, 0xd8, 0x36, 0xa0, 0x8a, 0x5e, 0x1c, 0xbd, 0x74,
+	0xc6, 0x2f, 0x8c, 0x16, 0x7a, 0x02, 0xbb, 0xcb, 0xa8, 0x3b, 0xb4, 0x87, 0x47, 0x36, 0x36, 0xf4,
+	0x4a, 0x4c, 0x6c, 0x0f, 0xcf, 0x2e, 0x6d, 0xa3, 0x8d, 0xba, 0xb0, 0xb3, 0x04, 0x16, 0x0e, 0x1b,
+	0x4b, 0xba, 0xd1, 0xc0, 0xc1, 0xee, 0xf8, 0xec, 0x02, 0x1f, 0xdb, 0x46, 0xa7, 0xa2, 0xbb, 0x1c,
+	0xbc, 0x74, 0x4e, 0x06, 0xe7, 0xb6, 0x8b, 0xed, 0xc1, 0x89, 0x61, 0x58, 0x6a, 0x53, 0x31, 0xea,
+	0xd6, 0x53, 0x68, 0x15, 0xc3, 0x95, 0x84, 0xb7, 0xa2, 0x01, 0x52, 0x4e, 0x38, 0x95, 0xdd, 0xa9,
+	0xe1, 0x4c, 0xb0, 0xfe, 0x54, 0x40, 0x67, 0x94, 0xf8, 0xff, 0xf5, 0x04, 0xee, 0x40, 0x3d, 0xa4,
+	0xf3, 0x29, 0x9f, 0xc9, 0x5e, 0x56, 0x71, 0x2e, 0xfd, 0xf3, 0x14, 0xa2, 0x4f, 0x61, 0xe7, 0xbe,
+	0xe5, 0x27, 0xc4, 0xbb, 0xbe, 0x49, 0xdc, 0xac, 0xb3, 0x1b, 0xf2, 0xa4, 0xed, 0x85, 0xf6, 0x48,
+	0x2a, 0x6d, 0xa1, 0xb3, 0x0e, 0x01, 0xf2, 0x34, 0x1f, 0xac, 0xc5, 0x62, 0xe4, 0x6a, 0xf7, 0x23,
+	0x67, 0xfd, 0xa8, 0xc0, 0x86, 0x4f, 0x43, 0xfa, 0xfe, 0x76, 0xd4, 0x52, 0xc6, 0xea, 0xea, 0xde,
+	0x39, 0x04, 0x7d, 0x41, 0xe1, 0x61, 0xf6, 0x06, 0xac, 0xa5, 0x9c, 0xe5, 0xe4, 0xc5, 0xa7, 0xf5,
+	0x3d, 0xe8, 0x42, 0xf5, 0x7f, 0x12, 0x87, 0x9c, 0xc0, 0x5b, 0x8b, 0x2e, 0x97, 0x44, 0x4d, 0x2e,
+	0x09, 0xf9, 0x6d, 0xfd, 0xa2, 0x80, 0x1e, 0x06, 0xe9, 0xbb, 0x32, 0xdf, 0x81, 0x7a, 0xc2, 0xe8,
+	0x55, 0xf0, 0x2a, 0x27, 0x9d, 0x4b, 0x02, 0x8f, 0x08, 0xbb, 0xa6, 0x2c, 0x5f, 0xaa, 0xb9, 0x24,
+	0x88, 0x85, 0x41, 0x14, 0x70, 0xd9, 0x8a, 0x6d, 0x9c, 0x09, 0xff, 0xe2, 0x7f, 0x30, 0x00, 0x90,
+	0x2c, 0xe9, 0x9c, 0xb3, 0xdb, 0xe5, 0x7a, 0x29, 0x7f, 0xb7, 0xd1, 0x57, 0x32, 0x9d, 0xe5, 0x47,
+	0xbc, 0xad, 0x42, 0x1f, 0x43, 0x43, 0x44, 0x08, 0x68, 0x6a, 0xd6, 0x7a, 0x6b, 0xfd, 0xd6, 0x41,
+	0x47, 0xee, 0xfd, 0xfb, 0xd0, 0xb8, 0xd0, 0xa3, 0xc7, 0xd0, 0x9c, 0x91, 0xd4, 0x8d, 0x62, 0x96,
+	0x5d, 0x58, 0x13, 0x37, 0x66, 0x24, 0x1d, 0xc6, 0x8c, 0x5a, 0x47, 0x80, 0xa6, 0x94, 0xbb, 0x21,
+	0x25, 0x3e, 0x65, 0xef, 0x56, 0x58, 0xeb, 0x27, 0x05, 0x8c, 0xca, 0x21, 0x0f, 0x93, 0x7e, 0x02,
+	0xeb, 0xb9, 0x55, 0x7e, 0x86, 0x86, 0x9b, 0x19, 0x90, 0xb5, 0x56, 0xae, 0x24, 0xbe, 0xcf, 0x8a,
+	0xd6, 0xca, 0xa0, 0x81, 0xef, 0xb3, 0x92, 0x41, 0x12, 0xb3, 0xac, 0xb5, 0xb4, 0xc2, 0x60, 0x14,
+	0x33, 0xfe, 0xa5, 0xda, 0xd4, 0x8c, 0xfa, 0xc1, 0xef, 0x35, 0xe8, 0xb0, 0xc4, 0x73, 0xc5, 0xcb,
+	0x22, 0xf0, 0xa8, 0x1b, 0xa7, 0x3e, 0x7a, 0x06, 0xed, 0x84, 0xc5, 0x1e, 0x4d, 0x53, 0x57, 0x6e,
+	0x3f, 0x84, 0x64, 0xb5, 0x2a, 0xcf, 0x8c, 0xae, 0x51, 0xc1, 0x44, 0x16, 0x07, 0xa0, 0x17, 0x6e,
+	0x62, 0x4f, 0xa0, 0x4d, 0x69, 0x51, 0xde, 0x8c, 0xdd, 0x4e, 0x19, 0x12, 0x3e, 0x9f, 0xc1, 0x46,
+	0xe1, 0x93, 0xcd, 0x27, 0xda, 0x92, 0x26, 0xd5, 0x7d, 0xd1, 0xdd, 0xac, 0x82, 0x4b, 0xd1, 0x44,
+	0xb9, 0xf2, 0x68, 0xe5, 0x61, 0xcd, 0xa3, 0x95, 0xc6, 0xa7, 0xe4, 0x23, 0xae, 0x3e, 0xf7, 0x29,
+	0x8f, 0x49, 0xb7, 0x53, 0x86, 0x84, 0xcf, 0x17, 0x00, 0xf7, 0xf7, 0x85, 0x76, 0xa5, 0x7a, 0xb5,
+	0x0b, 0xba, 0x8f, 0x56, 0x15, 0x49, 0x78, 0x7b, 0xd4, 0xf9, 0xf5, 0x6e, 0x4f, 0xf9, 0xed, 0x6e,
+	0x4f, 0xf9, 0xe3, 0x6e, 0x4f, 0xf9, 0x41, 0x51, 0x26, 0x75, 0xf9, 0x76, 0xfb, 0xe4, 0xaf, 0x00,
+	0x00, 0x00, 0xff, 0xff, 0xa2, 0xa6, 0x32, 0x30, 0xd0, 0x09, 0x00, 0x00,
 }
 
-func (m *PutRequest) Marshal() (dAtA []byte, err error) {
-	size := m.Size()
-	dAtA = make([]byte, size)
-	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+// Reference imports to suppress errors if they are not otherwise used.
+var _ context.Context
+var _ grpc.ClientConn
+
+// This is a compile-time assertion to ensure that this generated file
+// is compatible with the grpc package it is being compiled against.
+const _ = grpc.SupportPackageIsVersion4
+
+// RpcServiceOsdClient is the client API for RpcServiceOsd service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://godoc.org/google.golang.org/grpc#ClientConn.NewStream.
+type RpcServiceOsdClient interface {
+	ProcessWrite(ctx context.Context, in *WriteRequest, opts ...grpc.CallOption) (*WriteReply, error)
+	ProcessRead(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*ReadReply, error)
+	ProcessDelete(ctx context.Context, in *DeleteRequest, opts ...grpc.CallOption) (*DeleteReply, error)
+	ProcessStat(ctx context.Context, in *StatRequest, opts ...grpc.CallOption) (*StatReply, error)
+	ProcessList(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListReply, error)
+	GetLeader(ctx context.Context, in *GetLeaderRequest, opts ...grpc.CallOption) (*GetLeaderReply, error)
+}
+
+type rpcServiceOsdClient struct {
+	cc *grpc.ClientConn
+}
+
+func NewRpcServiceOsdClient(cc *grpc.ClientConn) RpcServiceOsdClient {
+	return &rpcServiceOsdClient{cc}
+}
+
+func (c *rpcServiceOsdClient) ProcessWrite(ctx context.Context, in *WriteRequest, opts ...grpc.CallOption) (*WriteReply, error) {
+	out := new(WriteReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/process_write", in, out, opts...)
 	if err != nil {
 		return nil, err
 	}
-	return dAtA[:n], nil
+	return out, nil
 }
 
-func (m *PutRequest) MarshalTo(dAtA []byte) (int, error) {
-	size := m.Size()
-	return m.MarshalToSizedBuffer(dAtA[:size])
+func (c *rpcServiceOsdClient) ProcessRead(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (*ReadReply, error) {
+	out := new(ReadReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/process_read", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (m *PutRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
-	i := len(dAtA)
-	_ = i
-	var l int
-	_ = l
-	if m.XXX_unrecognized != nil {
-		i -= len(m.XXX_unrecognized)
-		copy(dAtA[i:], m.XXX_unrecognized)
+func (c *rpcServiceOsdClient) ProcessDelete(ctx context.Context, in *DeleteRequest, opts ...grpc.CallOption) (*DeleteReply, error) {
+	out := new(DeleteReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/process_delete", in, out, opts...)
+	if err != nil {
+		return nil, err
 	}
-	if len(m.Traceparent) > 0 {
-		i -= len(m.Traceparent)
-		copy(dAtA[i:], m.Traceparent)
-		i = encodeVarintChunkserver(dAtA, i, uint64(len(m.Traceparent)))
-		i--
-		dAtA[i] = 0x2a
+	return out, nil
+}
+
+func (c *rpcServiceOsdClient) ProcessStat(ctx context.Context, in *StatRequest, opts ...grpc.CallOption) (*StatReply, error) {
+	out := new(StatReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/process_stat", in, out, opts...)
+	if err != nil {
+		return nil, err
 	}
-	if len(m.Data) > 0 {
-		i -= len(m.Data)
-		copy(dAtA[i:], m.Data)
-		i = encodeVarintChunkserver(dAtA, i, uint64(len(m.Data)))
-		i--
-		dAtA[i] = 0x22
+	return out, nil
+}
+
+func (c *rpcServiceOsdClient) ProcessList(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListReply, error) {
+	out := new(ListReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/process_list", in, out, opts...)
+	if err != nil {
+		return nil, err
 	}
-	if len(m.ObjectName) > 0 {
-		i -= len(m.ObjectName)
-		copy(dAtA[i:], m.ObjectName)
-		i = encodeVarintChunkserver(dAtA, i, uint64(len(m.ObjectName)))
-		i--
-		dAtA[i] = 0x1a
+	return out, nil
+}
+
+func (c *rpcServiceOsdClient) GetLeader(ctx context.Context, in *GetLeaderRequest, opts ...grpc.CallOption) (*GetLeaderReply, error) {
+	out := new(GetLeaderReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/get_leader", in, out, opts...)
+	if err != nil {
+		return nil, err
 	}
-	if m.PgId != 0 {
-		i = encodeVarintChunkserver(dAtA, i, uint64(m.PgId))
-		i--
-		dAtA[i] = 0x10
+	return out, nil
+}
+
+// RpcServiceOsdServer is the server API for RpcServiceOsd service.
+type RpcServiceOsdServer interface {
+	ProcessWrite(context.Context, *WriteRequest) (*WriteReply, error)
+	ProcessRead(context.Context, *ReadRequest) (*ReadReply, error)
+	ProcessDelete(context.Context, *DeleteRequest) (*DeleteReply, error)
+	ProcessStat(context.Context, *StatRequest) (*StatReply, error)
+	ProcessList(context.Context, *ListRequest) (*ListReply, error)
+	GetLeader(context.Context, *GetLeaderRequest) (*GetLeaderReply, error)
+}
+
+// UnimplementedRpcServiceOsdServer can be embedded to have forward compatible implementations.
+type UnimplementedRpcServiceOsdServer struct {
+}
+
+func (*UnimplementedRpcServiceOsdServer) ProcessWrite(ctx context.Context, req *WriteRequest) (*WriteReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProcessWrite not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) ProcessRead(ctx context.Context, req *ReadRequest) (*ReadReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProcessRead not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) ProcessDelete(ctx context.Context, req *DeleteRequest) (*DeleteReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProcessDelete not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) ProcessStat(ctx context.Context, req *StatRequest) (*StatReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProcessStat not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) ProcessList(ctx context.Context, req *ListRequest) (*ListReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ProcessList not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) GetLeader(ctx context.Context, req *GetLeaderRequest) (*GetLeaderReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method GetLeader not implemented")
+}
+
+func RegisterRpcServiceOsdServer(s *grpc.Server, srv RpcServiceOsdServer) {
+	s.RegisterService(&_RpcServiceOsd_serviceDesc, srv)
+}
+
+func _RpcServiceOsd_ProcessWrite_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WriteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
 	}
-	if m.PoolId != 0 {
-		i = encodeVarintChunkserver(dAtA, i, uint64(m.PoolId))
-		i--
-		dAtA[i] = 0x8
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).ProcessWrite(ctx, in)
 	}
-	return len(dAtA) - i, nil
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/ProcessWrite",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).ProcessWrite(ctx, req.(*WriteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RpcServiceOsd_ProcessRead_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReadRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).ProcessRead(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/ProcessRead",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).ProcessRead(ctx, req.(*ReadRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RpcServiceOsd_ProcessDelete_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(DeleteRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).ProcessDelete(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/ProcessDelete",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).ProcessDelete(ctx, req.(*DeleteRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RpcServiceOsd_ProcessStat_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StatRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).ProcessStat(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/ProcessStat",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).ProcessStat(ctx, req.(*StatRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RpcServiceOsd_ProcessList_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).ProcessList(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/ProcessList",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).ProcessList(ctx, req.(*ListRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _RpcServiceOsd_GetLeader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLeaderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).GetLeader(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/GetLeader",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).GetLeader(ctx, req.(*GetLeaderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+var _RpcServiceOsd_serviceDesc = grpc.ServiceDesc{
+	ServiceName: "osd.rpc_service_osd",
+	HandlerType: (*RpcServiceOsdServer)(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "process_write",
+			Handler:    _RpcServiceOsd_ProcessWrite_Handler,
+		},
+		{
+			MethodName: "process_read",
+			Handler:    _RpcServiceOsd_ProcessRead_Handler,
+		},
+		{
+			MethodName: "process_delete",
+			Handler:    _RpcServiceOsd_ProcessDelete_Handler,
+		},
+		{
+			MethodName: "process_stat",
+			Handler:    _RpcServiceOsd_ProcessStat_Handler,
+		},
+		{
+			MethodName: "process_list",
+			Handler:    _RpcServiceOsd_ProcessList_Handler,
+		},
+		{
+			MethodName: "get_leader",
+			Handler:    _RpcServiceOsd_GetLeader_Handler,
+		},
+	},
+	Streams:  []grpc.StreamDesc{},
+	Metadata: "chunkserver.proto",
 }
 
 func (m *WriteRequest) Marshal() (dAtA []byte, err error) {
@@ -2026,16 +2121,6 @@ func (m *GetLeaderReply) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 		i -= len(m.XXX_unrecognized)
 		copy(dAtA[i:], m.XXX_unrecognized)
 	}
-	if m.ImmutableDecisionRaft {
-		i--
-		if m.ImmutableDecisionRaft {
-			dAtA[i] = 1
-		} else {
-			dAtA[i] = 0
-		}
-		i--
-		dAtA[i] = 0x28
-	}
 	if m.LeaderPort != 0 {
 		i = encodeVarintChunkserver(dAtA, i, uint64(m.LeaderPort))
 		i--
@@ -2072,36 +2157,6 @@ func encodeVarintChunkserver(dAtA []byte, offset int, v uint64) int {
 	dAtA[offset] = uint8(v)
 	return base
 }
-func (m *PutRequest) Size() (n int) {
-	if m == nil {
-		return 0
-	}
-	var l int
-	_ = l
-	if m.PoolId != 0 {
-		n += 1 + sovChunkserver(uint64(m.PoolId))
-	}
-	if m.PgId != 0 {
-		n += 1 + sovChunkserver(uint64(m.PgId))
-	}
-	l = len(m.ObjectName)
-	if l > 0 {
-		n += 1 + l + sovChunkserver(uint64(l))
-	}
-	l = len(m.Data)
-	if l > 0 {
-		n += 1 + l + sovChunkserver(uint64(l))
-	}
-	l = len(m.Traceparent)
-	if l > 0 {
-		n += 1 + l + sovChunkserver(uint64(l))
-	}
-	if m.XXX_unrecognized != nil {
-		n += len(m.XXX_unrecognized)
-	}
-	return n
-}
-
 func (m *WriteRequest) Size() (n int) {
 	if m == nil {
 		return 0
@@ -2458,9 +2513,6 @@ func (m *GetLeaderReply) Size() (n int) {
 	if m.LeaderPort != 0 {
 		n += 1 + sovChunkserver(uint64(m.LeaderPort))
 	}
-	if m.ImmutableDecisionRaft {
-		n += 2
-	}
 	if m.XXX_unrecognized != nil {
 		n += len(m.XXX_unrecognized)
 	}
@@ -2472,195 +2524,6 @@ func sovChunkserver(x uint64) (n int) {
 }
 func sozChunkserver(x uint64) (n int) {
 	return sovChunkserver(uint64((x << 1) ^ uint64((int64(x) >> 63))))
-}
-func (m *PutRequest) Unmarshal(dAtA []byte) error {
-	l := len(dAtA)
-	iNdEx := 0
-	for iNdEx < l {
-		preIndex := iNdEx
-		var wire uint64
-		for shift := uint(0); ; shift += 7 {
-			if shift >= 64 {
-				return ErrIntOverflowChunkserver
-			}
-			if iNdEx >= l {
-				return io.ErrUnexpectedEOF
-			}
-			b := dAtA[iNdEx]
-			iNdEx++
-			wire |= uint64(b&0x7F) << shift
-			if b < 0x80 {
-				break
-			}
-		}
-		fieldNum := int32(wire >> 3)
-		wireType := int(wire & 0x7)
-		if wireType == 4 {
-			return fmt.Errorf("proto: put_request: wiretype end group for non-group")
-		}
-		if fieldNum <= 0 {
-			return fmt.Errorf("proto: put_request: illegal tag %d (wire type %d)", fieldNum, wire)
-		}
-		switch fieldNum {
-		case 1:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field PoolId", wireType)
-			}
-			m.PoolId = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.PoolId |= uint64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 2:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field PgId", wireType)
-			}
-			m.PgId = 0
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				m.PgId |= uint64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-		case 3:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field ObjectName", wireType)
-			}
-			var byteLen int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				byteLen |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			if byteLen < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			postIndex := iNdEx + byteLen
-			if postIndex < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.ObjectName = append(m.ObjectName[:0], dAtA[iNdEx:postIndex]...)
-			if m.ObjectName == nil {
-				m.ObjectName = []byte{}
-			}
-			iNdEx = postIndex
-		case 4:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Data", wireType)
-			}
-			var byteLen int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				byteLen |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			if byteLen < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			postIndex := iNdEx + byteLen
-			if postIndex < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.Data = append(m.Data[:0], dAtA[iNdEx:postIndex]...)
-			if m.Data == nil {
-				m.Data = []byte{}
-			}
-			iNdEx = postIndex
-		case 5:
-			if wireType != 2 {
-				return fmt.Errorf("proto: wrong wireType = %d for field Traceparent", wireType)
-			}
-			var stringLen uint64
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				stringLen |= uint64(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			intStringLen := int(stringLen)
-			if intStringLen < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			postIndex := iNdEx + intStringLen
-			if postIndex < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			if postIndex > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.Traceparent = string(dAtA[iNdEx:postIndex])
-			iNdEx = postIndex
-		default:
-			iNdEx = preIndex
-			skippy, err := skipChunkserver(dAtA[iNdEx:])
-			if err != nil {
-				return err
-			}
-			if (skippy < 0) || (iNdEx+skippy) < 0 {
-				return ErrInvalidLengthChunkserver
-			}
-			if (iNdEx + skippy) > l {
-				return io.ErrUnexpectedEOF
-			}
-			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
-			iNdEx += skippy
-		}
-	}
-
-	if iNdEx > l {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
 }
 func (m *WriteRequest) Unmarshal(dAtA []byte) error {
 	l := len(dAtA)
@@ -4741,26 +4604,6 @@ func (m *GetLeaderReply) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
-		case 5:
-			if wireType != 0 {
-				return fmt.Errorf("proto: wrong wireType = %d for field ImmutableDecisionRaft", wireType)
-			}
-			var v int
-			for shift := uint(0); ; shift += 7 {
-				if shift >= 64 {
-					return ErrIntOverflowChunkserver
-				}
-				if iNdEx >= l {
-					return io.ErrUnexpectedEOF
-				}
-				b := dAtA[iNdEx]
-				iNdEx++
-				v |= int(b&0x7F) << shift
-				if b < 0x80 {
-					break
-				}
-			}
-			m.ImmutableDecisionRaft = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := skipChunkserver(dAtA[iNdEx:])

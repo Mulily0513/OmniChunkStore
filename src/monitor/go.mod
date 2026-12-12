@@ -68,8 +68,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20230525234030-28d5490b6b19 // indirect
 	google.golang.org/protobuf v1.30.0 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	omnistorage/sdk/go v0.0.0
 	sigs.k8s.io/yaml v1.3.0 // indirect
 )
-
-replace omnistorage/sdk/go => ../../sdk/go

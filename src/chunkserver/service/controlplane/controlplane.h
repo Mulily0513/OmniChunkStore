@@ -17,9 +17,6 @@ class connect_cache;
 
 class controlplane : public std::enable_shared_from_this<controlplane> {
 public:
-    void query_immutable_decision(msg::Request request, monitor::monitor_client::completion done) {
-        _client->submit(std::move(request), std::move(done));
-    }
     using endpoint = monitor::monitor_client::endpoint;
     controlplane(const std::vector<endpoint>& endpoints, size_t max_fail, bool auto_reconnect,
                  std::chrono::system_clock::duration log_period);

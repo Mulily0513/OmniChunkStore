@@ -52,7 +52,7 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 		}
 	}
 	leader, err := routes.Resolve(ctx, ref.PoolID, ref.ChunkID)
-	if err != nil || leader.PGID != 2 || !leader.ImmutableDecisionRaft {
+	if err != nil || leader.PGID != 2 || !leader.Immutable {
 		t.Fatalf("expected Raft-backed PG 1.2, got %+v: %v", leader, err)
 	}
 	payload := []byte("immutable Raft SDK payload")
@@ -65,7 +65,7 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 		testLiveMutablePool(t, ctx, sdk, ChunkRef{PoolID: pool, ChunkID: ref.ChunkID})
 	}
 	switch phase {
-	case "repair-leader-payload", "below-min-copy":
+	case "repair-leader-payload", "below-min-copy", "writer-kill-after-one-prepare":
 		if liveHeavyweightTransport() != "tcp" {
 			t.Fatal("requires explicit TCP transport")
 		}
@@ -88,10 +88,14 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 				t.Fatalf("replica %d has no distinct TCP endpoint", target.OSDID)
 			}
 		}
-		fault := &skipRaftPrepare{Backend: datatcp.New(time.Second, time.Second, 0), blocked: blocked}
+		fault := &skipRaftPrepare{Backend: datatcp.New(time.Second, time.Second, 0), blocked: blocked,
+			killWriter: phase == "writer-kill-after-one-prepare"}
 		impl := sdk.(*client)
 		defer impl.transport.Close()
 		impl.transport = transport.NewDataRPC(fault, nil)
+		if fault.killWriter {
+			t.Fatalf("writer survived the prepare fault: %v", sdk.PutChunk(ctx, ref, payload))
+		}
 		if phase == "below-min-copy" {
 			if err := sdk.PutChunk(ctx, ref, payload); err == nil || !strings.Contains(err.Error(), "commit through Raft") {
 				t.Fatalf("expected rejection at commit with one durable payload, got %v", err)
@@ -116,14 +120,17 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 			t.Fatalf("ReadChunk after leader payload repair: %q, %v", body, err)
 		}
 		return
-	case "kill-after-commit":
-		pids := strings.Fields(os.Getenv("OMNISTORE_IMMUTABLE_RAFT_FIXTURE_OSD_PIDS"))
-		if len(pids) != 3 || leader.OSDID < 1 || leader.OSDID > 3 {
-			t.Fatal("requires three fixture PIDs in OSD ID order")
-		}
-		pid, err := strconv.Atoi(pids[leader.OSDID-1])
-		if err != nil || pid <= 1 {
-			t.Fatalf("invalid fixture PID: %d, %v", pid, err)
+	case "kill-after-commit", "writer-kill-after-commit", "writer-kill-before-commit", "writer-kill-after-leader-publish":
+		pid := os.Getpid()
+		if phase == "kill-after-commit" {
+			pids := strings.Fields(os.Getenv("OMNISTORE_IMMUTABLE_RAFT_FIXTURE_OSD_PIDS"))
+			if len(pids) != 3 || leader.OSDID < 1 || leader.OSDID > 3 {
+				t.Fatal("requires three fixture PIDs in OSD ID order")
+			}
+			pid, err = strconv.Atoi(pids[leader.OSDID-1])
+			if err != nil || pid <= 1 {
+				t.Fatalf("invalid fixture PID: %d, %v", pid, err)
+			}
 		}
 		var backend transport.Backend
 		var tcp, rdma transport.Backend
@@ -138,7 +145,8 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 		default:
 			t.Fatal("fault injection requires an explicit tcp or rdma transport")
 		}
-		fault := &killAfterRaftCommit{Backend: backend, pid: pid}
+		fault := &killAtRaftCommit{Backend: backend, pid: pid, before: phase == "writer-kill-before-commit",
+			afterPublish: phase == "writer-kill-after-leader-publish"}
 		impl := sdk.(*client)
 		defer impl.transport.Close()
 		if liveHeavyweightTransport() == "rdma" {
@@ -147,11 +155,14 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 			tcp = fault
 		}
 		impl.transport = transport.NewDataRPC(tcp, rdma)
+		if pid == os.Getpid() {
+			t.Fatalf("writer survived the injected fault: %v", sdk.PutChunk(ctx, ref, payload))
+		}
 		if err := sdk.PutChunk(ctx, ref, payload); err != nil || !fault.killed {
 			t.Fatalf("PutChunk across leader failure (killed=%t): %v", fault.killed, err)
 		}
 		current, err := routes.Resolve(ctx, ref.PoolID, ref.ChunkID)
-		if err != nil || current.OSDID == leader.OSDID || !current.ImmutableDecisionRaft {
+		if err != nil || current.OSDID == leader.OSDID || !current.Immutable {
 			t.Fatalf("expected a different Raft leader, got %+v: %v", current, err)
 		}
 		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); err != nil || !bytes.Equal(body, payload) {
@@ -161,6 +172,41 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 	case "backup-delete":
 		testDecisionBackupDelete(t, ctx, sdk.(*client), ref, payload)
 		return
+	case "writer-kill-after-success":
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("PutChunk before writer exit: %v", err)
+		}
+		fmt.Fprintln(os.Stderr, "PutChunk returned success; killing writer")
+		err := syscall.Kill(os.Getpid(), syscall.SIGKILL)
+		t.Fatalf("writer survived SIGKILL: %v", err)
+	case "verify-uncommitted-writer":
+		if body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload))); !errors.Is(err, ErrUnavailable) || len(body) != 0 {
+			t.Fatalf("uncommitted write was not hidden: %q, %v", body, err)
+		}
+		if err := sdk.PutChunk(ctx, ref, payload); err != nil {
+			t.Fatalf("fresh writer could not resume the prepared identity: %v", err)
+		}
+		fallthrough
+	case "verify-writer-recovery":
+		ticker := time.NewTicker(100 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			body, err := sdk.ReadChunk(ctx, ref, 0, uint32(len(payload)))
+			if err == nil {
+				if !bytes.Equal(body, payload) {
+					t.Fatalf("recovered payload differs: %q", body)
+				}
+				return
+			}
+			if !errors.Is(err, ErrUnavailable) || len(body) != 0 {
+				t.Fatalf("unexpected result before recovery: %q, %v", body, err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("committed payload was not recovered: %v", err)
+			case <-ticker.C:
+			}
+		}
 	case "verify-live":
 		if member := os.Getenv("OMNISTORE_IMMUTABLE_RAFT_FIXTURE_VERIFY_MEMBER"); member != "" {
 			id, err := strconv.Atoi(member)
@@ -214,13 +260,23 @@ func TestLiveImmutableDecisionRaftSDK(t *testing.T) {
 				Phase: datapb.ImmutableReplicaRequest_DECISION_PREPARE,
 			}
 			for _, target := range targets {
-				reply := &datapb.WriteReply{}
-				if err := sdk.(*client).transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd",
-					"process_immutable_replica", request, reply); err != nil {
+				err := transport.Do(ctx, sdk.(*client).attempts, func(ctx context.Context) error {
+					reply := &datapb.WriteReply{}
+					if err := sdk.(*client).transport.CallProto(ctx, target.Endpoints, "osd.internal_rpc_service_osd",
+						"process_immutable_replica", request, reply); err != nil {
+						return err
+					}
+					state := reply.GetState()
+					if state == -int32(syscall.ESTALE) {
+						return nil
+					}
+					if state == -int32(syscall.EAGAIN) || state == -int32(syscall.EBUSY) {
+						return dataStateError("replay repair", state)
+					}
+					return fmt.Errorf("did not reject replay with a tombstone: state=%d", state)
+				})
+				if err != nil {
 					t.Fatalf("replay repair to member %d: %v", target.OSDID, err)
-				}
-				if reply.GetState() != -int32(syscall.ESTALE) {
-					t.Fatalf("member %d did not fence deleted repair: state=%d", target.OSDID, reply.GetState())
 				}
 			}
 		}
@@ -341,37 +397,62 @@ func (fault *decisionBackupFault) CallProto(ctx context.Context, address, servic
 
 type skipRaftPrepare struct {
 	transport.Backend
-	blocked map[string]bool
-	skipped atomic.Bool
+	blocked    map[string]bool
+	skipped    atomic.Bool
+	killWriter bool
 }
 
 func (fault *skipRaftPrepare) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
-	if op, ok := request.(*datapb.ImmutableReplicaRequest); ok &&
-		op.GetPhase() == datapb.ImmutableReplicaRequest_DECISION_PREPARE && fault.blocked[address] {
+	op, ok := request.(*datapb.ImmutableReplicaRequest)
+	prepare := ok && op.GetPhase() == datapb.ImmutableReplicaRequest_DECISION_PREPARE
+	if prepare && fault.blocked[address] {
 		fault.skipped.Store(true)
 		response.(*datapb.WriteReply).State = -int32(syscall.EAGAIN)
 		return nil
 	}
-	return fault.Backend.CallProto(ctx, address, service, method, request, response)
-}
-
-type killAfterRaftCommit struct {
-	transport.Backend
-	pid    int
-	killed bool
-}
-
-func (fault *killAfterRaftCommit) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
 	if err := fault.Backend.CallProto(ctx, address, service, method, request, response); err != nil {
 		return err
 	}
+	if prepare && fault.killWriter && response.(*datapb.WriteReply).GetState() == 0 {
+		fmt.Fprintln(os.Stderr, "One Prepare acknowledged; killing writer")
+		return syscall.Kill(os.Getpid(), syscall.SIGKILL)
+	}
+	return nil
+}
+
+type killAtRaftCommit struct {
+	transport.Backend
+	pid          int
+	killed       bool
+	before       bool
+	afterPublish bool
+}
+
+func (fault *killAtRaftCommit) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
 	op, ok := request.(*datapb.ImmutableReplicaRequest)
-	if !ok || op.GetPhase() != datapb.ImmutableReplicaRequest_DECISION_COMMIT || response.(*datapb.WriteReply).GetState() != 0 {
+	commit := ok && op.GetPhase() == datapb.ImmutableReplicaRequest_DECISION_COMMIT
+	if commit && fault.before {
+		fmt.Fprintln(os.Stderr, "Prepared payloads acknowledged; killing writer before sending commit")
+		return syscall.Kill(fault.pid, syscall.SIGKILL)
+	}
+	if err := fault.Backend.CallProto(ctx, address, service, method, request, response); err != nil {
+		return err
+	}
+	acknowledgedPhase := commit
+	if fault.afterPublish {
+		acknowledgedPhase = ok && op.GetPhase() == datapb.ImmutableReplicaRequest_DECISION_PUBLISH_MEMBER
+	}
+	if !acknowledgedPhase || response.(*datapb.WriteReply).GetState() != 0 {
 		return nil
 	}
 	process, err := os.FindProcess(fault.pid)
 	if err != nil {
 		return err
+	}
+	if fault.afterPublish {
+		fmt.Fprintln(os.Stderr, "Leader Publish acknowledged; killing writer before PutChunk returns")
+	} else if fault.pid == os.Getpid() {
+		fmt.Fprintln(os.Stderr, "Decision Raft commit acknowledged; killing writer before publish")
 	}
 	if err := process.Signal(syscall.SIGKILL); err != nil {
 		return err

@@ -26,11 +26,10 @@ public:
                  std::shared_ptr<const pg_event_handlers>, created);
     void create_decision(uint32_t shard, uint64_t pool, uint64_t pg,
                          std::vector<pg::osd_info_t>, std::shared_ptr<immutable::pg>,
-                         utils::complete_fun, void*, spdk_blob* bootstrap_log = nullptr,
-                         bool stage_migration = false);
+                         utils::complete_fun, void*, spdk_blob* bootstrap_log = nullptr);
     bool has_decision_membership(uint32_t shard, uint64_t pool, uint64_t pg);
     void load_decision(uint32_t shard, uint64_t pool, uint64_t pg, spdk_blob*,
-                       std::shared_ptr<immutable::pg>, utils::complete_fun, void*, bool stage_migration = false);
+                       std::shared_ptr<immutable::pg>, utils::complete_fun, void*);
     void erase(uint32_t shard, uint64_t pool, uint64_t pg, std::shared_ptr<mutable_pg>,
                utils::complete_fun, void*);
 

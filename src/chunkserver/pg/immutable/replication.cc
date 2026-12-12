@@ -121,36 +121,6 @@ void pg::resume_decision_work() {
     });
 }
 
-void pg::import_staged_migration(uint64_t fence_revision, std::vector<std::pair<std::string, std::string>> records,
-                                 const std::array<unsigned char, 32>& digest, completion complete) {
-    auto raft = _decision_raft.lock();
-    if (!can_stage_migration() || !_staged_decisions || !raft) return complete(-EAGAIN);
-    import_migration_records(std::move(raft), _staged_decisions, _config.epoch(), fence_revision,
-                             std::move(records), digest, std::move(complete));
-}
-
-void pg::activate_staged_migration(uint64_t fence_revision, const std::array<unsigned char, 32>& digest,
-                                  const migration_authorizer& authorize, completion complete) {
-    if (_stopping) return complete(-ESHUTDOWN);
-    if (!authorize) return complete(-EACCES);
-    const auto epoch = _config.epoch();
-    authorize(_pool, _id, epoch, fence_revision, digest,
-        [self = shared_from_this(), epoch, fence_revision, digest, complete = std::move(complete)](int result) mutable {
-            auto on_owner = [self, epoch, fence_revision, digest, complete, result]() mutable {
-                if (result) return complete(result);
-                if (self->_stopping) return complete(-ESHUTDOWN);
-                if (self->_config.epoch() != epoch || self->_decision_raft.expired()) return complete(-EAGAIN);
-                if (self->_decisions && self->_config.requires_decision_raft()) {
-                    return complete(self->_decisions->has_durable_migration_seal(fence_revision, digest) ? 0 : -EINVAL);
-                }
-                if (!self->can_stage_migration() || !self->_staged_decisions) return complete(-EAGAIN);
-                self->persist_migration_activation(*self->_staged_decisions, fence_revision, digest, std::move(complete));
-            };
-            const auto dispatched = core_sharded::get_core_sharded().invoke_on(self->_shard, std::move(on_owner));
-            if (dispatched) complete(dispatched);
-        });
-}
-
 void pg::begin_delete(std::string_view object, completion done) {
     if (!_decisions) return done(-ENOTSUP);
     if (_frozen) return done(-EAGAIN);

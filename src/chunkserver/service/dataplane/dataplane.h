@@ -66,10 +66,6 @@ public:
         _pm->process(request, response, done);
     }
 
-    void process_put(google::protobuf::RpcController*, const osd::put_request* request,
-                     osd::write_reply* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
     void process_immutable_replica(google::protobuf::RpcController*,
         const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*) override;
 

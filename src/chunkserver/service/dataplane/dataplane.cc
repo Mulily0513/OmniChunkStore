@@ -18,38 +18,6 @@
 void dataplane::process_immutable_replica(google::protobuf::RpcController*,
     const osd::immutable_replica_request* request, osd::write_reply* response,
     google::protobuf::Closure* done) {
-    if (request->phase() == osd::immutable_replica_request::PREPARE ||
-        request->phase() == osd::immutable_replica_request::PUBLISH) {
-        response->set_state(-ENOTSUP);
-        done->Run();
-        return;
-    }
-    if (request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH ||
-        request->phase() == osd::immutable_replica_request::REPAIR_SOURCE) {
-        if (!request->data().empty() || request->object_name().empty() ||
-            request->object_name().size() > 4096 || request->sha256().size() != 32 || !request->epoch()) {
-            response->set_state(-EINVAL); done->Run(); return;
-        }
-        msg::Request query;
-        auto* identity = query.mutable_immutable_decision_query();
-        identity->set_pool_id(request->pool_id());
-        identity->set_pg_id(request->pg_id());
-        identity->set_object_id(request->object_name());
-        identity->set_placement_epoch(request->epoch());
-        _controlplane->query_immutable_decision(std::move(query), [this, request, response, done](int rc, const msg::Response* result) {
-            if (rc || !result || !result->has_immutable_decision_result()) {
-                response->set_state(-EAGAIN); done->Run(); return;
-            }
-            const auto& decision = result->immutable_decision_result();
-            if (decision.state() != msg::ImmutableDecisionResult::COMMITTED ||
-                decision.placement_epoch() != request->epoch() || decision.sha256() != request->sha256() ||
-                decision.size() != request->expected_size()) {
-                response->set_state(-EINVAL); done->Run(); return;
-            }
-            _pm->process(request, response, done);
-        });
-        return;
-    }
     _pm->process(request, response, done);
 }
 
@@ -79,8 +47,6 @@ void dataplane::reply_leader(uint64_t pool, uint64_t pg, Reply* response,
                 response->set_leader_id(location.id);
                 response->set_leader_addr(std::move(address));
                 response->set_leader_port(port);
-                if constexpr (requires { response->set_immutable_decision_raft(true); })
-                    response->set_immutable_decision_raft(location.immutable_decision_raft);
             }
         }
         response->set_state(state);

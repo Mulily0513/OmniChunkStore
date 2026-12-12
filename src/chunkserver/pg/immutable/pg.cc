@@ -54,30 +54,14 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
     _connections(std::move(connections)), _payload_pool(std::move(payload_pool)) {
     _objects.set_pg(std::to_string(pool) + "." + std::to_string(id));
     _objects.load(std::move(objects));
-    const void* marker = nullptr;
-    size_t size = 0;
-    if (!_config.requires_decision_raft() &&
-        spdk_blob_get_xattr_value(_config_blob, legacy_migration_fence, &marker, &size) == 0) {
-        _legacy_migration_fenced = true;
-        freeze();
-        _migration_fence_durable = size == 1 && *static_cast<const char*>(marker) == 1;
-    }
-}
-
-void pg::stage_decision_raft(std::shared_ptr<const decision_store> store, std::weak_ptr<raft_server_t> raft) {
-    _staged_decisions = std::move(store);
-    _decision_raft = std::move(raft);
 }
 
 int pg::status() const {
-    if (_frozen) return -EAGAIN;
-    if (_decisions) {
-        const auto raft = _decision_raft.lock();
-        if (!raft || !raft->raft_is_leader()) return err::PG_NOT_LEADER;
-        if (const auto rc = raft_state_to_errno(raft->raft_get_op_state()); rc) return rc;
-        return raft->is_lease_valid() ? 0 : err::PG_NOT_LEADER;
-    }
-    return _node == primary() ? 0 : err::PG_NOT_LEADER;
+    if (_frozen || !_decisions) return -EAGAIN;
+    const auto raft = _decision_raft.lock();
+    if (!raft || !raft->raft_is_leader()) return err::PG_NOT_LEADER;
+    if (const auto rc = raft_state_to_errno(raft->raft_get_op_state()); rc) return rc;
+    return raft->is_lease_valid() ? 0 : err::PG_NOT_LEADER;
 }
 
 bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
@@ -114,16 +98,10 @@ void pg::persist(const std::string& name, osd::immutable_record value, completio
 }
 
 void pg::prepare(const osd::immutable_replica_request& request, completion done) {
-    const bool client_prepared = request.phase() == osd::immutable_replica_request::DECISION_PREPARE ||
-                                 request.phase() == osd::immutable_replica_request::CLIENT_PREPARE;
     osd::immutable_record value;
     int rc = record(request.object_name(), &value);
     if (rc == 0) {
         if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
-        if (value.client_prepared() != client_prepared &&
-            !(client_prepared && value.state() == osd::immutable_record::PUBLISHED)) {
-            done(-EINVAL); return;
-        }
         done(value.sha256() == request.sha256() && value.size() == request.data().size()
              ? 0 : -EEXIST);
         return;
@@ -152,7 +130,6 @@ void pg::prepare(const osd::immutable_replica_request& request, completion done)
     observability::observe_stage("immutable_prepare", "buffer_copy", elapsed_us(buffer_started), 0);
 
     value.set_state(osd::immutable_record::PREPARED);
-    value.set_client_prepared(client_prepared);
     value.set_sha256(request.sha256());
     value.set_size(request.data().size());
     value.set_epoch(_config.epoch());
@@ -202,21 +179,17 @@ void pg::repair_source(const osd::immutable_replica_request& request, completion
     osd::immutable_record value;
     if (const int rc = record(name, &value)) { done(rc); return; }
     if (value.state() == osd::immutable_record::DELETED) { done(-ESTALE); return; }
-    if (!value.client_prepared() && value.state() != osd::immutable_record::PUBLISHED) { done(-EINVAL); return; }
     const auto size = request.expected_size();
     if (value.sha256() != request.sha256() || value.size() != size) { done(-EEXIST); return; }
     decision_identity identity;
     std::copy(request.sha256().begin(), request.sha256().end(), identity.digest.begin());
     identity.size = size;
-    if (_decisions) {
-        if (const auto rc = _decisions->check_committed(request.epoch(), name, identity)) return done(rc);
-    }
+    if (const auto rc = _decisions->check_committed(request.epoch(), name, identity)) return done(rc);
     const auto read_size = std::max<uint32_t>(size, 1);
     auto payload = _payload_pool ? _payload_pool->allocate(read_size) : runtime::memory::dma_buffer{};
     if (!payload) { done(-ENOMEM); return; }
     auto op = std::make_shared<osd::immutable_replica_request>(request);
-    op->set_phase(_decisions ? osd::immutable_replica_request::DECISION_PREPARE
-                             : osd::immutable_replica_request::CLIENT_PREPARE);
+    op->set_phase(osd::immutable_replica_request::DECISION_PREPARE);
     op->clear_repair_target();
     ++_readers[name];
     auto* data = payload.data();
@@ -226,11 +199,9 @@ void pg::repair_source(const osd::immutable_replica_request& request, completion
         if (--reader->second == 0) self->_readers.erase(reader);
         if (!rc && pg::digest(std::string_view(payload.data(), size)) != op->sha256()) rc = -EILSEQ;
         if (rc) { done(rc); return; }
-        if (self->_decisions) {
-            if (self->_frozen) return done(-EAGAIN);
-            if (const auto result = self->_decisions->check_committed(op->epoch(), op->object_name(), identity))
-                return done(result);
-        }
+        if (self->_frozen) return done(-EAGAIN);
+        if (const auto result = self->_decisions->check_committed(op->epoch(), op->object_name(), identity))
+            return done(result);
         op->set_data(payload.data(), size);
         self->send(target, op, std::move(done));
       }, nullptr);
@@ -244,7 +215,6 @@ int pg::verify_prepared(const osd::immutable_replica_request& request) const {
     osd::immutable_record value;
     if (const int rc = record(name, &value)) return rc;
     if (value.state() == osd::immutable_record::DELETED) return -ESTALE;
-    if (!value.client_prepared() && value.state() != osd::immutable_record::PUBLISHED) return -EINVAL;
     return value.sha256() == request.sha256() && value.size() == request.expected_size() ? 0 : -EEXIST;
 }
 
@@ -260,12 +230,10 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
     if (request->object_name().empty() || request->object_name().size() > 4096 ||
         !osd::immutable_replica_request_Phase_IsValid(request->phase())) { done(-EINVAL); return; }
     auto name = request->object_name();
-    if (request->phase() == osd::immutable_replica_request::REPAIR_SOURCE ||
-        request->phase() == osd::immutable_replica_request::DECISION_REPAIR_SOURCE) {
+    if (request->phase() == osd::immutable_replica_request::DECISION_REPAIR_SOURCE) {
         repair_source(*request, std::move(done)); return;
     }
-    if (request->phase() == osd::immutable_replica_request::VERIFY ||
-        request->phase() == osd::immutable_replica_request::DECISION_VERIFY) {
+    if (request->phase() == osd::immutable_replica_request::DECISION_VERIFY) {
         return done(verify_prepared(*request));
     }
     const bool decision_prepare = request->phase() == osd::immutable_replica_request::DECISION_PREPARE;
@@ -314,22 +282,12 @@ void pg::replica(const osd::immutable_replica_request* request, completion done)
         });
         return;
     }
-    if (request->phase() == osd::immutable_replica_request::PREPARE ||
-        request->phase() == osd::immutable_replica_request::CLIENT_PREPARE) {
-        prepare(*request, std::move(finish)); return;
-    }
     osd::immutable_record value;
     auto rc = record(name, &value);
-    const bool client_publish = decision_publish ||
-                                request->phase() == osd::immutable_replica_request::CLIENT_PUBLISH;
-    if (request->phase() == osd::immutable_replica_request::PUBLISH || client_publish) {
+    if (decision_publish) {
         if (rc) { finish(rc, rc != -ENOENT && rc != -EAGAIN); return; }
         if (value.state() == osd::immutable_record::DELETED) { finish(-ESTALE); return; }
-        const bool legacy_published = client_publish && value.state() == osd::immutable_record::PUBLISHED;
-        if ((value.client_prepared() != client_publish && !legacy_published) ||
-            (client_publish && value.size() != request->expected_size())) {
-            finish(-EINVAL); return;
-        }
+        if (value.size() != request->expected_size()) { finish(-EINVAL); return; }
         if (value.sha256() != request->sha256()) { finish(-EEXIST); return; }
         if (value.state() == osd::immutable_record::PUBLISHED) { finish(0); return; }
         value.set_state(osd::immutable_record::PUBLISHED);
@@ -378,7 +336,7 @@ int replica_status(bool frozen, const osd::immutable_config& config,
                                 request.phase() == osd::immutable_replica_request::DECISION_PUBLISH ||
                                 request.phase() == osd::immutable_replica_request::DECISION_REMOVE ||
                                 request.phase() == osd::immutable_replica_request::DECISION_REPAIR_SOURCE;
-    if (decision_backed != decision_phase) return -EAGAIN;
+    if (!decision_backed || !decision_phase) return -EAGAIN;
     // -ESTALE is exposed as ErrDeleted by the SDK and must only describe a
     // durable per-Chunk tombstone. A frozen PG (e.g. after ENOSPC), outdated
     // epoch or wrong Primary must reject the request without claiming deletion.
@@ -387,32 +345,20 @@ int replica_status(bool frozen, const osd::immutable_config& config,
 }
 
 int pg::stat(const std::string& name, uint32_t* size, uint64_t backup_epoch) const {
-    if (_frozen) return -EAGAIN;
-    if (backup_epoch && (!_decisions || backup_epoch != _config.epoch())) return -EAGAIN;
-    if (_decisions) {
-        if (!backup_epoch) {
-            if (const auto rc = status(); rc) return rc;
-        }
-        if (const auto rc = _decisions->read_status(name); rc) return rc;
+    if (_frozen || !_decisions) return -EAGAIN;
+    if (backup_epoch && backup_epoch != _config.epoch()) return -EAGAIN;
+    if (!backup_epoch) {
+        if (const auto rc = status(); rc) return rc;
     }
-    const bool secondary = _node != primary();
+    if (const auto rc = _decisions->read_status(name); rc) return rc;
     if (_replica_busy.contains(name)) return -EAGAIN;
     osd::immutable_record value;
-    const int rc = record(name, &value);
-    if (_decisions) {
-        if (rc) return rc == -ENOENT ? -EAGAIN : rc;
-        if (value.state() != osd::immutable_record::PUBLISHED) return -EAGAIN;
-        decision_identity identity;
-        std::copy(value.sha256().begin(), value.sha256().end(), identity.digest.begin());
-        identity.size = value.size();
-        if (_decisions->check_committed(_config.epoch(), name, identity)) return -EILSEQ;
-        *size = value.size();
-        return 0;
-    }
-    if (secondary && (rc || !value.client_prepared())) return err::PG_NOT_LEADER;
-    if (rc) return rc;
-    if (value.state() == osd::immutable_record::DELETED) return -ENOENT;
+    if (const auto rc = record(name, &value); rc) return rc == -ENOENT ? -EAGAIN : rc;
     if (value.state() != osd::immutable_record::PUBLISHED) return -EAGAIN;
+    decision_identity identity;
+    std::copy(value.sha256().begin(), value.sha256().end(), identity.digest.begin());
+    identity.size = value.size();
+    if (_decisions->check_committed(_config.epoch(), name, identity)) return -EILSEQ;
     *size = value.size();
     return 0;
 }
@@ -479,18 +425,6 @@ void pg::read(const osd::read_request* request, osd::read_reply* response,
       }, nullptr);
 }
 
-int pg::visit_fenced_legacy_records(
-    const std::function<int(const std::string&, const osd::immutable_record&)>& visit) const {
-    if (!visit || _config.requires_decision_raft() || _decisions) return -EINVAL;
-    if (!_migration_fence_durable || !_replica_busy.empty()) return -EAGAIN;
-    return _objects.visit_names([&](const std::string& name) {
-        osd::immutable_record value;
-        const auto rc = record(name, &value);
-        if (rc) return rc;
-        return visit(name, value);
-    });
-}
-
 int pg::list(const std::string& prefix, const std::string& marker, uint32_t limit,
              std::vector<object_store::object_info>* entries, bool* more) const {
     int rc = status();
@@ -504,12 +438,10 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
         if (result == -ENOENT) return 0;
         if (result) return result;
         if (value.state() != osd::immutable_record::PUBLISHED) return 0;
-        if (_decisions) {
-            uint32_t size{};
-            const auto visible = stat(name, &size);
-            if (visible == -ENOENT) return 0;
-            if (visible) return visible;
-        }
+        uint32_t size{};
+        const auto visible = stat(name, &size);
+        if (visible == -ENOENT) return 0;
+        if (visible) return visible;
         entries->push_back({name, value.size()});
         return 0;
     });
@@ -523,24 +455,7 @@ int pg::list(const std::string& prefix, const std::string& marker, uint32_t limi
 }
 
 void pg::stop(completion done) {
-    if (_stopping) return done(-EALREADY);
-    _stopping = true;
     freeze();
-    if (_migration_fence_syncing) {
-        _stop_after_migration_sync = std::move(done);
-        return;
-    }
-    stop_storage(std::move(done));
-}
-
-void pg::finish_migration_sync(completion complete, int result) {
-    _migration_fence_syncing = false;
-    auto stop = std::move(_stop_after_migration_sync);
-    complete(result);
-    if (stop) stop_storage(std::move(stop));
-}
-
-void pg::stop_storage(completion done) {
     _objects.stop([self = shared_from_this(), done = std::move(done)](void*, int rc) mutable {
         if (rc) { done(rc); return; }
         auto* callback = new completion(std::move(done));
