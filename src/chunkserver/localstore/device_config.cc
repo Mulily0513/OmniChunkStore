@@ -2,7 +2,7 @@
 #include "localstore/device_config.h"
 
 #include "localstore/core/blob_manager.h"
-#include "config/config.h"
+#include "runtime/config/config.h"
 
 #include <boost/property_tree/ptree.hpp>
 #include <fstream>
@@ -101,8 +101,8 @@ bool device_config::load(const boost::property_tree::ptree& pt, const std::strin
         return false;
     }
 
-    if (backend != "aio" && backend != "uring" && backend != "nvme") {
-        std::cerr << "bdev_type must be 'aio', 'uring' or 'nvme'" << std::endl;
+    if (backend != "uring" && backend != "nvme") {
+        std::cerr << "bdev_type must be 'uring' or 'nvme'; AIO is not supported" << std::endl;
         return false;
     }
 

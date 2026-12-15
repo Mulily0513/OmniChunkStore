@@ -40,12 +40,11 @@ func main() {
 	runtime.GOMAXPROCS(*maxCore)
 	config.SetupConfig(*configPath, *id)
 
-	observability.NewFileLogger(config.CONFIG.LogPath, config.CONFIG.LogLevel)
+	observability.NewFileLogger(config.CONFIG.LogPath, "info")
 	defer observability.Close()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	monitorserver.StartObservability(ctx)
 
 	observability.Info(ctx, "read config file: ", *configPath)
 	observability.Info(ctx, "omnistore monitor started with config:", config.CONFIG)
@@ -66,6 +65,12 @@ func main() {
 			observability.Error(ctx, "failed to start election, error is:", err)
 			return
 		}
+
+		if err := monitorserver.StartConfigSync(ctx, etcdClient, config.CONFIG.HostName); err != nil {
+			observability.Error(ctx, "load initial cluster configuration: ", err)
+			return
+		}
+		monitorserver.StartObservability(ctx)
 
 		electionKey := config.CONFIG.ElectionMasterKey
 		leaderElection := coordination.NewLeaderElection(

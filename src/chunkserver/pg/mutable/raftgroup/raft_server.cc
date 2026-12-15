@@ -32,7 +32,7 @@
 #include "localstore/kvstore/kv_store.h"
 #include "localstore/core/blob_manager.h"
 #include "runtime/md5.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 
 constexpr long recovery_max_entry_num = 100;

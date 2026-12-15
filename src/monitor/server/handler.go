@@ -17,13 +17,18 @@ import (
 	"monitor/observability"
 	osdmanager "monitor/osdmanager"
 	placement "monitor/placement"
+	"monitor/settings"
 	"monitor/transport/protocol/generated"
 
 	"github.com/google/uuid"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.EtcdClient) (*msg.Response, error) {
 	switch payload := request.Union.(type) {
+	case *msg.Request_ConfigRequest:
+		return handleConfig(ctx, client, payload.ConfigRequest)
 	case *msg.Request_CreatePoolRequest:
 		// Access the fields of the CreatePoolRequest
 		observability.Info(ctx, "Received CreatePoolRequest")
@@ -432,4 +437,61 @@ func handleRequest(request *msg.Request, ctx context.Context, client *etcdapi.Et
 	}
 
 	return nil, fmt.Errorf("unknown payload type")
+}
+
+func handleConfig(ctx context.Context, client *etcdapi.EtcdClient, request *msg.ConfigRequest) (*msg.Response, error) {
+	var snapshot settings.Snapshot
+	var instances []*msg.ConfigInstanceStatus
+	var err error
+	switch request.GetOperation() {
+	case msg.ConfigRequest_APPLY:
+		if request.GetInstance() != "" {
+			return nil, status.Error(codes.InvalidArgument, "apply does not accept an instance")
+		}
+		changes := make([]settings.Change, 0, len(request.GetChanges()))
+		for _, mutation := range request.GetChanges() {
+			change := settings.Change{Scope: mutation.GetScope(), Key: mutation.GetKey()}
+			if mutation == nil {
+				return nil, status.Error(codes.InvalidArgument, "missing config mutation")
+			}
+			switch operation := mutation.Operation.(type) {
+			case *msg.ConfigMutation_Value:
+				change.Value = &operation.Value
+			case *msg.ConfigMutation_Unset:
+				if !operation.Unset {
+					return nil, status.Error(codes.InvalidArgument, "unset must be true")
+				}
+			default:
+				return nil, status.Error(codes.InvalidArgument, "config mutation requires a value or unset")
+			}
+			changes = append(changes, change)
+		}
+		snapshot.Revision, err = settings.Apply(ctx, client, changes)
+	case msg.ConfigRequest_DUMP, msg.ConfigRequest_SNAPSHOT:
+		if len(request.GetChanges()) != 0 || (request.GetOperation() == msg.ConfigRequest_DUMP && request.GetInstance() != "") {
+			return nil, status.Error(codes.InvalidArgument, "unexpected config request fields")
+		}
+		snapshot, err = settings.Dump(ctx, client)
+		if err == nil && request.GetOperation() == msg.ConfigRequest_SNAPSHOT {
+			snapshot, err = snapshot.Effective(request.GetInstance())
+		}
+	case msg.ConfigRequest_REPORT:
+		if request.GetReport() == nil || request.GetInstance() != "" || len(request.GetChanges()) != 0 {
+			return nil, status.Error(codes.InvalidArgument, "invalid config report request")
+		}
+		err = settings.Report(ctx, client, *request.GetReport())
+	case msg.ConfigRequest_STATUS:
+		if request.GetReport() != nil || len(request.GetChanges()) != 0 {
+			return nil, status.Error(codes.InvalidArgument, "unexpected config status request fields")
+		}
+		instances, err = settings.Status(ctx, client, request.GetInstance())
+	default:
+		return nil, status.Error(codes.InvalidArgument, "missing config operation")
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &msg.Response{Union: &msg.Response_ConfigResponse{ConfigResponse: &msg.ConfigResponse{
+		Revision: snapshot.Revision, Values: snapshot.Values, Instances: instances,
+	}}}, nil
 }

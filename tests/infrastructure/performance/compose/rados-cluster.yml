@@ -10,9 +10,9 @@ x-rados-logging: &rados-logging
     max-file: "3"
 
 x-ceph-image: &ceph-image
-  # Ceph Tentacle 20.2.4, pinned ARM64 manifest (not the legacy demo image).
-  image: ${OMNISTORE_RADOS_IMAGE:-quay.io/ceph/ceph@sha256:6e6bc7b28fa1b334108a3646af5533dfb50db508efdf5b358eb7dd0dd37a48aa}
-  platform: linux/arm64
+  # Ceph Umbrella 21.2.0, pinned AMD64 manifest (not the legacy demo image).
+  image: ${OMNISTORE_RADOS_IMAGE:-quay.io/ceph/ceph@sha256:403c079a3f1efa7b58895750e9dd18c6da4701e60b746b084385c8cc545877b6}
+  platform: linux/amd64
   privileged: true
   shm_size: 1gb
   logging: *rados-logging

@@ -13,33 +13,36 @@ package metadata
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"net/url"
 	"testing"
 	"time"
+
+	"github.com/coreos/etcd/embed"
 )
 
 func TestEtcdAPI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	endpoints := []string{"localhost:2379"} // Replace with your etcd server endpoints
-
-	client, err := NewEtcdClient(endpoints)
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LCUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	cfg.LPUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	server, err := embed.StartEtcd(cfg)
 	if err != nil {
-		t.Skipf("skip etcd API test: %v", err)
+		t.Fatal(err)
+	}
+	defer server.Close()
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-ctx.Done():
+		t.Fatal("embedded etcd did not start")
+	}
+	client, err := NewEtcdClient([]string{server.Clients[0].Addr().String()})
+	if err != nil {
+		t.Fatal(err)
 	}
 	defer client.client.Close()
-
-	// This test is also run by the Docker build container, which does not
-	// start a standalone etcd service. Probe with a deadline so the package
-	// test cannot hang when localhost:2379 is unavailable. ErrorKeyNotFound
-	// proves that etcd is reachable and is therefore an acceptable result.
-	probeCtx, probeCancel := context.WithTimeout(ctx, 2*time.Second)
-	_, err = client.Get(probeCtx, "__omnistore_test_probe__")
-	probeCancel()
-	if err != nil && !errors.Is(err, ErrorKeyNotFound) {
-		t.Skipf("skip etcd API test: localhost:2379 is unavailable: %v", err)
-	}
 
 	// Put example
 	err = client.Put(ctx, "key1", "value1")
@@ -92,4 +95,21 @@ func TestEtcdAPI(t *testing.T) {
 	if value != expectedValue {
 		t.Errorf("Expected value: %s, got: %s", expectedValue, value)
 	}
+	prefix := fmt.Sprintf("/test/config/%d/", time.Now().UnixNano())
+	defer client.NewTxn().Delete(prefix + "a").Delete(prefix + "b").Commit(ctx)
+	rev, err := client.NewTxn().Put(prefix+"a", "one").Put(prefix+"b", "two").CommitRevision(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	kvs, snapshotRev, err := client.GetPrefixSnapshot(ctx, prefix)
+	if err != nil || snapshotRev < rev || rev == 0 || len(kvs) != 2 {
+		t.Fatalf("snapshot at %d after commit %d: %v, %v", snapshotRev, rev, kvs, err)
+	}
+	want := map[string]string{prefix + "a": "one", prefix + "b": "two"}
+	for _, kv := range kvs {
+		if want[kv.Key] != kv.Value {
+			t.Fatalf("unexpected snapshot entry: %+v", kv)
+		}
+	}
+
 }

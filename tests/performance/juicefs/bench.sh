@@ -15,6 +15,7 @@ profile_seconds="${OMNISTORE_PERF_PROFILE_SECONDS:-30}"
 success_marker="${OMNISTORE_PERF_SUCCESS_MARKER:-}"
 juicefs_bin="/tmp/juicefs-performance"
 mount_pid=""
+gateway_pid=""
 
 if [[ ! "$bench_timeout_sec" =~ ^[1-9][0-9]*$ ]]; then
     echo "OMNISTORE_PERF_TIMEOUT_SEC must be a positive integer" >&2
@@ -30,6 +31,10 @@ fi
 
 cleanup() {
     set +e
+    if [[ -n "$gateway_pid" ]]; then
+        kill "$gateway_pid" 2>/dev/null
+        wait "$gateway_pid" 2>/dev/null
+    fi
     if command -v mountpoint >/dev/null 2>&1 && mountpoint -q "$mount_dir"; then
         "$juicefs_bin" umount "$mount_dir" >/tmp/juicefs-umount.log 2>&1 || \
             fusermount3 -u "$mount_dir" >/tmp/fusermount-umount.log 2>&1 || true
@@ -49,10 +54,10 @@ if [[ -n "${OMNISTORE_PERF_JUICEFS_BINARY:-}" ]]; then
     echo "[performance] frozen JuiceFS binary: $(sha256sum "$juicefs_bin")"
 elif [[ -n "${OMNISTORE_PERF_JUICEFS_BUILD_TAGS:-}" ]]; then
     echo "[performance] building JuiceFS benchmark binary"
-    go build -tags "$OMNISTORE_PERF_JUICEFS_BUILD_TAGS" -o "$juicefs_bin" .
+    go build -buildvcs=false -tags "$OMNISTORE_PERF_JUICEFS_BUILD_TAGS" -o "$juicefs_bin" .
 else
     echo "[performance] building JuiceFS benchmark binary"
-    go build -o "$juicefs_bin" .
+    go build -buildvcs=false -o "$juicefs_bin" .
 fi
 echo "[performance] benchmark binary: $(sha256sum "$juicefs_bin")"
 
@@ -203,6 +208,42 @@ if [[ -n "$sdk_metrics_addr" ]]; then
          END { exit(read > 0 && put > 0 ? 0 : 1) }' "$sdk_metrics_dir/sdk-after.prom"
 fi
 
+echo "[performance] JuiceFS FUSE bench passed"
+"$juicefs_bin" umount "$mount_dir"
+gateway_metadata_url=redis://juicefs-meta:6379/4
+gateway_volume=juicefs-gateway-benchmark
+gateway_url=http://127.0.0.1:9008
+gateway_log="${OMNISTORE_PERF_PROFILE_DIR:?}/gateway.log"
+mkdir -p "$(dirname "$gateway_log")"
+"$juicefs_bin" "${format_args[@]}" "$gateway_metadata_url" "$gateway_volume"
+export MINIO_ROOT_USER=benchmark MINIO_ROOT_PASSWORD=local-benchmark-password
+"$juicefs_bin" gateway --no-usage-report --cache-size "$cache_size" \
+    --cache-dir "$cache_dir" "$gateway_metadata_url" 127.0.0.1:9008 >"$gateway_log" 2>&1 &
+gateway_pid=$!
+gateway_ready=false
+for ((attempt = 0; attempt < 60; attempt++)); do
+    if curl -fsS --max-time 1 "$gateway_url/minio/health/ready" >/dev/null 2>&1; then
+        gateway_ready=true
+        break
+    fi
+    kill -0 "$gateway_pid" 2>/dev/null || break
+    sleep 1
+done
+if [[ "$gateway_ready" != true ]]; then
+    tail -30 "$gateway_log" >&2
+    exit 1
+fi
+
+echo "[performance] running JuiceFS S3 Gateway objbench"
+AWS_REGION=us-east-1 ACCESS_KEY="$MINIO_ROOT_USER" SECRET_KEY="$MINIO_ROOT_PASSWORD" \
+    timeout --foreground "${bench_timeout_sec}s" "$juicefs_bin" objbench \
+    --storage s3 --skip-functional-tests \
+    --block-size "${OMNISTORE_PERF_BENCH_BLOCK_SIZE:-1M}" \
+    --big-object-size "${OMNISTORE_PERF_BIG_FILE_SIZE:-64M}" \
+    --small-object-size "${OMNISTORE_PERF_SMALL_FILE_SIZE:-128K}" \
+    --small-objects "${OMNISTORE_PERF_SMALL_FILE_COUNT:-100}" \
+    --threads "${OMNISTORE_PERF_THREADS:-4}" "$gateway_url/$gateway_volume"
+echo "[performance] JuiceFS S3 Gateway objbench passed"
 echo "[performance] JuiceFS bench passed"
 if [[ -n "$success_marker" ]]; then
     : >"$success_marker"

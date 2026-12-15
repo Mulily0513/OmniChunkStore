@@ -25,7 +25,7 @@
 #include "runtime/core_sharded.h"
 #include "runtime/memory/dma_buffer_pool.h"
 #include "runtime/utils.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 class connect_cache {
 public:

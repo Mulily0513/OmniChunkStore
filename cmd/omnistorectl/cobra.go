@@ -46,6 +46,7 @@ func newRootCommand() *cobra.Command {
 	root.AddCommand(newOSDCommand(opts))
 	root.AddCommand(newPGCommand(opts))
 	root.AddCommand(newTUICommand(opts))
+	root.AddCommand(newConfigCommand(opts))
 	return root
 }
 

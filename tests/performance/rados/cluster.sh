@@ -104,7 +104,7 @@ verify_rados_baseline() {
         }' >"$evidence/$service.container.json" || return 1
         image_id="$(docker inspect -f '{{.Image}}' "$container_id")" || return 1
         architecture="$(docker image inspect -f '{{.Architecture}}' "$image_id")" || return 1
-        [[ "$architecture" == arm64 ]] || { echo "[rados] non-native image: $service $architecture" >&2; return 1; }
+        [[ "$architecture" == amd64 ]] || { echo "[rados] non-native image: $service $architecture" >&2; return 1; }
         printf '%s\n' "$architecture" >"$evidence/$service.architecture.txt"
     done
     "${compose[@]}" exec -T ceph-mon-1 ceph --version >"$evidence/version.txt" || return 1
@@ -162,9 +162,9 @@ verify_rados_baseline() {
     # disabling modern CephX authentication to accommodate an old client.
     "${compose_with_profile[@]}" run --rm -T --no-deps juicefs-rados-performance bash -lc '
         set -euo pipefail
-        test "$(uname -m)" = aarch64
-        test "$(rpm -q --qf "%{VERSION}" librados2)" = 20.2.4
-        test "$(rpm -q --qf "%{VERSION}" librados-devel)" = 20.2.4
+        test "$(uname -m)" = x86_64
+        test "$(rpm -q --qf "%{VERSION}" librados2)" = 21.2.0
+        test "$(rpm -q --qf "%{VERSION}" librados-devel)" = 21.2.0
         rpm -q librados2 librados-devel
         go version
         fusermount3 --version
@@ -173,15 +173,15 @@ verify_rados_baseline() {
         echo "[rados] rebuild the benchmark client image with matching native librados" >&2
         return 1
     }
-    echo "[rados] verified native ARM64, 3 MON / 3 BlueStore OSD hosts, fixed PGs and durable three-replica baseline"
+    echo "[rados] verified native AMD64, 3 MON / 3 BlueStore OSD hosts, fixed PGs and durable three-replica baseline"
 }
 
 start_rados_test_cluster() {
     local architecture
     architecture="$(docker info --format '{{.Architecture}}')"
     case "$architecture" in
-        aarch64|arm64) ;;
-        *) echo "[rados] this ARM64 baseline requires a native ARM64 Docker engine, not emulation" >&2; return 1 ;;
+        x86_64|amd64) ;;
+        *) echo "[rados] this AMD64 baseline requires a native AMD64 Docker engine, not emulation" >&2; return 1 ;;
     esac
     run_logged start-rados-cluster "${compose_with_profile[@]}" up -d \
         ceph-mon-1 ceph-mon-2 ceph-mon-3 \

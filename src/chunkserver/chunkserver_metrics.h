@@ -30,6 +30,7 @@ class Metrics {
 public:
     static std::unique_ptr<Metrics> start(const boost::property_tree::ptree&, const char* bdev);
     void stop() noexcept;
+    void set_bdev_name(const char*) noexcept;
 
     explicit Metrics(const std::string& bind_address);
     ~Metrics();

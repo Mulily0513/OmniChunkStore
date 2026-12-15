@@ -14,7 +14,7 @@
 #include "object_store.h"
 #include "localstore/core/blob_read.h"
 #include "runtime/core_sharded.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 #include "runtime/utils.h"
 
@@ -915,7 +915,7 @@ static void complete_blob_rw(blob_rw_ctx* ctx, const int objerrno) {
         objerrno,
         spdk_strerror(objerrno));
     }
-  } else if (dur_us >= object_store::slow_io_warn_us) {
+  } else if (dur_us >= object_store::slow_io_warn_us()) {
     uint64_t suppressed = 0;
     if (ctx->mgr == nullptr || ctx->mgr->should_log_slow_io(&suppressed)) {
       SPDK_WARNLOG(

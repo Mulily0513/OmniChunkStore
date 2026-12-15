@@ -66,3 +66,29 @@ func TestFileLoggerUsesZap(t *testing.T) {
 		t.Fatalf("debug message was not filtered: %q", output)
 	}
 }
+
+func TestSetLogLevelPreservesLoggerAndRejectsInvalidUpdate(t *testing.T) {
+	path := t.TempDir() + "/monitor.log"
+	NewFileLogger(path, "info")
+	defer Close()
+	before := currentLogger()
+	if err := SetLogLevel("warn"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetLogLevel("invalid"); err == nil {
+		t.Fatal("accepted an invalid level")
+	}
+	if before != currentLogger() {
+		t.Fatal("replaced the active logger")
+	}
+	Info(context.Background(), "hidden after configuration")
+	Warn(context.Background(), "visible after configuration")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if output := string(data); strings.Contains(output, "hidden after configuration") ||
+		!strings.Contains(output, "visible after configuration") {
+		t.Fatalf("unexpected log output: %s", output)
+	}
+}

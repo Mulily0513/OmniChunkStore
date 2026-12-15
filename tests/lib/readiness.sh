@@ -56,7 +56,6 @@ wait_for_services() {
 
 wait_for_osd_ready() {
     local timeout_sec="${OMNISTORE_TEST_OSD_TIMEOUT_SEC:-600}"
-    local client_service="omnistore-client"
     local monitor_host="${OMNISTORE_TEST_MONITOR_HOST:-omnistore-monitor-1}"
     local expected_osds=("$@")
     local expected_osds_csv
@@ -67,13 +66,12 @@ wait_for_osd_ready() {
     expected_osds_csv="$(IFS=,; echo "${expected_osds[*]}")"
 
     echo "[test] waiting up to ${timeout_sec}s for OSDs ${expected_osds_csv} to report up/in"
-    "${compose[@]}" run --rm -T --no-deps \
-        --entrypoint bash \
+    local osd_service="omnistore-osd-${expected_osds[${#expected_osds[@]}-1]}"
+    if ! "${compose[@]}" exec -T \
         -e "OMNISTORE_TEST_OSD_TIMEOUT_SEC=$timeout_sec" \
         -e "OMNISTORE_TEST_EXPECTED_OSDS=$expected_osds_csv" \
         -e "OMNISTORE_TEST_MONITOR_HOST=$monitor_host" \
-        "$client_service" \
-        -lc '
+        "$osd_service" bash -c '
             set -euo pipefail
             client=/workspace/OmniChunkStore/build/bin/omnistorectl
             source_config=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
@@ -104,7 +102,11 @@ wait_for_osd_ready() {
                 fi
                 sleep 1
             done
-        '
+        '; then
+        "${compose[@]}" ps -a >&2
+        "${compose[@]}" logs --no-color --tail=80 "$osd_service" >&2
+        return 1
+    fi
 }
 
 wait_for_active_pg() {

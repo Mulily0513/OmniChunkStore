@@ -3,7 +3,7 @@
  */
 
 #include "osd.h"
-#include "config/config.h"
+#include "runtime/config/config.h"
 #include "localstore/device_config.h"
 #include "runtime/get_core.h"
 

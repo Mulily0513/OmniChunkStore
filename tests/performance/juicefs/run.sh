@@ -7,6 +7,7 @@ script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../../.." && pwd)"
 
 export OMNISTORE_TEST_SUITE=performance
+export OMNISTORAGE_PLATFORM=linux/amd64
 export OMNISTORE_TEST_POOL_MODE=immutable
 export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/execute.sh"
 export OMNISTORE_TEST_COMPOSE_OVERLAYS="$repo_root/tests/infrastructure/common/compose/juicefs-runtime.yml:$repo_root/tests/infrastructure/performance/compose/juicefs-performance-services.yml"
@@ -44,5 +45,9 @@ export OMNISTORE_OSD_3_CORE_ID="${OMNISTORE_PERF_OSD_3_CORE_ID:-$((perf_core_siz
 # Immutable PGs have no Raft disk logs; reserve capacity for the benchmark data.
 export OMNISTORE_TEST_OSD_DISK_SIZE="${OMNISTORE_PERF_OSD_DISK_SIZE:-4G}"
 export OMNISTORE_TEST_PG_TIMEOUT_SEC="${OMNISTORE_PERF_PG_TIMEOUT_SEC:-600}"
+
+export JUICEFS_COMMIT=893c8803db33da86216f68c7b6e37e784fc1ae21
+source "$repo_root/deploy/docker/juicefs/prepare.sh"
+prepare_juicefs_checkout
 
 exec "$repo_root/tests/lib/orchestrate.sh" "$@"

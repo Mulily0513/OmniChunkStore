@@ -20,7 +20,7 @@
 #include "runtime/units.h"
 #include "runtime/varint.h"
 #include "runtime/utils.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 #include <spdk/blob.h>
 #include <spdk/blob_bdev.h>

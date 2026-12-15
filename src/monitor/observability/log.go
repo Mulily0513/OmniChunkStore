@@ -49,8 +49,9 @@ func parseLevel(levelString string) level {
 
 // Logger Wrapper.
 type Logger struct {
-	out    io.WriteCloser
-	logger *zap.Logger
+	out       io.WriteCloser
+	logger    *zap.Logger
+	threshold zap.AtomicLevel
 }
 
 var logger *Logger
@@ -76,10 +77,11 @@ func NewFileLogger(path string, logLevel string) {
 		EncodeCaller:   zapcore.ShortCallerEncoder,
 	}
 
+	threshold := zap.NewAtomicLevelAt(toZapLevel(parseLevel(logLevel)))
 	core := zapcore.NewCore(
 		zapcore.NewConsoleEncoder(encoderConfig),
 		zapcore.AddSync(f),
-		zap.NewAtomicLevelAt(toZapLevel(parseLevel(logLevel))),
+		threshold,
 	)
 	baseLogger := zap.New(
 		core,
@@ -96,14 +98,30 @@ func NewFileLogger(path string, logLevel string) {
 	loggerMu.Lock()
 	oldLogger := logger
 	logger = &Logger{
-		out:    f,
-		logger: baseLogger,
+		out:       f,
+		logger:    baseLogger,
+		threshold: threshold,
 	}
 	loggerMu.Unlock()
 
 	if oldLogger != nil {
 		_ = oldLogger.close()
 	}
+}
+
+// SetLogLevel changes the active logger's atomic threshold in place.
+func SetLogLevel(value string) error {
+	switch value {
+	case "debug", "info", "warn", "error":
+	default:
+		return fmt.Errorf("unsupported Monitor log level %q", value)
+	}
+	l := currentLogger()
+	if l == nil {
+		return fmt.Errorf("Monitor logger is not initialized")
+	}
+	l.threshold.SetLevel(toZapLevel(parseLevel(value)))
+	return nil
 }
 
 func toZapLevel(logLevel level) zapcore.Level {

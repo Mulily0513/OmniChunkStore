@@ -20,8 +20,8 @@
 #include "error.h"
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
-#include "observability/metrics.h"
-#include "observability/tracing.h"
+#include "chunkserver_metrics.h"
+#include "runtime/observability/tracing.h"
 
 class raft_server_t;
 class raft_client_protocol;

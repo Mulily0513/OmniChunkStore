@@ -6,7 +6,7 @@
 #include "transport/rpc/rpc_controller.h"
 #include "transport/tcp/protocol.h"
 #include "transport/tcp/protobuf_frame.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 #include <google/protobuf/descriptor.h>
 #include <google/protobuf/message.h>

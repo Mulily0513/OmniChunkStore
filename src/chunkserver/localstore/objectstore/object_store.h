@@ -22,6 +22,7 @@
 #include <spdk/event.h>
 #include <spdk/string.h>
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <map>
@@ -36,7 +37,15 @@ public:
   static constexpr uint32_t cluster_size = 1024 * 1024;
   static constexpr uint32_t blob_size = blob_cluster * cluster_size;
   static constexpr uint32_t unit_size = 512;
-  static constexpr uint64_t slow_io_warn_us = 100000;
+  static void set_slow_io_warn_us(uint64_t value) noexcept {
+    _slow_io_warn_us.store(value, std::memory_order_relaxed);
+  }
+  static uint64_t slow_io_warn_us() noexcept {
+    return _slow_io_warn_us.load(std::memory_order_relaxed);
+  }
+
+private:
+  inline static std::atomic<uint64_t> _slow_io_warn_us{100000};
 
 public:
   // 此处有坑，channel 必须从外部传进 object_store 才可以。

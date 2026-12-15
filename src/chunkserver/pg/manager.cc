@@ -15,7 +15,7 @@
 #include "pg/mutable/pg.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "pg/immutable/pg.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 #include <chrono>
 #include <cstdlib>

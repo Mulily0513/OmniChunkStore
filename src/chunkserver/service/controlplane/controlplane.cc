@@ -60,6 +60,54 @@ void controlplane::register_osd(const std::string& uuid, std::function<void(int,
     }, monitor::monitor_client::retry::idempotent); // The Monitor uses the durable UUID as the idempotency key.
 }
 
+void controlplane::load_config(std::function<int(const msg::ConfigResponse&, std::map<std::string, std::string>&)> apply,
+                               std::function<void(int)> done) {
+    _apply_config = std::move(apply);
+    refresh_config(std::move(done));
+}
+
+void controlplane::refresh_config(std::function<void(int)> done) {
+    if (!_apply_config || _config_requested || _quiescing) return;
+    _config_requested = true;
+    msg::Request request;
+    auto* config = request.mutable_config_request();
+    config->set_operation(msg::ConfigRequest::SNAPSHOT);
+    config->set_instance("osd." + std::to_string(_id));
+    _client->submit(std::move(request),
+      [this, done = std::move(done)](int rc, const msg::Response* response) {
+          _config_requested = false;
+          if (_quiescing) return;
+          if (!rc && (!response || !response->has_config_response())) rc = -EBADMSG;
+          if (!rc) {
+              const auto& snapshot = response->config_response();
+              const chunkserver::config::snapshot_state::values desired{
+                snapshot.values().begin(), snapshot.values().end()};
+              rc = _config_state.receive(snapshot.revision(), desired,
+                [this, &snapshot](auto& effective) { return _apply_config(snapshot, effective); });
+              if (rc != -ESTALE) report_config(rc);
+          }
+          if (done) done(rc);
+          else if (rc) SPDK_WARNLOG("configuration refresh failed: %d\n", rc);
+      });
+}
+
+void controlplane::report_config(int rc) {
+    msg::Request request;
+    auto* config = request.mutable_config_request();
+    config->set_operation(msg::ConfigRequest::REPORT);
+    auto* status = config->mutable_report();
+    status->set_instance("osd." + std::to_string(_id));
+    status->set_received_revision(_config_state.received());
+    status->set_applied_revision(_config_state.applied());
+    const auto& effective = _config_state.effective();
+    status->mutable_effective()->insert(effective.begin(), effective.end());
+    for (const auto& key : _config_state.pending()) status->add_restart_required(key);
+    if (rc) status->set_error("configuration application failed: " + std::to_string(rc));
+    _client->submit(std::move(request), [](int rc, const msg::Response*) {
+        if (rc) SPDK_WARNLOG("configuration report failed: %d\n", rc);
+    });
+}
+
 void controlplane::load_pgs() {
     std::map<uint64_t, std::vector<pg::pg_info_type>> recovered;
     _pm->load_pgs_map(recovered);
@@ -156,6 +204,7 @@ int controlplane::poll() {
     const auto now = std::chrono::steady_clock::now();
     if (!_booted || _quiescing || _map_requested || now < _next_poll) return SPDK_POLLER_IDLE;
     _next_poll = now + std::chrono::seconds(3);
+    refresh_config();
     _map_requested = true;
     msg::Request req;
     auto* map = req.mutable_get_cluster_map_request();

@@ -1,9 +1,9 @@
 #include "pg/mutable/pg.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
-#include "observability/data_statistics.h"
-#include "observability/metrics.h"
-#include "observability/tracing.h"
+#include "pg/mutable/data_statistics.h"
+#include "chunkserver_metrics.h"
+#include "runtime/observability/tracing.h"
 #include "error.h"
 
 namespace {

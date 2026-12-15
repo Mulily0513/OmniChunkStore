@@ -159,28 +159,36 @@ func (c *EtcdClient) Get(ctx context.Context, key string) (string, error) {
 
 // KeyValue represents a key-value pair.
 type KeyValue struct {
-	Key   string
-	Value string
+	Key         string
+	Value       string
+	ModRevision int64
 }
 
 // GetWithPrefix retrieves all key-value pairs with the given prefix from etcd.
 func (c *EtcdClient) GetWithPrefix(ctx context.Context, prefix string) ([]KeyValue, error) {
+	kvs, _, err := c.GetPrefixSnapshot(ctx, prefix)
+	return kvs, err
+}
+
+// GetPrefixSnapshot returns the values and revision from the same linearizable read.
+func (c *EtcdClient) GetPrefixSnapshot(ctx context.Context, prefix string) ([]KeyValue, int64, error) {
 	finish := observability.TrackContextStage(ctx, "etcd_get_prefix")
 	resp, err := c.client.Get(ctx, prefix, clientv3.WithPrefix())
 	finish(err)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	kvs := make([]KeyValue, len(resp.Kvs))
 	for i, kv := range resp.Kvs {
 		kvs[i] = KeyValue{
-			Key:   string(kv.Key),
-			Value: string(kv.Value),
+			Key:         string(kv.Key),
+			Value:       string(kv.Value),
+			ModRevision: kv.ModRevision,
 		}
 	}
 
-	return kvs, nil
+	return kvs, resp.Header.Revision, nil
 }
 
 func (c *EtcdClient) NewTxn() *TxnBuilder {
@@ -206,13 +214,19 @@ func (t *TxnBuilder) Delete(key string) *TxnBuilder {
 }
 
 func (t *TxnBuilder) Commit(ctx context.Context) error {
+	_, err := t.CommitRevision(ctx)
+	return err
+}
+
+// CommitRevision atomically applies the operations and returns the commit revision.
+func (t *TxnBuilder) CommitRevision(ctx context.Context) (int64, error) {
 	finish := observability.TrackContextStage(ctx, "etcd_txn")
-	_, err := t.client.Txn(ctx).Then(t.ops...).Commit()
+	resp, err := t.client.Txn(ctx).Then(t.ops...).Commit()
 	finish(err)
 	if err != nil {
-		return fmt.Errorf("failed to execute transaction: %v", err)
+		return 0, fmt.Errorf("failed to execute transaction: %w", err)
 	}
-	return nil
+	return resp.Header.Revision, nil
 }
 
 // NewServer initializes and starts a new Etcd server.

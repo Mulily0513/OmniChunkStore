@@ -2,9 +2,10 @@
 #pragma once
 
 #include "pg/events.h"
+#include "runtime/config/config.h"
 #include "pg/types.h"
 #include "service/controlplane/monitor_client.h"
-#include "observability/data_statistics.h"
+#include "pg/mutable/data_statistics.h"
 #include "transport/generated/internal_osd.pb.h"
 
 #include <boost/property_tree/ptree_fwd.hpp>
@@ -26,6 +27,7 @@ public:
     void set_connections(std::shared_ptr<connect_cache> connections) { _connections = std::move(connections); }
     void set_pg_manager(std::shared_ptr<pg_manager> pm) { _pm = std::move(pm); }
     void load_pgs();
+    void load_config(std::function<int(const msg::ConfigResponse&, std::map<std::string, std::string>&)> apply, std::function<void(int)> done);
     void report_boot(int id, const std::string& address,
                      const std::map<uint32_t, pg::core_shard_map>& ports,
                      const std::string& uuid, const std::string& transport, const std::string& host,
@@ -56,6 +58,7 @@ private:
     };
 
     int poll();
+    void refresh_config(std::function<void(int)> done = {});
     void post(std::function<void()> work);
     void finish_pool(int pool, int rc);
     void process_pg_map(const msg::GetPgMapResponse&);
@@ -86,6 +89,10 @@ private:
     int _id{-1};
     size_t _pg_operations{};
     bool _map_requested{};
+    bool _config_requested{};
+    chunkserver::config::snapshot_state _config_state;
+    void report_config(int rc);
+    std::function<int(const msg::ConfigResponse&, std::map<std::string, std::string>&)> _apply_config;
     bool _booted{};
     bool _quiescing{};
     std::chrono::steady_clock::time_point _next_poll{};

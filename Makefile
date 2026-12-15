@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 TESTS_DIR := $(CURDIR)/tests
 
-.PHONY: build juicefs unit integration integration-omnistore integration-node-launcher integration-juicefs robustness robustness-mutable robustness-immutable performance performance-rados
+.PHONY: build juicefs unit integration integration-omnistore integration-node-launcher integration-juicefs integration-juicefs-extended robustness robustness-mutable robustness-immutable performance performance-rados performance-jfs-omni performance-jfs-rados
 
 build:
 	@$(MAKE) -C $(TESTS_DIR) build
@@ -25,6 +25,9 @@ integration-node-launcher:
 integration-juicefs:
 	@$(MAKE) -C $(TESTS_DIR) integration-juicefs
 
+integration-juicefs-extended:
+	@$(MAKE) -C $(TESTS_DIR) integration-juicefs-extended
+
 robustness:
 	@$(MAKE) -C $(TESTS_DIR) robustness
 
@@ -34,11 +37,16 @@ robustness-mutable:
 robustness-immutable:
 	@$(MAKE) -C $(TESTS_DIR) robustness-immutable
 
-performance:
-	@$(MAKE) -C $(TESTS_DIR) performance
+performance: performance-jfs-omni
 
-performance-rados:
-	@$(MAKE) -C $(TESTS_DIR) performance-rados
+performance-rados: performance-jfs-rados
+
+performance-jfs-omni:
+	@$(MAKE) -C $(TESTS_DIR) performance-jfs-omni
+
+performance-jfs-rados:
+	@$(MAKE) -C $(TESTS_DIR) performance-jfs-rados
+
 
 BUILD_DIR ?= build
 DEPS_BUILD_DIR ?= $(BUILD_DIR)/dependencies

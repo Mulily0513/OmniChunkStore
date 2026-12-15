@@ -1,0 +1,4 @@
+services:
+  build:
+    security_opt:
+      - seccomp=${OMNISTORE_TEST_URING_SECCOMP:-builtin}

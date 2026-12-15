@@ -8,6 +8,9 @@ set -Eeuo pipefail
 # prepare a temporary OmniStore cluster before invoking its execute.sh script.
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -z "${OMNISTORE_TEST_URING_SECCOMP:-}" && -z "${OMNISTORE_TEST_CLUSTER_SETUP_SCRIPT:-}" ]]; then
+    exec bash "$script_dir/with-uring.sh" bash "${BASH_SOURCE[0]}" "$@"
+fi
 repo_root="$(cd "$script_dir/../.." && pwd)"
 suite="${OMNISTORE_TEST_SUITE:-omnistore}"
 execute_script="${OMNISTORE_TEST_EXECUTE_SCRIPT:?OMNISTORE_TEST_EXECUTE_SCRIPT is required}"
@@ -35,7 +38,7 @@ metrics_sampler_pid=""
 # Give each fresh OSD enough logical capacity for the selected test suite. The
 # file remains sparse until SPDK writes to it and is removed with the temporary
 # Compose volumes.
-export OMNISTORE_OSD_DISK_SIZE="${OMNISTORE_TEST_OSD_DISK_SIZE:-${OMNISTORE_OSD_DISK_SIZE:-${OMNISTORE_AIO_DISK_SIZE:-4G}}}"
+export OMNISTORE_OSD_DISK_SIZE="${OMNISTORE_TEST_OSD_DISK_SIZE:-${OMNISTORE_OSD_DISK_SIZE:-4G}}"
 
 mkdir -p "$result_dir"
 export OMNISTORE_TEST_RESULT_DIR="$result_dir"

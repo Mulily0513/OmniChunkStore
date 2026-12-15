@@ -11,10 +11,11 @@ if [[ "${OMNISTORE_STARTUP_EXECUTE:-0}" != 1 ]]; then
     mkdir -p "$result_dir"
     compose=(docker compose -p "$project"
         -f "$repo_root/deploy/docker/compose/runtime.yml"
-        -f "$repo_root/tests/infrastructure/common/compose/build-cache.yml")
+        -f "$repo_root/tests/infrastructure/common/compose/build-cache.yml"
+        -f "$repo_root/tests/infrastructure/common/compose/uring-build.yml")
     cleanup() { "${compose[@]}" down --volumes --remove-orphans; }
     trap cleanup EXIT
-    "${compose[@]}" run --rm -T --no-deps \
+    bash "$repo_root/tests/lib/with-uring.sh" "${compose[@]}" run --rm -T --no-deps \
         -e OMNISTORE_STARTUP_EXECUTE=1 \
         -e OMNISTORE_CORE_ID=0 \
         -e "OMNISTORE_STARTUP_OCF=${OMNISTORE_STARTUP_OCF:-0}" \
@@ -101,10 +102,10 @@ if [[ "${OMNISTORE_STARTUP_OCF:-0}" == 1 ]]; then
     echo '[startup] passed: OCF memory pressure fails cleanly; same device formats with cache disabled'
 fi
 
-# Run native LogStore and KV recovery against a separate, disposable AIO bdev.
+# Run native LogStore and KV recovery against a separate, disposable io_uring bdev.
 truncate -s 256M "$scratch/logstore"
 jq -n --arg path "$scratch/logstore" '{subsystems:[{subsystem:"bdev",config:[
-    {method:"bdev_aio_create",params:{name:"LogTest",filename:$path,block_size:512}},
+    {method:"bdev_uring_create",params:{name:"LogTest",filename:$path,block_size:512}},
     {method:"bdev_error_create",params:{base_name:"LogTest"}}
 ]}]}' > "$scratch/logstore.json"
 run_localstore() {

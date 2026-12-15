@@ -15,7 +15,7 @@
 #include "runtime/utils.h"
 #include "error.h"
 #include "pg/mutable/raftgroup/raft_entry.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 #include <errno.h>
 #include <algorithm>
 #include <chrono>

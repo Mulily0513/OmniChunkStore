@@ -28,7 +28,7 @@ DataPlane 同时接入客户端和 Peer OSD 的 RPC，PG Manager 按 Shard 分�
 
 ## OSD 存储配置
 
-当前的 OSD 把对象数据和日志数据放到一个磁盘里，使用一个 bdev 设备。OSD 支持三种后端：`aio`、`uring` 和 `nvme`。后端类型通过 OSD JSON 配置中的 `bdev_type` 指定，磁盘或文件路径仍通过 OSD 数据目录下的 `disk` 文件指定。
+当前的 OSD 把对象数据和日志数据放到一个磁盘里，使用一个 bdev 设备。OSD 只接受 `uring` 和 `nvme`，会明确拒绝 AIO 配置或 AIO 初始化状态，不会自动切换后端。后端类型通过 OSD JSON 配置中的 `bdev_type` 指定，磁盘或文件路径仍通过 OSD 数据目录下的 `disk` 文件指定。
 
 ```json
 {
@@ -36,7 +36,6 @@ DataPlane 同时接入客户端和 Peer OSD 的 RPC，PG Manager 按 Shard 分�
 }
 ```
 
-- `aio`：使用 SPDK AIO bdev，作为兼容选项保留。
 - `uring`：使用 SPDK io_uring bdev，是当前 Docker 环境的默认后端，要求构建 SPDK 时启用 `--with-uring`，并且运行环境提供 Linux 内核 io_uring 和 `liburing`。
 - `nvme`：使用 SPDK 用户态 NVMe bdev，`disk` 文件中填写 PCI BDF，例如 `0000:13:00.0`。
 
@@ -117,24 +116,18 @@ build/bin/chunkserver -C /path/to/omnistore-osd.json
 ```
 
 
-### 使用 Aio
+### 使用 io_uring
 
 #### 1 配置 json 文件
 
-json 文件的实例(部分)：
-
-```json
-    "osds": {
-        "1": "/tmp/aiofile"
-    },
-    "bdev_type": "aio",
-```
- 
-注意：**json 文件里的  `/tmp/aiofile`必须大于 1GB，可以使用 `dd` 出来一个 2GB 的文件**
+在 OSD JSON 中设置 `"bdev_type": "uring"`，在 OSD 数据目录的 `disk` 文件中填入设备路径。以下示例使用一个新的、独立的稀疏文件：
 
 ```bash
-dd if=/dev/zero of=/tmp/aiofile bs=1G count=2
+scratch=$(mktemp -d)
+truncate -s 2G "$scratch/device.img"
+printf '%s\n' "$scratch/device.img" > "$scratch/disk"
 ```
+将配置中的 `osd_local_dir` 指向 `scratch` 对应的实际目录。
 #### 2 启动 OSD
 在启动一个新osd之前先要初始化磁盘
 

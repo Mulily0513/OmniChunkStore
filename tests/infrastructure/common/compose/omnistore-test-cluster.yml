@@ -9,7 +9,7 @@ services:
       omnistore-net:
         ipv4_address: 172.30.0.11
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 172.30.0.11 2379"]
+      test: [CMD-SHELL, 'nc -z 172.30.0.11 2379']
 
   omnistore-monitor-2:
     command:
@@ -21,7 +21,7 @@ services:
       omnistore-net:
         ipv4_address: 172.30.0.12
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 172.30.0.12 2379"]
+      test: [CMD-SHELL, 'nc -z 172.30.0.12 2379']
 
   omnistore-monitor-3:
     command:
@@ -33,85 +33,26 @@ services:
       omnistore-net:
         ipv4_address: 172.30.0.13
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 172.30.0.13 2379"]
+      test: [CMD-SHELL, 'nc -z 172.30.0.13 2379']
 
   omnistore-osd-1:
-    command:
-      - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-1.json
-        data=/var/lib/omnistore/osd-1
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-1/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+    security_opt: &uring-seccomp
+      - seccomp=${OMNISTORE_TEST_URING_SECCOMP:-builtin}
+    command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '1']
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.21
 
   omnistore-osd-2:
-    depends_on:
-      omnistore-osd-1:
-        condition: service_started
-    command:
-      - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-2.json
-        data=/var/lib/omnistore/osd-2
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-2/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+    security_opt: *uring-seccomp
+    command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '2']
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.22
 
   omnistore-osd-3:
-    depends_on:
-      omnistore-osd-2:
-        condition: service_started
-    command:
-      - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-3.json
-        data=/var/lib/omnistore/osd-3
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-3/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-8G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+    security_opt: *uring-seccomp
+    command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '3']
     networks:
       omnistore-net:
         ipv4_address: 172.30.0.23

@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MulanPSL-2.0
+set -euo pipefail
+
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+project="omnistore-config-failover-$$"
+logs="$(mktemp -d)"
+echo "Monitor failover logs: $logs"
+compose=(docker compose -p "$project"
+    -f "$repo/deploy/docker/compose/runtime.yml"
+    -f "$repo/tests/infrastructure/common/compose/omnistore-test-cluster.yml")
+export OMNISTORAGE_PLATFORM=linux/amd64
+cleanup() {
+    "${compose[@]}" logs --no-color >"$logs/compose.log" 2>&1 || true
+    "${compose[@]}" down -v >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+nodes=(omnistore-monitor-1 omnistore-monitor-2 omnistore-monitor-3)
+"${compose[@]}" up -d --no-deps "${nodes[@]}"
+call() {
+    local node="$1"
+    shift
+    "${compose[@]}" exec -T "$node" /workspace/OmniChunkStore/build/bin/omnistorectl \
+        --monitor "$node" --timeout 1s "$@"
+}
+find_leader() {
+    local node attempt
+    for ((attempt=0; attempt<40; attempt++)); do
+        for node in "$@"; do
+            if call "$node" config dump >"$logs/dump.json" 2>/dev/null; then
+                echo "$node"
+                return
+            fi
+        done
+        sleep 0.25
+    done
+    return 1
+}
+
+leader="$(find_leader "${nodes[@]}")"
+revision="$(call "$leader" config apply --set global/slow_io_warn_us=42000 --set monitor/log_level=warn | jq -er .revision)"
+if call "$leader" config apply --set global/slow_io_warn_us=43000 --set osd/msg_tcp_max_in_flight=0; then
+    echo "invalid batch was accepted" >&2
+    exit 1
+fi
+call "$leader" config dump >"$logs/before.json"
+jq -e --argjson revision "$revision" '
+    .revision == $revision and .values["global/slow_io_warn_us"] == "42000"
+' "$logs/before.json" >/dev/null
+
+"${compose[@]}" stop "$leader"
+remaining=()
+for node in "${nodes[@]}"; do
+    [[ "$node" == "$leader" ]] || remaining+=("$node")
+done
+successor="$(find_leader "${remaining[@]}")"
+jq -e --argjson revision "$revision" '
+  .revision == $revision and .values["global/slow_io_warn_us"] == "42000" and
+  .values["monitor/log_level"] == "warn"
+' "$logs/dump.json" >/dev/null
+new_revision="$(call "$successor" config unset global slow_io_warn_us | jq -er .revision)"
+(( new_revision > revision ))
+call "$successor" config dump >"$logs/after.json"
+jq -e --argjson revision "$new_revision" '
+  .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
+' "$logs/after.json" >/dev/null
+echo "CONFIG_MONITOR_FAILOVER_PASS $leader -> $successor"

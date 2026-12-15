@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "transport/rpc/server.h"
 
-#include "config/config.h"
+#include "runtime/config/config.h"
 #include "runtime/utils.h"
 #include "transport/rdma/client.h"
 #include "transport/rdma/server.h"

@@ -12,8 +12,24 @@ find_package(spdk REQUIRED)
 find_package(absl REQUIRED)
 
 add_subdirectory(runtime)
-add_subdirectory(config)
-add_subdirectory(observability)
+add_subdirectory(runtime/config)
+add_subdirectory(runtime/observability)
+add_library(omnistore_chunkserver_observability STATIC
+  chunkserver_metrics.cc
+  pg/mutable/raftgroup/raft_metrics.cc
+  transport/transport_metrics.cc
+  localstore/core/bdev_metrics.cc)
+
+target_link_libraries(omnistore_chunkserver_observability
+  PUBLIC
+    runtime
+    omnistore_runtime_observability
+  PRIVATE
+    spdk::spdk
+    prometheus-cpp::core)
+
+target_include_directories(omnistore_chunkserver_observability
+  PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 include(${PROJECT_SOURCE_DIR}/proto/chunkserver.cmake)
 add_subdirectory(transport)
 add_subdirectory(localstore)

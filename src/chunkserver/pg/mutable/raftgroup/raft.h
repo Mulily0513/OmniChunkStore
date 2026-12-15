@@ -40,7 +40,7 @@
 #include "pg/mutable/raftgroup/append_entry_buffer.h"
 #include "localstore/kvstore/kv_store.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 constexpr int32_t HEARTBEAT_TIMER_INTERVAL_MSEC = 500;   //毫秒
 

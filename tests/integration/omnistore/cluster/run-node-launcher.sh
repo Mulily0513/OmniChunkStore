@@ -33,12 +33,15 @@ cleanup() {
 }
 trap cleanup EXIT
 
-read -r core1 core2 < <(python3 - <<'PY'
+shards_per_osd=${OMNISTORE_NODE_TEST_SHARDS:-1}
+read -r core1 core2 < <(python3 - "$shards_per_osd" <<'PY'
 import os
+import sys
+count = int(sys.argv[1])
 cores = sorted(cpu for cpu in os.sched_getaffinity(0) if cpu < 128)
-if len(cores) < 2:
-    raise SystemExit("two ChunkServer-supported cores required")
-print(*cores[:2])
+if count < 1 or len(cores) < 2 * count:
+    raise SystemExit("insufficient ChunkServer-supported cores")
+print(",".join(map(str, cores[:count])), ",".join(map(str, cores[count:2 * count])))
 PY
 )
 
@@ -46,9 +49,38 @@ cat > "$lab/monitor.json" <<EOF_MON
 {"monitors":["monitor1"],"mon_host":["127.0.0.1"],"data_dir":"$lab/monitor",
 "log_path":"$lab/monitor.log","log_level":"info","election_master_key":"node-launcher-test"}
 EOF_MON
-"$bin/monitor" -conf="$lab/monitor.json" -id=monitor1 -max-core=1 >"$lab/monitor.stdout" 2>&1 &
-monitor_pid=$!
+start_monitor() {
+    "$bin/monitor" -conf="$lab/monitor.json" -id=monitor1 -max-core=1 >>"$lab/monitor.stdout" 2>&1 &
+    monitor_pid=$!
+}
+start_monitor
 ctl() { "$bin/omnistorectl" -m 127.0.0.1 "$@"; }
+
+wait_config() {
+    local threshold="$1" revision="$2"
+    for (( attempt=0; attempt<40; ++attempt )); do
+        if ctl config status >"$lab/config-status.json" 2>/dev/null &&
+            jq -e --arg value "$threshold" --argjson revision "$revision" '
+                [.[] | select(.instance | startswith("osd."))] |
+                length == 2 and all(
+                    (.received_revision // 0) == $revision and
+                    (.applied_revision // 0) == $revision and
+                    .effective.slow_io_warn_us == $value and
+                    (.restart_required // []) == [] and (.error // "") == ""
+                )
+            ' "$lab/config-status.json" >/dev/null; then
+            return
+        fi
+        sleep 0.5
+    done
+    cat "$lab/config-status.json" >&2
+    return 1
+}
+
+set_threshold() {
+    local threshold="$1"
+    ctl config set osd slow_io_warn_us "$threshold" | jq -er .revision
+}
 
 for id in 1 2; do
     directory="$lab/osd-$id"
@@ -57,12 +89,12 @@ for id in 1 2; do
     printf '%s\n' "$directory/device.img" >"$directory/disk"
     cat >"$lab/osd-$id.json" <<EOF_OSD
 {"transport":"tcp","osd_address":"127.0.0.1","mon_host":["127.0.0.1"],
-"osd_local_dir":"$directory","bdev_type":"aio","metrics_port":$((19200 + id)),
+"osd_local_dir":"$directory","bdev_type":"uring","metrics_port":$((19200 + id)),
 "osd_no_huge":true,"osd_mem_size_mb":2048,"osd_host":"one-node"}
 EOF_OSD
     core="$core1"
     if [[ "$id" == 2 ]]; then core="$core2"; fi
-    OMNISTORE_CORE_ID="$core" timeout 35 "$osd" -C "$lab/osd-$id.json" --mkfs -S 1         >"$directory/mkfs.log" 2>&1
+    OMNISTORE_NODE_CORES="$core" timeout 35 "$osd" -C "$lab/osd-$id.json" --mkfs -S "$shards_per_osd"         >"$directory/mkfs.log" 2>&1
 done
 
 cat >"$lab/node.json" <<EOF_NODE
@@ -81,11 +113,17 @@ grep -q 'duplicate or invalid OSD device' "$lab/duplicate-device.log"
 mv "$lab/osd-2/disk.original" "$lab/osd-2/disk"
 if "$osd" -C "$lab/node.json" --mkfs >"$lab/reject-mkfs.log" 2>&1; then exit 1; fi
 grep -q 'format each OSD explicitly' "$lab/reject-mkfs.log"
+initial_revision="$(set_threshold 45000)"
+
 "$osd" -C "$lab/node.json" | tee "$lab/launch.log"
 p1="$(pid_of 1)"
 p2="$(pid_of 2)"
 [[ "$p1" != "$p2" ]]
 kill -0 "$p1" "$p2"
+for (( shard=0; shard<shards_per_osd; ++shard )); do
+    test -s "$lab/osd-1/rpc_port_$shard"
+    test -s "$lab/osd-2/rpc_port_$shard"
+done
 port1="$(cat "$lab/osd-1/rpc_port_0")"
 port2="$(cat "$lab/osd-2/rpc_port_0")"
 [[ "$port1" != "$port2" ]]
@@ -97,6 +135,52 @@ grep -q -- "-l $core2 " "$lab/osd-2/launcher.log"
 if "$osd" -C "$lab/node.json" >"$lab/duplicate-start.log" 2>&1; then exit 1; fi
 [[ "$(pid_of 1)" == "$p1" && "$(pid_of 2)" == "$p2" ]]
 kill -0 "$p1" "$p2"
+
+wait_config 45000 "$initial_revision"
+live_revision="$(set_threshold 85000)"
+wait_config 85000 "$live_revision"
+if ctl config set osd slow_io_warn_us 0 >"$lab/config-invalid.log" 2>&1; then
+    echo "invalid slow IO threshold was accepted" >&2
+    exit 1
+fi
+wait_config 85000 "$live_revision"
+
+pending_revision="$(ctl config set osd msg_tcp_max_in_flight 96 | jq -er .revision)"
+for (( attempt=0; attempt<40; ++attempt )); do
+    if ctl config status | jq -e --argjson revision "$pending_revision" --argjson old "$live_revision" '
+        [.[] | select(.instance | startswith("osd."))] |
+        length == 2 and all(
+            .received_revision == $revision and .applied_revision == $old and
+            .effective.msg_tcp_max_in_flight == "64" and .restart_required == ["msg_tcp_max_in_flight"]
+        )
+    ' >/dev/null; then
+        break
+    fi
+    sleep 0.5
+done
+(( attempt < 40 ))
+restored_revision="$(ctl config unset osd msg_tcp_max_in_flight | jq -er .revision)"
+wait_config 85000 "$restored_revision"
+
+kill -TERM "$monitor_pid"
+wait "$monitor_pid"
+monitor_pid=""
+sleep 4
+kill -0 "$p1" "$p2"
+start_monitor
+for (( attempt=0; attempt<30; ++attempt )); do
+    if ctl --timeout 1s config dump >"$lab/config-restored.json" 2>/dev/null; then
+        break
+    fi
+    sleep 0.5
+done
+jq -e --argjson rev "$restored_revision" '
+    .revision == $rev and .values["osd/slow_io_warn_us"] == "85000"
+' "$lab/config-restored.json" >/dev/null
+reconnect_revision="$(set_threshold 55000)"
+wait_config 55000 "$reconnect_revision"
+[[ "$(pid_of 1)" == "$p1" && "$(pid_of 2)" == "$p2" ]]
+echo CONFIG_MONITOR_RESTART_PASS
 
 ctl pool create --name node-io --pg-count 1 --pg-size 2 --failure-domain osd
 # The Monitor can lower effective replica count when there are too few hosts.
@@ -127,9 +211,13 @@ wait_for_active() {
 wait_for_active
 run_io write
 stop_osds
+set_threshold 75000 >/dev/null
+restart_revision="$(ctl config set osd msg_tcp_max_in_flight 96 | jq -er .revision)"
 "$osd" -C "$lab/node.json" | tee "$lab/restart.log"
 [[ "$(pid_of 1)" != "$p1" && "$(pid_of 2)" != "$p2" ]]
 [[ "$(cat "$lab/osd-1/rpc_port_0")" == "$port1" && "$(cat "$lab/osd-2/rpc_port_0")" == "$port2" ]]
+wait_config 75000 "$restart_revision"
+jq -e '[.[] | select(.instance | startswith("osd."))] | all(.effective.msg_tcp_max_in_flight == "96")' "$lab/config-status.json" >/dev/null
 wait_for_active
 run_io read
 stop_osds

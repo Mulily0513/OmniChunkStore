@@ -81,7 +81,7 @@ docker compose -p omnichunkstore-juicefs-demo \
 
 ## 配置和硬件边界
 
-OSD 配置中的 `bdev_type` 当前可以选择 `aio`、`uring` 或 `nvme`。默认使用
+OSD 配置中的 `bdev_type` 只接受 `uring` 或 `nvme`，不使用或回退到 AIO。默认使用
 `uring`，并为每个 OSD 创建独立的稀疏测试文件。macOS Docker Desktop 可以用于
 功能学习和 TCP 路径验证；真实 NVMe 直通、RDMA 和生产性能测试需要 Linux 主机
 及对应设备。

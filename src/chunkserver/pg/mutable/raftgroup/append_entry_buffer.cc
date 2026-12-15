@@ -12,7 +12,7 @@
 #include "pg/mutable/raftgroup/raft.h"
 #include "runtime/utils.h"
 #include "error.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 SPDK_LOG_REGISTER_COMPONENT(entry_buffer)
 

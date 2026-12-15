@@ -1,0 +1,44 @@
+[
+  {
+    "name": "log_level",
+    "type": "string",
+    "description": "Logging severity threshold",
+    "mutability": "dynamic",
+    "daemons": {
+      "monitor": {
+        "default": "info",
+        "allowed": [
+          "error",
+          "warn",
+          "info"
+        ]
+      }
+    }
+  },
+  {
+    "name": "slow_io_warn_us",
+    "type": "uint64",
+    "description": "LocalStore slow successful object IO warning threshold in microseconds",
+    "mutability": "dynamic",
+    "daemons": {
+      "osd": {
+        "default": "100000",
+        "min": 1,
+        "max": 60000000
+      }
+    }
+  },
+  {
+    "name": "msg_tcp_max_in_flight",
+    "type": "uint64",
+    "description": "Maximum in-flight RPCs per outgoing TCP connection",
+    "mutability": "restart_required",
+    "daemons": {
+      "osd": {
+        "default": "64",
+        "min": 1,
+        "max": 65536
+      }
+    }
+  }
+]

@@ -359,6 +359,47 @@ message GetPgOsdInfoResponse {
     map<int32, PgOsdInfos> pools = 1; 
 }
 
+// ConfigMutation stores one explicit override, or removes it to restore inheritance.
+message ConfigMutation {
+    string scope = 1;
+    string key = 2;
+    oneof operation {
+        string value = 3;
+        bool unset = 4;
+    }
+}
+
+message ConfigRequest {
+    enum Operation {
+        UNSPECIFIED = 0;
+        APPLY = 1;
+        DUMP = 2;
+        SNAPSHOT = 3;
+        REPORT = 4;
+        STATUS = 5;
+    }
+    Operation operation = 1;
+    repeated ConfigMutation changes = 2;
+    string instance = 3;
+    ConfigInstanceStatus report = 4;
+}
+
+message ConfigInstanceStatus {
+    string instance = 1;
+    int64 received_revision = 2;
+    int64 applied_revision = 3;
+    map<string, string> effective = 4;
+    repeated string restart_required = 5;
+    string error = 6;
+    int64 reported_unix = 7;
+}
+
+message ConfigResponse {
+    int64 revision = 1;
+    map<string, string> values = 2;
+    repeated ConfigInstanceStatus instances = 3;
+}
+
 message Request {
     oneof union {
         BootRequest boot_request = 1;
@@ -381,6 +422,7 @@ message Request {
         DataStatisticsRequest   data_statistics_request=22;
         OsdConfigRequest osd_config_request=23;
         GetPgOsdInfoRequest  pg_osd_info_request=24;
+        ConfigRequest config_request = 25;
     }
 }
 
@@ -406,6 +448,7 @@ message Response {
         DataStatisticsResponse    data_statistics_response=22;
         OsdConfigResponse osd_config_response=23;
         GetPgOsdInfoResponse  pg_osd_info_response=24;
+        ConfigResponse config_response = 25;
     }
 }
 

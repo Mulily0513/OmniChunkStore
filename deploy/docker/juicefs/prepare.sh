@@ -9,6 +9,7 @@ juicefs_project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 juicefs_checkout="$juicefs_project_root/../juicefs"
 juicefs_repository="${JUICEFS_REPOSITORY:-https://github.com/Mulily0513/juicefs.git}"
 juicefs_ref="${JUICEFS_REF:-omnistore-integration}"
+juicefs_commit="${JUICEFS_COMMIT:-}"
 
 normalize_git_url() {
     printf '%s\n' "$1" \
@@ -18,9 +19,16 @@ normalize_git_url() {
 
 prepare_juicefs_checkout() {
     if [[ ! -e "$juicefs_checkout" ]]; then
-        echo "[juicefs] cloning $juicefs_repository ($juicefs_ref)"
-        git clone --depth 1 --branch "$juicefs_ref" \
-            "$juicefs_repository" "$juicefs_checkout"
+        if [[ -n "$juicefs_commit" ]]; then
+            echo "[juicefs] fetching $juicefs_repository ($juicefs_commit)"
+            git init -q "$juicefs_checkout"
+            git -C "$juicefs_checkout" remote add origin "$juicefs_repository"
+            git -C "$juicefs_checkout" fetch --depth 1 origin "$juicefs_commit"
+            git -C "$juicefs_checkout" switch --detach FETCH_HEAD
+        else
+            echo "[juicefs] cloning $juicefs_repository ($juicefs_ref)"
+            git clone --depth 1 --branch "$juicefs_ref" "$juicefs_repository" "$juicefs_checkout"
+        fi
     fi
 
     git -C "$juicefs_checkout" rev-parse --is-inside-work-tree >/dev/null 2>&1 || {
@@ -36,6 +44,16 @@ prepare_juicefs_checkout() {
         echo "[juicefs] expected: $juicefs_repository" >&2
         echo "[juicefs] actual:   ${actual_repository:-<missing origin>}" >&2
         return 1
+    fi
+
+    if [[ -n "$juicefs_commit" ]]; then
+        commit="$(git -C "$juicefs_checkout" rev-parse HEAD)"
+        if [[ "$commit" != "$juicefs_commit" ]] || ! git -C "$juicefs_checkout" diff --quiet HEAD --; then
+            echo "[juicefs] expected an unmodified checkout of $juicefs_commit; current HEAD is $commit" >&2
+            return 1
+        fi
+        echo "[juicefs] using $juicefs_repository@$commit"
+        return 0
     fi
 
     actual_ref="$(git -C "$juicefs_checkout" symbolic-ref --quiet --short HEAD || true)"

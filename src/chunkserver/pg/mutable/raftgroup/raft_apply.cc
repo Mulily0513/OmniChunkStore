@@ -13,7 +13,7 @@
 #include "raft.h"
 #include "spdk/log.h"
 #include "error.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 #include <chrono>
 

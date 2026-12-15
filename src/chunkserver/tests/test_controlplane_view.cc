@@ -18,6 +18,32 @@ void require(bool valid, const char* reason) {
     std::exit(EXIT_FAILURE);
 }
 
+void test_config_snapshot_failure() {
+    chunkserver::config::snapshot_state state;
+    using values = chunkserver::config::snapshot_state::values;
+    const values initial{{"dynamic", "1"}, {"static", "1"}};
+    require(state.receive(1, initial, [&](values& candidate) {
+        candidate = initial;
+        return 0;
+    }) == 0 && state.applied() == 1, "initial snapshot was not applied");
+
+    const values updated{{"dynamic", "2"}, {"static", "3"}};
+    require(state.receive(2, updated, [](values& candidate) {
+        candidate["dynamic"] = "2";
+        return -EINVAL;
+    }) == -EINVAL, "failed application was accepted");
+    require(state.received() == 2 && state.applied() == 1 && state.effective() == initial,
+      "failed application changed effective configuration or applied revision");
+    require(state.receive(1, initial, [](values&) { return 0; }) == -ESTALE,
+      "a snapshot older than the failed application was accepted");
+    require(state.receive(2, updated, [](values& candidate) {
+        candidate["dynamic"] = "2";
+        return 0;
+    }) == 0 && state.pending() == std::vector<std::string>{"static"} &&
+      state.applied() == 1 && state.effective().at("dynamic") == "2",
+      "retry did not apply the dynamic value and preserve the restart requirement");
+}
+
 void test_transport_policy() {
     using msg::transport_type;
     boost::property_tree::ptree settings;
@@ -57,6 +83,7 @@ void test_transport_policy() {
 
 struct controlplane_test {
     static void run() {
+        test_config_snapshot_failure();
         controlplane control({}, 1, true, std::chrono::seconds{1});
         control._id = 7;
         msg::GetOsdMapResponse osds;

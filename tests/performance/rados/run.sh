@@ -30,4 +30,8 @@ export OMNISTORE_JUICEFS_ENDPOINT=ceph://juicefs
 export OMNISTORE_RADOS_OSD_COUNT="${OMNISTORE_RADOS_OSD_COUNT:-3}"
 export OMNISTORE_RADOS_PG_COUNT="${OMNISTORE_RADOS_PG_COUNT:-8}"
 
+export JUICEFS_COMMIT=893c8803db33da86216f68c7b6e37e784fc1ae21
+source "$repo_root/deploy/docker/juicefs/prepare.sh"
+prepare_juicefs_checkout
+
 exec "$repo_root/tests/lib/orchestrate.sh" "$@"

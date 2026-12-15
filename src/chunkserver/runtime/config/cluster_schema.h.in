@@ -1,0 +1,3 @@
+#pragma once
+
+inline constexpr char cluster_config_schema[] = R"schema(@CLUSTER_CONFIG_SCHEMA@)schema";

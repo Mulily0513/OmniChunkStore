@@ -57,54 +57,8 @@ jobs:
           ls -l /dev/kvm
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
-          cd "$RUNNER_TEMP/juicefs-nvme"
-          df -h .
-          aws --version
-          cp -a "$(dirname "$(readlink -f "$(command -v aws)")")" payload/aws-cli-v2
-          install -m 644 "$GITHUB_WORKSPACE"/OmniChunkStore/.github/juicefs-nvme/{guest,juicefs-cluster,juicefs-smoke}.sh payload/
-          genisoimage -quiet -R -V JUICEFS_LAB -o lab.iso payload
-
-          image=noble-server-cloudimg-amd64.img
-          images=https://cloud-images.ubuntu.com/noble/current
-          curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
-          awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
-          qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
-          disks=()
-          for node in 0 1 2; do
-            disk="nvme-$node.raw"
-            truncate -s 8G "$disk"
-            disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
-          done
-
-          cat > user-data <<'CLOUD'
-          #cloud-config
-          write_files:
-            - path: /usr/local/bin/run-juicefs-lab
-              permissions: '0755'
-              content: |
-                #!/usr/bin/env bash
-                set -euo pipefail
-                trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
-                mkdir /mnt/payload /lab
-                mount -o ro /dev/disk/by-label/JUICEFS_LAB /mnt/payload
-                cp -a /mnt/payload/. /lab/
-                bash /lab/guest.sh
-                echo JUICEFS_RDMA_NVME_E2E_PASS >/dev/console
-          runcmd:
-            - [/usr/local/bin/run-juicefs-lab]
-          CLOUD
-          printf 'instance-id: juicefs-rdma-nvme\nlocal-hostname: juicefs-rdma-nvme\n' > meta-data
-          cloud-localds seed.img user-data meta-data
-          sudo timeout 1000 qemu-system-x86_64 \
-            -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
-            -drive file=guest.qcow2,if=virtio,format=qcow2 \
-            -drive file=seed.img,if=virtio,format=raw,readonly=on \
-            -drive file=lab.iso,if=virtio,format=raw,readonly=on \
-            -nic user,model=e1000 "${disks[@]}" | tee guest-console.log
-          tr -d '\r' < guest-console.log > guest-results.log
-          grep -F '[juicefs] FUSE passed' guest-results.log
-          grep -F '[juicefs] Gateway passed' guest-results.log
-          grep -xF JUICEFS_RDMA_NVME_E2E_PASS guest-results.log
+          make -C OmniChunkStore integration-juicefs JUICEFS_BACKEND=rdma-nvme \
+            JUICEFS_NVME_WORK_DIR="$RUNNER_TEMP/juicefs-nvme"
 
       - name: Upload diagnostics
         if: always()
@@ -116,3 +70,24 @@ jobs:
             ${{ runner.temp }}/juicefs-nvme/guest-console.log
             ${{ runner.temp }}/juicefs-nvme/payload/versions.txt
           retention-days: 7
+
+
+  juicefs-tcp-uring:
+    if: github.event_name == 'workflow_dispatch'
+    name: JuiceFS integration (TCP + SPDK io_uring)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: OmniChunkStore
+          persist-credentials: false
+      - name: Prepare FUSE
+        run: sudo modprobe fuse
+      - name: Run FUSE and Gateway
+        run: make -C OmniChunkStore integration-juicefs JUICEFS_BACKEND=tcp-uring
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: juicefs-tcp-uring-diagnostics
+          path: OmniChunkStore/tests/results/

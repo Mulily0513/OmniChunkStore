@@ -11,7 +11,7 @@
 #include "service/dataplane/dataplane.h"
 #include "service/controlplane/controlplane.h"
 #include "error.h"
-#include "observability/tracing.h"
+#include "runtime/observability/tracing.h"
 
 #include <cerrno>
 

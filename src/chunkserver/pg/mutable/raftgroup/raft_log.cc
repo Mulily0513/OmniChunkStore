@@ -18,7 +18,7 @@
 #include <chrono>
 
 #include "raft_log.h"
-#include "observability/metrics.h"
+#include "chunkserver_metrics.h"
 
 std::shared_ptr<raft_log> log_new(disk_log* log)
 {

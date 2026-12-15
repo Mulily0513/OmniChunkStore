@@ -10,13 +10,14 @@
  */
 #include "osd.h"
 
-#include "config/config.h"
+#include "runtime/config/config.h"
 #include "localstore/device_config.h"
+#include "localstore/objectstore/object_store.h"
 #include "localstore/storage_manager.h"
-#include "observability/data_statistics.h"
-#include "observability/logging_config.h"
-#include "observability/metrics.h"
-#include "observability/tracing.h"
+#include "pg/mutable/data_statistics.h"
+#include "runtime/observability/logging_config.h"
+#include "chunkserver_metrics.h"
+#include "runtime/observability/tracing.h"
 #include "pg/blob_recovery.h"
 #include "pg/manager.h"
 #include "runtime/core_sharded.h"
@@ -40,9 +41,166 @@
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <filesystem>
+#include <fcntl.h>
+#include <sys/sysinfo.h>
+#include <spdk/thread.h>
 #include <unistd.h>
 
 namespace {
+using chunkserver::config::load_json;
+using chunkserver::config::read_state;
+
+struct startup_config {
+    const char* json_file{};
+    const char* uuid{};
+    bool mkfs{};
+    bool force{};
+    int legacy_id{-1};
+    int cores{2};
+    boost::property_tree::ptree settings;
+    std::string directory;
+    std::string reactor_mask;
+    std::string rpc_socket;
+
+    int parse(int argc, char** argv, spdk_app_opts& opts);
+    bool configure(spdk_app_opts& opts);
+    bool lock();
+    void unlock() noexcept;
+    ~startup_config();
+
+private:
+    int pid_fd{-1};
+};
+
+startup_config* parsing{};
+option startup_options[] = {
+    {"conf", required_argument, nullptr, 'C'},
+    {"mkfs", no_argument, nullptr, 'f'},
+    {"force", no_argument, nullptr, 'F'},
+    {"id", required_argument, nullptr, 'I'},
+    {"uuid", required_argument, nullptr, 'U'},
+    {"core-num", required_argument, nullptr, 'S'},
+    {"numa-node", required_argument, nullptr, 'N'},
+    {}
+};
+
+void usage() {
+    std::puts(
+      "ChunkServer options:\n"
+      " -C, --conf <path>     JSON configuration\n"
+      " -f, --mkfs            initialize the OSD device\n"
+      " -F, --force           allow reformatting\n"
+      " -I, --id <id>         legacy local OSD identifier\n"
+      " -U, --uuid <uuid>     optional UUID for mkfs\n"
+      " -S, --core-num <num>  number of data cores for mkfs\n"
+      " -N, --numa-node <id>  NUMA node");
+}
+
+int parse_option(int key, char* value) {
+    switch (key) {
+    case 'C': parsing->json_file = value; break;
+    case 'f': parsing->mkfs = true; break;
+    case 'F': parsing->force = true; break;
+    case 'I': parsing->legacy_id = std::atoi(value); break;
+    case 'U': parsing->uuid = value; break;
+    case 'S': parsing->cores = std::atoi(value); break;
+    case 'N': utils::g_numa_node = std::atoi(value); break;
+    default: return -EINVAL;
+    }
+    return 0;
+}
+
+int startup_config::parse(int argc, char** argv, spdk_app_opts& opts) {
+    parsing = this;
+    const auto rc = spdk_app_parse_args(argc, argv, &opts, "C:I:U:fFS:N:",
+                                        startup_options, parse_option, usage);
+    parsing = nullptr;
+    return rc;
+}
+
+bool startup_config::configure(spdk_app_opts& opts) {
+    if (mkfs && (cores <= 0 || cores > std::min(get_nprocs(), utils::MAX_CPU_CORES))) {
+        std::cerr << "invalid --core-num " << cores << '\n';
+        return false;
+    }
+    if (utils::g_numa_node >= 0 && utils::g_numa_node > utils::get_numa_node()) {
+        std::cerr << "invalid --numa-node " << utils::g_numa_node << '\n';
+        return false;
+    }
+
+    std::string error;
+    if (!json_file || !load_json(json_file, settings, error)) {
+        std::cerr << "Cannot load ChunkServer configuration: "
+                  << (json_file ? error : "--conf is required") << '\n';
+        return false;
+    }
+    const auto base = settings.get<std::string>("osd_data_dir", "/var/lib/omnistore");
+    directory = settings.get<std::string>("osd_local_dir",
+      base + (legacy_id >= 0 ? "/osd-" + std::to_string(legacy_id) : "/osd"));
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) {
+        std::cerr << "Cannot create " << directory << ": " << ec.message() << '\n';
+        return false;
+    }
+
+    opts.no_huge = settings.get("osd_no_huge", opts.no_huge);
+    opts.mem_size = settings.get("osd_mem_size_mb", opts.no_huge ? 1024 : opts.mem_size);
+    constexpr auto small_key = "osd_iobuf_small_pool_count";
+    constexpr auto large_key = "osd_iobuf_large_pool_count";
+    if (opts.no_huge || settings.count(small_key) || settings.count(large_key)) {
+        spdk_iobuf_opts iobuf{};
+        spdk_iobuf_get_opts(&iobuf, sizeof(iobuf));
+        iobuf.opts_size = sizeof(iobuf);
+        iobuf.small_pool_count = settings.get<uint64_t>(small_key, opts.no_huge ? 2048 : iobuf.small_pool_count);
+        iobuf.large_pool_count = settings.get<uint64_t>(large_key, opts.no_huge ? 256 : iobuf.large_pool_count);
+        if (spdk_iobuf_set_opts(&iobuf) != 0) return false;
+    }
+
+    const auto core_path = directory + "/core_size";
+    if (!mkfs) {
+        const auto saved = read_state(core_path);
+        if (!saved) {
+            std::cerr << "Cannot read " << core_path << '\n';
+            return false;
+        }
+        cores = std::stoi(*saved);
+    }
+    const auto mask = utils::get_core_mask(cores);
+    if (!mask) return false;
+    reactor_mask = *mask;
+    rpc_socket = directory + "/osd.sock";
+    opts.reactor_mask = reactor_mask.c_str();
+    opts.rpc_addr = rpc_socket.c_str();
+    return true;
+}
+
+bool startup_config::lock() {
+    const auto path = directory + "/osd.pid";
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0666);
+    if (fd < 0) return false;
+    struct flock lock{};
+    lock.l_type = F_WRLCK;
+    lock.l_whence = SEEK_SET;
+    if (::fcntl(fd, F_SETLK, &lock) < 0) {
+        ::close(fd);
+        return false;
+    }
+    pid_fd = fd;
+    const auto pid = std::to_string(::getpid());
+    return ::ftruncate(fd, 0) == 0 &&
+           ::write(fd, pid.data(), pid.size()) == static_cast<ssize_t>(pid.size());
+}
+
+void startup_config::unlock() noexcept {
+    if (pid_fd < 0) return;
+    ::unlink((directory + "/osd.pid").c_str());
+    ::close(std::exchange(pid_fd, -1));
+}
+
+startup_config::~startup_config() { unlock(); }
+
 class osd_app {
 public:
     int run(int argc, char** argv, int ready_fd);
@@ -67,7 +225,7 @@ private:
     void on_shards(std::function<void(uint32_t, std::function<void(int)>)> work,
                    std::function<void(int)> done);
 
-    chunkserver::config::startup_config _config;
+    startup_config _config;
     localstore::device_config _device;
     pg_manager::timing _timing;
     std::string _bdev_config;
@@ -320,13 +478,33 @@ void osd_app::storage_ready(int rc) {
     }
     if (_shutdown_requested) return request_stop();
 
-    _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings, _payload_pools);
     _monitor = std::make_shared<controlplane>(_monitors, 5, true, std::chrono::seconds{10});
-    _monitor->set_connections(_connections);
     _monitor->register_osd(_uuid, [this](int error, int id) {
         if (_shutdown_requested) return;
         if (error != 0) return fail("register OSD UUID", error);
-        start_pg(id);
+        _monitor->load_config([this](const msg::ConfigResponse& snapshot, auto& effective) {
+            const auto limit = snapshot.values().find("msg_tcp_max_in_flight");
+            if (limit == snapshot.values().end()) return -EBADMSG;
+            const auto max_in_flight = chunkserver::config::validate_unsigned("osd", "msg_tcp_max_in_flight", limit->second);
+            if (!max_in_flight) return -EBADMSG;
+            const auto slow = snapshot.values().find("slow_io_warn_us");
+            if (slow == snapshot.values().end()) return -EBADMSG;
+            const auto threshold = chunkserver::config::validate_unsigned("osd", "slow_io_warn_us", slow->second);
+            if (!threshold) return -EBADMSG;
+            effective["slow_io_warn_us"] = slow->second;
+            object_store::set_slow_io_warn_us(*threshold);
+            if (!_connections) {
+                _config.settings.put("msg_tcp_max_in_flight", *max_in_flight);
+                effective["msg_tcp_max_in_flight"] = limit->second;
+            }
+            return 0;
+        }, [this, id](int rc) {
+            if (_shutdown_requested) return;
+            if (rc) return fail("load cluster configuration", rc);
+            _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings, _payload_pools);
+            _monitor->set_connections(_connections);
+            start_pg(id);
+        });
     });
 }
 

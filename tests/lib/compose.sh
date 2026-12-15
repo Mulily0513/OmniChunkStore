@@ -115,7 +115,7 @@ test_image_is_current() {
     else
         image_epoch="$(date -u -d "$image_created" '+%s' 2>/dev/null || true)"
     fi
-    dockerfile_epoch="$(stat -f %m "$test_dockerfile" 2>/dev/null || stat -c %Y "$test_dockerfile")"
-    [[ "$image_epoch" =~ ^[0-9]+$ ]] || return 1
+    dockerfile_epoch="$(stat -c %Y "$test_dockerfile" 2>/dev/null || stat -f %m "$test_dockerfile")"
+    [[ "$image_epoch" =~ ^[0-9]+$ && "$dockerfile_epoch" =~ ^[0-9]+$ ]] || return 1
     (( image_epoch >= dockerfile_epoch ))
 }
