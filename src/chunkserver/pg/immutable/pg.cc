@@ -1,5 +1,5 @@
 #include "pg.h"
-#include "localstore/core/blob_manager.h"
+#include "localstore/storage_manager.h"
 #include "runtime/utils.h"
 #include "transport/rpc/rpc_controller.h"
 
@@ -12,7 +12,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
        osd::immutable_config config, object_store::container objects,
        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool)
   : _node(node), _shard(shard), _config_blob(config_blob), _config(std::move(config)),
-    _objects(global_blobstore(shard), global_io_channel(shard)), _payload_pool(std::move(payload_pool)) {
+    _objects(storage_manager::open_object_store(shard)), _payload_pool(std::move(payload_pool)) {
     _objects.set_pg(std::to_string(pool) + "." + std::to_string(id));
     _objects.load(std::move(objects));
 }

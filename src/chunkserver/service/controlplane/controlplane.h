@@ -5,7 +5,6 @@
 #include "runtime/config/config.h"
 #include "pg/types.h"
 #include "service/controlplane/monitor_client.h"
-#include "pg/mutable/data_statistics.h"
 #include "transport/generated/internal_osd.pb.h"
 
 #include <boost/property_tree/ptree_fwd.hpp>

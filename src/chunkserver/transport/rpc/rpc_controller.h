@@ -40,6 +40,8 @@ public:
 
     std::string ErrorText() const override { return _error_reason; }
 
+    // Per-request Protobuf cancellation is unsupported. Transport deadlines
+    // and connection shutdown deliver the terminal completion.
     void StartCancel() override {}
 
     void SetFailed(const std::string& error) override {

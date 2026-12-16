@@ -11,7 +11,6 @@
 #pragma once
 #include "pg/events.h"
 #include "pg/types.h"
-#include "localstore/objectstore/object_store.h"
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
 #include <array>
@@ -20,7 +19,6 @@
 #include "transport/generated/raft_msg.pb.h"
 #include <boost/property_tree/ptree_fwd.hpp>
 #include "runtime/core_sharded.h"
-#include "runtime/memory/dma_buffer_pool.h"
 #include "runtime/utils.h"
 #include <functional>
 #include <optional>
@@ -29,6 +27,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+namespace runtime::memory { class dma_buffer_pool; }
+
 class connect_cache;
 class pg_recovery;
 class mutable_pg;
@@ -70,7 +70,7 @@ public:
     int change_pg_membership(uint64_t pool_id, uint64_t pg_id,
                              std::vector<pg::osd_info_t> new_osds, utils::context* complete);
     using stat_complete = std::function<void(int, uint32_t)>;
-    using list_entry = object_store::object_info;
+    using list_entry = pg::object_list_entry;
     using list_complete = std::function<void(int, std::vector<list_entry>, bool)>;
 
     void stat(uint64_t pool, uint64_t pg, const std::string& name, uint64_t immutable_epoch, stat_complete done);
@@ -122,11 +122,10 @@ private:
     bool publish_route(uint64_t pool, uint64_t pg, const std::function<bool(route&)>&);
 
     struct recovery_shard;
-    int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                        object_store::container objects, pm_complete&& func, void *arg);
+    struct recovered_partition;
+    int load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, recovered_partition partition, pm_complete&& func, void *arg);
     static void partition_op_done(void* arg);
-    void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                        object_store::container objects, pm_complete cb_fn, void *arg);
+    void load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, recovered_partition partition, pm_complete cb_fn, void *arg);
     void create_pg(uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds, uint32_t shard_id,
                         int64_t revision_id, pm_complete cb_fn, void *arg, bool immutable = false);
     void delete_pg(uint64_t pool_id, uint64_t pg_id, uint32_t shard_id, pm_complete cb_fn, void *arg, bool& irreversible);

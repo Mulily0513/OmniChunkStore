@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "localstore/objectstore/object_store.h"
 #include "storage_manager.h"
 #include "localstore/kvstore/kv_recovery.h"
 #include "runtime/utils.h"
@@ -43,9 +44,9 @@ void on_storage_shards(Work work, storage_op_complete done, void* arg) {
 }
 
 void start_kv_shards(storage_op_complete done, void* arg) {
-    g_st_mgr.start();
+    g_st_mgr.prepare(core_sharded::get_core_sharded().count());
     on_storage_shards([](uint32_t id, storage_op_complete complete, void* arg) {
-        g_st_mgr.on_shard(id).start(id, std::move(complete), arg);
+        g_st_mgr.start_shard(id).start(id, std::move(complete), arg);
     }, std::move(done), arg);
 }
 }
@@ -82,12 +83,38 @@ void storage_load(std::string& bdev_name, storage_op_complete cb_fn, void* arg,
             done(arg, rc);
             return;
         }
-        g_st_mgr.start();
+        g_st_mgr.prepare(core_sharded::get_core_sharded().count());
         on_storage_shards([recovered](uint32_t id, storage_op_complete complete, void* arg) {
             const auto& blobs = (*recovered)[id];
-            g_st_mgr.on_shard(id).load(id, blobs.wal, blobs.checkpoint,
+            g_st_mgr.start_shard(id).load(id, blobs.wal, blobs.checkpoint,
                                       blobs.new_checkpoint, std::move(complete), arg,
                                       blobs.retired_checkpoint);
         }, std::move(done), arg);
     }, arg, osd_uuid, std::move(handlers));
+}
+
+object_store storage_manager::open_object_store(uint32_t shard_id) {
+    return object_store(global_blobstore(shard_id), global_io_channel(shard_id));
+}
+
+void storage_manager::create_open_blob(uint32_t shard_id, const spdk_blob_opts& opts,
+                      std::function<void(spdk_blob*, int)> complete) {
+    struct request {
+        spdk_blob_store* store;
+        std::function<void(spdk_blob*, int)> complete;
+    };
+    auto* store = global_blobstore(shard_id);
+    auto* pending = new request{store, std::move(complete)};
+    spdk_bs_create_blob_ext(store, &opts, [](void* arg, spdk_blob_id id, int rc) {
+        auto* pending = static_cast<request*>(arg);
+        if (rc) {
+            std::unique_ptr<request> owner(pending);
+            owner->complete(nullptr, rc);
+            return;
+        }
+        spdk_bs_open_blob(pending->store, id, [](void* arg, spdk_blob* blob, int rc) {
+            std::unique_ptr<request> owner(static_cast<request*>(arg));
+            owner->complete(blob, rc);
+        }, pending);
+    }, pending);
 }

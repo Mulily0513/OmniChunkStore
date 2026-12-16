@@ -9,7 +9,6 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/manager.h"
-#include "localstore/storage_manager.h"
 
 #include <type_traits>
 #include <utility>
@@ -22,6 +21,7 @@ template<class T>
 struct is_complete<T, std::void_t<decltype(sizeof(T))>> : std::true_type {};
 
 namespace monitor { class monitor_client; }
+class object_store;
 class raft_server_t;
 class pg_group_t;
 class chunk_state_machine;
@@ -30,6 +30,8 @@ struct disk_log;
 // PG exposes neither its mutable Raft internals nor the control-plane client.
 static_assert(!is_complete<monitor::monitor_client>::value);
 static_assert(!is_complete<raft_server_t>::value);
+static_assert(!is_complete<object_store>::value);
+static_assert(std::is_same_v<pg_manager::list_entry, pg::object_list_entry>);
 static_assert(!is_complete<pg_group_t>::value);
 static_assert(!is_complete<chunk_state_machine>::value);
 static_assert(!is_complete<disk_log>::value);

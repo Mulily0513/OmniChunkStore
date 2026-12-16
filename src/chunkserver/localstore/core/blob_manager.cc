@@ -601,12 +601,13 @@ blobstore_init(std::string &bdev_name, const std::string& uuid, bool force, bm_c
   utils::multi_complete *complete = new utils::multi_complete(shard_num, shard_num, utils::switch_core_func, ctx);
 
   for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(
+    const auto rc = shard.invoke_on(
       shard_id,
       [bdev_name = bdev_name, uuid, force, complete, shard_id](){
         _blobstore_init(bdev_name, std::move(uuid), force, complete, shard_id);
       }
     );
+    if (rc) complete->complete(rc);
   }
 }
 /*************** End of blobstore_init ****************/
@@ -875,9 +876,10 @@ blobstore_load(std::string &bdev_name, bm_complete cb_fn, void* args, std::strin
 
   auto scan_handlers = std::make_shared<const blob_scan_handlers>(std::move(handlers));
   for (uint32_t shard_id = 0; shard_id < shard_num; shard_id++){
-    shard.invoke_on(shard_id, [bdev_name, osd_uuid, complete, shard_id, scan_handlers](){
+    const auto rc = shard.invoke_on(shard_id, [bdev_name, osd_uuid, complete, shard_id, scan_handlers](){
       _blobstore_load(bdev_name, shard_id == 0 ? osd_uuid : nullptr, complete, shard_id, scan_handlers);
     });
+    if (rc) complete->complete(rc);
   }
 }
 /*************** End of blobstore_load ****************/

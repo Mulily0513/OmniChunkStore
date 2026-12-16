@@ -18,6 +18,7 @@
 #include <assert.h>
 
 class storage_manager;
+class object_store;
 
 storage_manager& global_storage(uint32_t shard_id);
 
@@ -38,6 +39,14 @@ void storage_load(std::string& bdev_name, storage_op_complete cb_fn, void* arg,
  */
 class storage_manager {
 public:
+  // Bind an ObjectStore to the owner shard and close it before storage_fini.
+  static object_store open_object_store(uint32_t shard_id);
+
+  // Owner-shard completion receives the open handle once, possibly inline.
+  // The caller owns the handle and any required durability barrier.
+  static void create_open_blob(uint32_t shard_id, const spdk_blob_opts&,
+                               std::function<void(spdk_blob*, int)> complete);
+
   storage_manager() { }
 
   void start(uint32_t shard_id, storage_op_complete cb_fn, void* arg) {

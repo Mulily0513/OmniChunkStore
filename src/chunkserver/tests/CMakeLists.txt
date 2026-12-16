@@ -18,6 +18,8 @@ target_link_libraries(test_immutable PRIVATE immutable_pg)
 
 add_executable(test_monitor_reconnect test_monitor_reconnect.cc)
 target_link_libraries(test_monitor_reconnect PRIVATE omnistore_monitor_client)
+add_executable(test_connect_cache test_connect_cache.cc)
+target_link_libraries(test_connect_cache PRIVATE transport)
 add_executable(test_controlplane_view test_controlplane_view.cc)
 target_link_libraries(test_controlplane_view PRIVATE service)
 
@@ -106,3 +108,6 @@ target_include_directories(test_varint PRIVATE
 add_executable(test_raft_log_trim test_raft_log_trim.cc)
 target_include_directories(test_raft_log_trim PRIVATE ${COMMON_INCLUDE_DIRS})
 target_link_libraries(test_raft_log_trim PRIVATE spdk::spdk absl::flat_hash_map)
+
+add_executable(test_runtime_lifecycle test_runtime_lifecycle.cc)
+target_link_libraries(test_runtime_lifecycle PRIVATE omnistore_runtime chunkserver_config)

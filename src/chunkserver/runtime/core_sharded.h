@@ -223,6 +223,10 @@ public:
 
 public:
 
+    // Dispatches inline on the owner SPDK thread, otherwise queues a message.
+    // Zero means accepted and can include inline completion. On failure the
+    // task is not called and the caller owns any failure notification.
+    // Drain accepted work before stopping the owner thread.
     template <typename Func, typename... Args>
     int invoke_on(uint32_t shard_id, Func func, Args&&... args){
         if (shard_id >= _threads.size() || _threads[shard_id] == nullptr)

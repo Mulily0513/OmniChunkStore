@@ -9,10 +9,10 @@ compile_library(
     runtime.cc
     chunk_state_machine.cc
   DEPS
+    prometheus-cpp::core
     raftgroup
     chunkserver_protocol
     internal_osd
     localstore
     runtime
-    omnistore_chunkserver_observability
 )

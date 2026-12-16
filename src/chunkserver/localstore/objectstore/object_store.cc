@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 
+#include "runtime/config/config.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/objectstore/object_types.h"
 #include "object_store.h"
@@ -1318,4 +1319,8 @@ void object_store::release_payload(const std::string& name, std::function<void(i
             if (rc) { done(rc); return; }
             persist_object_metadata(blob, std::move(done));
         }));
+}
+
+std::optional<uint64_t> object_store::validate_slow_io_config(const std::string& value) {
+    return chunkserver::config::validate_unsigned("osd", slow_io_config_key, value);
 }

@@ -10,7 +10,6 @@ compile_library(
     ibverbs
     rdmacm
     anl
-    omnistore_chunkserver_observability
 )
 
 add_library(omnistore_rdma_native SHARED EXCLUDE_FROM_ALL native_client.cc)

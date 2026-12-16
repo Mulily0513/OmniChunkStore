@@ -1553,7 +1553,7 @@ void raft_server_t::raft_destroy(raft_complete cb_fn, void* arg)
         }
         auto shard_id = core_sharded::get_core_sharded().this_shard_id();
         _log->log_destroy(
-          global_blobstore(shard_id),
+          shard_id,
           [this, cb_fn = std::move(cb_fn)](void* arg, int rberrno){
             SPDK_INFOLOG(pg_group, "remove log blob done: %s\n", spdk_strerror(rberrno));
             if (rberrno) {

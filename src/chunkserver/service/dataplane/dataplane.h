@@ -12,13 +12,14 @@
 
 #include "transport/generated/chunkserver.pb.h"
 #include "transport/generated/internal_osd.pb.h"
-#include "transport/rpc/server.h"
-#include "pg/manager.h"
+#include "transport/generated/raft_msg.pb.h"
 
 #include <array>
 #include <memory>
 #include <string>
 class controlplane;
+class pg_manager;
+namespace msg { class rpc_server; }
 
 class dataplane : public osd::rpc_service_osd,
                     public osd::internal_rpc_service_osd,
@@ -34,37 +35,22 @@ public:
     }
 
     void append_entries(google::protobuf::RpcController*, const msg_appendentries_t* request,
-              msg_appendentries_response_t* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              msg_appendentries_response_t* response, google::protobuf::Closure* done) override;
     void vote(google::protobuf::RpcController*, const msg_requestvote_t* request,
-              msg_requestvote_response_t* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              msg_requestvote_response_t* response, google::protobuf::Closure* done) override;
     void snapshot_check(google::protobuf::RpcController*, const snapshot_check_request* request,
-              snapshot_check_response* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              snapshot_check_response* response, google::protobuf::Closure* done) override;
     void install_snapshot(google::protobuf::RpcController*, const installsnapshot_request* request,
-              installsnapshot_response* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              installsnapshot_response* response, google::protobuf::Closure* done) override;
     void timeout_now(google::protobuf::RpcController*, const timeout_now_request* request,
-              timeout_now_response* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              timeout_now_response* response, google::protobuf::Closure* done) override;
     void heartbeat(google::protobuf::RpcController*, const heartbeat_request* request,
-              heartbeat_response* response, google::protobuf::Closure* done) override {
-        _pm->process(request, response, done);
-    }
+              heartbeat_response* response, google::protobuf::Closure* done) override;
 
     void process_write(google::protobuf::RpcController *controller,
                        const osd::write_request *request,
                        osd::write_reply *response,
-                       google::protobuf::Closure *done) override
-    {
-        _pm->process(request, response, done);
-    }
+                       google::protobuf::Closure *done) override;
 
     void process_immutable_replica(google::protobuf::RpcController*,
         const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*) override;
@@ -72,18 +58,12 @@ public:
     void process_read(google::protobuf::RpcController *controller,
                       const osd::read_request *request,
                       osd::read_reply *response,
-                      google::protobuf::Closure *done) override
-    {
-        _pm->process(request, response, done, controller);
-    }
+                      google::protobuf::Closure *done) override;
 
     void process_delete(google::protobuf::RpcController *controller,
                         const osd::delete_request *request,
                         osd::delete_reply *response,
-                        google::protobuf::Closure *done) override
-    {
-        _pm->process(request, response, done);
-    }
+                        google::protobuf::Closure *done) override;
 
     void process_stat(google::protobuf::RpcController *controller,
                       const osd::stat_request *request,

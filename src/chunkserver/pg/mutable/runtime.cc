@@ -50,7 +50,7 @@ void mutable_runtime::create(uint32_t shard, uint64_t pool, uint64_t id, std::ve
         const auto pool = pending->pool;
         const auto id = pending->id;
         auto op = std::make_unique<creation>(std::move(*pending));
-    make_disk_log(global_blobstore(shard), global_io_channel(shard), pg_id_to_name(pool, id),
+    make_disk_log(shard, pg_id_to_name(pool, id),
       [](void* arg, disk_log* log, int rc) {
         std::unique_ptr<creation> op(static_cast<creation*>(arg));
         if (rc) return op->done(rc, {});
@@ -60,7 +60,7 @@ void mutable_runtime::create(uint32_t shard, uint64_t pool, uint64_t id, std::ve
         group.create_pg(machine, op->shard, op->pool, op->id, std::move(op->peers), log, op->events);
         op->done(0, std::make_shared<mutable_pg>(op->shard, op->owner->_connections,
                   group.get_pg(op->shard, op->pool, op->id), std::move(machine)));
-      }, op.release(), shard);
+      }, op.release());
       });
 }
 
@@ -68,7 +68,7 @@ void mutable_runtime::restore(uint32_t shard, uint64_t pool, uint64_t id, spdk_b
                               object_store::container objects, std::shared_ptr<const pg_event_handlers> events,
                               created done) {
     take_recovered_blob(shard, blob);
-    auto* log = make_disk_log(global_blobstore(shard), global_io_channel(shard), blob);
+    auto* log = make_disk_log(shard, blob);
     auto machine = std::make_shared<chunk_state_machine>();
     _group->load_pg(machine, shard, pool, id, log,
       [this, shard, pool, id, machine, objects = std::move(objects), done = std::move(done)](void*, int rc) mutable {

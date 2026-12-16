@@ -168,10 +168,10 @@ public:
         _entries.clear();
     }
 
-    void log_destroy(struct spdk_blob_store *bs, log_op_complete cb_fn, void* arg){
+    void log_destroy(uint32_t shard, log_op_complete cb_fn, void* arg){
         SPDK_INFOLOG(pg_group, "remove log blob\n");
 
-        _log->remove_blob(bs, std::move(cb_fn), arg);
+        _log->remove_blob(shard, std::move(cb_fn), arg);
     }
   
     //截断idx（包含）之后的log entry

@@ -19,5 +19,5 @@ add_dependencies(omnistore_monitor_client omnistore_protocol_cpp)
 compile_library(
   NAME service
   SRCS controlplane/controlplane.cc dataplane/dataplane.cc
-  DEPS monitor_client pg transport omnistore_chunkserver_observability
+  DEPS monitor_client pg transport
 )

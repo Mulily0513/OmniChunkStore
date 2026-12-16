@@ -10,7 +10,7 @@
  */
 
 #include "pg/mutable/chunk_state_machine.h"
-#include "localstore/core/blob_manager.h"
+#include "localstore/storage_manager.h"
 #include "transport/generated/internal_osd.pb.h"
 #include "runtime/utils.h"
 #include "error.h"
@@ -24,8 +24,7 @@
 #define BLOCK_UNITS 8
 
 chunk_state_machine::chunk_state_machine()
-: _store(global_blobstore(core_sharded::get_core_sharded().this_shard_id()),
-         global_io_channel(core_sharded::get_core_sharded().this_shard_id()))
+: _store(storage_manager::open_object_store(core_sharded::get_core_sharded().this_shard_id()))
 , _object_rw_lock(){
     uint32_t lcore = spdk_env_get_current_core();
     _sockid = spdk_env_get_socket_id(lcore);

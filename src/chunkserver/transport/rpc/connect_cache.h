@@ -29,6 +29,8 @@
 
 class connect_cache {
 public:
+    static constexpr const char* max_in_flight_config_key = "msg_tcp_max_in_flight";
+    static std::optional<uint64_t> validate_max_in_flight_config(const std::string& value);
     struct remote_shard {
         int osd;
         uint32_t shard;

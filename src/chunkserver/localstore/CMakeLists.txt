@@ -10,13 +10,15 @@ compile_library(
     kvstore/kv_store.cc
     kvstore/kv_checkpoint.cc
     core/blob_pool.cc
+    core/bdev_metrics.cc
 
   DEPS
+    omnistore_runtime_observability
+    prometheus-cpp::core
   spdk::spdk
   chunkserver_config
   absl::flat_hash_map
   omnistore_runtime
-  omnistore_chunkserver_observability
 
   COPTS
   -Wno-error=unused-variable

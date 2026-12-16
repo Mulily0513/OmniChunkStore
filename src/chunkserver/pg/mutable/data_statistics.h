@@ -10,6 +10,7 @@
  */
 #pragma once
 
+#include "pg/types.h"
 #include <spdk/thread.h>
 #include <memory>
 #include <map>
@@ -23,13 +24,7 @@
 namespace observability {
 enum class io_operation { read, write };
 
-struct cluster_io{
-    uint64_t read_ios;
-    uint64_t read_bytes;
-    uint64_t write_ios;
-    uint64_t write_bytes;
-    int64_t  objects;
-};
+
 }
 
 class data_statistics{

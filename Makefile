@@ -75,3 +75,12 @@ proto-go:
 
 proto-check:
 	./proto/generate.sh check-go
+
+CHUNKSERVER_MODULE_TESTS := test-runtime test-transport test-localstore test-pg test-service
+.PHONY: $(CHUNKSERVER_MODULE_TESTS)
+$(CHUNKSERVER_MODULE_TESTS):
+	@bash tests/unit.sh $(@:test-%=%)
+
+.PHONY: test-localstore-spdk
+test-localstore-spdk:
+	@bash tests/integration/omnistore/localstore/smoke.sh

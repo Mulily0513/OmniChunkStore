@@ -28,6 +28,15 @@ struct batch {
 log_store::log_store(rolling_blob* blob) : _blob(blob) {}
 log_store::~log_store() { if (_blob && !_closed) _blob->stop(); }
 
+void log_store::create(uint32_t shard, uint64_t bytes, const spdk_blob_xattr_opts& attrs,
+                       open_complete done) {
+    create(global_blobstore(shard), global_io_channel(shard), bytes, attrs, std::move(done));
+}
+
+std::unique_ptr<log_store> log_store::adopt(uint32_t shard, spdk_blob* blob) {
+    return adopt(global_blobstore(shard), global_io_channel(shard), blob);
+}
+
 void log_store::create(spdk_blob_store* bs, spdk_io_channel* channel, uint64_t bytes,
                        const spdk_blob_xattr_opts& xattrs, open_complete done) {
     make_rolling_blob(bs, channel, bytes, [done = std::move(done)](void*, rolling_blob* blob, int rc) {
@@ -75,8 +84,8 @@ void log_store::trim_front(uint64_t length, rblob_op_complete cb, void* arg) {
     _blob->trim_front(length, std::move(cb), arg);
 }
 
-void log_store::remove_blob(spdk_blob_store* bs, rblob_op_complete cb, void* arg) {
-    _blob->remove_blob(bs, std::move(cb), arg);
+void log_store::remove_blob(uint32_t shard, rblob_op_complete cb, void* arg) {
+    _blob->remove_blob(global_blobstore(shard), std::move(cb), arg);
 }
 
 uint64_t log_store::back_pos() const { return _blob->back_pos(); }

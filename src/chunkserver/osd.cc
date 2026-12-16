@@ -525,19 +525,19 @@ void osd_app::storage_ready(int rc) {
         if (_shutdown_requested) return;
         if (error != 0) return fail("register OSD UUID", error);
         _monitor->load_config([this](const msg::ConfigResponse& snapshot, auto& effective) {
-            const auto limit = snapshot.values().find("msg_tcp_max_in_flight");
+            const auto limit = snapshot.values().find(connect_cache::max_in_flight_config_key);
             if (limit == snapshot.values().end()) return -EBADMSG;
-            const auto max_in_flight = chunkserver::config::validate_unsigned("osd", "msg_tcp_max_in_flight", limit->second);
+            const auto max_in_flight = connect_cache::validate_max_in_flight_config(limit->second);
             if (!max_in_flight) return -EBADMSG;
-            const auto slow = snapshot.values().find("slow_io_warn_us");
+            const auto slow = snapshot.values().find(object_store::slow_io_config_key);
             if (slow == snapshot.values().end()) return -EBADMSG;
-            const auto threshold = chunkserver::config::validate_unsigned("osd", "slow_io_warn_us", slow->second);
+            const auto threshold = object_store::validate_slow_io_config(slow->second);
             if (!threshold) return -EBADMSG;
-            effective["slow_io_warn_us"] = slow->second;
+            effective[object_store::slow_io_config_key] = slow->second;
             object_store::set_slow_io_warn_us(*threshold);
             if (!_connections) {
-                _config.settings.put("msg_tcp_max_in_flight", *max_in_flight);
-                effective["msg_tcp_max_in_flight"] = limit->second;
+                _config.settings.put(connect_cache::max_in_flight_config_key, *max_in_flight);
+                effective[connect_cache::max_in_flight_config_key] = limit->second;
             }
             return 0;
         }, [this, id](int rc) {

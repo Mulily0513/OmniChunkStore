@@ -14,6 +14,7 @@
 #include "runtime/core_sharded.h"
 
 #include <spdk/util.h>
+#include <cassert>
 #include <vector>
 #include <tuple>
 #include <memory>
@@ -22,25 +23,23 @@
 template <typename Service>
 class sharded {
 public:
-    template <typename... Args>
-    void start(Args&&... args) {
-        uint32_t count = core_sharded::get_core_sharded().count();
-        uint32_t this_shard_id = core_sharded::get_core_sharded().this_shard_id();
+    // Prepare on the coordinator before dispatching owner-shard starts.
+    void prepare(uint32_t count) {
+        assert(_instances.empty());
         _instances.resize(count);
-
-        for (uint32_t shard = 0; shard < count; shard++) {
-            if (shard == this_shard_id) {
-                _instances[shard] = new Service(std::forward<Args>(args)...);
-                continue;
-            }
-            core_sharded::get_core_sharded().invoke_on(shard,
-              [this, shard](Args... args){
-                  _instances[shard] = new Service(std::forward<Args>(args)...);
-              },
-              std::forward<Args>(args)...);
-        }
     }
 
+    // Construct only after the owner-shard task has been accepted and entered.
+    template <typename... Args>
+    Service& start_shard(uint32_t shard, Args&&... args) {
+        assert(shard < _instances.size() && !_instances[shard]);
+        auto* instance = new Service(std::forward<Args>(args)...);
+        _instances[shard] = instance;
+        return *instance;
+    }
+
+    // Call after all accepted work and owner-shard service shutdown callbacks
+    // have drained. The Service destructor must not require the owner thread.
     void stop() {
         uint32_t count = _instances.size();
         for (uint32_t shard = 0; shard < count; shard++){

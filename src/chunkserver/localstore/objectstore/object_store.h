@@ -37,6 +37,8 @@ public:
   static constexpr uint32_t cluster_size = 1024 * 1024;
   static constexpr uint32_t blob_size = blob_cluster * cluster_size;
   static constexpr uint32_t unit_size = 512;
+  static constexpr const char* slow_io_config_key = "slow_io_warn_us";
+  static std::optional<uint64_t> validate_slow_io_config(const std::string& value);
   static void set_slow_io_warn_us(uint64_t value) noexcept {
     _slow_io_warn_us.store(value, std::memory_order_relaxed);
   }
@@ -237,11 +239,9 @@ private:
   container table;
   static void cleanup_created_blob(struct blob_rw_ctx*, int);
   static void sync_object_size_done(void*, int);
-public:
-  struct spdk_blob_store *bs;       // 我们不掌握blob_store的生命周期
-  struct spdk_io_channel *channel;  // 所以不用担心这两个指针的free
-                            //object_store是管理所有块的类
-private:
+  // Borrowed from LocalStore for the lifetime of this owner-shard store.
+  struct spdk_blob_store *bs;
+  struct spdk_io_channel *channel;
   utils::time_check _error_log_time_check{std::chrono::seconds{1}};
   uint64_t _error_log_count{0};
   utils::time_check _slow_io_log_time_check{std::chrono::seconds{1}};

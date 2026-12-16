@@ -45,7 +45,7 @@ void log_store::close(rblob_op_complete done, void* arg) {
     ++closes;
     done(arg, 0);
 }
-void log_store::remove_blob(spdk_blob_store*, rblob_op_complete done, void* arg) {
+void log_store::remove_blob(uint32_t, rblob_op_complete done, void* arg) {
     require(!pending && closes == 1, "delete raced trim or ran before close");
     ++deletes;
     done(arg, 0);
@@ -87,7 +87,7 @@ int main() {
     log.stop([&](void*, int rc) {
         require(rc == 0, "close failed");
         closed = true;
-        log.remove_blob(nullptr, [](void*, int delete_rc) {
+        log.remove_blob(0, [](void*, int delete_rc) {
             require(delete_rc == 0, "delete failed");
         }, nullptr);
     }, nullptr);

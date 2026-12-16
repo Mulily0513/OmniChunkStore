@@ -193,8 +193,8 @@ public:
     }
 
     //删除blob
-    void remove_blob(struct spdk_blob_store *bs, log_op_complete cb_fn, void* arg) {
-        _rblob->remove_blob(bs, std::move(cb_fn), arg);
+    void remove_blob(uint32_t shard, log_op_complete cb_fn, void* arg) {
+        _rblob->remove_blob(shard, std::move(cb_fn), arg);
     }
 
     uint64_t get_term_id(uint64_t index) {
@@ -559,8 +559,5 @@ private:
 
 using make_disklog_complete = std::function<void (void *arg, struct disk_log* dlog, int rberrno)>;
 
-void make_disk_log(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
-    std::string pg, make_disklog_complete cb_fn, void* arg, uint32_t shard_id);
-
-disk_log* make_disk_log(struct spdk_blob_store *bs, struct spdk_io_channel *channel,
-                    struct spdk_blob* blob);
+void make_disk_log(uint32_t shard_id, std::string pg, make_disklog_complete, void* arg);
+disk_log* make_disk_log(uint32_t shard_id, struct spdk_blob* blob);

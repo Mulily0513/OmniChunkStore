@@ -35,6 +35,9 @@ public:
                        const spdk_blob_xattr_opts&, open_complete);
     static void open(spdk_blob_store*, spdk_io_channel*, spdk_blob_id, open_complete);
     static std::unique_ptr<log_store> adopt(spdk_blob_store*, spdk_io_channel*, spdk_blob*);
+    // Owner-shard entry points. Adopt consumes the open recovery handle.
+    static void create(uint32_t shard, uint64_t bytes, const spdk_blob_xattr_opts&, open_complete);
+    static std::unique_ptr<log_store> adopt(uint32_t shard, spdk_blob*);
     void load_legacy_bounds(rblob_op_complete, void*);
 
     // Sequences in the checksummed format are the logical byte positions of
@@ -80,7 +83,7 @@ public:
     void trim_back(uint64_t length, rblob_op_complete cb, void* arg);
     void trim_front(uint64_t length, rblob_op_complete cb, void* arg);
     void close(rblob_op_complete cb, void* arg);
-    void remove_blob(spdk_blob_store* store, rblob_op_complete cb, void* arg);
+    void remove_blob(uint32_t shard, rblob_op_complete cb, void* arg);
     uint64_t back_pos() const;
     uint64_t front_pos() const;
     uint64_t used() const;

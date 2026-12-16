@@ -18,7 +18,6 @@ target_link_libraries(raft_membership
     chunkserver_protocol
     internal_osd
     transport
-    omnistore_chunkserver_observability
 )
 
 add_executable(snapshot_pg_stress
@@ -32,9 +31,9 @@ target_link_libraries(snapshot_pg_stress
     chunkserver_protocol
     internal_osd
     transport
-    omnistore_chunkserver_observability
 )
 
+# This demo exercises Raft DiskLog and is not a standalone LocalStore test.
 add_executable(localstore_demo_test
   integration/omnistore/localstore/test.cc
 )
@@ -50,3 +49,8 @@ target_link_libraries(blobpool_test PRIVATE omnistore_localstore)
 add_executable(logstore_test integration/omnistore/localstore/logstore_test.cc)
 target_include_directories(logstore_test PRIVATE ${COMMON_INCLUDE_DIRS})
 target_link_libraries(logstore_test PRIVATE omnistore_localstore)
+
+add_executable(localstore_smoke integration/omnistore/localstore/storage_smoke.cc)
+target_link_libraries(localstore_smoke PRIVATE omnistore_localstore)
+target_link_options(localstore_smoke PRIVATE
+  LINKER:--wrap=spdk_bdev_flush LINKER:--wrap=spdk_blob_io_writev)

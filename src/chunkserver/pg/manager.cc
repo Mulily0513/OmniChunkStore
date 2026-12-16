@@ -470,8 +470,13 @@ int pg_manager::create_partition(
     return rc;
 }
 
-void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                            object_store::container objects, pm_complete cb_fn, void *arg){
+struct pg_manager::recovered_partition {
+    spdk_blob* blob;
+    object_store::container objects;
+};
+
+void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, recovered_partition partition, pm_complete cb_fn, void *arg){
+    auto& [blob, objects] = partition;
     const void* type = nullptr;
     size_t length = 0;
     blob_type blob_kind{};
@@ -494,8 +499,7 @@ void pg_manager::load_pg(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, st
       });
 }
 
-int pg_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, struct spdk_blob* blob,
-                            object_store::container objects, pm_complete&& cb_fn, void *arg){
+int pg_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_id, recovered_partition partition, pm_complete&& cb_fn, void *arg){
     bool existing{};
     if (const auto rc = reserve_pg_shard(pool_id, pg_id, shard_id, 0, existing); rc) {
         cb_fn(arg, rc);
@@ -520,10 +524,11 @@ int pg_manager::load_partition(uint32_t shard_id, uint64_t pool_id, uint64_t pg_
 
     const auto rc = _shard.invoke_on(
       shard_id,
-      [this, pool_id, pg_id, blob, shard_id, ctx, load_pg_done = std::move(load_pg_done), objects = std::move(objects)](){
+      [this, pool_id, pg_id, shard_id, ctx, load_pg_done = std::move(load_pg_done),
+       partition = std::move(partition)]() mutable {
         SPDK_INFOLOG(osd, "load pg in core %u  shard_id %u pg %lu.%lu \n",
             spdk_env_get_current_core(), static_cast<uint32_t>(shard_id), pool_id, pg_id);
-        load_pg(shard_id, pool_id, pg_id, blob, std::move(objects), std::move(load_pg_done), ctx);
+        load_pg(shard_id, pool_id, pg_id, std::move(partition), std::move(load_pg_done), ctx);
     });
     if (rc) {
         ctx->perrno = rc;
@@ -907,7 +912,7 @@ void pg_manager::list(const uint64_t pool_id,
       [prefix, marker, limit, immutable_epoch, done_holder](instance& entry, routed_shard) {
         auto& done = *done_holder;
         bool more{};
-        std::vector<list_entry> objects;
+        std::vector<object_store::object_info> objects;
         int rc = err::PG_NOT_FOUND;
         if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(&entry)) {
             rc = (*pg)->list(prefix, marker, limit, immutable_epoch, &objects, &more);
@@ -916,7 +921,12 @@ void pg_manager::list(const uint64_t pool_id,
             if (!rc) rc = (*pg)->list(prefix, marker, limit, &objects, &more);
             if (rc) return done(rc, {}, false);
         }
-        done(rc, std::move(objects), more);
+        std::vector<list_entry> entries;
+        entries.reserve(objects.size());
+        for (auto& object : objects) {
+            entries.push_back({std::move(object.object_name), object.size});
+        }
+        done(rc, std::move(entries), more);
       }, [done_holder](int rc) { (*done_holder)(rc, {}, false); });
 }
 
@@ -1029,8 +1039,9 @@ struct pg_manager::recovery_shard {
 
         auto objects = state->objects.extract(name);
         auto* next_state = state.release();
-        next_state->manager->load_partition(next_state->shard, pool_id, pg_id, entry.mapped(),
-          objects.empty() ? object_store::container{} : std::move(objects.mapped()), next, next_state);
+        next_state->manager->load_partition(next_state->shard, pool_id, pg_id,
+          {entry.mapped(), objects.empty() ? object_store::container{} : std::move(objects.mapped())},
+          next, next_state);
     }
 };
 

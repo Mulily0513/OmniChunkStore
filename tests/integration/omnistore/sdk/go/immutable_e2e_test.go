@@ -304,8 +304,22 @@ func TestDockerImmutableRestart(t *testing.T) {
 	if n, err := client.ReadAt(ctx, ref, 0, buf); err != nil || n != len(buf) || string(buf) != "durable" {
 		t.Fatalf("acknowledged data after crash: %q, %d, %v", buf, n, err)
 	}
-	if err := client.PutChunk(ctx, ref, []byte("durable")); err != nil {
-		t.Fatal(err)
+	// A surviving readable replica can serve the first read before every
+	// restarted peer has published its data endpoint. Retry the idempotent
+	// same-content write until that replica set is available.
+	for {
+		err := client.PutChunk(ctx, ref, []byte("durable"))
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, omnistore.ErrUnavailable) {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("write endpoints did not recover: %v", err)
+		case <-time.After(time.Second):
+		}
 	}
 	if err := client.PutChunk(ctx, ref, []byte("conflict")); !errors.Is(err, omnistore.ErrConflict) {
 		t.Fatalf("conflict after crash: %v", err)

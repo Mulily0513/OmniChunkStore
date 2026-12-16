@@ -35,6 +35,11 @@ enum class osd_state {
 };
 
 namespace pg {
+struct object_list_entry {
+    std::string object_name;
+    uint32_t size{0};
+};
+
 struct core_shard_map {
     uint32_t port;
     uint32_t core_id;
@@ -57,5 +62,15 @@ struct pg_info_type {
     int64_t   version{0};
     bool      active{false};
     std::vector<int> osds{};
+};
+}
+
+namespace observability {
+struct cluster_io{
+    uint64_t read_ios;
+    uint64_t read_bytes;
+    uint64_t write_ios;
+    uint64_t write_bytes;
+    int64_t  objects;
 };
 }

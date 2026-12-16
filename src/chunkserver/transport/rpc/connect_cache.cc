@@ -1,4 +1,5 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
+#include "runtime/config/config.h"
 #include "transport/rpc/connect_cache.h"
 
 #include <algorithm>
@@ -307,4 +308,8 @@ void connect_cache::forget_endpoint(uint32_t shard, remote_shard key) {
         remove_connect(shard, key, [](bool) {});
     });
     if (rc) SPDK_ERRLOG("Cannot remove endpoint %d/%u on shard %u: %d\n", key.osd, key.shard, shard, rc);
+}
+
+std::optional<uint64_t> connect_cache::validate_max_in_flight_config(const std::string& value) {
+    return chunkserver::config::validate_unsigned("osd", max_in_flight_config_key, value);
 }

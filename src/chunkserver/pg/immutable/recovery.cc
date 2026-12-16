@@ -2,7 +2,7 @@
 #include "pg/types.h"
 #include "pg/blob_types.h"
 #include "pg.h"
-#include "localstore/core/blob_manager.h"
+#include "localstore/storage_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "runtime/utils.h"
 #include <algorithm>
@@ -58,22 +58,17 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
     opts.xattrs.count = 4;
     opts.xattrs.ctx = ctx;
     opts.xattrs.get_value = create_context::xattr;
-    spdk_bs_create_blob_ext(global_blobstore(shard), &opts, [](void* arg, spdk_blob_id blobid, int rc) {
-        auto* ctx = static_cast<create_context*>(arg);
+    storage_manager::create_open_blob(shard, opts, [ctx](spdk_blob* blob, int rc) {
         if (rc) { ctx->complete(rc, {}); delete ctx; return; }
-        spdk_bs_open_blob(global_blobstore(ctx->shard), blobid, [](void* arg, spdk_blob* blob, int rc) {
-            auto* ctx = static_cast<create_context*>(arg);
-            if (rc) { ctx->complete(rc, {}); delete ctx; return; }
-            ctx->blob = blob;
-            storage_flush(ctx->shard, [ctx](int rc) {
-                auto instance = std::make_shared<pg>(ctx->node, ctx->shard, ctx->pool, ctx->id,
-                    ctx->blob, ctx->config, object_store::container{}, ctx->payload_pool);
-                if (rc) instance->freeze();
-                ctx->complete(rc, std::move(instance));
-                delete ctx;
-            });
-        }, ctx);
-    }, ctx);
+        ctx->blob = blob;
+        storage_flush(ctx->shard, [ctx](int rc) {
+            auto instance = std::make_shared<pg>(ctx->node, ctx->shard, ctx->pool, ctx->id,
+                ctx->blob, ctx->config, object_store::container{}, ctx->payload_pool);
+            if (rc) instance->freeze();
+            ctx->complete(rc, std::move(instance));
+            delete ctx;
+        });
+    });
 }
 
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
