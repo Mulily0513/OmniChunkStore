@@ -20,7 +20,8 @@
 #include "error.h"
 #include "runtime/core_sharded.h"
 #include "runtime/utils.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "pg/mutable/raftgroup/raft_metrics.h"
 #include "runtime/observability/tracing.h"
 
 class raft_server_t;
@@ -125,7 +126,7 @@ public:
             _span.set_error(result);
             _span.end();
             if constexpr (std::is_same_v<request_type, msg_appendentries_t>) {
-                observability::observe_stage(
+                observability::observe_raft_stage(
                   "raft", "appendentries_rpc",
                   std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now() - _started_at).count(),

@@ -1,0 +1,127 @@
+// SPDX-License-Identifier: MulanPSL-2.0
+package cluster
+
+import (
+	"context"
+	"errors"
+	"monitor/metadata"
+	msg "monitor/transport/protocol/generated"
+	"net/url"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/coreos/etcd/embed"
+)
+
+func TestRejectedMutationsKeepPublishedState(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LCUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	cfg.LPUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	server, err := embed.StartEtcd(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	client, err := metadata.NewEtcdClient([]string{server.Clients[0].Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	lease, err := client.Grant(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := client.AcquireLeaseKey(ctx, "/test/leader", "leader", lease)
+	if err != nil || revision == 0 {
+		t.Fatalf("acquire leader: revision %d, error %v", revision, err)
+	}
+	fenced := client.WithFence("/test/leader", revision)
+	state := New(fenced, nil)
+	initial := &PoolConfig{Poolid: 1, Name: "pool", PGSize: 1, PGCount: 2,
+		PoolPgMap: PoolPGsConfig{Version: 1, PgMap: map[string]PGConfig{
+			"0": {Version: 1, PgState: PgCreating, OsdList: []int{1}},
+			"1": {Version: 1, PgState: PgCreating, OsdList: []int{1}},
+		}},
+	}
+	if err := state.commitPool(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.publishOSDs(ctx, map[OSDID]*OSDInfo{1: {Osdid: 1, IsIn: true, IsUp: true}}, true); err != nil {
+		t.Fatal(err)
+	}
+	const retries = 12
+	var writers sync.WaitGroup
+	for i := 0; i < retries; i++ {
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			id, code := state.ProcessApplyIDMessage(ctx, "repeated-registration")
+			if id != 2 || code != msg.ApplyIDErrorCode_ApplyIdOk {
+				t.Errorf("registration returned ID %d with %v", id, code)
+			}
+		}()
+	}
+	writers.Wait()
+	reloaded := New(client, nil)
+	if err := reloaded.LoadOSDMapFromEtcd(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(reloaded.osds.Osdinfo) != 2 || reloaded.osds.Osdinfo[2].Uuid != "repeated-registration" {
+		t.Fatal("concurrent retries failed to preserve a single durable registration")
+	}
+	if err := state.ProcessLeaderBeElected(ctx, 1, 1, 0, []int{1}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	durable := reloaded.pools.pools[1].PoolPgMap
+	if durable.Version != 2 || durable.PgMap["0"].PgState != PgActive {
+		t.Fatalf("leader report was not durable: %+v", durable)
+	}
+	remap := clonePool(state.pools.pools[1])
+	pg := remap.PoolPgMap.PgMap["0"]
+	pg.SetPgState(PgRemapped)
+	pg.NewOsdList = []int{1}
+	pg.NewCoreIndex = 1
+	remap.PoolPgMap.PgMap["0"] = pg
+	if err := state.commitPool(ctx, remap); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.ProcessPgMemberChangeFinish(ctx, 0, 1, 0, []int{1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reloaded.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	afterChange := reloaded.pools.pools[1].PoolPgMap
+	updated := afterChange.PgMap["0"]
+	if afterChange.Version != 3 || updated.PgState != PgActive || updated.CoreIndex != 1 || len(updated.NewOsdList) != 0 {
+		t.Fatalf("membership completion was not durable: %+v", afterChange)
+	}
+	if err := client.Revoke(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	if state.ProcessOsdOutMessage(ctx, 1) || !state.osds.Osdinfo[1].IsIn || state.osds.Version != 1 {
+		t.Fatal("rejected OSD update changed the published map")
+	}
+	if err := state.ProcessLeaderBeElected(ctx, 1, 1, 1, []int{1}, nil); !errors.Is(err, metadata.ErrFenceLost) {
+		t.Fatalf("leader report: expected stale fence error, got %v", err)
+	}
+	if got := state.pools.pools[1]; got.PoolPgMap.Version != 3 || got.PoolPgMap.PgMap["1"].PgState&PgCreating == 0 {
+		t.Fatal("rejected PG update changed the published map")
+	}
+	if err := state.ProcessDeletePoolMessage(ctx, "pool"); err == nil || state.pools.pools[1] == nil {
+		t.Fatal("rejected delete removed the published pool")
+	}
+}

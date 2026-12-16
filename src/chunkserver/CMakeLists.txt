@@ -15,7 +15,6 @@ add_subdirectory(runtime)
 add_subdirectory(runtime/config)
 add_subdirectory(runtime/observability)
 add_library(omnistore_chunkserver_observability STATIC
-  chunkserver_metrics.cc
   pg/mutable/raftgroup/raft_metrics.cc
   transport/transport_metrics.cc
   localstore/core/bdev_metrics.cc)

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "runtime_metrics.h"
+#include "runtime/memory/dma_buffer_pool.h"
 
 #include <algorithm>
 #include <prometheus/registry.h>
@@ -78,6 +79,15 @@ void runtime_metrics::sample() {
     }
     spdk_reactor_busy_tsc->Add({}).Set(static_cast<double>(total_busy));
     spdk_reactor_idle_tsc->Add({}).Set(static_cast<double>(total_idle));
+}
+
+void runtime_metrics::sample_dma_buffer_pools(
+    std::span<const std::shared_ptr<runtime::memory::dma_buffer_pool>> pools) noexcept {
+    for (uint32_t shard = 0; shard < pools.size(); ++shard) {
+        const auto stats = pools[shard]->stats();
+        observe_dma_buffer_pool(shard, stats.capacity_bytes, stats.used_bytes, stats.peak_used_bytes,
+                                stats.allocations_failed, stats.leased_payload_bytes);
+    }
 }
 
 void runtime_metrics::observe_dma_buffer_pool(const uint32_t shard,

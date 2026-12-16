@@ -53,4 +53,22 @@ private:
     std::unordered_map<uint64_t, raft_snapshot> raft_snapshots;
 };
 
+
+void set_raft_metrics(raft_metrics* metrics) noexcept;
+void observe_raft_snapshot(uint64_t pool_id,
+                           uint64_t pg_id,
+                           uint64_t entry_queue_depth,
+                           uint64_t append_queue_depth,
+                           uint64_t task_queue_depth,
+                           uint64_t commit_lag,
+                           uint64_t apply_lag,
+                           int state) noexcept;
+void observe_raft_leader_change(int state) noexcept;
+void observe_raft_batch(uint64_t pool_id,
+                        uint64_t pg_id,
+                        uint64_t entries) noexcept;
+void observe_raft_log_batch(uint64_t bytes) noexcept;
+void remove_raft_snapshot(uint64_t pool_id, uint64_t pg_id) noexcept;
+void observe_raft_stage(const char* operation, const char* stage, uint64_t elapsed_us, int result) noexcept;
+
 }  // namespace observability

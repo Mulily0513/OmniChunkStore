@@ -20,7 +20,8 @@
 #include "runtime/units.h"
 #include "runtime/varint.h"
 #include "runtime/utils.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "pg/mutable/raftgroup/raft_metrics.h"
 
 #include <spdk/blob.h>
 #include <spdk/blob_bdev.h>

@@ -16,7 +16,13 @@
 #include "localstore/storage_manager.h"
 #include "pg/mutable/data_statistics.h"
 #include "runtime/observability/logging_config.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "runtime/observability/runtime_metrics.h"
+#include "runtime/observability/prometheus_exporter.h"
+#include "localstore/core/bdev_metrics.h"
+#include "transport/transport_metrics.h"
+#include "pg/mutable/raftgroup/raft_metrics.h"
+#include "pg/mutable/pg_metrics.h"
 #include "runtime/observability/tracing.h"
 #include "pg/blob_recovery.h"
 #include "pg/manager.h"
@@ -250,7 +256,43 @@ private:
     std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;
     std::unique_ptr<dataplane> _service;
     msg::rpc_server _listeners;
-    std::shared_ptr<observability::Metrics> _metrics;
+    struct metrics_components {
+        explicit metrics_components(const std::string& address, const char* bdev)
+          : exporter(address)
+          , raft(exporter.registry())
+          , transport(exporter.registry())
+          , device(exporter.registry())
+          , execution(exporter.registry())
+          , io(exporter.registry()) {
+            device.set_name(bdev);
+            observability::start_pg_request_metrics(exporter.registry());
+            try {
+                exporter.start();
+            } catch (...) {
+                observability::stop_pg_request_metrics();
+                throw;
+            }
+            observability::set_raft_metrics(&raft);
+            observability::set_transport_metrics(&transport);
+            observability::set_io_metrics(&io);
+        }
+
+        ~metrics_components() {
+            observability::stop_pg_request_metrics();
+            observability::set_io_metrics(nullptr);
+            observability::set_transport_metrics(nullptr);
+            observability::set_raft_metrics(nullptr);
+        }
+
+        runtime::prometheus_exporter exporter;
+        observability::raft_metrics raft;
+        observability::transport_metrics transport;
+        observability::bdev_metrics device;
+        observability::runtime_metrics execution;
+        observability::io_metrics io;
+    };
+
+    std::unique_ptr<metrics_components> _metrics;
     std::vector<spdk_poller*> _spdk_metrics_pollers;
 };
 
@@ -553,19 +595,15 @@ void osd_app::on_shards(std::function<void(uint32_t, std::function<void(int)>)> 
 void osd_app::start_services() {
     g_data_statistics = std::make_shared<data_statistics>();
     observability::tracing::initialize();
-    _metrics = observability::Metrics::start(_config.settings, _bdev_name.c_str());
-    if (_metrics) {
-        auto* metrics = _metrics.get();
-        const auto pools = _payload_pools;
-        _metrics->set_dma_buffer_pool_sampler([metrics, pools] {
-            metrics->observe_rdma_shared_payload_mrs(msg::rdma::shared_payload_mr_count.load(std::memory_order_relaxed));
-            for (uint32_t shard = 0; shard < pools.size(); ++shard) {
-                const auto stats = pools[shard]->stats();
-                metrics->observe_dma_buffer_pool(shard, stats.capacity_bytes, stats.used_bytes,
-                                                 stats.peak_used_bytes, stats.allocations_failed,
-                                                 stats.leased_payload_bytes);
-            }
-        });
+    try {
+        const auto port = _config.settings.get<uint16_t>("metrics_port", 0);
+        if (port) {
+            const auto address = _config.settings.get<std::string>("metrics_address", "0.0.0.0");
+            _metrics = std::make_unique<metrics_components>(
+                address + ":" + std::to_string(port), _bdev_name.c_str());
+        }
+    } catch (const std::exception& error) {
+        SPDK_WARNLOG("Cannot start metrics: %s\n", error.what());
     }
     if (_ready_fd >= 0 && !_metrics && _config.settings.get<uint16_t>("metrics_port", 0) != 0) {
         return fail("start required Metrics listener", -EADDRINUSE);
@@ -577,7 +615,23 @@ void osd_app::start_services() {
     _spdk_metrics_pollers.resize(count);
     _startup_io = true;
     on_shards([this](uint32_t shard, auto done) {
-        if (_metrics) _spdk_metrics_pollers[shard] = observability::start_spdk_metrics_poller(shard == 0);
+        if (_metrics) {
+            _spdk_metrics_pollers[shard] = spdk_poller_register_named([](void* arg) {
+                auto& app = *static_cast<osd_app*>(arg);
+                try {
+                    const bool sample_device = spdk_env_get_current_core() == core_sharded::get_shard_cores().front();
+                    if (sample_device) {
+                        app._metrics->transport.sample_rdma();
+                        app._metrics->execution.sample_dma_buffer_pools(app._payload_pools);
+                    }
+                    app._metrics->execution.sample();
+                    if (sample_device) app._metrics->device.sample();
+                } catch (...) {
+                    // Sampling is best-effort.
+                }
+                return static_cast<int>(SPDK_POLLER_IDLE);
+            }, this, 500'000, "spdk_metrics_poller");
+        }
         try {
             _listeners.start_shard(shard, _config.directory, _config.settings, _service->services());
         } catch (const std::exception& error) {
@@ -646,7 +700,7 @@ void osd_app::stop_next(int rc) {
         _stop_step = stop_step::statistics;
         if (_listeners.count()) {
             return on_shards([this](uint32_t shard, auto done) {
-                observability::stop_spdk_metrics_poller(_spdk_metrics_pollers[shard]);
+                spdk_poller_unregister(&_spdk_metrics_pollers[shard]);
                 _listeners.stop_shard(shard, [done = std::move(done)] { done(0); });
             }, [this](int result) { stop_next(result); });
         }
@@ -674,7 +728,6 @@ void osd_app::stop_next(int rc) {
         _service.reset();
         _monitor.reset();
         _pg.reset();
-        if (_metrics) _metrics->stop();
         observability::tracing::shutdown();
         _metrics.reset();
         g_data_statistics.reset();

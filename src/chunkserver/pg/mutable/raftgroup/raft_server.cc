@@ -32,7 +32,8 @@
 #include "localstore/kvstore/kv_store.h"
 #include "localstore/core/blob_manager.h"
 #include "runtime/md5.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "pg/mutable/raftgroup/raft_metrics.h"
 
 
 constexpr long recovery_max_entry_num = 100;
@@ -856,7 +857,7 @@ void raft_server_t::raft_node_process_commit(raft_index_t index){
         return;
     observe_commit_advance(index);
     if (_commit_latency_active) {
-        observability::observe_stage(
+        observability::observe_raft_stage(
             "raft", "raft_commit",
             std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - _commit_latency_started_at).count(), 0);

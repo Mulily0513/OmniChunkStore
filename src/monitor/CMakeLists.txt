@@ -7,6 +7,7 @@ set(MONITOR_GO_SOURCES
   "${PROJECT_SOURCE_DIR}/go.sum"
   "${PROJECT_SOURCE_DIR}/src/monitor/go.mod"
   "${PROJECT_SOURCE_DIR}/src/monitor/go.sum"
+  "${PROJECT_SOURCE_DIR}/src/monitor/config/settings/schema.json"
   "${PROJECT_SOURCE_DIR}/cmd/monitor/main.go"
 )
 file(GLOB_RECURSE MONITOR_PACKAGE_SOURCES CONFIGURE_DEPENDS

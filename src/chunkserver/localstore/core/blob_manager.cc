@@ -13,7 +13,7 @@
 #include "blob_manager.h"
 #include "runtime/units.h"
 #include "runtime/utils.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
 #include "localstore/core/flush_batcher.h"
 
 #include <spdk/log.h>

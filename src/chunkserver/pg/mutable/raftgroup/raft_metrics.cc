@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "raft_metrics.h"
+#include "runtime/observability/io_metrics.h"
+
+#include <atomic>
 
 #include <algorithm>
 #include <cstring>
@@ -197,5 +200,61 @@ void raft_metrics::remove_raft_snapshot(const uint64_t pool_id, const uint64_t p
     } catch (...) {
     }
 }
+
+
+namespace {
+std::atomic<raft_metrics*> active_metrics{nullptr};
+}
+
+void set_raft_metrics(raft_metrics* metrics) noexcept {
+    active_metrics.store(metrics, std::memory_order_release);
+}
+
+void observe_raft_snapshot(const uint64_t pool_id,
+                           const uint64_t pg_id,
+                           const uint64_t entry_queue_depth,
+                           const uint64_t append_queue_depth,
+                           const uint64_t task_queue_depth,
+                           const uint64_t commit_lag,
+                           const uint64_t apply_lag,
+                           const int state) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_snapshot(pool_id, pg_id, entry_queue_depth, append_queue_depth,
+                                                task_queue_depth, commit_lag, apply_lag, state);
+}
+
+void observe_raft_leader_change(const int state) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_leader_change(state);
+}
+
+void observe_raft_batch(const uint64_t pool_id,
+                        const uint64_t pg_id,
+                        const uint64_t entries) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_batch(pool_id, pg_id, entries);
+}
+
+void observe_raft_log_batch(const uint64_t bytes) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_raft_log_batch(bytes);
+}
+
+void remove_raft_snapshot(const uint64_t pool_id, const uint64_t pg_id) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->remove_raft_snapshot(pool_id, pg_id);
+}
+
+void observe_raft_stage(const char* operation, const char* stage, uint64_t elapsed_us, int result) noexcept {
+    observe_stage(operation, stage, elapsed_us, result);
+    if (auto* metrics = active_metrics.load(std::memory_order_acquire)) {
+        try {
+            metrics->observe_latency(stage, elapsed_us, result);
+        } catch (...) {
+            // Observations must never change the outcome of a Raft operation.
+        }
+    }
+}
+
 
 }  // namespace observability

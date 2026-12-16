@@ -13,17 +13,45 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"monitor/config"
 	"monitor/observability"
 	"net/url"
+	"time"
 
 	"github.com/coreos/etcd/clientv3"
 	"github.com/coreos/etcd/embed"
 )
 
 type EtcdClient struct {
-	client *clientv3.Client
+	client   *clientv3.Client
+	fence    *clientv3.Cmp
+	term     context.Context
+	stopTerm context.CancelFunc
+}
+
+// ErrFenceLost means etcd rejected a mutation by a previous leader.
+var ErrFenceLost = errors.New("monitor leadership fence lost")
+
+// WithFence returns a view of the same connection scoped to one leadership term.
+// Only the owner of the original connection closes it.
+func (c *EtcdClient) WithFence(key string, creationRevision int64) *EtcdClient {
+	fence := clientv3.Compare(clientv3.CreateRevision(key), "=", creationRevision)
+	return &EtcdClient{client: c.client, fence: &fence}
+}
+
+// BindTerm stops leadership when a fenced write has an uncertain outcome.
+func (c *EtcdClient) BindTerm(term context.Context, cancel context.CancelFunc) {
+	c.term, c.stopTerm = term, cancel
+}
+
+// HasCreationRevision checks the election key with a linearizable read.
+func (c *EtcdClient) HasCreationRevision(ctx context.Context, key string, revision int64) (bool, error) {
+	result, err := c.client.Get(ctx, key)
+	if err != nil {
+		return false, err
+	}
+	return len(result.Kvs) == 1 && result.Kvs[0].CreateRevision == revision, nil
 }
 
 type LeaseID clientv3.LeaseID
@@ -55,6 +83,11 @@ func NewEtcdClient(endpoints []string) (*EtcdClient, error) {
 	}, nil
 }
 
+// Close releases the etcd client's connections.
+func (c *EtcdClient) Close() error {
+	return c.client.Close()
+}
+
 // Put writes a key-value pair to the Etcd database.
 //
 // ctx is the context for the operation.
@@ -62,6 +95,9 @@ func NewEtcdClient(endpoints []string) (*EtcdClient, error) {
 // value is the value to be written.
 // Returns an error if the key-value pair could not be written.
 func (c *EtcdClient) Put(ctx context.Context, key string, value string) error {
+	if c.fence != nil {
+		return c.NewTxn().Put(key, value).Commit(ctx)
+	}
 	finish := observability.TrackContextStage(ctx, "etcd_put")
 	_, err := c.client.Put(ctx, key, value)
 	finish(err)
@@ -77,6 +113,9 @@ func (c *EtcdClient) Put(ctx context.Context, key string, value string) error {
 // key is the key to be written.
 // Returns an error if the key-value pair could not be written.
 func (c *EtcdClient) Delete(ctx context.Context, key string) error {
+	if c.fence != nil {
+		return c.NewTxn().Delete(key).Commit(ctx)
+	}
 	finish := observability.TrackContextStage(ctx, "etcd_delete")
 	_, err := c.client.Delete(ctx, key)
 	finish(err)
@@ -86,26 +125,27 @@ func (c *EtcdClient) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
-// PutAndLease puts a value in the etcd key-value store and associates it with a lease.
-//
-// ctx - The context.Context object for the request.
-// key - The key to store the value.
-// value - The value to store.
-// lid - The LeaseID to associate with the value.
-// Returns true if the value was successfully stored, false otherwise.
-// Returns an error if there was a problem putting and leasing the value.
-func (c *EtcdClient) PutAndLease(ctx context.Context, key, value string, lid LeaseID) (bool, error) {
+// AcquireLeaseKey creates a lease-backed key only if it is absent. A successful
+// result is the key's creation revision, which uniquely identifies the term.
+func (c *EtcdClient) AcquireLeaseKey(ctx context.Context, key, value string, lid LeaseID) (int64, error) {
 	finish := observability.TrackContextStage(ctx, "etcd_txn")
 	resp, err := c.client.Txn(ctx).
 		If(clientv3.Compare(clientv3.CreateRevision(key), "=", 0)).
 		Then(clientv3.OpPut(key, value, clientv3.WithLease(clientv3.LeaseID(lid)))).
 		Commit()
 	finish(err)
-
 	if err != nil {
-		return false, fmt.Errorf("failed to put and lease: %v", err)
+		return 0, fmt.Errorf("acquire lease key: %w", err)
 	}
-	return resp.Succeeded, nil
+	if !resp.Succeeded {
+		return 0, nil
+	}
+	return resp.Header.Revision, nil
+}
+
+func (c *EtcdClient) Revoke(ctx context.Context, id LeaseID) error {
+	_, err := c.client.Revoke(ctx, clientv3.LeaseID(id))
+	return err
 }
 
 // Grant grants a lease with the given time-to-live (TTL).
@@ -193,14 +233,20 @@ func (c *EtcdClient) GetPrefixSnapshot(ctx context.Context, prefix string) ([]Ke
 
 func (c *EtcdClient) NewTxn() *TxnBuilder {
 	return &TxnBuilder{
-		client: c.client,
-		ops:    make([]clientv3.Op, 0),
+		client:   c.client,
+		fence:    c.fence,
+		term:     c.term,
+		stopTerm: c.stopTerm,
+		ops:      make([]clientv3.Op, 0),
 	}
 }
 
 type TxnBuilder struct {
-	client *clientv3.Client
-	ops    []clientv3.Op
+	client   *clientv3.Client
+	fence    *clientv3.Cmp
+	term     context.Context
+	stopTerm context.CancelFunc
+	ops      []clientv3.Op
 }
 
 func (t *TxnBuilder) Put(key, value string) *TxnBuilder {
@@ -220,19 +266,40 @@ func (t *TxnBuilder) Commit(ctx context.Context) error {
 
 // CommitRevision atomically applies the operations and returns the commit revision.
 func (t *TxnBuilder) CommitRevision(ctx context.Context) (int64, error) {
+	if t.term != nil {
+		if err := t.term.Err(); err != nil {
+			return 0, err
+		}
+		deadline, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		ctx = deadline
+	}
 	finish := observability.TrackContextStage(ctx, "etcd_txn")
-	resp, err := t.client.Txn(ctx).Then(t.ops...).Commit()
+	txn := t.client.Txn(ctx)
+	if t.fence != nil {
+		txn = txn.If(*t.fence)
+	}
+	resp, err := txn.Then(t.ops...).Commit()
+	if err == nil && !resp.Succeeded {
+		err = ErrFenceLost
+	}
 	finish(err)
 	if err != nil {
+		if t.stopTerm != nil {
+			t.stopTerm()
+		}
 		return 0, fmt.Errorf("failed to execute transaction: %w", err)
 	}
 	return resp.Header.Revision, nil
 }
 
-// NewServer initializes and starts a new Etcd server.
-//
-// It takes no parameters and returns an embed.Etcd instance and an error.
-func NewServer(appCfg *config.Config) (e *embed.Etcd, err error) {
+type ServerConfig struct {
+	DataDir, Name, InitialCluster                            string
+	AdvertiseClient, AdvertisePeer, ListenClient, ListenPeer []string
+}
+
+// NewServer starts an embedded etcd instance with the supplied deployment options.
+func NewServer(appCfg ServerConfig) (e *embed.Etcd, err error) {
 	cfg := embed.NewConfig()
 	cfg.Debug = false
 
@@ -242,37 +309,37 @@ func NewServer(appCfg *config.Config) (e *embed.Etcd, err error) {
 		cfg.Dir = appCfg.DataDir
 	}
 
-	if appCfg.EtcdName == "" {
+	if appCfg.Name == "" {
 		cfg.Name = "monitor"
 	} else {
-		cfg.Name = appCfg.EtcdName
+		cfg.Name = appCfg.Name
 	}
 
-	if appCfg.EtcdInitialCluster == "" {
+	if appCfg.InitialCluster == "" {
 		cfg.InitialCluster = "monitor=http://localhost:2380"
 	} else {
-		cfg.InitialCluster = appCfg.EtcdInitialCluster
+		cfg.InitialCluster = appCfg.InitialCluster
 	}
 
-	if len(appCfg.EtcdACUrls) > 0 {
+	if len(appCfg.AdvertiseClient) > 0 {
 		cfg.ACUrls = []url.URL{}
-		for _, item := range appCfg.EtcdACUrls {
+		for _, item := range appCfg.AdvertiseClient {
 			parsed, _ := url.Parse(item)
 			cfg.ACUrls = append(cfg.ACUrls, *parsed)
 		}
 	}
 
-	if len(appCfg.EtcdAPUrls) > 0 {
+	if len(appCfg.AdvertisePeer) > 0 {
 		cfg.APUrls = []url.URL{}
-		for _, item := range appCfg.EtcdAPUrls {
+		for _, item := range appCfg.AdvertisePeer {
 			parsed, _ := url.Parse(item)
 			cfg.APUrls = append(cfg.APUrls, *parsed)
 		}
 	}
 
-	if len(appCfg.EtcdLPUrls) > 0 {
+	if len(appCfg.ListenPeer) > 0 {
 		cfg.LPUrls = []url.URL{}
-		for _, item := range appCfg.EtcdLPUrls {
+		for _, item := range appCfg.ListenPeer {
 			parsed, _ := url.Parse(item)
 			cfg.LPUrls = append(cfg.LPUrls, *parsed)
 		}
@@ -280,7 +347,7 @@ func NewServer(appCfg *config.Config) (e *embed.Etcd, err error) {
 
 	if len(cfg.LCUrls) > 0 {
 		cfg.LCUrls = []url.URL{}
-		for _, item := range appCfg.EtcdLCUrls {
+		for _, item := range appCfg.ListenClient {
 			parsed, _ := url.Parse(item)
 			cfg.LCUrls = append(cfg.LCUrls, *parsed)
 		}

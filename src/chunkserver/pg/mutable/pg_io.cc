@@ -2,7 +2,13 @@
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "pg/mutable/data_statistics.h"
-#include "chunkserver_metrics.h"
+#include "pg_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "runtime/observability/metric_handles.h"
+
+#include <prometheus/counter.h>
+#include <prometheus/histogram.h>
+#include <prometheus/registry.h>
 #include "runtime/observability/tracing.h"
 #include "error.h"
 
@@ -88,7 +94,7 @@ struct osd_service_complete : public utils::context{
         } else if constexpr (std::is_same_v<type, osd::delete_reply>) {
             operation = "delete";
         }
-        observability::observe_request(operation, elapsed_us, length, r);
+        observability::observe_pg_request(operation, elapsed_us, length, r);
         if constexpr (std::is_same_v<type, osd::write_reply> ||
                       std::is_same_v<type, osd::delete_reply>) {
             // Raft commit latency is recorded at the majority-commit point.
@@ -269,3 +275,73 @@ void mutable_pg::process(
     lock_complete *complete = new lock_complete("delete", std::move(delete_func));
     _machine->lock(request->object_name(), object_operation::DELETE, complete);
 }
+
+namespace observability {
+namespace {
+
+struct pg_request_metrics {
+    explicit pg_request_metrics(prometheus::Registry& registry)
+      : requests(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_requests_total")
+          .Help("ChunkServer requests completed.")
+          .Register(registry))
+      , duration(&prometheus::BuildHistogram()
+          .Name("omnistore_chunkserver_request_duration_seconds")
+          .Help("ChunkServer request duration in seconds.")
+          .Register(registry))
+      , bytes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_bytes_total")
+          .Help("Bytes handled by ChunkServer requests.")
+          .Register(registry)) {}
+
+    prometheus::Family<prometheus::Counter>* requests;
+    prometheus::Family<prometheus::Histogram>* duration;
+    prometheus::Family<prometheus::Counter>* bytes;
+    using operation_key = std::tuple<std::string, bool>;
+    metric_handles<operation_key, prometheus::Counter> request_handles;
+    metric_handles<std::string, prometheus::Histogram> duration_handles;
+    metric_handles<std::string, prometheus::Counter> byte_handles;
+};
+
+std::unique_ptr<pg_request_metrics> pg_requests;
+
+const prometheus::Histogram::BucketBoundaries k_duration_buckets{
+  0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1.0,
+};
+
+} // namespace
+
+void start_pg_request_metrics(prometheus::Registry& registry) {
+    pg_requests = std::make_unique<pg_request_metrics>(registry);
+}
+
+void stop_pg_request_metrics() noexcept {
+    pg_requests.reset();
+}
+
+void observe_pg_request(const char* operation,
+                              const uint64_t elapsed_us,
+                              const uint64_t bytes,
+                              const int result) noexcept {
+    if (!pg_requests || !operation) {
+        return;
+    }
+    try {
+        const std::string_view operation_name(operation);
+        pg_requests->request_handles.get(std::tuple{operation_name, result != 0}, [&]() -> auto& {
+            return pg_requests->requests->Add({{"operation", operation}, {"result", result == 0 ? "ok" : "error"}});
+        }).Increment();
+        pg_requests->duration_handles.get(operation_name, [&]() -> auto& {
+            return pg_requests->duration->Add({{"operation", operation}}, k_duration_buckets);
+        }).Observe(static_cast<double>(elapsed_us) / 1'000'000.0);
+        if (bytes > 0) {
+            pg_requests->byte_handles.get(operation_name, [&]() -> auto& {
+                return pg_requests->bytes->Add({{"operation", operation}});
+            }).Increment(static_cast<double>(bytes));
+        }
+    } catch (...) {
+        // Metrics must never change the success or failure of a storage RPC.
+    }
+}
+
+} // namespace observability

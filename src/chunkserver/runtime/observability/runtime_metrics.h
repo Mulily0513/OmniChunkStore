@@ -4,17 +4,25 @@
 #include "metric_handles.h"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <prometheus/gauge.h>
 
 namespace prometheus { class Registry; }
+
+namespace runtime::memory { class dma_buffer_pool; }
 
 namespace observability {
 class runtime_metrics {
 public:
     explicit runtime_metrics(prometheus::Registry& registry);
     void sample();
+    void sample_dma_buffer_pools(
+        std::span<const std::shared_ptr<runtime::memory::dma_buffer_pool>> pools) noexcept;
+
+private:
     void observe_dma_buffer_pool(const uint32_t shard,
                                       const uint64_t capacity_bytes,
                                       const uint64_t used_bytes,
@@ -22,7 +30,6 @@ public:
                                       const uint64_t allocation_failures,
                                       const uint64_t leased_payload_bytes) noexcept;
 
-private:
     prometheus::Family<prometheus::Gauge>* spdk_reactor_busy_ratio;
     prometheus::Family<prometheus::Gauge>* spdk_reactor_busy_tsc;
     prometheus::Family<prometheus::Gauge>* spdk_reactor_idle_tsc;

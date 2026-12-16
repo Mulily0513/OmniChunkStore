@@ -9,7 +9,7 @@
 #include "transport/tcp/protocol.h"
 #include "transport/tcp/protobuf_frame.h"
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
 
 #include <google/protobuf/message.h>
 

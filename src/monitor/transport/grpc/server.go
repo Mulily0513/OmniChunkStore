@@ -5,9 +5,12 @@ package monitorgrpc
 
 import (
 	"context"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"monitor/observability"
 	msg "monitor/transport/protocol/generated"
 	"net"
+	"sync"
 
 	grpcgo "google.golang.org/grpc"
 )
@@ -27,17 +30,44 @@ func Start(ctx context.Context, address string, service msg.MonitorServiceServer
 		return
 	}
 
-	grpcServer := grpcgo.NewServer()
+	var admission sync.Mutex
+	var handlers sync.WaitGroup
+	accepting := true
+	grpcServer := grpcgo.NewServer(grpcgo.UnaryInterceptor(
+		func(requestCtx context.Context, request interface{}, _ *grpcgo.UnaryServerInfo, handler grpcgo.UnaryHandler) (interface{}, error) {
+			admission.Lock()
+			if !accepting || ctx.Err() != nil {
+				admission.Unlock()
+				return nil, status.Error(codes.Unavailable, "Monitor leadership ended")
+			}
+			handlers.Add(1)
+			admission.Unlock()
+			defer handlers.Done()
+			return handler(requestCtx, request)
+		},
+	))
 	msg.RegisterMonitorServiceServer(grpcServer, service)
 
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		grpcServer.GracefulStop()
+		defer close(stopped)
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
+		admission.Lock()
+		accepting = false
+		admission.Unlock()
+		grpcServer.Stop()
+		handlers.Wait()
 	}()
 
 	observability.Info(ctx, "Monitor gRPC server started. Listening on ", address)
 	if err := grpcServer.Serve(listener); err != nil && ctx.Err() == nil {
 		observability.Error(ctx, "Monitor gRPC server stopped with error: ", err)
 	}
+	close(stop)
+	<-stopped
 	observability.Info(ctx, "Monitor gRPC server stopped")
 }

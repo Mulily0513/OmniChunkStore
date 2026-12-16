@@ -1,123 +1,106 @@
-/* Copyright (c) 2023-2024 ChinaUnicom
- * omnistore is licensed under Mulan PSL v2.
- * You can use this software according to the terms and conditions of the Mulan PSL v2.
- * You may obtain a copy of Mulan PSL v2 at:
- *          http://license.coscl.org.cn/MulanPSL2
- * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND,
- * EITHER EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT,
- * MERCHANTABILITY OR FIT FOR A PARTICULAR PURPOSE.
- * See the Mulan PSL v2 for more details.
- */
-
+// SPDX-License-Identifier: MulanPSL-2.0
 package coordination
 
 import (
 	"context"
-	"fmt"
 	"monitor/metadata"
 	"monitor/observability"
-	"sync"
 	"time"
 )
 
 type LeaderElection struct {
-	Mutex            sync.Mutex
-	etcdClient       *metadata.EtcdClient
-	electionKey      string
-	candidateID      string
-	leaderCallback   func(string, context.Context, *metadata.EtcdClient)
-	followerCallback func(string, context.Context)
-	leaseID          metadata.LeaseID
-	IsLeader         bool
-	leaderChangeChan chan struct{}
+	client    *metadata.EtcdClient
+	key       string
+	candidate string
+	lead      func(string, context.Context, *metadata.EtcdClient)
+	follow    func(string, context.Context)
 }
 
-// NewLeaderElection creates a new leader election instance using etcd.
-// NewLeaderElection creates a new leader election instance using etcd.
-func NewLeaderElection(etcdClient *metadata.EtcdClient, electionKey string, candidateID string, leaderCallback func(string, context.Context, *metadata.EtcdClient), followerCallback func(string, context.Context)) *LeaderElection {
-	return &LeaderElection{
-		etcdClient:       etcdClient,
-		electionKey:      electionKey,
-		candidateID:      candidateID,
-		leaderCallback:   leaderCallback,
-		followerCallback: followerCallback,
-		IsLeader:         false,
-		leaderChangeChan: make(chan struct{}),
-	}
+func NewLeaderElection(client *metadata.EtcdClient, key, candidate string,
+	leader func(string, context.Context, *metadata.EtcdClient),
+	follower func(string, context.Context)) *LeaderElection {
+	return &LeaderElection{client: client, key: key, candidate: candidate, lead: leader, follow: follower}
 }
 
-// Run starts the leader election process.
-// Run starts the leader election process.
-func (l *LeaderElection) Run(ctx context.Context) error {
-	// Create a lease to hold the leader key
-	lid, err := l.etcdClient.Grant(ctx, 10)
-	if err != nil {
-		return fmt.Errorf("grant leader election lease: %w", err)
-	}
-	l.Mutex.Lock()
-	l.leaseID = lid
-	l.Mutex.Unlock()
-
-	// Start a goroutine to handle leader election
-	go l.electLeader(ctx)
-
-	for {
+// Run serializes leadership terms. The persisted election key retains its
+// deployment name and value, while its creation revision fences writes.
+func (e *LeaderElection) Run(ctx context.Context) error {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var lastLeader string
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		lease, err := e.client.Grant(attempt, 10)
+		var revision int64
+		if err == nil {
+			revision, err = e.client.AcquireLeaseKey(attempt, e.key, e.candidate, lease)
+			if err == nil && revision == 0 && e.follow != nil {
+				leader, readErr := e.client.Get(attempt, e.key)
+				if readErr == nil && leader != lastLeader {
+					lastLeader = leader
+					e.follow(leader, ctx)
+				}
+			}
+		}
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			observability.Warn(ctx, "Monitor election attempt: ", err)
+		}
+		if revision != 0 {
+			lastLeader = ""
+			e.runTerm(ctx, lease, revision)
+		} else if lease > 0 {
+			e.revoke(lease)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-l.leaderChangeChan:
-			if l.IsLeader {
-				observability.Info(ctx, "become leader, going to process leader logic")
-				l.leaderCallback(l.candidateID, ctx, l.etcdClient)
-			} else {
-				l.followerCallback(l.getLeaderID(ctx), ctx)
-			}
+		case <-ticker.C:
 		}
 	}
+	return ctx.Err()
 }
 
-func (l *LeaderElection) electLeader(ctx context.Context) {
+func (e *LeaderElection) runTerm(ctx context.Context, lease metadata.LeaseID, revision int64) {
+	term, cancel := context.WithCancel(ctx)
+	client := e.client.WithFence(e.key, revision)
+	client.BindTerm(term, cancel)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.lead(e.candidate, term, client)
+	}()
+	defer func() {
+		cancel()
+		e.revoke(lease)
+		<-done
+	}()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-term.Done():
 			return
-		default:
-			l.Mutex.Lock()
-			isLeader := l.IsLeader
-			lid := l.leaseID
-			l.Mutex.Unlock()
-
-			//both follower and leader should keepalive their lease
-			//when follower has chance to win election, make sure it's lease is still alive
-			err := l.etcdClient.KeepAliveOnce(ctx, lid)
-			if err != nil {
-				fmt.Printf("Failed to renew lease: %v", err)
+		case <-done:
+			return
+		case <-ticker.C:
+			renewal, stop := context.WithTimeout(term, 2*time.Second)
+			err := e.client.KeepAliveOnce(renewal, lease)
+			var current bool
+			if err == nil {
+				current, err = e.client.HasCreationRevision(renewal, e.key, revision)
 			}
-			if !isLeader {
-				// Try to acquire the leader key
-				isSuccess, err := l.etcdClient.PutAndLease(ctx, l.electionKey, l.candidateID, l.leaseID)
-				if err != nil {
-					fmt.Printf("Failed to campaign for leader: %v\r\n", err)
-				} else if isSuccess {
-					observability.Info(ctx, "in elect Leader, good in put keys in etcd, become leader")
-					l.Mutex.Lock()
-					l.IsLeader = true
-					l.leaderChangeChan <- struct{}{}
-					l.Mutex.Unlock()
-				}
-
+			stop()
+			if err != nil || !current {
+				observability.Warn(ctx, "Monitor leadership could not be renewed: ", err)
+				return
 			}
-			time.Sleep(1 * time.Second)
 		}
 	}
 }
 
-func (l *LeaderElection) getLeaderID(ctx context.Context) string {
-	resp, err := l.etcdClient.Get(ctx, l.electionKey)
-	if err != nil {
-		fmt.Printf("Failed to get leader ID: %v", err)
-		return ""
-	}
-
-	return resp
+func (e *LeaderElection) revoke(lease metadata.LeaseID) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = e.client.Revoke(ctx, lease)
 }

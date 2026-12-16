@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "transport_metrics.h"
+#include "rdma/memory_pool.h"
+
+#include <atomic>
 
 #include <prometheus/registry.h>
 
@@ -61,8 +64,33 @@ void transport_metrics::observe_transport_pool_lookup(const char* transport, con
     }
 }
 
-void transport_metrics::observe_rdma_shared_payload_mrs(uint64_t count) noexcept {
+void transport_metrics::sample_rdma() noexcept {
+    const auto count = msg::rdma::shared_payload_mr_count.load(std::memory_order_relaxed);
     rdma_shared_payload_mrs->Set(static_cast<double>(count));
+}
+
+
+namespace {
+std::atomic<transport_metrics*> active_metrics{nullptr};
+}
+
+void set_transport_metrics(transport_metrics* metrics) noexcept {
+    active_metrics.store(metrics, std::memory_order_release);
+}
+
+void observe_transport_connect(const char* transport, const uint64_t elapsed_us, const bool success) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_connect(transport, elapsed_us, success);
+}
+
+void observe_transport_event(const char* transport, const char* event) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_event(transport, event);
+}
+
+void observe_transport_pool_lookup(const char* transport, const bool hit) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_transport_pool_lookup(transport, hit);
 }
 
 }  // namespace observability

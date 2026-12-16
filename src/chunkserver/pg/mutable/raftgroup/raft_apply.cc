@@ -13,7 +13,8 @@
 #include "raft.h"
 #include "spdk/log.h"
 #include "error.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
+#include "pg/mutable/raftgroup/raft_metrics.h"
 
 #include <chrono>
 
@@ -28,7 +29,7 @@ struct apply_complete : public state_machine_apply {
         const auto idx = task.index;
         SPDK_DEBUGLOG(pg_group, "in pg %lu.%lu, apply log index %ld return %d\n",
                            raft->raft_get_pool_id(), raft->raft_get_pg_id(), idx, r);
-        observability::observe_stage(
+        observability::observe_raft_stage(
           operation,
           "raft_apply",
           std::chrono::duration_cast<std::chrono::microseconds>(

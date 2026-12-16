@@ -37,18 +37,6 @@ const (
 )
 
 // TODO: where should we keep all these keys?
-const (
-	// Input
-	ConfigPoolsKeyPrefix         = "/config/pools/"
-	ConfigClusterStatesKeySuffix = "/cluster/states/"
-	ConfigOSDMapKey              = "/osd/osdmap"
-	ConfigTopologyKeyPrefix      = "/config/topology/"
-	ConfigHostsPrefix            = ConfigTopologyKeyPrefix + "hosts/"
-	ConfigRacksPrefix            = ConfigTopologyKeyPrefix + "racks/"
-	ConfigRootsPrefix            = ConfigTopologyKeyPrefix + "roots/"
-	ConfigStateKey               = ConfigClusterStatesKeySuffix + "state"
-	ClusterUnprocessedEvKey      = "/cluster/unprocessedev"
-)
 
 // Config types.
 type Config struct {

@@ -1,6 +1,6 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "runtime/observability/metric_handles.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
 #include <prometheus/histogram.h>
 #include <prometheus/registry.h>
 #include <cstdio>

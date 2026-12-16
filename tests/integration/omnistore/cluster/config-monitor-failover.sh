@@ -10,7 +10,17 @@ compose=(docker compose -p "$project"
     -f "$repo/deploy/docker/compose/runtime.yml"
     -f "$repo/tests/infrastructure/common/compose/omnistore-test-cluster.yml")
 export OMNISTORAGE_PLATFORM=linux/amd64
+reconnect_leader() {
+    docker network connect --ip "$isolated_ip" --alias "$leader" "$isolated_network" "$isolated_container"
+    isolated_container=
+}
 cleanup() {
+    if [[ -n "${isolated_container:-}" ]]; then
+        reconnect_leader || true
+    fi
+    if [[ -n "${paused_leader:-}" ]]; then
+        "${compose[@]}" unpause "$paused_leader" >/dev/null 2>&1 || true
+    fi
     "${compose[@]}" logs --no-color >"$logs/compose.log" 2>&1 || true
     "${compose[@]}" down -v >/dev/null 2>&1 || true
 }
@@ -49,12 +59,34 @@ jq -e --argjson revision "$revision" '
     .revision == $revision and .values["global/slow_io_warn_us"] == "42000"
 ' "$logs/before.json" >/dev/null
 
-"${compose[@]}" stop "$leader"
+if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 ]]; then
+    "${compose[@]}" pause "$leader"
+    paused_leader="$leader"
+elif [[ "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
+    isolated_container="$("${compose[@]}" ps -q "$leader")"
+    isolated_network="${project}_omnistore-net"
+    isolated_ip="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$isolated_network\").IPAddress}}" "$isolated_container")"
+    docker network disconnect "$isolated_network" "$isolated_container"
+else
+    "${compose[@]}" stop "$leader"
+fi
 remaining=()
 for node in "${nodes[@]}"; do
     [[ "$node" == "$leader" ]] || remaining+=("$node")
 done
 successor="$(find_leader "${remaining[@]}")"
+if [[ -n "${paused_leader:-}" ]]; then
+    "${compose[@]}" unpause "$paused_leader"
+    paused_leader=
+elif [[ -n "${isolated_container:-}" ]]; then
+    reconnect_leader
+fi
+if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
+    if call "$leader" config apply --set global/slow_io_warn_us=44000; then
+        echo "restored old leader accepted a write" >&2
+        exit 1
+    fi
+fi
 jq -e --argjson revision "$revision" '
   .revision == $revision and .values["global/slow_io_warn_us"] == "42000" and
   .values["monitor/log_level"] == "warn"
@@ -66,3 +98,9 @@ jq -e --argjson revision "$new_revision" '
   .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
 ' "$logs/after.json" >/dev/null
 echo "CONFIG_MONITOR_FAILOVER_PASS $leader -> $successor"
+if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
+    "${compose[@]}" stop "$successor"
+    rejoined="$(find_leader "$leader" "${remaining[@]}")"
+    jq -e --argjson revision "$new_revision" '.revision == $revision' "$logs/dump.json" >/dev/null
+    echo "CONFIG_MONITOR_REJOIN_PASS $rejoined"
+fi

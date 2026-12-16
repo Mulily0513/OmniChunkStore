@@ -13,12 +13,16 @@ package metadata
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"testing"
 	"time"
 
 	"github.com/coreos/etcd/embed"
+	pb "github.com/coreos/etcd/etcdserver/etcdserverpb"
+	"google.golang.org/grpc"
 )
 
 func TestEtcdAPI(t *testing.T) {
@@ -112,4 +116,104 @@ func TestEtcdAPI(t *testing.T) {
 		}
 	}
 
+	fenceKey := prefix + "leader"
+	firstLease, err := client.Grant(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRevision, err := client.AcquireLeaseKey(ctx, fenceKey, "same-monitor", firstLease)
+	if err != nil || firstRevision == 0 {
+		t.Fatalf("first leadership: revision=%d, err=%v", firstRevision, err)
+	}
+	oldLeader := client.WithFence(fenceKey, firstRevision)
+	if err := oldLeader.Put(ctx, prefix+"fenced", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Revoke(ctx, firstLease); err != nil {
+		t.Fatal(err)
+	}
+	secondLease, err := client.Grant(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Revoke(ctx, secondLease)
+	secondRevision, err := client.AcquireLeaseKey(ctx, fenceKey, "same-monitor", secondLease)
+	if err != nil || secondRevision <= firstRevision {
+		t.Fatalf("second leadership: revision=%d, err=%v", secondRevision, err)
+	}
+	newLeader := client.WithFence(fenceKey, secondRevision)
+	if err := newLeader.Put(ctx, prefix+"fenced", "second"); err != nil {
+		t.Fatal(err)
+	}
+	for _, err := range []error{
+		oldLeader.Put(ctx, prefix+"fenced", "stale"),
+		oldLeader.Delete(ctx, prefix+"fenced"),
+		oldLeader.NewTxn().Put(prefix+"fenced", "stale batch").Commit(ctx),
+	} {
+		if !errors.Is(err, ErrFenceLost) {
+			t.Fatalf("stale mutation returned %v", err)
+		}
+	}
+	if value, err := client.Get(ctx, prefix+"fenced"); err != nil || value != "second" {
+		t.Fatalf("stale term changed the value: %q, %v", value, err)
+	}
+
+	t.Run("committed transaction with lost response", func(t *testing.T) {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := grpc.NewServer()
+		pb.RegisterKVServer(proxy, &lostTxnResponse{target: pb.NewKVClient(client.client.ActiveConnection())})
+		go proxy.Serve(listener)
+		defer proxy.Stop()
+		proxyClient, err := NewEtcdClient([]string{listener.Addr().String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer proxyClient.Close()
+		term, stopTerm := context.WithCancel(ctx)
+		defer stopTerm()
+		view := proxyClient.WithFence(fenceKey, secondRevision)
+		view.BindTerm(term, stopTerm)
+
+		request, cancelRequest := context.WithTimeout(ctx, time.Second)
+		defer cancelRequest()
+		key := prefix + "committed-without-response"
+		if err := view.Put(request, key, "durable"); err == nil || term.Err() == nil {
+			t.Fatalf("ambiguous transaction did not terminate leadership: %v", err)
+		}
+		if err := view.Put(ctx, key, "stale"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("terminated leadership accepted another write: %v", err)
+		}
+		if err := client.Revoke(ctx, secondLease); err != nil {
+			t.Fatal(err)
+		}
+		lease, err := client.Grant(ctx, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Revoke(ctx, lease)
+		revision, err := client.AcquireLeaseKey(ctx, fenceKey, "successor", lease)
+		if err != nil || revision <= secondRevision {
+			t.Fatalf("takeover after ambiguous transaction: %d, %v", revision, err)
+		}
+		if got, err := client.WithFence(fenceKey, revision).Get(ctx, key); err != nil || got != "durable" {
+			t.Fatalf("successor did not recover the committed value: %q, %v", got, err)
+		}
+	})
+}
+
+type lostTxnResponse struct {
+	pb.KVServer
+	target pb.KVClient
+}
+
+func (p *lostTxnResponse) Txn(ctx context.Context, request *pb.TxnRequest) (*pb.TxnResponse, error) {
+	if _, err := p.target.Txn(ctx, request); err != nil {
+		return nil, err
+	}
+	// The write committed. Hold the response until the original caller times out.
+	<-ctx.Done()
+	return nil, ctx.Err()
 }

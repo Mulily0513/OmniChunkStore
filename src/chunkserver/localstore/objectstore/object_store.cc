@@ -14,7 +14,7 @@
 #include "object_store.h"
 #include "localstore/core/blob_read.h"
 #include "runtime/core_sharded.h"
-#include "chunkserver_metrics.h"
+#include "runtime/observability/io_metrics.h"
 
 #include "runtime/utils.h"
 
