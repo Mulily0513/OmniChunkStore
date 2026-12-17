@@ -164,22 +164,19 @@ public:
         return nodes;
     }
 
-    bool defer_catch_up_probe(const std::shared_ptr<raft_node>& node) {
+    bool is_pending_learner(const std::shared_ptr<raft_node>& node) const {
         if (get_state() != cfg_state::CFG_CATCHING_UP ||
             !_core.awaiting_learner(node->raft_node_get_id()))
             return false;
         const auto learner = _catch_up_nodes.find(node->raft_node_get_id());
-        if (learner == _catch_up_nodes.end() || learner->second.node != node)
-            return false;
-        learner->second.retry_probe = true;
-        return true;
+        return learner != _catch_up_nodes.end() && learner->second.node == node;
     }
 
-    void for_catch_up_probe(const each_node_func& send_heartbeat) {
+    void for_pending_learner(const each_node_func& send_heartbeat) {
         if (get_state() != cfg_state::CFG_CATCHING_UP)
             return;
         for (const auto& [node_id, learner] : _catch_up_nodes) {
-            if (learner.retry_probe && _core.awaiting_learner(node_id))
+            if (_core.awaiting_learner(node_id))
                 send_heartbeat(learner.node);
         }
     }
@@ -193,7 +190,6 @@ public:
 
     class catch_up_node{
     public:
-        bool retry_probe = false;
         std::shared_ptr<raft_node> node;
 
         catch_up_node(std::shared_ptr<raft_node> nodep)

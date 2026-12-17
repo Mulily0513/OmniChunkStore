@@ -48,12 +48,14 @@ CPU 必须在进程的可用 CPU 集内，数量须等于该设备持久化的 S
 ```bash
 chunkserver -C osd-ssd1.json --mkfs -S 2
 chunkserver -C osd-ssd2.json --mkfs -S 2
+omnistorectl -m monitor.example osd register "$(cat /path/to/osd-ssd1/osd_uuid)" node.example:19301
+omnistorectl -m monitor.example osd register "$(cat /path/to/osd-ssd2/osd_uuid)" node.example:19302
 chunkserver -C node.json
 ```
 
-启动器使用 `posix_spawn` 重新执行同一二进制。各子进程收到 Monitor 启动确认后，启动器打印 PID 并退出。某个子进程未就绪时，本次启动的其他子进程也会收到 SIGTERM 并按顺序关闭。失败和重启日志保存在各 OSD 目录的 `launcher.log`。停止已启动的 OSD 时，向对应目录 `osd.pid` 指向的进程发送 SIGTERM。再次执行节点启动命令即可打开原设备恢复。
+注册端口应与每份 OSD 配置的 `osd_management_address` 对应，并可从 Monitor 到达。启动器使用 `posix_spawn` 重新执行同一二进制。各子进程由 Monitor 初始化并启动数据监听后，启动器打印 PID 并退出；通过 `omnistorectl osd list` 检查 Monitor 是否已确认就绪。某个子进程未就绪时，本次启动的其他子进程也会收到 SIGTERM 并按顺序关闭。失败和重启日志保存在各 OSD 目录的 `launcher.log`。停止已启动的 OSD 时，向对应目录 `osd.pid` 指向的进程发送 SIGTERM。再次执行节点启动命令即可打开原设备恢复。
 
-所有本地 OSD 默认向 Monitor 上报同一个系统主机名。需要使用稳定的物理节点名时，可以在各 OSD 配置中指定相同的 `osd_host`。节点启动器要求同一份节点配置内的有效主机名一致。
+Monitor 默认读到同一台机器上各 OSD 的系统主机名。需要使用稳定的物理节点名时，可以在各 OSD 配置中指定相同的 `osd_host`。节点启动器要求同一份节点配置内的有效主机名一致。
 
 Docker Compose 继续使用一盘一个前台 OSD 容器，保留健康检查、SIGTERM 和容器重启语义。节点启动器会退出，因此不用于承担容器生命周期。在同一物理机部署多个 OSD 容器时，给它们配置相同的 `osd_host`，各自分配独立设备、状态卷、CPU 及端口。共享物理设备所在宿主机需提供共享的设备锁目录视图，避免不同容器将同一设备当作独占设备。
 

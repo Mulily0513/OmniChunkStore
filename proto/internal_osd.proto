@@ -13,7 +13,6 @@ option cc_generic_services = true;
 
 package osd;
 
-import "node_msg.proto";
 import "chunkserver.proto";
 
 message immutable_config {
@@ -58,61 +57,6 @@ message bench_response {
     bytes resp = 1;
 }
 
-message pg_leader_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-}
-
-message pg_leader_response {
-    int32 state = 1;
-    int32 leader_id = 2;
-    bytes leader_addr = 3;
-    int32 leader_port = 4;
-}
-
-message create_pg_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    int64 vision_id = 3;
-}
-
-message create_pg_response {
-    int32 state = 1;
-}
-
-message add_node_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    raft_node_info node = 3;
-}
-
-message add_node_response {
-    int32 state = 1;
-    repeated int32 new_nodes = 2;
-}
-
-message remove_node_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    raft_node_info node = 3;
-}
-
-message remove_node_response {
-    int32 state = 1;
-    repeated int32 new_nodes = 2;
-}
-
-message change_nodes_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    repeated raft_node_info new_nodes = 3;
-}
-
-message change_nodes_response {
-    int32 state = 1;
-    repeated int32 new_nodes = 2;
-}
-
 message write_ring_slot {
     uint32 slot_index = 1;
     uint64 remote_addr = 2;
@@ -142,11 +86,6 @@ message commit_ring_write_request {
 service internal_rpc_service_osd {
     rpc process_immutable_replica(immutable_replica_request) returns (write_reply);
     rpc process_rpc_bench(bench_request) returns (bench_response);
-    rpc process_get_leader(pg_leader_request) returns (pg_leader_response);
-    rpc process_create_pg(create_pg_request) returns (create_pg_response);
-    rpc process_add_node(add_node_request) returns (add_node_response);
-    rpc process_remove_node(remove_node_request) returns (remove_node_response);
-    rpc process_change_nodes(change_nodes_request) returns (change_nodes_response);
     rpc process_acquire_write_ring(acquire_write_ring_request) returns (acquire_write_ring_response);
     rpc process_commit_ring_write(commit_ring_write_request) returns (write_reply);
 }

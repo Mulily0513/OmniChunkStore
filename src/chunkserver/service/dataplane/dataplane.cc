@@ -9,7 +9,6 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "service/dataplane/dataplane.h"
-#include "service/controlplane/controlplane.h"
 #include "error.h"
 #include "pg/manager.h"
 #include "transport/rpc/server.h"
@@ -86,29 +85,9 @@ void dataplane::process_rpc_bench(google::protobuf::RpcController *controller,
     done->Run();
 }
 
-dataplane::dataplane(pg_manager* pm, const std::shared_ptr<controlplane>& control,
+dataplane::dataplane(pg_manager* pm,
                    msg::rpc_server& server)
-  : _pm(pm), _controlplane(control), _server(server) {}
-
-template<class Reply>
-void dataplane::reply_leader(uint64_t pool, uint64_t pg, Reply* response,
-                             google::protobuf::Closure* done) {
-    _pm->locate_leader(pool, pg, [this, response, done](pg_manager::leader_location location) {
-        auto state = location.state;
-        if (state == 0 || location.retry_missing_address) {
-            auto [address, port] = _controlplane->get_osd_addr(location.id, location.shard);
-            if (address.empty() || !port) {
-                state = location.retry_missing_address ? -EAGAIN : err::PG_LEADER_UNAVAILABLE;
-            } else if (state == 0) {
-                response->set_leader_id(location.id);
-                response->set_leader_addr(std::move(address));
-                response->set_leader_port(port);
-            }
-        }
-        response->set_state(state);
-        done->Run();
-    });
-}
+  : _pm(pm), _server(server) {}
 
 void dataplane::process_stat(google::protobuf::RpcController*,
                                const osd::stat_request* request,
@@ -157,44 +136,6 @@ void dataplane::process_list(google::protobuf::RpcController*,
     }
     _pm->list(request->pool_id(), request->pg_id(), request->prefix(), request->marker(),
               request->limit(), request->immutable_epoch(), std::move(complete));
-}
-
-void dataplane::get_leader(google::protobuf::RpcController* controller,
-                             const osd::get_leader_request* request,
-                             osd::get_leader_reply* response,
-                             google::protobuf::Closure* done) {
-    reply_leader(request->pool_id(), request->pg_id(), response, done);
-}
-
-void dataplane::process_get_leader(google::protobuf::RpcController*,
-                                   const osd::pg_leader_request* request,
-                                   osd::pg_leader_response* response, google::protobuf::Closure* done) {
-    reply_leader(request->pool_id(), request->pg_id(), response, done);
-}
-
-void dataplane::process_create_pg(google::protobuf::RpcController*,
-                                 const osd::create_pg_request* request,
-                                 osd::create_pg_response* response, google::protobuf::Closure* done) {
-    _controlplane->create_pg(request->pool_id(), request->pg_id(), request->vision_id(),
-      [response, done](int rc) {
-          response->set_state(rc);
-          done->Run();
-      });
-}
-
-void dataplane::process_add_node(google::protobuf::RpcController*, const osd::add_node_request* request,
-                                 osd::add_node_response* response, google::protobuf::Closure* done) {
-    _controlplane->process(request, response, done);
-}
-
-void dataplane::process_remove_node(google::protobuf::RpcController*, const osd::remove_node_request* request,
-                                    osd::remove_node_response* response, google::protobuf::Closure* done) {
-    _controlplane->process(request, response, done);
-}
-
-void dataplane::process_change_nodes(google::protobuf::RpcController*, const osd::change_nodes_request* request,
-                                     osd::change_nodes_response* response, google::protobuf::Closure* done) {
-    _controlplane->process(request, response, done);
 }
 
 void dataplane::process_acquire_write_ring(

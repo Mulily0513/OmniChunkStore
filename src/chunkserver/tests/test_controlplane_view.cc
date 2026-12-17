@@ -5,7 +5,10 @@
 
 #include <spdk/event.h>
 
+#include <chrono>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 
 namespace {
@@ -22,9 +25,13 @@ void test_dataplane_dispatch() {
     } done;
 
     msg::rpc_server listener;
-    dataplane service(nullptr, {}, listener);
+    dataplane service(nullptr, listener);
     const auto services = service.services();
+    require(services[1]->GetDescriptor()->FindMethodByName("get_leader") == nullptr,
+      "DataPlane exposes a leader query");
     auto* methods = services[2];
+    require(methods->GetDescriptor()->FindMethodByName("process_create_pg") == nullptr,
+      "DataPlane exposes a management operation");
     const auto* rpc = methods->GetDescriptor()->FindMethodByName("process_rpc_bench");
     require(rpc != nullptr, "benchmark RPC is not exposed by DataPlane");
     osd::bench_request request;
@@ -44,8 +51,161 @@ void test_dataplane_dispatch() {
 }
 
 struct controlplane_test {
+    static void test_management_fence() {
+        char directory[] = "/tmp/omnistore-management-fence-XXXXXX";
+        require(::mkdtemp(directory) != nullptr, "cannot create temporary OSD state directory");
+        const auto path = std::string(directory) + "/fence";
+        auto prepare = [&](controlplane& control, const char* startup) {
+            control._management_fence_path = path;
+            control._inventory.set_uuid("disk");
+            control._inventory.set_startup_id(startup);
+        };
+        msg::OSDControlFence request;
+        request.set_osd_uuid("disk");
+        request.set_startup_id("first");
+        request.set_leader_revision(10);
+        {
+            controlplane control;
+            prepare(control, "first");
+            require(control.accept_management_fence(request, 0).ok(), "initial leader rejected");
+            require(control.accept_management_fence(request, 0).ok(), "same leader replay rejected");
+            require(!control.accept_management_fence(request, 1).ok(), "conflicting OSD ID accepted");
+        }
+        controlplane restarted;
+        prepare(restarted, "second");
+        require(!restarted.accept_management_fence(request, 0).ok(), "previous incarnation accepted");
+        request.set_startup_id("second");
+        request.set_leader_revision(9);
+        require(!restarted.accept_management_fence(request, 0).ok(), "older leader accepted after restart");
+        request.set_leader_revision(11);
+        int starts = 0;
+        restarted._apply_config = [](const auto&, auto&) { return 0; };
+        restarted._start_assigned_osd = [&starts](int id) {
+            require(id == 0, "unexpected assigned identity");
+            ++starts;
+        };
+        msg::InitializeOSDRequest initialize;
+        *initialize.mutable_fence() = request;
+        initialize.mutable_config()->set_revision(42);
+        msg::OSDControlAck ack;
+        require(restarted.initialize_management(initialize, ack).ok(), "newer leader rejected");
+        require(starts == 0, "initialization started OSD before the RPC handler returned");
+        restarted.poll();
+        require(ack.accepted_revision() == 42 && starts == 1, "initialization did not apply configuration");
+        require(restarted.initialize_management(initialize, ack).ok() && starts == 1,
+          "initialization replay started another OSD");
+        {
+            std::ofstream record(path, std::ios::trunc);
+            record << "invalid fence";
+        }
+        controlplane corrupted;
+        prepare(corrupted, "third");
+        request.set_startup_id("third");
+        request.set_leader_revision(12);
+        require(corrupted.accept_management_fence(request, 0).error_code() == grpc::StatusCode::DATA_LOSS,
+          "corrupted fence was overwritten");
+        std::filesystem::remove_all(directory);
+    }
+
+    static void test_management_observation_pages() {
+        auto control = std::make_shared<controlplane>();
+        control->_observed_pgs[{2, 3}].leader = pg_leader_elected{1, 2, 3, {1, 2}, {}, 8, 0};
+        control->_observed_pgs[{2, 4}].local = pg::pg_info_type{4, 12, true, {1, 2, 3}, 1, true};
+        msg::OSDStatusRequest request;
+        request.set_page_size(1);
+        msg::OSDStatusReply first;
+        require(control->get_management_status(request, first).ok() && first.pgs_size() == 1 &&
+          first.pgs(0).pg_id() == 3 && !first.next_cursor().empty(), "invalid first PG observation page");
+        request.set_cursor(first.next_cursor());
+        request.set_observation_generation(first.observation_generation());
+        msg::OSDStatusReply last;
+        require(control->get_management_status(request, last).ok() && last.pgs_size() == 1 &&
+          last.pgs(0).pg_id() == 4 && last.next_cursor().empty() && last.pgs(0).mode() == msg::IMMUTABLE &&
+          last.pgs(0).state() == msg::OSD_PG_ACTIVE && last.pgs(0).shard_id() == 1 &&
+          last.pgs(0).members_size() == 3 && last.pgs(0).leader_id() == -1 && last.pgs(0).applied_revision() == 12,
+          "immutable PG missing or incorrect on the last page");
+        control->events()->immutable_frozen(2, 4, 1);
+        msg::OSDStatusReply stale;
+        require(control->get_management_status(request, stale).error_code() == grpc::StatusCode::ABORTED,
+          "stale observation cursor survived a PG state change");
+        request.clear_cursor();
+        request.set_page_size(2);
+        msg::OSDStatusReply frozen;
+        require(control->get_management_status(request, frozen).ok() && frozen.pgs_size() == 2 &&
+          frozen.pgs(1).state() == msg::OSD_PG_FROZEN, "frozen PG was reported as active");
+    }
+
+    static void test_stalled_shard_observation() {
+        using namespace std::chrono;
+        controlplane control;
+        control._booted = true;
+        const auto now = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        auto healthy = std::make_shared<controlplane::shard_observation>();
+        healthy->progress = 9;
+        healthy->last_progress_ms = now;
+        healthy->client_io.read_ios = 6;
+        auto stalled = std::make_shared<controlplane::shard_observation>();
+        stalled->progress = 4;
+        stalled->last_progress_ms = now - 4000;
+        stalled->outstanding = true;
+        stalled->client_io.read_ios = 3;
+        control._management_shards = {healthy, stalled};
+
+        const msg::OSDStatusRequest request;
+        msg::OSDStatusReply degraded;
+        require(control.get_management_status(request, degraded).ok() && degraded.shards_size() == 2 &&
+          !degraded.ready() && degraded.shards(0).ready() && degraded.shards(0).progress() == 9 &&
+          !degraded.shards(1).ready() && degraded.shards(1).progress() == 4 && !degraded.has_cumulative_io(),
+          "a stalled shard hid healthy shard progress or was reported as ready");
+
+        stalled->last_progress_ms = now;
+        stalled->progress++;
+        stalled->outstanding = false;
+        msg::OSDStatusReply recovered;
+        require(control.get_management_status(request, recovered).ok() && recovered.ready() &&
+          recovered.shards_size() == 2 && recovered.shards(1).ready() && recovered.shards(1).progress() == 5 &&
+          recovered.has_cumulative_io() && recovered.cumulative_io().read_ios() == 9,
+          "OSD readiness or cumulative I/O did not recover with the stalled shard");
+    }
+
+    static void test_membership_acknowledgement() {
+        auto control = std::make_shared<controlplane>();
+        int acknowledgements = 0;
+        control->notify_membership({0, 2, 3, {1, 2}, 7, 0}, [&](bool ok) {
+            require(ok, "durably confirmed membership was rejected");
+            ++acknowledgements;
+        });
+        msg::OSDStatusRequest status;
+        status.set_page_size(1);
+        msg::OSDStatusReply observed;
+        require(control->get_management_status(status, observed).ok() && observed.pgs_size() == 1 &&
+            observed.pgs(0).committed_membership_index() == 7 &&
+            observed.pgs(0).committed_members_size() == 2 && acknowledgements == 0,
+            "reading a membership proof completed the operation");
+        msg::GetPgMapResponse map;
+        auto* pg = (*map.mutable_pgs())[2].add_pi();
+        pg->set_pgid(3);
+        pg->set_confirmed_membership_index(6);
+        pg->add_osdid(2);
+        pg->add_osdid(1);
+        control->acknowledge_membership(map);
+        require(acknowledgements == 0, "stale configuration acknowledged");
+        pg->set_confirmed_membership_index(7);
+        pg->set_osdid(0, 4);
+        control->acknowledge_membership(map);
+        require(acknowledgements == 0, "wrong configuration acknowledged");
+        pg->set_osdid(0, 2);
+        control->acknowledge_membership(map);
+        control->acknowledge_membership(map);
+        require(acknowledgements == 1, "durable proof was not acknowledged exactly once");
+    }
+
     static void run() {
-            controlplane control({}, 1, true, std::chrono::seconds{1});
+        test_management_fence();
+        test_management_observation_pages();
+        test_stalled_shard_observation();
+        test_membership_acknowledgement();
+            controlplane control;
         control._id = 7;
         msg::GetOsdMapResponse osds;
         osds.set_osdmapversion(12);
@@ -107,10 +267,11 @@ struct controlplane_test {
         control.process_pg_map(msg::GetPgMapResponse{});
         require(!control._pools.contains(1), "deleted empty pool was not removed");
 
-        control._booted = true;
+        bool started = false;
+        control._start_assigned_osd = [&](int) { started = true; };
         control.quiesce();
-        require(control.poll() == SPDK_POLLER_IDLE && !control._map_requested,
-                "quiesce allowed another ClusterMap request");
+        require(control.poll() == SPDK_POLLER_IDLE && !started,
+                "quiesce allowed an assigned OSD to start");
         control._pg_operations = 1;
         bool stopped = false;
         control.stop([&] { stopped = true; });

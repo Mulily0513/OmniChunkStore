@@ -9,6 +9,7 @@
  * See the Mulan PSL v2 for more details.
  */
 #include "pg/manager.h"
+#include "runtime/core_sharded.h"
 
 #include <type_traits>
 #include <utility>
@@ -37,6 +38,7 @@ static_assert(!is_complete<chunk_state_machine>::value);
 static_assert(!is_complete<disk_log>::value);
 static_assert(!is_complete<mutable_pg>::value);
 static_assert(!is_complete<immutable::pg>::value);
+static_assert(!is_complete<pg_lifecycle>::value);
 
 template<class T>
 constexpr bool exposes_raw_pg = requires(T& manager) { manager.get_pg(0, 0, 0); };
@@ -45,6 +47,10 @@ static_assert(!exposes_raw_pg<pg_manager>);
 template<class T>
 constexpr bool exposes_routing = requires(T& manager) { manager.get_shard(); };
 static_assert(!exposes_routing<pg_manager>);
+
+template<class T>
+constexpr bool exposes_cross_shard_lookup = requires(T& manager) { manager.local(0); };
+static_assert(!exposes_cross_shard_lookup<pg_manager>);
 
 template<class T>
 constexpr bool owns_replication_service = requires(T& manager) { manager.make_replication_service(); };

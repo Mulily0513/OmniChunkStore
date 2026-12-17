@@ -99,3 +99,27 @@ func TestClusterFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestOSDManagementRegistration(t *testing.T) {
+	const id = "885ff7ee-c0bb-4fb1-9ed9-6a9dd4132466"
+	const endpoint = "osd-one:4777"
+	server := serveMonitor(t, testMonitor{handle: func(request *msg.Request) (*msg.Response, error) {
+		registration := request.GetRegisterOsdManagement()
+		if registration.GetUuid() != id || registration.GetEndpoint() != endpoint {
+			return nil, status.Error(codes.InvalidArgument, "invalid OSD registration")
+		}
+		return &msg.Response{Union: &msg.Response_OsdManagementRegistration{
+			OsdManagementRegistration: &msg.OSDManagementRegistration{Uuid: id, Endpoint: endpoint},
+		}}, nil
+	}})
+	cmd := newRootCommand()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--monitor", server, "osd", "register", id, endpoint})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if got := out.String(); got != id+" "+endpoint+"\n" {
+		t.Fatalf("unexpected registration output %q", got)
+	}
+}

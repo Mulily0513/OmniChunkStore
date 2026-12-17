@@ -16,8 +16,6 @@ add_executable(test_immutable test_immutable.cc)
 target_link_libraries(test_immutable PRIVATE immutable_pg)
 
 
-add_executable(test_monitor_reconnect test_monitor_reconnect.cc)
-target_link_libraries(test_monitor_reconnect PRIVATE omnistore_monitor_client)
 add_executable(test_connect_cache test_connect_cache.cc)
 target_link_libraries(test_connect_cache PRIVATE transport)
 add_executable(test_controlplane_view test_controlplane_view.cc)

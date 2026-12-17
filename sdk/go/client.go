@@ -226,11 +226,11 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operation string, si
 		}
 		count, err := mutable.Execute(ctx, c.routing, ref.PoolID, placement, c.attempts-*retries,
 			operation == "read" || operation == "stat", place,
-			func(ctx context.Context, placement routing.Placement, excluded map[int32]struct{}) (routing.Target, error) {
+			func(ctx context.Context, placement routing.Placement) (routing.Target, error) {
 				var target routing.Target
 				err := c.observeStage(ctx, operation, "leader_resolution", func(ctx context.Context) error {
 					var err error
-					target, err = c.routing.ResolveLeader(ctx, placement, excluded)
+					target, err = c.routing.ResolveLeader(ctx, placement)
 					return err
 				})
 				return target, err
@@ -494,9 +494,9 @@ func dataStateError(operation string, state int32) error {
 		return ErrOutOfRange
 	case -84:
 		return ErrCorrupt
-	case -11, -16:
+	case -11, -16, -144:
 		statusCode = status.StatusRetryLater
-	case -2, -144, -162:
+	case -2, -162:
 		statusCode = status.StatusNotFound
 	case -22:
 		statusCode = status.StatusInvalidRequest

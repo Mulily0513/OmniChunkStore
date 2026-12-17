@@ -19,7 +19,6 @@ import (
 	"net"
 	"reflect"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -73,16 +72,6 @@ type ClusterState struct {
 	NoReblance bool `json:"noReblance"`
 	//是否允许down掉的osd经过一段时间自动out
 	NoOut bool `json:"noOut"`
-}
-
-type clusterIos struct {
-	mutex       sync.Mutex
-	read_ios    uint64
-	read_bytes  uint64
-	write_ios   uint64
-	write_bytes uint64
-	objects     int64
-	start       time.Time
 }
 
 type UnprocessedEvent struct {
@@ -142,14 +131,6 @@ func (task *OsdTask) Process(c *Cluster, ctx context.Context) {
 	}
 
 	c.CheckPgs(ctx, task.osdid, task.stateSwitch)
-}
-
-// export the cluster status to prometheus, called by monitor
-// should return value, not string
-func (c *Cluster) ExportClusterStatus() (read_bytes uint64, write_bytes uint64, read_ios uint64, write_ios uint64) {
-	c.ios.mutex.Lock()
-	defer c.ios.mutex.Unlock()
-	return c.ios.read_bytes, c.ios.write_bytes, c.ios.read_ios, c.ios.write_ios
 }
 
 func (c *Cluster) OsdTaskrun(ctx context.Context) {
@@ -344,7 +325,7 @@ func (c *Cluster) ProcessApplyIDMessage(ctx context.Context, uuid string) (int, 
 	return oid, msg.ApplyIDErrorCode_ApplyIdOk
 }
 
-func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string, size int64, sharded_ports map[uint32]*msg.ShardCore, host string, address string, core_num uint32, osd_config string) ERRNUM {
+func (c *Cluster) processOSDBoot(ctx context.Context, id int32, uuid string, size int64, sharded_ports map[uint32]*msg.ShardCore, host string, address string, core_num uint32) ERRNUM {
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
 	// The UUID is the durable identity of an OSD. The logical ID is only a
@@ -427,10 +408,7 @@ func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string,
 	samePorts := (len(oinfo.ShardedPorts) == 0 && len(shard_port_m) == 0) ||
 		reflect.DeepEqual(oinfo.ShardedPorts, shard_port_m)
 	if oldIsUp && samePorts {
-		// A live OSD may retry Boot after losing the response.  Refresh the
-		// heartbeat before returning and enqueue a PG reconciliation: the
-		// heartbeat checker may have marked the OSD down, or a PG may still
-		// carry a stale down state from the restart race.
+		// A successful probe refreshes liveness even when inventory is unchanged.
 		if c.heartbeats == nil {
 			c.heartbeats = make(map[OSDID]*HeartBeatInfo)
 		}
@@ -440,16 +418,11 @@ func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string,
 		c.heartbeats[OSDID(id)].lastHeartBeat = time.Now()
 		c.heartbeats[OSDID(id)].successCounter = 0
 		c.osds.RwMutex.Unlock()
-		if c.metadata != nil {
-			c.osdTasks.Enqueue(OsdTask{osdid: int(id), stateSwitch: DownToUp})
-		}
-		observability.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
 		return SUCCESS
 	}
 	updated := *oinfo
 	oinfo = &updated
 	c.osds.RwMutex.Unlock()
-	oinfo.Config = osd_config
 
 	oldIsIn := oinfo.IsIn
 	if oldIsUp {
@@ -465,11 +438,9 @@ func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string,
 		oinfo.Size = size
 		oinfo.CoreNum = core_num
 	} else {
-		//(todo) check whether any thing changed??
 		oinfo.Address = address
 		oinfo.Host = host
 		oinfo.ShardedPorts = shard_port_m
-		oinfo.IsIn = true
 		oinfo.IsUp = true
 		oinfo.Size = size
 		oinfo.CoreNum = core_num
@@ -486,16 +457,12 @@ func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string,
 	c.heartbeats[OSDID(id)].lastHeartBeat = time.Now()
 	c.osds.RwMutex.Unlock()
 
-	// A Boot request is also a recovery signal.  Do not require the previous
-	// in-memory state to be down: a restart can race with the heartbeat checker
-	// and the Monitor may still have the old up state when Boot is received.
-	// Reconcile PG availability for both cases, while CheckPgs avoids writing
-	// an unchanged state.
+	// Changed inventory can indicate a restart even before the OSD was marked down.
 	if newIsUp {
 		if !oldIsUp {
 			observability.Info(ctx, "osd ", id, "from down to up.")
 		} else {
-			observability.Info(ctx, "osd ", id, "boot retry; refreshing heartbeat and PG state.")
+			observability.Info(ctx, "osd ", id, " endpoint changed; refreshing PG state.")
 		}
 		c.osdTasks.Enqueue(OsdTask{osdid: int(id), stateSwitch: DownToUp})
 	}
@@ -511,32 +478,21 @@ func (c *Cluster) ProcessBootMessage(ctx context.Context, id int32, uuid string,
 	return SUCCESS
 }
 
-func (c *Cluster) ProcessGetOsdMapMessage(ctx context.Context, cv int64, oid int32) ([]*msg.OsdDynamicInfo, int64, msg.OsdMapErrorCode) {
+func (c *Cluster) ProcessGetOsdMapMessage(ctx context.Context, cv int64) ([]*msg.OsdDynamicInfo, int64, msg.OsdMapErrorCode) {
 	observability.Info(ctx, "ProcessGetOsdMapMessage")
 
 	c.osds.RwMutex.RLock()
+	defer c.osds.RwMutex.RUnlock()
 	if len(c.osds.Osdinfo) == 0 {
-		c.osds.RwMutex.RUnlock()
 		observability.Info(ctx, "no osd created yet")
 		return nil, -1, msg.OsdMapErrorCode_noOsdsExist
 	}
 
-	//update heartbeat
-	if _, ok := c.osds.Osdinfo[OSDID(oid)]; ok {
-		observability.Info(ctx, "true heartbeat message")
-		c.heartbeats[OSDID(oid)].lastHeartBeat = time.Now()
-	} else {
-		// this is a normal getosdmap, not for heartbeat
-		observability.Info(ctx, "true getosdmap message")
-	}
-
 	if cv > c.osds.Version {
-		c.osds.RwMutex.RUnlock()
 		observability.Info(ctx, "client have higher version, maybe i'm not leader any more")
 		return nil, -1, msg.OsdMapErrorCode_clientVersionHigher
 	}
 	if cv == c.osds.Version {
-		c.osds.RwMutex.RUnlock()
 		observability.Info(ctx, "client have equal version, maybe i'm not leader any more")
 		return nil, cv, msg.OsdMapErrorCode_ok
 	}
@@ -562,11 +518,11 @@ func (c *Cluster) ProcessGetOsdMapMessage(ctx context.Context, cv int64, oid int
 			info.ShardedPorts[shard_id] = &shard_core
 		}
 		// info.ShardedPorts = osdState.ShardedPorts
+		info.Ispendingcreate = osdState.IsPendingCreate
 		info.Isin = osdState.IsIn
 		info.Isup = osdState.IsUp
 		odi = append(odi, &info)
 	}
-	c.osds.RwMutex.RUnlock()
 
 	observability.Info(ctx, "ProcessGetOsdMapMessage done", odi)
 	return odi, c.osds.Version, msg.OsdMapErrorCode_ok
@@ -621,28 +577,6 @@ func (c *Cluster) publishOSDs(ctx context.Context, changes map[OSDID]*OSDInfo, b
 	c.osds.Version, c.osds.Osdinfo = version, next
 	c.osds.RwMutex.Unlock()
 	return nil
-}
-
-func (c *Cluster) ProcessOsdStopMessage(ctx context.Context, id int32) bool {
-	c.mutation.Lock()
-	defer c.mutation.Unlock()
-	info := c.osds.Osdinfo[OSDID(id)]
-	if info == nil || !info.IsUp {
-		return info != nil
-	}
-	next := *info
-	next.IsUp = false
-	if err := c.publishOSDs(ctx, map[OSDID]*OSDInfo{OSDID(id): &next}, true); err != nil {
-		return false
-	}
-	c.osds.RwMutex.Lock()
-	if hb := c.heartbeats[OSDID(id)]; hb != nil {
-		hb.lastHeartBeat = time.Time{}
-		hb.successCounter = 0
-	}
-	c.osds.RwMutex.Unlock()
-	c.osdTasks.Enqueue(OsdTask{osdid: int(id), stateSwitch: UpToDown})
-	return true
 }
 
 func (c *Cluster) ProcessOsdOutMessage(ctx context.Context, id int32) bool {
@@ -816,63 +750,8 @@ func (c *Cluster) PorcessGetClusterStatusMessage(ctx context.Context) *msg.GetCl
 	cluster.PgNum = pgnum
 	cluster.PgState = pgstat
 
-	c.ios.mutex.Lock()
-	cur := time.Now()
-	ms := uint64(cur.Sub(c.ios.start).Milliseconds())
-
-	// observability.Warn(ctx, "ms ", ms)
-	cluster.ObjectNum = 0
-	if ms == 0 {
-		cluster.CliReadBytes = 0
-		cluster.CliWriteBytes = 0
-		cluster.CliReadIops = 0
-		cluster.CliWriteIops = 0
-	} else {
-		cluster.CliReadBytes = c.ios.read_bytes * 1000 / ms
-		cluster.CliWriteBytes = c.ios.write_bytes * 1000 / ms
-		cluster.CliReadIops = c.ios.read_ios * 1000 / ms
-		cluster.CliWriteIops = c.ios.write_ios * 1000 / ms
-	}
-	cluster.RecoveryBytes = 0
-	cluster.RecoveryObjPs = 0
-	c.ios.mutex.Unlock()
+	cluster.CliReadBytes, cluster.CliWriteBytes, cluster.CliReadIops, cluster.CliWriteIops = c.ExportClusterStatus()
 	return cluster
-}
-
-func (c *Cluster) UpdateClusterIos(ctx context.Context) {
-	clusterInterval := 1 * time.Second
-	clusterTicker := time.NewTicker(clusterInterval)
-	defer clusterTicker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-clusterTicker.C:
-		}
-		c.ios.mutex.Lock()
-		status := PrintStatus(c.ios.read_bytes, c.ios.write_bytes, c.ios.read_ios, c.ios.write_ios, 0, 0)
-		c.ios.read_ios = 0
-		c.ios.read_bytes = 0
-		c.ios.write_ios = 0
-		c.ios.write_bytes = 0
-		c.ios.start = time.Now()
-
-		c.ios.mutex.Unlock()
-		observability.Info(ctx, "cluster status: ", status)
-	}
-}
-
-func (c *Cluster) PorcessDataStatisticsMessage(ctx context.Context, data *map[string]*msg.DataStatistics) bool {
-	c.ios.mutex.Lock()
-	for _, statistics := range *data {
-		c.ios.read_ios += statistics.GetReadIos()
-		c.ios.read_bytes += statistics.GetReadBytes()
-		c.ios.write_ios += statistics.GetWriteIos()
-		c.ios.write_bytes += statistics.GetWriteBytes()
-		c.ios.objects += statistics.GetObjects()
-	}
-	c.ios.mutex.Unlock()
-	return true
 }
 
 func (c *Cluster) ProcessOsdConfigMessage(ctx context.Context, osdid int32) string {

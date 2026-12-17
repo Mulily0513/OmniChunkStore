@@ -26,6 +26,7 @@ import (
 type EtcdClient struct {
 	client   *clientv3.Client
 	fence    *clientv3.Cmp
+	revision int64
 	term     context.Context
 	stopTerm context.CancelFunc
 }
@@ -37,7 +38,22 @@ var ErrFenceLost = errors.New("monitor leadership fence lost")
 // Only the owner of the original connection closes it.
 func (c *EtcdClient) WithFence(key string, creationRevision int64) *EtcdClient {
 	fence := clientv3.Compare(clientv3.CreateRevision(key), "=", creationRevision)
-	return &EtcdClient{client: c.client, fence: &fence}
+	return &EtcdClient{client: c.client, fence: &fence, revision: creationRevision}
+}
+
+// ActiveRevision verifies the current election term before dispatching a control RPC.
+func (c *EtcdClient) ActiveRevision(ctx context.Context) (int64, error) {
+	if c.fence == nil {
+		return 0, ErrFenceLost
+	}
+	result, err := c.client.Txn(ctx).If(*c.fence).Commit()
+	if err != nil {
+		return 0, err
+	}
+	if !result.Succeeded {
+		return 0, ErrFenceLost
+	}
+	return c.revision, nil
 }
 
 // BindTerm stops leadership when a fenced write has an uncertain outcome.

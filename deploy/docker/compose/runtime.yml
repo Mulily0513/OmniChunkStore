@@ -147,24 +147,9 @@ services:
         condition: service_healthy
     command:
       - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-1.json
-        data=/var/lib/omnistore/osd-1
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-1/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+      - /workspace/OmniChunkStore/deploy/docker/start-osd.sh
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-1.json
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
       - ../../../../:/workspace
       - omnistore-deps:/workspace/.cache/omnistore-deps
@@ -186,24 +171,9 @@ services:
         condition: service_started
     command:
       - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-2.json
-        data=/var/lib/omnistore/osd-2
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-2/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+      - /workspace/OmniChunkStore/deploy/docker/start-osd.sh
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-2.json
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
       - ../../../../:/workspace
       - omnistore-deps:/workspace/.cache/omnistore-deps
@@ -225,24 +195,9 @@ services:
         condition: service_started
     command:
       - bash
-      - -lc
-      - |
-        set -euo pipefail
-        osd=/workspace/OmniChunkStore/build/bin/chunkserver
-        conf=/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-3.json
-        data=/var/lib/omnistore/osd-3
-        case "$${OMNISTORE_OSD_INTERRUPT_MODE:-0}" in
-          0) spdk_args=() ;;
-          1) spdk_args=(--interrupt-mode) ;;
-          *) echo "OMNISTORE_OSD_INTERRUPT_MODE must be 0 or 1" >&2; exit 2 ;;
-        esac
-        mkdir -p "$${data}"
-        if [ ! -f "$${data}/core_size" ]; then
-          printf '/var/lib/omnistore/osd-3/file\n' > "$${data}/disk"
-          truncate -s "$${OMNISTORE_OSD_DISK_SIZE:-2G}" "$${data}/file"
-          "$${osd}" "$${spdk_args[@]}" -C "$${conf}" --mkfs -S "$${OMNISTORE_OSD_CORE_SIZE:-1}" -N 0
-        fi
-        exec "$${osd}" "$${spdk_args[@]}" -C "$${conf}" -N 0
+      - /workspace/OmniChunkStore/deploy/docker/start-osd.sh
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-3.json
+      - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
       - ../../../../:/workspace
       - omnistore-deps:/workspace/.cache/omnistore-deps

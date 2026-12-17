@@ -12,13 +12,13 @@ JuiceFS COW ── Go SDK ── DataRPC TCP/RDMA ─────┤
 | --- | --- |
 | `src/monitor/placement` | Authoritative pool mode, PG placement and OSD map. No per-Chunk records, allocation or commit RPC. |
 | `sdk/go`, `internal/routing`, `internal/transport` | Validate and observe SDK operations, resolve mode and replicas from the same PG/OSD map snapshot, and share the TCP/RDMA data path and endpoint health. |
-| `sdk/go/internal/mutable` | Resolve the Raft leader only for Mutable operations, classify retryable outcomes, and refresh placement and leader hints on retry. Leader hints are scoped to the PG/OSD map epochs. |
+| `sdk/go/internal/mutable` | Resolve the Monitor-observed Raft leader from the placement snapshot, classify retryable outcomes, and refresh the snapshot on routing failure. |
 | `sdk/go/internal/immutable` | Keep one placement for a mutation; send to all members directly and require three distinct durable acknowledgements. Read, Stat and List can fall back to another member. |
-| `src/chunkserver/pg/manager` | Route data and per-PG peer RPCs to the owning shard and check the route generation there. Each path still applies its own mode, role and operation-state checks. |
+| `src/chunkserver/pg/manager` | Look up data and peer RPCs in the receiving Shard's local registry. Each path applies its own generation, mode, role and operation-state checks. |
 | `src/chunkserver/pg/immutable` | Local create/checksum, reads, tombstones, fixed epoch and recovery. No consensus or peer RPC. |
 | `src/chunkserver/localstore` | Shard-owned BlobStore, local Chunk-to-blob index and durable data/metadata IO. |
 
-Immutable `PutChunk` and `Delete` do not contact Monitor when the placement is cached. An SDK cache miss fetches only the cluster map. Only Mutable asks an OSD for a Raft leader. `WriteAt` is Mutable only; `PutChunk` is Immutable only. See [Immutable replication](immutable-replication.md) for the storage contract.
+Immutable `PutChunk` and `Delete` do not contact Monitor when the placement is cached. An SDK cache miss fetches only the cluster map. Mutable requests go directly to the owning Shard of the leader in that map; if the observation or endpoint is missing, the SDK retries against a refreshed map rather than probing OSDs. An OSD still authoritatively checks its role when serving a request. `WriteAt` is Mutable only; `PutChunk` is Immutable only. See [Immutable replication](immutable-replication.md) for the storage contract.
 
 Both modes report SDK operation latency, result and retry counts, along with `placement` and `data_rpc` spans. Mutable leader discovery has a separate `leader_resolution` stage. Immutable data spans cover each backup-read attempt or replica RPC, and retry metrics count backup attempts and per-replica retries rather than counting initial fan-out as retries.
 

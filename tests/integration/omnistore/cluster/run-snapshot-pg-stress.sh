@@ -11,7 +11,6 @@ client_config="${OMNISTORE_CLIENT_CONFIG:-/workspace/OmniChunkStore/deploy/docke
 osd_config="${OMNISTORE_PG_OSD_CONFIG:-/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-1.json}"
 snapshot_binary="/workspace/OmniChunkStore/build/tests/snapshot_pg_stress"
 host_snapshot_binary="$repo_root/build/tests/snapshot_pg_stress"
-osd_id="${OMNISTORE_PG_OSD_ID:-1}"
 pool_id="${OMNISTORE_PG_POOL_ID:-1}"
 pg_id="${OMNISTORE_PG_ID:-0}"
 object_name="${OMNISTORE_PG_OBJECT:-snapshot-pg-test}"
@@ -52,31 +51,28 @@ for service in \
     grep -Fxq "$service" <<<"$running_services" || die "$service is not running"
 done
 
-osd_map="$("${compose[@]}" run --rm -T --no-deps \
-    --entrypoint timeout "$client_service" \
-    "$test_timeout_sec" "$client_binary" \
-    --config="$client_config" osd list --output json)" || {
-    die "failed to query OSD map"
-}
-
-osd="$(jq -ce --arg id "$osd_id" '.osds[]? | select((.osdid | tostring) == $id)' <<<"$osd_map")" ||
-    die "OSD $osd_id was not found in the OSD map"
-osd_addr="$(jq -er '.address | select(length > 0)' <<<"$osd")" ||
-    die "failed to resolve address for OSD $osd_id"
-osd_port="$(jq -er '.sharded_ports["0"].port | select(. > 0)' <<<"$osd")" ||
-    die "failed to resolve shard 0 port for OSD $osd_id"
-
-echo "[snapshot-pg-stress] target=${osd_addr}:${osd_port} pool=${pool_id} pg=${pg_id} object=${object_name}"
-
-spdk_args=(-m "$cpu_mask" -s "$mem_size_mb" -C "$osd_config" \
-    -I "$osd_id" -o "$osd_addr" -t "$osd_port" -P "$pool_id" -G "$pg_id")
+spdk_args=(-m "$cpu_mask" -s "$mem_size_mb" -C "$osd_config" -P "$pool_id" -G "$pg_id")
 if [[ "$no_huge" == "1" || "$no_huge" == "true" ]]; then
     spdk_args+=(--no-huge)
 fi
 
 run_mode() {
     local mode="$1"
-    echo "[snapshot-pg-stress] mode=$mode"
+    local pg_map osd_map leader_route leader_id shard osd endpoint address port
+    pg_map="$(query pg list)" || die "failed to query PG map"
+    leader_route="$(jq -er --arg pool "$pool_id" --argjson pg "$pg_id" '
+        .pgs[$pool].pi[]? | select((.pgid // 0) == $pg and (.observed_leader_term // 0) > 0) |
+        [(.observed_leader_id // 0), (.coreindex // 0)] | @tsv
+    ' <<<"$pg_map")" || die "no observed leader for PG $pool_id.$pg_id"
+    IFS=$'\t' read -r leader_id shard <<<"$leader_route"
+    osd_map="$(query osd list)" || die "failed to query OSD map"
+    endpoint="$(jq -er --argjson leader "$leader_id" --arg shard "$shard" '
+        .osds[]? | select((.osdid // 0) == $leader and .isup) |
+        . as $osd | .sharded_ports[$shard] | select(.port > 0) |
+        [$osd.address, .port] | @tsv
+    ' <<<"$osd_map")" || die "no endpoint for OSD $leader_id Shard $shard"
+    IFS=$'\t' read -r address port <<<"$endpoint"
+    echo "[snapshot-pg-stress] mode=$mode target=$address:$port shard=$shard pool=$pool_id pg=$pg_id object=$object_name"
     "${compose[@]}" run --rm --no-deps \
         --entrypoint timeout \
         -e "OMNISTORE_PG_MODE=$mode" \
@@ -84,7 +80,12 @@ run_mode() {
         -e "OMNISTORE_PG_WRITES=$write_count" \
         -e "OMNISTORE_PG_IO_SIZE=$io_size" \
         "$client_service" \
-        "$test_timeout_sec" "$snapshot_binary" "${spdk_args[@]}"
+        "$test_timeout_sec" "$snapshot_binary" "${spdk_args[@]}" -I "$leader_id" -o "$address" -t "$port"
+}
+
+query() {
+    "${compose[@]}" run --rm -T --no-deps --entrypoint timeout "$client_service" \
+        "$test_timeout_sec" "$client_binary" --config="$client_config" "$@" --output json
 }
 
 run_mode write

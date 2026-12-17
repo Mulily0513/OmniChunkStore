@@ -32,7 +32,13 @@ call() {
     local node="$1"
     shift
     "${compose[@]}" exec -T "$node" /workspace/OmniChunkStore/build/bin/omnistorectl \
-        --monitor "$node" --timeout 1s "$@"
+        --monitor "$node" --timeout 1s "$@" </dev/null
+}
+call_local() {
+    local node="$1"
+    shift
+    "${compose[@]}" exec -T "$node" /workspace/OmniChunkStore/build/bin/omnistorectl \
+        --monitor 127.0.0.1 --timeout 1s "$@" </dev/null
 }
 find_leader() {
     local node attempt
@@ -75,18 +81,6 @@ for node in "${nodes[@]}"; do
     [[ "$node" == "$leader" ]] || remaining+=("$node")
 done
 successor="$(find_leader "${remaining[@]}")"
-if [[ -n "${paused_leader:-}" ]]; then
-    "${compose[@]}" unpause "$paused_leader"
-    paused_leader=
-elif [[ -n "${isolated_container:-}" ]]; then
-    reconnect_leader
-fi
-if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
-    if call "$leader" config apply --set global/slow_io_warn_us=44000; then
-        echo "restored old leader accepted a write" >&2
-        exit 1
-    fi
-fi
 jq -e --argjson revision "$revision" '
   .revision == $revision and .values["global/slow_io_warn_us"] == "42000" and
   .values["monitor/log_level"] == "warn"
@@ -98,9 +92,39 @@ jq -e --argjson revision "$new_revision" '
   .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
 ' "$logs/after.json" >/dev/null
 echo "CONFIG_MONITOR_FAILOVER_PASS $leader -> $successor"
+
+if [[ -n "${isolated_container:-}" ]]; then
+    if call_local "$leader" config apply --set global/slow_io_warn_us=44000; then
+        echo "isolated old leader accepted a write" >&2
+        exit 1
+    fi
+fi
+if [[ -n "${paused_leader:-}" ]]; then
+    "${compose[@]}" unpause "$paused_leader"
+    paused_leader=
+elif [[ -n "${isolated_container:-}" ]]; then
+    reconnect_leader
+fi
 if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
+    restored="$(find_leader "${nodes[@]}")"
+    jq -e --argjson revision "$new_revision" '
+        .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
+    ' "$logs/dump.json" >/dev/null
+    echo "CONFIG_MONITOR_RESTORED_PASS $restored"
     "${compose[@]}" stop "$successor"
-    rejoined="$(find_leader "$leader" "${remaining[@]}")"
-    jq -e --argjson revision "$new_revision" '.revision == $revision' "$logs/dump.json" >/dev/null
+    rejoin_candidates=()
+    for node in "${nodes[@]}"; do
+        [[ "$node" == "$successor" ]] || rejoin_candidates+=("$node")
+    done
+    rejoined="$(find_leader "${rejoin_candidates[@]}")"
+    jq -e --argjson revision "$new_revision" '
+        .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
+    ' "$logs/dump.json" >/dev/null
+    rejoined_revision="$(call "$rejoined" config apply --set global/slow_io_warn_us=45000 | jq -er .revision)"
+    (( rejoined_revision > new_revision ))
+    call "$rejoined" config dump >"$logs/rejoined.json"
+    jq -e --argjson revision "$rejoined_revision" '
+        .revision == $revision and .values["global/slow_io_warn_us"] == "45000"
+    ' "$logs/rejoined.json" >/dev/null
     echo "CONFIG_MONITOR_REJOIN_PASS $rejoined"
 fi

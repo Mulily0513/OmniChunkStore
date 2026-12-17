@@ -46,9 +46,9 @@ static void stop_app(int rc)
 static void usage()
 {
     printf(" -C <osd json config file> path to json config file\n");
-    printf(" -I <id>                   initial osd id\n");
-    printf(" -o <osd_addr>             initial osd address\n");
-    printf(" -t <osd_port>             initial osd port\n");
+    printf(" -I <id>                   target osd id\n");
+    printf(" -o <osd_addr>             target osd address\n");
+    printf(" -t <osd_port>             target osd port\n");
     printf(" -P <pool_id>              pool id\n");
     printf(" -G <pg_id>                pg id\n");
     printf(" Environment variables:\n");
@@ -195,26 +195,23 @@ static void snapshot_pg_stress(void* arg1)
             return;
         }
 
-        auto op = [cli, server]() {
-            if (g_op_type == SNAP_WRITE) {
-                issue_next_write(cli, server);
-            } else for (uint32_t read = 0; read < g_read_count && !g_stopping; ++read) {
-                auto rc = cli->read_object(
-                  server->pool_id,
-                  server->pg_id,
-                  g_object_name,
-                  0,
-                  g_payload.size(),
-                  [](int state, const std::string& data) {
-                      on_read_finished(state, data);
-                  });
-                if (rc != err::E_SUCCESS) {
-                    SPDK_ERRLOG("read_object submit failed: %s(%d)\n", err::string_status(rc), rc);
-                    stop_app(EIO);
-                }
+        if (g_op_type == SNAP_WRITE) {
+            issue_next_write(cli, server);
+        } else for (uint32_t read = 0; read < g_read_count && !g_stopping; ++read) {
+            auto rc = cli->read_object(
+              server->pool_id,
+              server->pg_id,
+              g_object_name,
+              0,
+              g_payload.size(),
+              [](int state, const std::string& data) {
+                  on_read_finished(state, data);
+              });
+            if (rc != err::E_SUCCESS) {
+                SPDK_ERRLOG("read_object submit failed: %s(%d)\n", err::string_status(rc), rc);
+                stop_app(EIO);
             }
-        };
-        cli->get_leader(server->node_id, server->pool_id, server->pg_id, op);
+        }
     };
 
     cli->create_connect(server->osd_addr, server->osd_port, server->node_id, std::move(connect_done));

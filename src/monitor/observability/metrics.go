@@ -69,13 +69,13 @@ func NewMetrics() *Metrics {
 			Namespace: "omnistore",
 			Subsystem: "monitor",
 			Name:      "cluster_io_bytes",
-			Help:      "Latest cluster I/O byte counters reported by OSDs.",
+			Help:      "Latest cluster logical I/O bytes per second from polled OSD samples.",
 		}, []string{"direction"}),
 		clusterIOPS: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Namespace: "omnistore",
 			Subsystem: "monitor",
 			Name:      "cluster_iops",
-			Help:      "Latest cluster IOPS reported by OSDs.",
+			Help:      "Latest cluster logical IOPS from polled OSD samples.",
 		}, []string{"direction"}),
 	}
 

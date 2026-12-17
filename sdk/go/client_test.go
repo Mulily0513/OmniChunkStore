@@ -12,14 +12,15 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	gogoproto "github.com/gogo/protobuf/proto"
 	"google.golang.org/grpc"
-	"omnistorage/sdk/go/internal/mutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/routing"
 	transportretry "omnistorage/sdk/go/internal/transport"
 )
 
@@ -134,19 +135,10 @@ func TestConnectionLimitValidation(t *testing.T) {
 	}
 }
 
-func TestBusyDoesNotExcludeLeader(t *testing.T) {
+func TestBusyRemainsRetryable(t *testing.T) {
 	for _, state := range []int32{-16, -11} {
-		err := dataStateError("put", state)
-		if !transportretry.ShouldRetry(err) || mutable.ShouldExcludeOSD(err) {
-			t.Fatalf("busy state %d must retry without excluding the leader: %v", state, err)
-		}
-	}
-	if !mutable.ShouldExcludeOSD(dataStateError("read", -135)) {
-		t.Fatal("stale leader must still be excluded")
-	}
-	for _, err := range []error{nil, ErrConflict, context.Canceled, context.DeadlineExceeded} {
-		if mutable.ShouldExcludeOSD(err) {
-			t.Fatalf("non-routing failure must not exclude the leader: %v", err)
+		if err := dataStateError("put", state); !transportretry.ShouldRetry(err) {
+			t.Fatalf("busy state %d must retry: %v", state, err)
 		}
 	}
 }
@@ -158,6 +150,55 @@ func TestDataStateErrorPreservesRetryableLeaderStatus(t *testing.T) {
 	}
 	if !errors.Is(mapWireError(err), ErrNotLeader) {
 		t.Fatalf("mapWireError(%v) does not preserve ErrNotLeader", err)
+	}
+}
+
+func TestMissingPGRefreshesPlacementWithoutTreatingObjectAsMissing(t *testing.T) {
+	for _, operation := range []string{"read", "stat", "write", "delete"} {
+		missingPG := dataStateError(operation, -144)
+		if !transportretry.ShouldRetry(missingPG) || errors.Is(mapWireError(missingPG), ErrNotFound) {
+			t.Fatalf("%s: missing PG must refresh placement, got %v", operation, missingPG)
+		}
+		missingObject := dataStateError(operation, -2)
+		if transportretry.ShouldRetry(missingObject) || !errors.Is(mapWireError(missingObject), ErrNotFound) {
+			t.Fatalf("%s: missing object must remain NotFound, got %v", operation, missingObject)
+		}
+	}
+}
+
+func TestRetryRefreshesMissingAndStaleMonitorLeader(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := grpc.NewServer()
+	defer server.Stop()
+	fixture := &fakeMonitorServer{osdPort: 9000, missingFirst: true}
+	monitorpb.RegisterMonitorServiceServer(server, fixture)
+	go server.Serve(listener)
+	api, err := New(Config{Monitors: []string{listener.Addr().String()}, MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var calls int
+	var responseBytes uint64
+	err = api.(*client).execute(ctx, ChunkRef{PoolID: 1, ChunkID: "chunk"}, "read", 1, &responseBytes,
+		func(_ context.Context, target routing.Target) error {
+			if target.OSDID != 1 {
+				t.Fatalf("called OSD %d, want the Monitor-observed leader", target.OSDID)
+			}
+			calls++
+			if calls == 1 {
+				return dataStateError("read", -135)
+			}
+			return nil
+		}, nil)
+	if err != nil || calls != 2 || fixture.calls.Load() != 3 {
+		t.Fatalf("read made %d data calls and %d map calls, error %v; want two data calls, three map calls and success", calls, fixture.calls.Load(), err)
 	}
 }
 
@@ -323,10 +364,17 @@ func TestClientListAgainstCluster(t *testing.T) {
 
 type fakeMonitorServer struct {
 	monitorpb.UnimplementedMonitorServiceServer
-	osdPort uint32
+	osdPort      uint32
+	missingFirst bool
+	calls        atomic.Int32
 }
 
 func (s *fakeMonitorServer) Handle(context.Context, *monitorpb.Request) (*monitorpb.Response, error) {
+	pg := &monitorpb.PGInfo{Osdid: []int32{1}}
+	if call := s.calls.Add(1); !s.missingFirst || call > 1 {
+		pg.ObservedLeaderId = 1
+		pg.ObservedLeaderTerm = 3
+	}
 	return &monitorpb.Response{Union: &monitorpb.Response_GetClusterMapResponse{
 		GetClusterMapResponse: &monitorpb.GetClusterMapResponse{
 			GomResponse: &monitorpb.GetOsdMapResponse{
@@ -338,7 +386,7 @@ func (s *fakeMonitorServer) Handle(context.Context, *monitorpb.Request) (*monito
 			},
 			GpmResponse: &monitorpb.GetPgMapResponse{
 				Errorcode: map[int32]monitorpb.GetPgMapErrorCode{1: monitorpb.GetPgMapErrorCode_pgMapGetOk},
-				Pgs:       map[int32]*monitorpb.PGInfos{1: {Pi: []*monitorpb.PGInfo{{Pgid: 0, Coreindex: 0, Osdid: []int32{1}}}}},
+				Pgs:       map[int32]*monitorpb.PGInfos{1: {Pi: []*monitorpb.PGInfo{pg}}},
 			},
 		},
 	}}, nil
@@ -376,16 +424,6 @@ func serveFakeOSD(listener net.Listener, storageMu *sync.Mutex, storage *[]byte,
 				}
 				var response gogoproto.Message
 				switch method {
-				case "get_leader":
-					var request datapb.GetLeaderRequest
-					if err := gogoproto.Unmarshal(body, &request); err != nil {
-						errs <- err
-						return
-					}
-					response = &datapb.GetLeaderReply{
-						LeaderId: 1, LeaderAddr: []byte("127.0.0.1"),
-						LeaderPort: int32(listener.Addr().(*net.TCPAddr).Port),
-					}
 				case "process_write":
 					var request datapb.WriteRequest
 					if err := gogoproto.Unmarshal(body, &request); err != nil {
@@ -474,7 +512,8 @@ func readProtoTestRequest(conn net.Conn) (uint64, string, []byte, error) {
 	if _, err := io.ReadFull(conn, body); err != nil {
 		return 0, "", nil, err
 	}
-	if string(service) != "osd.rpc_service_osd" {
+	expectedService := "osd.rpc_service_osd"
+	if string(service) != expectedService {
 		return 0, "", nil, fmt.Errorf("unexpected protobuf RPC service %q", service)
 	}
 	return seq, string(method), body, nil

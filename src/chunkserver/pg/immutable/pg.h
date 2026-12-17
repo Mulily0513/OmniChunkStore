@@ -23,7 +23,9 @@ public:
        spdk_blob* config_blob, osd::immutable_config config,
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     int status(uint64_t epoch) const;
-    void freeze() { _frozen = true; }
+    void freeze();
+    void on_freeze(std::function<void()> handler);
+    const auto& members() const { return _config.members(); }
     bool matches(const std::vector<::pg::osd_info_t>& members) const;
     void read(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,
               google::protobuf::RpcController*);
@@ -53,6 +55,7 @@ private:
     std::set<std::string> _mutations;
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};
+    std::function<void()> _on_freeze;
     completion _stop;
 };
 

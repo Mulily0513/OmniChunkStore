@@ -29,7 +29,6 @@ func NewGetClusterMapRequest(poolID uint64) (*monitorpb.Request, error) {
 		Union: &monitorpb.Request_GetClusterMapRequest{
 			GetClusterMapRequest: &monitorpb.GetClusterMapRequest{
 				GomRequest: &monitorpb.GetOsdMapRequest{
-					Osdid:          -1,
 					Currentversion: -1,
 				},
 				GpmRequest: &monitorpb.GetPgMapRequest{
@@ -141,12 +140,14 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 		}
 		replicas := append([]int32(nil), info.GetOsdid()...)
 		result.PGs = append(result.PGs, PG{
-			Immutable: mode == monitorpb.PoolMode_IMMUTABLE,
-			PoolID:    poolKey,
-			ID:        info.GetPgid(),
-			State:     uint32(info.GetState()),
-			ShardID:   info.GetCoreindex(),
-			Replicas:  replicas,
+			Immutable:          mode == monitorpb.PoolMode_IMMUTABLE,
+			PoolID:             poolKey,
+			ID:                 info.GetPgid(),
+			State:              uint32(info.GetState()),
+			ShardID:            info.GetCoreindex(),
+			Replicas:           replicas,
+			ObservedLeaderID:   info.GetObservedLeaderId(),
+			ObservedLeaderTerm: info.GetObservedLeaderTerm(),
 		})
 	}
 	return result, nil

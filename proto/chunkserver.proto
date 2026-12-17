@@ -103,26 +103,10 @@ message list_reply {
     bool has_more = 3;
 }
 
-// Routing discovery is part of the data-plane contract because clients use it
-// to reach the PG leader after Monitor returns the PG membership.
-message get_leader_request {
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-}
-
-message get_leader_reply {
-    int32 state = 1;
-    int32 leader_id = 2;
-    bytes leader_addr = 3;
-    int32 leader_port = 4;
-    reserved 5;
-}
-
 service rpc_service_osd {
     rpc process_write(write_request) returns (write_reply);
     rpc process_read(read_request) returns (read_reply);
     rpc process_delete(delete_request) returns (delete_reply);
     rpc process_stat(stat_request) returns (stat_reply);
     rpc process_list(list_request) returns (list_reply);
-    rpc get_leader(get_leader_request) returns (get_leader_reply);
 }

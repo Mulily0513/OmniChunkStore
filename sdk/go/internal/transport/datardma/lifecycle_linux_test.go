@@ -41,8 +41,8 @@ func TestLiveConcurrentEndpoints(t *testing.T) {
 		for attempt := 0; attempt < 2; attempt++ {
 			go func(address string) {
 				<-start
-				results <- client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
-					&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+				results <- client.CallProto(ctx, address, "osd.rpc_service_osd", "process_stat",
+					&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
 			}(address)
 		}
 	}
@@ -79,16 +79,16 @@ func TestLiveDialFallsBack(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	const service = "osd.rpc_service_osd"
-	const method = "get_leader"
-	request := &datapb.GetLeaderRequest{PoolId: 1}
-	if err := native.CallProto(ctx, dead, service, method, request, &datapb.GetLeaderReply{}); !errors.Is(err, transport.ErrConnect) {
+	const method = "process_stat"
+	request := &datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}
+	if err := native.CallProto(ctx, dead, service, method, request, &datapb.StatReply{}); !errors.Is(err, transport.ErrConnect) {
 		t.Fatalf("expected an RDMA dial error before submission, got %v", err)
 	}
 	tcp := datatcp.New(time.Second, 3*time.Second, 1)
 	defer tcp.Close()
 	auto := transport.NewDataRPC(tcp, native)
 	if err := auto.CallProto(ctx, []transport.Endpoint{endpoint(transport.RDMA, dead), endpoint(transport.TCP, live)},
-		service, method, request, &datapb.GetLeaderReply{}); err != nil {
+		service, method, request, &datapb.StatReply{}); err != nil {
 		t.Fatalf("auto did not complete the RPC through the TCP listener: %v", err)
 	}
 }
@@ -113,8 +113,8 @@ func TestLiveDeadlineThenResume(t *testing.T) {
 	}
 	defer client.Close()
 	call := func(ctx context.Context) error {
-		return client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
-			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "process_stat",
+			&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
 	}
 	if err := call(context.Background()); err != nil {
 		t.Fatal(err)
@@ -148,8 +148,8 @@ func TestLiveReconnectSameClient(t *testing.T) {
 	}
 	defer client.Close()
 	call := func() error {
-		return client.CallProto(context.Background(), address, "osd.rpc_service_osd", "get_leader",
-			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+		return client.CallProto(context.Background(), address, "osd.rpc_service_osd", "process_stat",
+			&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
 	}
 	waitFor := func(name string) {
 		t.Helper()
@@ -203,8 +203,8 @@ func TestLiveCloseWhilePeerPaused(t *testing.T) {
 	}
 	defer client.Close()
 	call := func(ctx context.Context) error {
-		return client.CallProto(ctx, address, "osd.rpc_service_osd", "get_leader",
-			&datapb.GetLeaderRequest{PoolId: 1}, &datapb.GetLeaderReply{})
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "process_stat",
+			&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
 	}
 	if err := call(context.Background()); err != nil {
 		t.Fatalf("warm RDMA connection: %v", err)

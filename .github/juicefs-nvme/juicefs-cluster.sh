@@ -46,8 +46,18 @@ for node in 0 1 2; do
         tail -40 "mkfs-$node.log"
         exit 1
     fi
+    "${ctl[@]}" osd register "$(<"osd-$node/osd_uuid")" "127.0.0.1:$((19300+node))"
     start_osd "$node" initial
 done
+
+for attempt in {1..40}; do
+    if "${ctl[@]}" osd list --output json >osds.log 2>&1 &&
+        jq -e '[.osds[] | select(.isup and .isin)] | length == 3' osds.log >/dev/null; then
+        break
+    fi
+    sleep 1
+done
+jq -e '[.osds[] | select(.isup and .isin)] | length == 3' osds.log >/dev/null
 
 "${ctl[@]}" pool create --name rxe-nvme --mode immutable --failure-domain osd --pg-count 2 --pg-size 3
 pg_check='(.pools | to_entries) as $pools | (.pgs[$pools[0].key].pi // []) as $pgs | ($pools | length) == 1 and $pools[0].value == "rxe-nvme" and ($pgs | length) == 2 and all($pgs[]; .mode == 1 and .state == 2 and (.osdid|sort) == [1,2,3])'

@@ -50,10 +50,21 @@ prove that the peer skipped the request. Retry only when the operation's
 idempotency or the caller's protocol permits it. An RDMA registration can be
 released after the network operation and its completion have retired.
 
-Service builds responses and forwards requests through PG Manager. PG reports
-events through its callbacks. Quiesce the listeners and control plane before
-draining PG work. Close peer connections and release storage resources after
-their consumers stop.
+Each Shard owns its DataPlane and PG Manager on its SPDK thread. SDK and peer
+RPCs use the target Shard endpoint; DataPlane dispatches directly to its local
+PG Manager, without consulting ControlPlane or forwarding to another Shard.
+The caller must refresh stale routing rather than rely on server-side forwarding.
+
+The OSD-wide ControlPlane owns management RPCs and uses asynchronous Shard
+messages for lifecycle operations. PG Managers report local state transitions
+to its owner thread. `GetStatus` pages an ordered observation index by
+`(pool_id, pg_id)`; pagination is not a cluster-wide transactional snapshot.
+Local PG lifecycle, Raft leadership and committed membership proof are separate
+observations. Losing leadership does not remove the local PG, and a frozen
+Immutable replica is not reported active.
+
+Quiesce the listeners and control plane before draining PG work. Close peer
+connections and release storage resources after their consumers stop.
 
 ## Configuration publication
 

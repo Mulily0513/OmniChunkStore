@@ -46,100 +46,6 @@ typedef struct
     boost::property_tree::ptree pt{};
 } server_t;
 
-class osd_client;
-using get_leader_done_func = std::function<void ()>;
-using operation_done_func = std::function<void(int)>;
-
-class get_leader_source{
-public:
-    get_leader_source(int32_t node_id, osd::pg_leader_request* request,
-            osd_client *client, get_leader_done_func fun)
-    : _node_id(node_id)
-    , _request(request)
-    , _client(client)
-    , _fun(fun) {}
-
-    ~get_leader_source(){
-        if(_request)
-            delete _request;
-    }
-
-    void process_response();
-
-    msg::rpc_controller ctrlr;
-    osd::pg_leader_response response;
-private:
-    int32_t _node_id;
-    osd::pg_leader_request* _request;
-    osd_client *_client;
-    get_leader_done_func _fun;
-};
-
-template<typename request_type, typename response_type>
-class change_membership_source{
-public:
-    change_membership_source(request_type* request, operation_done_func done)
-    : _request(request), _done(std::move(done)) {}
-
-    ~change_membership_source(){
-        if(_request)
-            delete _request;
-    }
-
-    void process_response(){
-        if (ctrlr.Failed()) {
-            response.set_state(err::PEER_NOT_CONNECTED);
-            SPDK_ERRLOG("change membership in the pg %lu.%lu rpc failed: %s\n",
-              _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
-        } else {
-            SPDK_NOTICELOG("change membership in the pg %lu.%lu result: %d\n",
-              _request->pool_id(), _request->pg_id(), response.state());
-        }
-        auto result = ctrlr.Failed() ? 1 : (response.state() == err::E_SUCCESS ? 0 : 1);
-        auto done = std::move(_done);
-        delete this;
-        done(result);
-    }
-
-    msg::rpc_controller ctrlr;
-    response_type response;
-private:
-    request_type* _request;
-    operation_done_func _done;
-};
-
-class create_pg_source{
-public:
-    create_pg_source(osd::create_pg_request* request, operation_done_func done)
-    : _request(request), _done(std::move(done)) {}
-
-    ~create_pg_source(){
-        if(_request)
-            delete _request;
-    }
-
-    void process_response(){
-        if (ctrlr.Failed()) {
-            response.set_state(err::PEER_NOT_CONNECTED);
-            SPDK_ERRLOG("create pg %lu.%lu rpc failed: %s\n",
-              _request->pool_id(), _request->pg_id(), ctrlr.ErrorText().c_str());
-        } else {
-            SPDK_NOTICELOG("create pg %lu.%lu result: %d\n",
-              _request->pool_id(), _request->pg_id(), response.state());
-        }
-        auto result = ctrlr.Failed() ? 1 : (response.state() == err::E_SUCCESS ? 0 : 1);
-        auto done = std::move(_done);
-        delete this;
-        done(result);
-    }
-
-    msg::rpc_controller ctrlr;
-    osd::create_pg_response response;
-private:
-    osd::create_pg_request* _request;
-    operation_done_func _done;
-};
-
 class write_object_source{
 public:
     using callback_type = std::function<void(int32_t)>;
@@ -231,13 +137,6 @@ public:
         _cache.stop(std::move(done));
     }
 
-    void stop_app(int result) {
-        stop([result] {
-            core_sharded::stop_all();
-            spdk_app_stop(result);
-        });
-    }
-
     void create_connect(const std::string &addr, int port, int node_id, auto&& conn_cb)
     {
         auto shard_num = _shard_cores.size();
@@ -269,106 +168,6 @@ public:
         }
     }
 
-    int get_leader(int32_t target_node_id, uint64_t pool_id, uint64_t pg_id, get_leader_done_func fun){
-        auto shard_id = 0;
-        osd::pg_leader_request* request = new osd::pg_leader_request();
-        request->set_pool_id(pool_id);
-        request->set_pg_id(pg_id);
-        get_leader_source * source = new get_leader_source(target_node_id, request, this, fun);
-
-        auto done = google::protobuf::NewCallback(source, &get_leader_source::process_response);
-        auto stub = _get_internal_stub(shard_id, target_node_id);
-        if(!stub){
-            return  err::PEER_NOT_CONNECTED;
-        }
-        stub->process_get_leader(&source->ctrlr, request, &source->response, done);
-        return err::E_SUCCESS;
-    }
-
-    int add_node(uint64_t pool_id, uint64_t pg_id, int32_t node_id, const std::string& addr, int32_t port){
-        auto shard_id = 0;
-        osd::add_node_request* request = new osd::add_node_request();
-        request->set_pool_id(pool_id);
-        request->set_pg_id(pg_id);
-        auto info = request->mutable_node();
-        info->set_node_id(node_id);
-        info->set_addr(addr);
-        info->set_port(port);
-        auto * source = new change_membership_source<osd::add_node_request, osd::add_node_response>(
-          request, [this](int result) { stop_app(result); });
-
-        auto done = google::protobuf::NewCallback(source,
-                &change_membership_source<osd::add_node_request, osd::add_node_response>::process_response);
-        auto stub = _get_internal_stub(shard_id, _leader_id);
-        if(!stub){
-            return  err::PEER_NOT_CONNECTED;
-        }
-        stub->process_add_node(&source->ctrlr, request, &source->response, done);
-        return err::E_SUCCESS;
-    }
-
-    int remove_node(uint64_t pool_id, uint64_t pg_id, int32_t node_id, const std::string& addr, int32_t port){
-        auto shard_id = 0;
-        osd::remove_node_request* request = new osd::remove_node_request();
-        request->set_pool_id(pool_id);
-        request->set_pg_id(pg_id);
-        auto info = request->mutable_node();
-        info->set_node_id(node_id);
-        info->set_addr(addr);
-        info->set_port(port);
-        auto * source = new change_membership_source<osd::remove_node_request, osd::remove_node_response>(
-          request, [this](int result) { stop_app(result); });
-
-        auto done = google::protobuf::NewCallback(source,
-                &change_membership_source<osd::remove_node_request, osd::remove_node_response>::process_response);
-        auto stub = _get_internal_stub(shard_id, _leader_id);
-        if(!stub){
-            return  err::PEER_NOT_CONNECTED;
-        }
-        stub->process_remove_node(&source->ctrlr, request, &source->response, done);
-        return err::E_SUCCESS;
-    }
-
-    int change_nodes(uint64_t pool_id, uint64_t pg_id, std::vector<raft_node_info> node_infos){
-        auto shard_id = 0;
-        osd::change_nodes_request* request = new osd::change_nodes_request();
-        request->set_pool_id(pool_id);
-        request->set_pg_id(pg_id);
-        for(auto& node_info : node_infos){
-            auto node = request->add_new_nodes();
-            *node = node_info;
-        }
-        auto * source = new change_membership_source<osd::change_nodes_request, osd::change_nodes_response>(
-          request, [this](int result) { stop_app(result); });
-
-        auto done = google::protobuf::NewCallback(source,
-                &change_membership_source<osd::change_nodes_request, osd::change_nodes_response>::process_response);
-        auto stub = _get_internal_stub(shard_id, _leader_id);
-        if(!stub){
-            return  err::PEER_NOT_CONNECTED;
-        }
-        stub->process_change_nodes(&source->ctrlr, request, &source->response, done);
-        return err::E_SUCCESS;
-    }
-
-    int create_pg(int32_t target_node_id, uint64_t pool_id, uint64_t pg_id, int64_t pool_version){
-        auto shard_id = 0;
-        osd::create_pg_request* request = new osd::create_pg_request();
-        request->set_pool_id(pool_id);
-        request->set_pg_id(pg_id);
-        request->set_vision_id(pool_version);
-
-        auto * source = new create_pg_source(request, [this](int result) { stop_app(result); });
-        auto done = google::protobuf::NewCallback(source, &create_pg_source::process_response);
-        auto stub = _get_internal_stub(shard_id, target_node_id);
-        if(!stub){
-            return  err::PEER_NOT_CONNECTED;
-        }
-
-        stub->process_create_pg(&source->ctrlr, request, &source->response, done);
-        return err::E_SUCCESS;
-    }
-
     int write_object(uint64_t pool_id, uint64_t pg_id, const std::string& object_name,
                      uint64_t offset, const std::string& data,
                      write_object_source::callback_type cb, bool external = false){
@@ -389,7 +188,7 @@ public:
         } else {
             request->set_data(data);
         }
-        auto stub = _get_stub(shard_id, _leader_id);
+        auto stub = _get_stub(shard_id, _s->node_id);
         if(!stub){
             delete source;
             return err::PEER_NOT_CONNECTED;
@@ -413,7 +212,7 @@ public:
 
         auto * source = new read_object_source(request, std::move(cb));
         auto done = google::protobuf::NewCallback(source, &read_object_source::process_response);
-        auto stub = _get_stub(shard_id, _leader_id);
+        auto stub = _get_stub(shard_id, _s->node_id);
         if(!stub){
             delete source;
             return err::PEER_NOT_CONNECTED;
@@ -480,9 +279,6 @@ public:
         return 0;
     }
 
-    void set_leader_id(int32_t leader_id){
-        _leader_id = leader_id;
-    }
 private:
     std::shared_ptr<osd::rpc_service_osd_Stub> _get_stub(uint32_t shard_id, int32_t node_id)
     {
@@ -497,7 +293,6 @@ private:
     connect_cache _cache;
     server_t *_s;
     std::vector<uint32_t> _shard_cores;
-    int32_t _leader_id;
 
     // One map per CPU core
     std::vector<std::map<int, std::shared_ptr<osd::rpc_service_osd_Stub>>> _stubs;

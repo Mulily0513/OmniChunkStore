@@ -62,15 +62,7 @@ struct pg_info_type {
     int64_t   version{0};
     bool      active{false};
     std::vector<int> osds{};
-};
-}
-
-namespace observability {
-struct cluster_io{
-    uint64_t read_ios;
-    uint64_t read_bytes;
-    uint64_t write_ios;
-    uint64_t write_bytes;
-    int64_t  objects;
+    uint32_t shard{};
+    bool immutable{};
 };
 }

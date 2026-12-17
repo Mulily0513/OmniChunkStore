@@ -1,7 +1,7 @@
 #include "pg/mutable/pg.h"
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
-#include "pg/mutable/data_statistics.h"
+#include "runtime/observability/client_io.h"
 #include "pg_metrics.h"
 #include "runtime/observability/io_metrics.h"
 #include "runtime/observability/metric_handles.h"
@@ -108,13 +108,17 @@ struct osd_service_complete : public utils::context{
         }
 
         auto leader = raft.lock();
-        if(std::is_same_v<type, osd::read_reply>){
+        if constexpr (std::is_same_v<type, osd::read_reply>) {
             stm->unlock(obj_name, object_operation::READ);
-            if(r == 0 && leader && leader->raft_is_leader())
-                g_data_statistics->add_data(observability::io_operation::read, stm->get_pg_name(), length);
-        } else if(std::is_same_v<type, osd::write_reply>){
-            if(r == 0 && leader && leader->raft_is_leader())
-                g_data_statistics->add_data(observability::io_operation::write, stm->get_pg_name(), length);
+            if (r == 0 && leader && leader->raft_is_leader()) {
+                ++observability::shard_client_io.read_ios;
+                observability::shard_client_io.read_bytes += length;
+            }
+        } else if constexpr (std::is_same_v<type, osd::write_reply>) {
+            if (r == 0 && leader && leader->raft_is_leader()) {
+                ++observability::shard_client_io.write_ios;
+                observability::shard_client_io.write_bytes += length;
+            }
         }
         response->set_state(r);
         span.set_error(r);

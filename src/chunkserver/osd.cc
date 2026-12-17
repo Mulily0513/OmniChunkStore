@@ -14,7 +14,6 @@
 #include "localstore/device_config.h"
 #include "localstore/objectstore/object_store.h"
 #include "localstore/storage_manager.h"
-#include "pg/mutable/data_statistics.h"
 #include "runtime/observability/logging_config.h"
 #include "runtime/observability/io_metrics.h"
 #include "runtime/observability/runtime_metrics.h"
@@ -25,7 +24,7 @@
 #include "pg/mutable/pg_metrics.h"
 #include "runtime/observability/tracing.h"
 #include "pg/blob_recovery.h"
-#include "pg/manager.h"
+#include "service/controlplane/pg_lifecycle.h"
 #include "runtime/core_sharded.h"
 #include "runtime/get_core.h"
 #include "runtime/memory/buffer_pool.h"
@@ -37,6 +36,7 @@
 #include "transport/rdma/memory_pool.h"
 
 #include <spdk/event.h>
+#include <spdk/bdev.h>
 #include <spdk/env.h>
 #include <spdk/log.h>
 #include <spdk/uuid.h>
@@ -214,16 +214,18 @@ public:
     void request_stop();
 
 private:
-    enum class stop_step { listeners, statistics, monitor, pg, connections, storage, done };
+    enum class stop_step { drain, connections, storage, done };
 
     bool configure(spdk_app_opts&);
     void start();
     int init_payload_pools();
     void storage_ready(int rc);
+    int apply_cluster_config(const msg::ConfigResponse&, std::map<std::string, std::string>&);
+    void start_assigned_osd(int id);
     void start_pg(int id);
     void recover_pg(int rc);
     void start_services();
-    void report_boot();
+    void publish_inventory();
     void stop_next(int rc = 0);
     void resume_stop(int rc);
     void fail(const char* operation, int rc);
@@ -233,11 +235,10 @@ private:
 
     startup_config _config;
     localstore::device_config _device;
-    pg_manager::timing _timing;
+    pg_lifecycle::timing _timing;
     std::string _bdev_config;
     std::string _bdev_name;
     std::string _uuid;
-    int _id{-1};
     int _exit_code{};
     int _ready_fd{-1};
     int _device_lock{-1};
@@ -246,15 +247,14 @@ private:
     bool _shutdown_started{};
     bool _shutdown_requested{};
     bool _storage_entered{};
-    stop_step _stop_step{stop_step::listeners};
+    stop_step _stop_step{stop_step::drain};
 
     pg_recovery _recovered;
-    std::vector<controlplane::endpoint> _monitors;
     std::shared_ptr<connect_cache> _connections;
     std::shared_ptr<controlplane> _monitor;
-    std::shared_ptr<pg_manager> _pg;
+    std::shared_ptr<pg_lifecycle> _pg;
     std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> _payload_pools;
-    std::unique_ptr<dataplane> _service;
+    std::vector<std::unique_ptr<dataplane>> _services;
     msg::rpc_server _listeners;
     struct metrics_components {
         explicit metrics_components(const std::string& address, const char* bdev)
@@ -317,12 +317,11 @@ bool osd_app::configure(spdk_app_opts& opts) {
         return false;
     }
     if (!_listeners.configure(_config.settings)) return false;
-    _monitors = controlplane::monitor_endpoints(_config.settings);
-    if (_monitors.empty()) {
-        std::cerr << "No monitor cluster is specified\n";
+    if (!_config.mkfs && _config.settings.get<std::string>("osd_management_address", "").empty()) {
+        std::cerr << "osd_management_address is required for Monitor-managed OSDs\n";
         return false;
     }
-    _timing = pg_manager::read_timing(_config.settings);
+    _timing = pg_lifecycle::read_timing(_config.settings);
     if (!_device.load(_config.settings, _config.directory, _config.legacy_id,
                       _config.mkfs, _config.force)) return false;
 
@@ -511,6 +510,7 @@ void osd_app::storage_ready(int rc) {
     if (rc != 0) return fail("open LocalStore", rc);
     if (_config.mkfs) {
         if (!_device.save_layout() ||
+            !chunkserver::config::write_state(_config.directory + "/osd_uuid", _uuid) ||
             !chunkserver::config::write_state(_config.directory + "/core_size",
                                              std::to_string(_config.cores))) {
             return fail("save LocalStore shard layout", -EIO);
@@ -520,41 +520,56 @@ void osd_app::storage_ready(int rc) {
     }
     if (_shutdown_requested) return request_stop();
 
-    _monitor = std::make_shared<controlplane>(_monitors, 5, true, std::chrono::seconds{10});
-    _monitor->register_osd(_uuid, [this](int error, int id) {
-        if (_shutdown_requested) return;
-        if (error != 0) return fail("register OSD UUID", error);
-        _monitor->load_config([this](const msg::ConfigResponse& snapshot, auto& effective) {
-            const auto limit = snapshot.values().find(connect_cache::max_in_flight_config_key);
-            if (limit == snapshot.values().end()) return -EBADMSG;
-            const auto max_in_flight = connect_cache::validate_max_in_flight_config(limit->second);
-            if (!max_in_flight) return -EBADMSG;
-            const auto slow = snapshot.values().find(object_store::slow_io_config_key);
-            if (slow == snapshot.values().end()) return -EBADMSG;
-            const auto threshold = object_store::validate_slow_io_config(slow->second);
-            if (!threshold) return -EBADMSG;
-            effective[object_store::slow_io_config_key] = slow->second;
-            object_store::set_slow_io_warn_us(*threshold);
-            if (!_connections) {
-                _config.settings.put(connect_cache::max_in_flight_config_key, *max_in_flight);
-                effective[connect_cache::max_in_flight_config_key] = limit->second;
-            }
-            return 0;
-        }, [this, id](int rc) {
-            if (_shutdown_requested) return;
-            if (rc) return fail("load cluster configuration", rc);
-            _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings, _payload_pools);
-            _monitor->set_connections(_connections);
-            start_pg(id);
-        });
-    });
+    _monitor = std::make_shared<controlplane>();
+    msg::OSDInfoReply inventory;
+    inventory.set_uuid(_uuid);
+    spdk_uuid incarnation{};
+    spdk_uuid_generate(&incarnation);
+    char identifier[SPDK_UUID_STRING_LEN]{};
+    if (spdk_uuid_fmt_lower(identifier, sizeof(identifier), &incarnation))
+        return fail("generate management startup ID", -EIO);
+    inventory.set_startup_id(identifier);
+    inventory.set_shard_count(core_sharded::get_core_sharded().count());
+    if (auto* device = spdk_bdev_get_by_name(_bdev_name.c_str())) {
+        const auto bytes = spdk_bdev_get_num_blocks(device) * spdk_bdev_get_block_size(device);
+        inventory.set_device_bytes(bytes);
+    }
+    if (!_monitor->start_management(_config.settings.get<std::string>("osd_management_address"),
+            std::move(inventory), _config.directory + "/monitor_fence",
+            [this](const auto& snapshot, auto& effective) { return apply_cluster_config(snapshot, effective); },
+            [this](int id) { start_assigned_osd(id); }))
+        return fail("start OSD management listener", -EADDRINUSE);
+}
+
+int osd_app::apply_cluster_config(const msg::ConfigResponse& snapshot,
+                                  std::map<std::string, std::string>& effective) {
+    const auto limit = snapshot.values().find(connect_cache::max_in_flight_config_key);
+    if (limit == snapshot.values().end()) return -EBADMSG;
+    const auto max_in_flight = connect_cache::validate_max_in_flight_config(limit->second);
+    if (!max_in_flight) return -EBADMSG;
+    const auto slow = snapshot.values().find(object_store::slow_io_config_key);
+    if (slow == snapshot.values().end()) return -EBADMSG;
+    const auto threshold = object_store::validate_slow_io_config(slow->second);
+    if (!threshold) return -EBADMSG;
+    effective[object_store::slow_io_config_key] = slow->second;
+    object_store::set_slow_io_warn_us(*threshold);
+    if (!_connections) {
+        _config.settings.put(connect_cache::max_in_flight_config_key, *max_in_flight);
+        effective[connect_cache::max_in_flight_config_key] = limit->second;
+    }
+    return 0;
+}
+
+void osd_app::start_assigned_osd(int id) {
+    _connections = std::make_shared<connect_cache>(core_sharded::get_core_sharded(), _config.settings, _payload_pools);
+    _monitor->set_connections(_connections);
+    start_pg(id);
 }
 
 void osd_app::start_pg(int id) {
-    _id = id;
     _startup_io = true;
-    _pg = std::make_shared<pg_manager>(id, _connections, _timing.heartbeat, _timing.lease, _timing.election, _payload_pools);
-    _monitor->set_pg_manager(_pg);
+    _pg = std::make_shared<pg_lifecycle>(id, _connections, _timing.heartbeat, _timing.lease, _timing.election, _payload_pools);
+    _monitor->set_pg_lifecycle(_pg);
     _pg->start(new pg_start_completion([this](int rc) { recover_pg(rc); }), _monitor->events());
 }
 
@@ -593,7 +608,6 @@ void osd_app::on_shards(std::function<void(uint32_t, std::function<void(int)>)> 
 }
 
 void osd_app::start_services() {
-    g_data_statistics = std::make_shared<data_statistics>();
     observability::tracing::initialize();
     try {
         const auto port = _config.settings.get<uint16_t>("metrics_port", 0);
@@ -611,7 +625,7 @@ void osd_app::start_services() {
 
     const auto count = core_sharded::get_core_sharded().count();
     _listeners.resize(count, _payload_pools);
-    _service = std::make_unique<dataplane>(_pg.get(), _monitor, _listeners);
+    _services.resize(count);
     _spdk_metrics_pollers.resize(count);
     _startup_io = true;
     on_shards([this](uint32_t shard, auto done) {
@@ -633,7 +647,9 @@ void osd_app::start_services() {
             }, this, 500'000, "spdk_metrics_poller");
         }
         try {
-            _listeners.start_shard(shard, _config.directory, _config.settings, _service->services());
+            _services[shard] = std::make_unique<dataplane>(&_pg->local(shard), _listeners);
+            const auto data_services = _services[shard]->services();
+            _listeners.start_shard(shard, _config.directory, _config.settings, data_services);
         } catch (const std::exception& error) {
             SPDK_ERRLOG("Cannot start RPC on shard %u: %s\n", shard, error.what());
             done(-EIO);
@@ -644,32 +660,26 @@ void osd_app::start_services() {
         _startup_io = false;
         if (rc) return fail("start RPC listeners", rc);
         if (_shutdown_requested) return request_stop();
-        report_boot();
+        publish_inventory();
     });
 }
 
-void osd_app::report_boot() {
+void osd_app::publish_inventory() {
     const auto& cores = core_sharded::get_shard_cores();
     std::map<uint32_t, pg::core_shard_map> ports;
     for (uint32_t shard = 0; shard < _listeners.count(); ++shard) {
         ports.emplace(shard, pg::core_shard_map{_listeners.port(shard), cores[shard], shard,
                                                _listeners.endpoints(shard)});
     }
-    _monitor->report_boot(_id, _listeners.address(), ports, _uuid,
-      _listeners.describe(_config.settings), _config.settings.get<std::string>("osd_host", ""),
-      [this](int rc) {
-        if (_shutdown_requested) return;
-        if (rc) return fail("report OSD boot", rc);
-        g_data_statistics->set_reporter([this](auto& stats) {
-            _monitor->send_data_statistics_request(stats);
-        });
-        if (_ready_fd >= 0) {
-            const char ready = 'R';
-            const auto result = ::send(_ready_fd, &ready, sizeof(ready), MSG_NOSIGNAL);
-            ::close(std::exchange(_ready_fd, -1));
-            if (result != sizeof(ready)) fail("report launcher readiness", -EIO);
-        }
-    });
+    const auto rc = _monitor->publish_inventory(_listeners.address(), ports,
+        _config.settings.get<std::string>("osd_host", ""));
+    if (rc) return fail("publish OSD inventory", rc);
+    if (_ready_fd >= 0) {
+        const char ready = 'R';
+        const auto result = ::send(_ready_fd, &ready, sizeof(ready), MSG_NOSIGNAL);
+        ::close(std::exchange(_ready_fd, -1));
+        if (result != sizeof(ready)) fail("report launcher readiness", -EIO);
+    }
 }
 
 void osd_app::fail(const char* operation, int rc) {
@@ -695,42 +705,39 @@ void osd_app::resume_stop(int rc) {
 void osd_app::stop_next(int rc) {
     if (rc && !_exit_code) _exit_code = rc;
     switch (_stop_step) {
-    case stop_step::listeners:
-        if (_monitor) _monitor->quiesce();
-        _stop_step = stop_step::statistics;
+    case stop_step::drain: {
+        if (_monitor) {
+            _monitor->stop_management();
+            _monitor->quiesce();
+        }
+        _stop_step = stop_step::connections;
+        auto* drained = new utils::multi_complete(3, 3,
+          [this](void*, int result) { resume_stop(result); }, nullptr);
         if (_listeners.count()) {
-            return on_shards([this](uint32_t shard, auto done) {
+            on_shards([this](uint32_t shard, auto done) {
                 spdk_poller_unregister(&_spdk_metrics_pollers[shard]);
                 _listeners.stop_shard(shard, [done = std::move(done)] { done(0); });
-            }, [this](int result) { stop_next(result); });
-        }
-        [[fallthrough]];
-    case stop_step::statistics:
-        _stop_step = stop_step::monitor;
-        _listeners.stop_write_rings();
-        if (g_data_statistics) return g_data_statistics->stop([this] { stop_next(); });
-        [[fallthrough]];
-    case stop_step::monitor:
-        _stop_step = stop_step::pg;
-        if (_monitor) return _monitor->stop([this] { stop_next(); });
-        [[fallthrough]];
-    case stop_step::pg:
-        _stop_step = stop_step::connections;
-        if (_pg) return _pg->stop([this](void*, int result) { resume_stop(result); }, nullptr);
-        [[fallthrough]];
+            }, [drained](int result) { drained->complete(result); });
+        } else drained->complete(0);
+        if (_monitor) _monitor->stop([drained] { drained->complete(0); });
+        else drained->complete(0);
+        if (_pg) _pg->stop(utils::complete_done, drained);
+        else drained->complete(0);
+        return;
+    }
     case stop_step::connections:
+        _listeners.stop_write_rings();
         _stop_step = stop_step::storage;
         if (_connections) return _connections->stop([this] { resume_stop(0); });
         [[fallthrough]];
     case stop_step::storage:
         _stop_step = stop_step::done;
         _connections.reset();
-        _service.reset();
+        _services.clear();
         _monitor.reset();
         _pg.reset();
         observability::tracing::shutdown();
         _metrics.reset();
-        g_data_statistics.reset();
         if (_storage_entered) {
             return storage_fini([this](void*, int result) { stop_next(result); }, nullptr);
         }

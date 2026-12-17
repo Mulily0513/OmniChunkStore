@@ -7,21 +7,7 @@ set(OSD_INTEGRATION_TEST_INCLUDE_DIRS
   ${CMAKE_CURRENT_SOURCE_DIR}/integration/omnistore/cluster
 )
 
-add_executable(raft_membership
-  integration/omnistore/cluster/osd_client.cc
-  integration/omnistore/cluster/raft_membership.cc
-)
-target_include_directories(raft_membership PRIVATE ${OSD_INTEGRATION_TEST_INCLUDE_DIRS})
-target_link_libraries(raft_membership
-  PUBLIC
-    runtime
-    chunkserver_protocol
-    internal_osd
-    transport
-)
-
 add_executable(snapshot_pg_stress
-  integration/omnistore/cluster/osd_client.cc
   integration/omnistore/cluster/snapshot_pg_stress.cc
 )
 target_include_directories(snapshot_pg_stress PRIVATE ${OSD_INTEGRATION_TEST_INCLUDE_DIRS})

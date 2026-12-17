@@ -96,7 +96,7 @@ func TestImmutableRejectsMemberChangeCompletion(t *testing.T) {
 	c.pools.RwMutex.Unlock()
 	defer func() { c.pools.RwMutex.Lock(); c.pools.pools = old; c.pools.RwMutex.Unlock() }()
 
-	if err := c.ProcessPgMemberChangeFinish(context.Background(), 0, 2, 0, []int{1, 2, 4}); err == nil {
+	if err := c.ObservePGMembership(context.Background(), 1, &msg.OSDObservedPG{PoolId: 2, CommittedMembershipIndex: 1, CommittedMembers: []int32{1, 2, 4}}); err == nil {
 		t.Fatal("accepted Immutable PG membership change")
 	}
 	pg := pool.PoolPgMap.PgMap["0"]
@@ -119,7 +119,7 @@ func TestImmutableRejectsLeaderElectionDuringRemap(t *testing.T) {
 	c.pools.RwMutex.Unlock()
 	defer func() { c.pools.RwMutex.Lock(); c.pools.pools = old; c.pools.RwMutex.Unlock() }()
 
-	if err := c.ProcessLeaderBeElected(context.Background(), 1, 2, 0, []int{1, 2, 4}, nil); err == nil {
+	if err := c.ObservePGLeader(context.Background(), 1, &msg.OSDObservedPG{PoolId: 2, LeaderId: 1, Term: 1, ShardId: 1, Members: []int32{1, 2, 4}}); err == nil {
 		t.Fatal("accepted leader election for Immutable PG")
 	}
 	actual := pool.PoolPgMap.PgMap["0"]

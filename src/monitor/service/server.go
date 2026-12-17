@@ -75,18 +75,6 @@ func requestOperation(request *msg.Request) string {
 		return "delete_pool"
 	case *msg.Request_ListPoolsRequest:
 		return "list_pools"
-	case *msg.Request_ApplyIdRequest:
-		return "apply_id"
-	case *msg.Request_BootRequest:
-		return "boot"
-	case *msg.Request_LeaderBeElectedRequest:
-		return "leader_elected"
-	case *msg.Request_PgMemberChangeFinishRequest:
-		return "pg_member_change_finish"
-	case *msg.Request_OsdStopRequest:
-		return "osd_stop"
-	case *msg.Request_HeartbeatRequest:
-		return "heartbeat"
 	case *msg.Request_GetClusterMapRequest:
 		return "get_cluster_map"
 	case *msg.Request_GetPgmapRequest:
@@ -103,8 +91,6 @@ func requestOperation(request *msg.Request) string {
 		return "no_out"
 	case *msg.Request_GetClusterStatusRequest:
 		return "get_cluster_status"
-	case *msg.Request_DataStatisticsRequest:
-		return "data_statistics"
 	case *msg.Request_OsdConfigRequest:
 		return "osd_config"
 	case *msg.Request_PgOsdInfoRequest:

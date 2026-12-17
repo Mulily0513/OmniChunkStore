@@ -13,6 +13,7 @@
 
 #include "runtime/fmt.h"
 
+#include <array>
 #include <memory>
 #include <vector>
 #include <string>
@@ -22,6 +23,7 @@
 
 #include <spdk/stdinc.h>
 #include <spdk/env.h>
+#include <spdk/cpuset.h>
 #include <spdk/event.h>
 #include <spdk/thread.h>
 #include <spdk/util.h>
@@ -158,8 +160,10 @@ public:
         ::spdk_cpuset cpumask{};
         ::spdk_thread* thread{nullptr};
 
+        _shard_by_core.fill(std::numeric_limits<uint32_t>::max());
         while (counter < n_core) {
             _shard_cores.push_back(*begin);
+            if (*begin < _shard_by_core.size()) _shard_by_core[*begin] = counter;
             ::spdk_cpuset_zero(&cpumask);
             ::spdk_cpuset_set_cpu(&cpumask, *begin, true);
             auto thread_name = OMNISTORE_FMT_2("%1%%2%", app_name, *begin);
@@ -209,7 +213,7 @@ public:
         return nullptr;
     }
 
-    static core_container_type &get_shard_cores() {
+    static const core_container_type& get_shard_cores() {
         return g_core_sharded->shard_cores();
     }
 
@@ -248,13 +252,9 @@ public:
         return _shard_cores.size();
     }
 
-    uint32_t this_shard_id() {
-        for(uint32_t id = 0; id < _shard_cores.size(); id++) {
-            if (_shard_cores[id] == spdk_env_get_current_core()) {
-                return id;
-            }
-        }
-        return std::numeric_limits<uint32_t>::max();
+    uint32_t this_shard_id() const {
+        const auto core = spdk_env_get_current_core();
+        return core < _shard_by_core.size() ? _shard_by_core[core] : std::numeric_limits<uint32_t>::max();
     }
 
     void stop() noexcept {
@@ -273,12 +273,13 @@ public:
         _threads.clear();
     }
 
-    core_container_type &shard_cores() noexcept {
+    const core_container_type& shard_cores() const noexcept {
         return _shard_cores;
     }
 
 private:
 
     core_container_type _shard_cores;
+    std::array<uint32_t, SPDK_CPUSET_SIZE> _shard_by_core;
     std::vector<::spdk_thread *> _threads;
 };

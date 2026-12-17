@@ -200,7 +200,7 @@ func (c *monitorClient) clusterMap(ctx context.Context) (*msg.GetClusterMapRespo
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetClusterMapRequest{
 			GetClusterMapRequest: &msg.GetClusterMapRequest{
-				GomRequest: &msg.GetOsdMapRequest{Osdid: 0, Currentversion: -1},
+				GomRequest: &msg.GetOsdMapRequest{Currentversion: -1},
 				GpmRequest: &msg.GetPgMapRequest{PoolVersions: make(map[int32]int64)},
 			},
 		},
@@ -217,7 +217,7 @@ func (c *monitorClient) clusterMap(ctx context.Context) (*msg.GetClusterMapRespo
 func (c *monitorClient) osdMap(ctx context.Context) (*msg.GetOsdMapResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_GetOsdmapRequest{
-			GetOsdmapRequest: &msg.GetOsdMapRequest{Osdid: 0, Currentversion: -1},
+			GetOsdmapRequest: &msg.GetOsdMapRequest{Currentversion: -1},
 		},
 	})
 	if err != nil {

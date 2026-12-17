@@ -12,10 +12,9 @@
 #include "pg/mutable/chunk_state_machine.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "error.h"
-#include "transport/rpc/connect_cache.h"
-mutable_pg::mutable_pg(uint32_t shard, std::shared_ptr<connect_cache> connections,
+mutable_pg::mutable_pg(uint32_t shard,
                        std::shared_ptr<raft_server_t> raft, std::shared_ptr<chunk_state_machine> machine)
-  : _shard(shard), _connections(std::move(connections)), _raft(std::move(raft)), _machine(std::move(machine)) {}
+  : _shard(shard), _raft(std::move(raft)), _machine(std::move(machine)) {}
 
 void mutable_pg::activate() { _raft->active_raft(); }
 void mutable_pg::stop(std::function<void(int)> done) {
@@ -28,7 +27,8 @@ void mutable_pg::destroy(utils::complete_fun done, void* arg) {
     }, arg);
 }
 pg::pg_info_type mutable_pg::recovery_info() const {
-    return {.pg_id = _raft->raft_get_pg_id(), .active = false, .osds = _raft->get_nodes_stat().get_node_ids()};
+    return {.pg_id = _raft->raft_get_pg_id(), .active = false,
+            .osds = _raft->get_nodes_stat().get_node_ids(), .shard = _shard};
 }
 
 void mutable_pg::refresh_endpoints(const std::vector<pg::osd_info_t>& peers) {
@@ -39,7 +39,6 @@ int mutable_pg::request_status() const {
     if (!_raft->raft_is_leader()) return err::PG_NOT_LEADER;
     return raft_state_to_errno(_raft->raft_get_op_state());
 }
-int mutable_pg::leader_id() const { return _raft->raft_get_current_leader(); }
 int mutable_pg::stat(const std::string& object_name, uint32_t* size) {
     if (!_machine || !_raft->is_lease_valid()) return err::PG_NOT_LEADER;
     return _machine->stat_obj(object_name, size) ? err::E_SUCCESS : -ENOENT;
@@ -49,110 +48,6 @@ int mutable_pg::list(const std::string& prefix, const std::string& marker, uint3
     if (!_machine || !_raft->is_lease_valid()) return err::PG_NOT_LEADER;
     *entries = _machine->list_obj(prefix, marker, limit, has_more);
     return err::E_SUCCESS;
-}
-
-template<typename response_type>
-class membership_complete : public utils::context {
-public:
-    membership_complete(
-            response_type* response,
-            google::protobuf::Closure* done,
-            std::vector<int32_t> new_nodes)
-    : _response(response)
-    , _done(done)
-    , _new_nodes(std::move(new_nodes)){}
-
-    void finish(int r) override {
-        SPDK_INFOLOG(osd, "finish change  membership, r %d\n", r);
-        if(r == 0){
-            for(auto node_id : _new_nodes){
-                _response->add_new_nodes(node_id);
-            }
-        }
-        _response->set_state(r);
-        _done->Run();
-    }
-private:
-    response_type* _response;
-    google::protobuf::Closure* _done;
-    std::vector<int32_t> _new_nodes;
-};
-
-void mutable_pg::process(
-        const osd::add_node_request* request,
-        osd::add_node_response* response,
-        google::protobuf::Closure* done){
-    auto raft = _raft;
-    // A node removed from a PG no longer has a cached Raft connection.  The
-    // add path must restore that connection before the new node can be
-    // caught up and receive the configuration entry.
-    auto add_membership = [raft, request, response, done](bool connected) {
-        if (!connected) {
-            response->set_state(err::PG_OPERATION_FAILED);
-            done->Run();
-            return;
-        }
-
-        const auto state = raft_state_to_errno(raft->raft_get_op_state());
-        if (state || !raft->raft_is_leader()) {
-            response->set_state(state ? state : err::PG_NOT_LEADER);
-            done->Run();
-            return;
-        }
-        std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
-        new_nodes.push_back(request->node().node_id());
-        auto *complete = new membership_complete<osd::add_node_response>(response, done, std::move(new_nodes));
-        raft->add_raft_membership(request->node(), complete);
-    };
-
-    _connections->update_endpoint(
-      _shard,
-      request->node().node_id(),
-      request->node().addr(),
-      request->node().port(),
-      std::move(add_membership));
-}
-
-void mutable_pg::process(
-        const osd::remove_node_request* request,
-        osd::remove_node_response* response,
-        google::protobuf::Closure* done){
-    auto raft = _raft;
-    std::vector<raft_node_id_t> new_nodes = raft->raft_get_nodes_id();
-    auto it = new_nodes.begin();
-    bool found = false;
-    while(it != new_nodes.end()){
-        if(*it == request->node().node_id()){
-            found = true;
-            it = new_nodes.erase(it);
-        }else
-            it++;
-    }
-
-    if(!found){
-        response->set_state(err::PG_NODE_NOT_FOUND);
-        done->Run();
-        return;
-    }
-
-    auto *complete = new membership_complete<osd::remove_node_response>(response, done, std::move(new_nodes));
-    raft->remove_raft_membership(request->node(), complete);
-}
-
-void mutable_pg::process(
-        const osd::change_nodes_request* request,
-        osd::change_nodes_response* response,
-        google::protobuf::Closure* done){
-    auto raft = _raft;
-    std::vector<int32_t> new_nodes;
-    std::vector<raft_node_info> nodes;
-    for(int i = 0; i < request->new_nodes_size(); i++){
-        new_nodes.push_back(request->new_nodes(i).node_id());
-        nodes.emplace_back(request->new_nodes(i));
-    }
-
-    auto *complete = new membership_complete<osd::change_nodes_response>(response, done, std::move(new_nodes));
-    raft->change_raft_membership(std::move(nodes), complete);
 }
 
 void mutable_pg::change_membership(const std::vector<pg::osd_info_t>& peers, utils::context* complete) {
@@ -172,7 +67,7 @@ void mutable_pg::change_membership(const std::vector<pg::osd_info_t>& peers, uti
     if(!raft->raft_is_leader()){
         SPDK_INFOLOG(pg_group, "not leader of pg %lu.%lu\n", raft->raft_get_pool_id(), raft->raft_get_pg_id());
         if(complete)
-            complete->complete(0);
+            complete->complete(-EAGAIN);
         return;
     }
 

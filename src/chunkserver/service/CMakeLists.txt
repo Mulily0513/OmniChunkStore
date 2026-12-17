@@ -2,22 +2,12 @@
 # omnistore is licensed under Mulan PSL v2.
 
 compile_library(
-  NAME monitor_client
+  NAME service
   SRCS
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.pb.cc
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.grpc.pb.cc
-    controlplane/monitor_client.cc
-  DEPS
-    runtime
-    spdk::spdk
-    protobuf
-    grpcpp
+    controlplane/controlplane.cc controlplane/pg_lifecycle.cc dataplane/dataplane.cc
+  DEPS pg transport grpcpp protobuf
 )
 
-add_dependencies(omnistore_monitor_client omnistore_protocol_cpp)
-
-compile_library(
-  NAME service
-  SRCS controlplane/controlplane.cc dataplane/dataplane.cc
-  DEPS monitor_client pg transport
-)
+add_dependencies(omnistore_service omnistore_protocol_cpp)

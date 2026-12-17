@@ -626,7 +626,7 @@ public:
         if (!raft_is_leader() || raft_get_op_state() != raft_op_state::RAFT_ACTIVE)
             return;
         _nodes_stat.for_all_node(std::move(send_heartbeat));
-        _configuration_manager.for_catch_up_probe(send_heartbeat);
+        _configuration_manager.for_pending_learner(send_heartbeat);
     }
 
     uint64_t raft_get_pool_id(){
@@ -787,6 +787,8 @@ public:
     void handle_snap_check_task(task_info& task);
 
     void raft_node_process_commit(raft_index_t index);
+    raft_index_t _reported_membership_index{};
+    void observe_committed_membership();
     void send_pg_member_change_finished_notify(int result, std::function<void(bool)> cb = {});
 
 private:

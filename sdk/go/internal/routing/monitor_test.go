@@ -13,7 +13,7 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	clusterRequest := request.GetGetClusterMapRequest()
-	if clusterRequest == nil || clusterRequest.GetGomRequest().GetOsdid() != -1 ||
+	if clusterRequest == nil ||
 		clusterRequest.GetGpmRequest().GetPoolVersions()[7] != -1 {
 		t.Fatalf("unexpected monitor request: %+v", clusterRequest)
 	}

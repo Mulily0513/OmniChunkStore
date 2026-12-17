@@ -17,6 +17,16 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     _objects.load(std::move(objects));
 }
 
+void pg::freeze() {
+    if (std::exchange(_frozen, true)) return;
+    if (_on_freeze) std::exchange(_on_freeze, {})();
+}
+
+void pg::on_freeze(std::function<void()> handler) {
+    if (_frozen) handler();
+    else _on_freeze = std::move(handler);
+}
+
 int pg::status(uint64_t epoch) const {
     return _frozen || epoch != _config.epoch() ? -EAGAIN : 0;
 }

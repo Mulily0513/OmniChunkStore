@@ -2,10 +2,8 @@ package routing
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"reflect"
 	"sync"
@@ -13,56 +11,21 @@ import (
 	"testing"
 	"time"
 
-	gogoproto "github.com/gogo/protobuf/proto"
 	"google.golang.org/grpc"
-	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	datapolicy "omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
-func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
-	osdListener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer osdListener.Close()
-	osdDone := make(chan error, 1)
-	go func() {
-		conn, acceptErr := osdListener.Accept()
-		if acceptErr != nil {
-			osdDone <- acceptErr
-			return
-		}
-		defer conn.Close()
-		seq, service, method, body, readErr := readProtoRequest(conn)
-		if readErr != nil {
-			osdDone <- readErr
-			return
-		}
-		if service != "osd.rpc_service_osd" || method != "get_leader" {
-			osdDone <- fmt.Errorf("unexpected leader request: service=%q method=%q", service, method)
-			return
-		}
-		var request datapb.GetLeaderRequest
-		if readErr := gogoproto.Unmarshal(body, &request); readErr != nil {
-			osdDone <- readErr
-			return
-		}
-		osdDone <- writeProtoResponse(conn, seq, &datapb.GetLeaderReply{
-			State: 0, LeaderId: 1, LeaderPort: 14000, LeaderAddr: []byte("127.0.0.1"),
-		})
-	}()
-
+func TestResolveUsesOnlyMonitorRPC(t *testing.T) {
 	monitorListener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer monitorListener.Close()
 	monitorServer := grpc.NewServer()
-	monitorpb.RegisterMonitorServiceServer(monitorServer, &placementMonitorServer{
-		osdPort: uint32(osdListener.Addr().(*net.TCPAddr).Port),
-	})
+	fixture := &placementMonitorServer{osdPort: 14000}
+	monitorpb.RegisterMonitorServiceServer(monitorServer, fixture)
 	monitorDone := make(chan struct{})
 	go func() {
 		_ = monitorServer.Serve(monitorListener)
@@ -80,17 +43,12 @@ func TestResolveUsesMonitorRPCAndOSDLeaderLookup(t *testing.T) {
 	if target.PGID != 0 || target.OSDID != 1 || len(target.Endpoints) != 1 || target.Endpoints[0] != (Endpoint{TransportTCP, "127.0.0.1", 14000}) {
 		t.Fatalf("target = %+v", target)
 	}
-	// The leader RPC connection has already closed. A second resolution must
-	// reuse the discovered hint instead of requiring another network round trip.
 	second, err := client.Resolve(context.Background(), 1, "chunk-2")
-	if err != nil || !reflect.DeepEqual(second, target) {
+	if err != nil || !reflect.DeepEqual(second, target) || atomic.LoadInt32(&fixture.calls) != 1 {
 		t.Fatalf("cached target = %+v, %v", second, err)
 	}
 	monitorServer.Stop()
 	<-monitorDone
-	if err := <-osdDone; err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestContainsReplica(t *testing.T) {
@@ -125,7 +83,7 @@ func (s *placementMonitorServer) Handle(_ context.Context, request *monitorpb.Re
 			},
 			GpmResponse: &monitorpb.GetPgMapResponse{
 				Errorcode: map[int32]monitorpb.GetPgMapErrorCode{1: monitorpb.GetPgMapErrorCode_pgMapGetOk},
-				Pgs:       map[int32]*monitorpb.PGInfos{1: {Pi: []*monitorpb.PGInfo{{Pgid: 0, Coreindex: 0, Osdid: []int32{1}}}}},
+				Pgs:       map[int32]*monitorpb.PGInfos{1: {Pi: []*monitorpb.PGInfo{{Pgid: 0, Coreindex: 0, Osdid: []int32{1}, ObservedLeaderId: 1, ObservedLeaderTerm: 1}}}},
 			},
 		},
 	}}, nil
@@ -237,32 +195,34 @@ func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 	}
 }
 
-func TestLeaderHintRespectsExclusionAndPoolInvalidation(t *testing.T) {
-	c := &Client{monitors: []string{"unused"}, maps: make(map[uint64]cachedMap), leaders: make(map[pgKey]cachedTarget)}
-	target := Target{PoolID: 1, PGID: 0, OSDID: 1, Endpoints: []Endpoint{{TransportTCP, "127.0.0.1", 14000}}}
-	c.leaders[pgKey{1, 0}] = cachedTarget{target: target, expires: time.Now().Add(time.Second)}
-	c.leaders[pgKey{2, 0}] = cachedTarget{target: Target{PoolID: 2}, expires: time.Now().Add(time.Second)}
-	pg := PG{PoolID: 1, ID: 0, Replicas: []int32{1}}
-	placement := Placement{poolID: 1, pg: pg}
-	if got, err := c.ResolveLeader(context.Background(), placement, nil); err != nil || !reflect.DeepEqual(got, target) {
-		t.Fatalf("cached target = %+v, %v", got, err)
+func TestResolveObservedLeaderUsesOwningShard(t *testing.T) {
+	client := &Client{transport: datapolicy.NewDataRPC(datatcp.New(time.Second, time.Second, 0), nil)}
+	endpoint := Endpoint{TransportTCP, "127.0.0.1", 14001}
+	placement := Placement{
+		poolID: 1,
+		pg:     PG{ID: 2, ShardID: 1, Replicas: []int32{7, 8}, ObservedLeaderID: 8, ObservedLeaderTerm: 3},
+		cluster: ClusterMap{OSDs: map[int32]OSD{
+			8: {Up: true, In: true, Address: endpoint.Address,
+				Shards: map[uint32]Shard{0: {LegacyPort: 14000}, 1: {LegacyPort: endpoint.Port}}},
+		}},
 	}
-	if _, err := c.ResolveLeader(context.Background(), placement, map[int32]struct{}{1: {}}); err == nil {
-		t.Fatal("excluded leader hint was reused")
+	got, err := client.ResolveLeader(context.Background(), placement)
+	if err != nil || got.OSDID != 8 || !reflect.DeepEqual(got.Endpoints, []Endpoint{endpoint}) {
+		t.Fatalf("observed leader target = %+v, %v", got, err)
 	}
-	placement.cluster.OSDMapEpoch++
-	if _, err := c.ResolveLeader(context.Background(), placement, nil); err == nil {
-		t.Fatal("leader hint from another map was reused")
+	for _, pg := range []PG{
+		{ID: 2, ShardID: 1, Replicas: []int32{7, 8}, ObservedLeaderID: 8},
+		{ID: 2, ShardID: 1, Replicas: []int32{7}, ObservedLeaderID: 8, ObservedLeaderTerm: 3},
+	} {
+		withoutLeader := placement
+		withoutLeader.pg = pg
+		if _, err := client.ResolveLeader(context.Background(), withoutLeader); !datapolicy.ShouldRetry(err) {
+			t.Fatalf("expected retryable routing failure for %+v, got %v", pg, err)
+		}
 	}
-	c.Invalidate(1)
-	if _, ok := c.leaders[pgKey{1, 0}]; ok {
-		t.Fatal("failed pool leader retained")
-	}
-	if _, ok := c.leaders[pgKey{2, 0}]; !ok {
-		t.Fatal("unrelated pool hint removed")
-	}
-	if c.generation != 1 {
-		t.Fatal("in-flight discovery was not fenced")
+	delete(placement.cluster.OSDs[8].Shards, 1)
+	if _, err := client.ResolveLeader(context.Background(), placement); err == nil {
+		t.Fatal("missing owner endpoint fell back to another shard")
 	}
 }
 
@@ -281,52 +241,6 @@ func TestCancelledContextDoesNotUseCachedPlacement(t *testing.T) {
 	if _, err := c.ListPGs(ctx, 1); !errors.Is(err, context.Canceled) {
 		t.Fatalf("list: %v", err)
 	}
-}
-
-func readProtoRequest(conn net.Conn) (uint64, string, string, []byte, error) {
-	header := make([]byte, 32)
-	if _, err := io.ReadFull(conn, header); err != nil {
-		return 0, "", "", nil, err
-	}
-	if binary.BigEndian.Uint32(header[0:4]) != 0x46525443 || binary.BigEndian.Uint16(header[4:6]) != 1 ||
-		binary.BigEndian.Uint16(header[6:8]) != 0 {
-		return 0, "", "", nil, fmt.Errorf("invalid protobuf RPC request header")
-	}
-	seq := binary.BigEndian.Uint64(header[8:16])
-	serviceLen := binary.BigEndian.Uint32(header[16:20])
-	methodLen := binary.BigEndian.Uint32(header[20:24])
-	bodyLen := binary.BigEndian.Uint32(header[24:28])
-	service := make([]byte, serviceLen)
-	method := make([]byte, methodLen)
-	body := make([]byte, bodyLen)
-	if _, err := io.ReadFull(conn, service); err != nil {
-		return 0, "", "", nil, err
-	}
-	if _, err := io.ReadFull(conn, method); err != nil {
-		return 0, "", "", nil, err
-	}
-	if _, err := io.ReadFull(conn, body); err != nil {
-		return 0, "", "", nil, err
-	}
-	return seq, string(service), string(method), body, nil
-}
-
-func writeProtoResponse(conn net.Conn, seq uint64, message gogoproto.Message) error {
-	body, err := gogoproto.Marshal(message)
-	if err != nil {
-		return err
-	}
-	header := make([]byte, 32)
-	binary.BigEndian.PutUint32(header[0:4], 0x46525443)
-	binary.BigEndian.PutUint16(header[4:6], 1)
-	binary.BigEndian.PutUint16(header[6:8], 1)
-	binary.BigEndian.PutUint64(header[8:16], seq)
-	binary.BigEndian.PutUint32(header[24:28], uint32(len(body)))
-	if _, err := conn.Write(header); err != nil {
-		return err
-	}
-	_, err = conn.Write(body)
-	return err
 }
 
 func TestNormalizeMonitorAddress(t *testing.T) {

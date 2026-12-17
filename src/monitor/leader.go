@@ -51,6 +51,11 @@ func serveLeader(whoAmI string, ctx context.Context, address string, client *etc
 			run(term)
 		}(worker)
 	}
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		service.ProbeOSDManagement(term, state, client)
+	}()
 	managed := settings.New(client)
 	monitorgrpc.Start(term, address,
 		service.NewMonitorService(metrics, func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {

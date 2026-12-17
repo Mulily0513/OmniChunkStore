@@ -205,7 +205,6 @@ class raft_client_protocol{
 public:
     raft_client_protocol(std::shared_ptr<connect_cache> conn_cache)
     : _cache(conn_cache)
-    , _shard_cores(core_sharded::get_shard_cores())
     , _shard(core_sharded::get_core_sharded()) {}
 
     void create_connect(
@@ -214,7 +213,7 @@ public:
       std::string address,
       int port,
       std::function<void(void*, int)> cb) {
-        if(shard_id >= _shard_cores.size()){
+        if(shard_id >= _shard.count()){
             cb(nullptr, err::E_SUCCESS);
             return;
         }
@@ -223,14 +222,14 @@ public:
             SPDK_INFOLOG(
               pg_group,
               "create connect to node %d (address %s, port %d) in core %u, shard %u\n",
-              node_id, address.c_str(), port, _shard_cores[shard_id], shard_id);
+              node_id, address.c_str(), port, _shard.shard_cores()[shard_id], shard_id);
             _cache->create_connect(
               shard_id, node_id, address, port,
               [this, shard_id, node_id, address, port, ctx] (bool is_ok, msg::rpc_connection*) {
                   if (not is_ok) {
                       SPDK_ERRLOG(
                         "create connect to node %d (address %s, port %d) in core %u failed\n",
-                        node_id, address.c_str(), port, _shard_cores[shard_id]);
+                        node_id, address.c_str(), port, _shard.shard_cores()[shard_id]);
 
                     utils::switch_core_func(ctx, err::PG_OPERATION_FAILED);
                     return;
@@ -245,12 +244,6 @@ public:
     }
 
     int send_appendentries(raft_server_t *raft, int32_t target_node_id, msg_appendentries_t* request);
-    int send_create_pg(
-      int32_t target_node_id,
-      uint64_t pool_id,
-      uint64_t pg_id,
-      int64_t revision_id,
-      std::function<void(int)> cb);
     int send_vote(raft_server_t *raft, int32_t target_node_id, msg_requestvote_t *request);
     int send_heartbeat(int32_t target_node_id, std::unique_ptr<heartbeat_request> request,
                        std::vector<std::weak_ptr<raft_server_t>> targets);
@@ -260,20 +253,11 @@ public:
 
 
 private:
-    uint32_t _get_shard_id(){
-        auto core_id = spdk_env_get_current_core();
-        uint32_t shard_id = 0;
-
-        for(shard_id = 0; shard_id < _shard_cores.size(); shard_id++){
-            if(_shard_cores[shard_id] == core_id){
-                break;
-            }
-        }
-        return shard_id;
+    uint32_t _get_shard_id() const {
+        return _shard.this_shard_id();
     }
 
     std::shared_ptr<connect_cache> _cache;
-    std::vector<uint32_t> _shard_cores;
     core_sharded &_shard;
 };
 

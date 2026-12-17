@@ -215,6 +215,30 @@ func newOSDCommand(opts *cliOptions) *cobra.Command {
 
 	osd.AddCommand(newOSDStateCommand(opts, "in", "Mark an OSD in", true))
 	osd.AddCommand(newOSDStateCommand(opts, "out", "Mark an OSD out", false))
+	osd.AddCommand(&cobra.Command{
+		Use:   "register <uuid> <management-endpoint>",
+		Short: "Preregister an OSD management endpoint with Monitor",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			reply, err := client.request(cmd.Context(), &msg.Request{Union: &msg.Request_RegisterOsdManagement{
+				RegisterOsdManagement: &msg.RegisterOSDManagementRequest{Uuid: args[0], Endpoint: args[1]},
+			}})
+			if err != nil {
+				return err
+			}
+			registration := reply.GetOsdManagementRegistration()
+			if registration == nil {
+				return fmt.Errorf("Monitor returned no OSD registration")
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), registration.GetUuid(), registration.GetEndpoint())
+			return err
+		},
+	})
+
 	return osd
 }
 

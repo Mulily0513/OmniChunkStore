@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coreos/etcd/embed"
+	"github.com/google/uuid"
 )
 
 func TestRejectedMutationsKeepPublishedState(t *testing.T) {
@@ -47,6 +48,19 @@ func TestRejectedMutationsKeepPublishedState(t *testing.T) {
 	}
 	fenced := client.WithFence("/test/leader", revision)
 	state := New(fenced, nil)
+	registeredID := uuid.New()
+	for _, endpoint := range []string{"osd-one:4777", "osd-one:4777", "osd-one:4888"} {
+		if err := state.RegisterOSDManagement(ctx, registeredID, endpoint); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := state.RegisterOSDManagement(ctx, uuid.New(), "osd-one:4888"); !errors.Is(err, ErrManagementEndpointInUse) {
+		t.Fatalf("duplicate management endpoint: %v", err)
+	}
+	if value, err := client.Get(ctx, managementEndpointPrefix+registeredID.String()); err != nil || value != "osd-one:4888" {
+		t.Fatalf("durable management registration = %q, %v", value, err)
+	}
+
 	initial := &PoolConfig{Poolid: 1, Name: "pool", PGSize: 1, PGCount: 2,
 		PoolPgMap: PoolPGsConfig{Version: 1, PgMap: map[string]PGConfig{
 			"0": {Version: 1, PgState: PgCreating, OsdList: []int{1}},
@@ -79,14 +93,22 @@ func TestRejectedMutationsKeepPublishedState(t *testing.T) {
 	if len(reloaded.osds.Osdinfo) != 2 || reloaded.osds.Osdinfo[2].Uuid != "repeated-registration" {
 		t.Fatal("concurrent retries failed to preserve a single durable registration")
 	}
-	if err := state.ProcessLeaderBeElected(ctx, 1, 1, 0, []int{1}, nil); err != nil {
+	observation := &msg.OSDObservedPG{PoolId: 1, PgId: 0, LeaderId: 1, Term: 5, ShardId: 1, Members: []int32{1}}
+	if err := state.ObservePGLeader(ctx, 1, observation); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.pools.pools[1].PoolPgMap.PgMap["0"].PgState; got != PgCreating {
+		t.Fatalf("leader from the wrong shard activated PG: %v", got)
+	}
+	observation.ShardId = 0
+	if err := state.ObservePGLeader(ctx, 1, observation); err != nil {
 		t.Fatal(err)
 	}
 	if err := reloaded.LoadPoolConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
 	durable := reloaded.pools.pools[1].PoolPgMap
-	if durable.Version != 2 || durable.PgMap["0"].PgState != PgActive {
+	if durable.Version != 2 || durable.PgMap["0"].PgState != PgActive || durable.PgMap["0"].ObservedLeaderTerm != 5 {
 		t.Fatalf("leader report was not durable: %+v", durable)
 	}
 	remap := clonePool(state.pools.pools[1])
@@ -98,27 +120,57 @@ func TestRejectedMutationsKeepPublishedState(t *testing.T) {
 	if err := state.commitPool(ctx, remap); err != nil {
 		t.Fatal(err)
 	}
-	if err := state.ProcessPgMemberChangeFinish(ctx, 0, 1, 0, []int{1}); err != nil {
+	proof := &msg.OSDObservedPG{PoolId: 1, PgId: 0, ShardId: 0,
+		CommittedMembershipIndex: 7, CommittedMembers: []int32{2}}
+	if err := state.ObservePGMembership(ctx, 1, proof); err != nil {
+		t.Fatal(err)
+	}
+	if got := state.pools.pools[1].PoolPgMap.PgMap["0"].ConfirmedMembershipIndex; got != 0 {
+		t.Fatalf("unexpected member set was confirmed at %d", got)
+	}
+	proof.CommittedMembers = []int32{1}
+	if err := state.ObservePGMembership(ctx, 1, proof); err != nil {
 		t.Fatal(err)
 	}
 	if err := reloaded.LoadPoolConfig(ctx); err != nil {
 		t.Fatal(err)
+	}
+	if got := reloaded.pools.pools[1].PoolPgMap.PgMap["0"].ConfirmedMembershipIndex; got != 7 {
+		t.Fatalf("confirmation was not persisted: %d", got)
 	}
 	afterChange := reloaded.pools.pools[1].PoolPgMap
 	updated := afterChange.PgMap["0"]
 	if afterChange.Version != 3 || updated.PgState != PgActive || updated.CoreIndex != 1 || len(updated.NewOsdList) != 0 {
 		t.Fatalf("membership completion was not durable: %+v", afterChange)
 	}
+	observation.ShardId = 1
+	observation.Term = 8
+	if err := state.ObservePGLeader(ctx, 1, observation); err != nil {
+		t.Fatal(err)
+	}
+	observation.Term = 7
+	if err := state.ObservePGLeader(ctx, 1, observation); err != nil {
+		t.Fatal(err)
+	}
+	route := state.pools.pools[1].PoolPgMap
+	if got := route.PgMap["0"]; route.Version != 4 || got.Version != updated.Version ||
+		got.ObservedLeaderID != 1 || got.ObservedLeaderTerm != 8 || got.PgState != PgActive {
+		t.Fatalf("leader refresh changed PG placement or accepted stale term: %+v", route)
+	}
 	if err := client.Revoke(ctx, lease); err != nil {
 		t.Fatal(err)
 	}
+	if err := state.RegisterOSDManagement(ctx, registeredID, "osd-one:4999"); !errors.Is(err, metadata.ErrFenceLost) {
+		t.Fatalf("stale Monitor changed the management binding: %v", err)
+	}
+
 	if state.ProcessOsdOutMessage(ctx, 1) || !state.osds.Osdinfo[1].IsIn || state.osds.Version != 1 {
 		t.Fatal("rejected OSD update changed the published map")
 	}
-	if err := state.ProcessLeaderBeElected(ctx, 1, 1, 1, []int{1}, nil); !errors.Is(err, metadata.ErrFenceLost) {
+	if err := state.ObservePGLeader(ctx, 1, &msg.OSDObservedPG{PoolId: 1, PgId: 1, LeaderId: 1, Term: 1, Members: []int32{1}}); !errors.Is(err, metadata.ErrFenceLost) {
 		t.Fatalf("leader report: expected stale fence error, got %v", err)
 	}
-	if got := state.pools.pools[1]; got.PoolPgMap.Version != 3 || got.PoolPgMap.PgMap["1"].PgState&PgCreating == 0 {
+	if got := state.pools.pools[1]; got.PoolPgMap.Version != 4 || got.PoolPgMap.PgMap["1"].PgState&PgCreating == 0 {
 		t.Fatal("rejected PG update changed the published map")
 	}
 	if err := state.ProcessDeletePoolMessage(ctx, "pool"); err == nil || state.pools.pools[1] == nil {

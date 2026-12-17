@@ -31,6 +31,7 @@
 #include "error.h"
 #include "localstore/kvstore/kv_store.h"
 #include "localstore/core/blob_manager.h"
+#include "runtime/core_sharded.h"
 #include "runtime/md5.h"
 #include "runtime/observability/io_metrics.h"
 #include "pg/mutable/raftgroup/raft_metrics.h"
@@ -128,7 +129,8 @@ void raft_server_t::raft_become_leader()
 void raft_server_t::_send_leader_be_elected_notify(){
     if (_events && _events->leader_elected) {
         _events->leader_elected({_core.leader(), _pool_id, _pg_id,
-            _nodes_stat.get_node_ids(), _nodes_stat.get_new_node_ids()});
+            _nodes_stat.get_node_ids(), _nodes_stat.get_new_node_ids(), static_cast<uint64_t>(raft_get_current_term()),
+            core_sharded::get_core_sharded().this_shard_id()});
     }
 }
 
@@ -137,8 +139,27 @@ void raft_server_t::send_pg_member_change_finished_notify(int result, std::funct
         if (cb) cb(false);
         return;
     }
-    _events->membership_changed({result, _pool_id, _pg_id, _nodes_stat.get_node_ids()},
-                                std::move(cb));
+    auto& config = _configuration_manager.get_last_node_configuration();
+    const auto index = config.get_index();
+    const bool committed = result == 0 && index > 0 && index <= raft_get_commit_idx() &&
+                           config.get_new_nodes().empty();
+    if (committed) _reported_membership_index = index;
+    _events->membership_changed({
+        result, _pool_id, _pg_id, committed ? config.get_nodes_id() : _nodes_stat.get_node_ids(),
+        committed ? static_cast<uint64_t>(index) : 0,
+        core_sharded::get_core_sharded().this_shard_id()}, std::move(cb));
+}
+
+void raft_server_t::observe_committed_membership() {
+    if (!_events || !_events->recovered_membership || !raft_is_leader() ||
+        _configuration_manager.get_state() != cfg_state::CFG_NONE) return;
+    auto& config = _configuration_manager.get_last_node_configuration();
+    const auto index = config.get_index();
+    if (index <= _reported_membership_index || index > raft_get_commit_idx() ||
+        !config.get_new_nodes().empty()) return;
+    _reported_membership_index = index;
+    _events->recovered_membership({0, _pool_id, _pg_id, config.get_nodes_id(),
+        static_cast<uint64_t>(index), core_sharded::get_core_sharded().this_shard_id()});
 }
 
 int raft_server_t::raft_count_votes()
@@ -222,6 +243,7 @@ void raft_server_t::raft_become_follower(int proposal_error, raft_node_id_t lead
     auto election_timer = utils::get_time();
     raft_set_election_timer(election_timer);
     if (was_leader) {
+        if (_events && _events->leadership_lost) _events->leadership_lost(_pool_id, _pg_id);
         const int result = proposal_error ? proposal_error : err::PG_NOT_LEADER;
         stop_flush(result);
         _configuration_manager.cancel_change(result);
@@ -385,15 +407,17 @@ int raft_server_t::raft_process_appendentries_reply(
         break;
     }
 
+    const bool waiting_for_learner = status == err::PG_NOT_FOUND ||
+                                     status == err::PG_INITIALIZING || status == -EAGAIN;
+    if (waiting_for_learner && _configuration_manager.is_pending_learner(node))
+        return 0;
+
     if (replica_error) {
         SPDK_WARNLOG("append to pg %lu.%lu at node %d failed: %s\n",
                      _pool_id, _pg_id, r->node_id(), err::string_status(status));
         process_response(status, node->raft_get_end_idx());
         return status;
     }
-
-    if (status == -EAGAIN && _configuration_manager.defer_catch_up_probe(node))
-        return 0;
 
     using raft::replication_reply;
     replication_reply reply;
@@ -870,6 +894,7 @@ void raft_server_t::raft_flush_if_ready(){
     if (!raft_is_leader() || raft_get_op_state() != raft_op_state::RAFT_ACTIVE)
         return;
     advance_membership_change();
+    observe_committed_membership();
     if (!_flush_pending || !_core.can_flush_proposals()) {
         return;
     }
@@ -1348,48 +1373,9 @@ void raft_server_t::process_conf_change_add_nonvoting(std::shared_ptr<raft::entr
     config.ParseFromString(entry->metadata);
     _configuration_manager.begin_catch_up(config);
 
-    const auto next_idx = entry->index;
-    const auto term = raft_get_current_term();
     for (const auto& node : _configuration_manager.catch_up_nodes()) {
-        const auto target = node->raft_node_get_id();
-        if (!owns_leader_completion(term) || _configuration_manager.get_catch_up_node(target) != node)
-            break;
         _core.initialize_learner_progress(node->progress());
-
-        auto created = [weak = weak_from_this(), node, target, next_idx, term](int result) {
-            auto raft = weak.lock();
-            if (!raft || !raft->owns_leader_completion(term) ||
-                raft->_configuration_manager.get_catch_up_node(target) != node)
-                return;
-            if (result != err::E_SUCCESS) {
-                SPDK_ERRLOG("create pg %lu.%lu on node %d failed: %s\n",
-                            raft->_pool_id, raft->_pg_id, target, err::string_status(result));
-                node->raft_node_set_recovering(false);
-                raft->learner_result(result, node);
-                return;
-            }
-            SPDK_INFOLOG(pg_group, "in pg %lu.%lu , send appendentries to node %d next_idx: %ld\n",
-                         raft->_pool_id, raft->_pg_id, target, next_idx);
-            auto* ae = raft->create_appendentries(node, next_idx);
-            if (!ae) {
-                node->raft_node_set_recovering(false);
-                raft->learner_result(-EAGAIN, node);
-                return;
-            }
-
-            const auto ret = raft->_client.send_appendentries(raft.get(), target, ae);
-            if (ret != err::E_SUCCESS) {
-                delete ae;
-                node->raft_set_suppress_heartbeats(false);
-                node->raft_node_set_recovering(false);
-                raft->learner_result(ret, node);
-            }
-        };
-
-        SPDK_INFOLOG(pg_group, "in pg %lu.%lu , create pg on node %d before catch-up\n",
-          _pool_id, _pg_id, node->raft_node_get_id());
-        if (const auto ret = _client.send_create_pg(target, _pool_id, _pg_id, 0, created); ret != err::E_SUCCESS)
-            created(ret);
+        node->raft_node_set_recovering(true);
     }
 }
 

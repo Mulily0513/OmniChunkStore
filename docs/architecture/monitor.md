@@ -61,6 +61,43 @@ Each Monitor uses its own etcd member as the client endpoint. Embedded etcd
 continues to enforce quorum. The configuration and Cluster APIs use fenced
 transactions on the leader.
 
+## OSD control
+
+Deployment registers an OSD UUID and management endpoint before the process
+joins. The elected Monitor calls `GetInfo`, checks the UUID, allocates or
+recovers the OSD ID and sends `Initialize`. `GetStatus` confirms the current
+process incarnation, reports Shard and PG state, and supplies cumulative I/O
+counters. `ApplyDesiredState` sends the OSD map, PG assignments and runtime
+configuration; an ACK means accepted, not that the PG or configuration is
+already durable. Both mutations carry the Monitor term and OSD incarnation.
+
+Cluster map queries remain available to SDK and administrative clients but
+do not refresh OSD liveness. The Monitor observes liveness through its own
+probes and reconciles leadership and membership through paginated PG reports.
+OSDs cannot register themselves or report a Raft decision through the old
+Monitor RPCs.
+
+A replica that is not the Raft leader must leave a pending membership target
+retryable. Marking it applied would cause that replica to skip the same target
+after it becomes leader. Monitor keeps sending the target until it observes a
+committed configuration matching the target, then publishes the confirmed
+membership index in the PG map.
+
+The old native OSD management service is removed as well. Test PG creation
+and Raft membership through the Monitor-driven fixture
+`OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/omnistore/cluster/run-node-launcher.sh`.
+The same fixture disconnects only the third OSD's management link. It checks
+that Monitor marks that OSD Down but In, existing Mutable data remains
+readable, and the same OSD process goes Up and applies a configuration
+revision published during the partition after reconnection.
+For a separate two-Shard run, set `OMNISTORE_NODE_TEST_STALL_SHARD=1` in an
+isolated Linux test container with `SYS_PTRACE` and a seccomp profile that
+permits ptrace. The fixture stops only the second SPDK reactor. `GetStatus`
+must remain responsive, show continuing progress on Shard 0 and mark Shard 1
+unready. After detaching, the same OSD must report every Shard ready again.
+The native snapshot workload uses the leader and Shard endpoint from the
+Monitor map rather than issuing a leader lookup to an arbitrary OSD.
+
 ## Placement
 
 `Initial` takes domains with OSD IDs and shard counts and returns membership
@@ -75,4 +112,9 @@ script verifies leader failover and config revisions. Set
 `OMNISTORE_TEST_PAUSE_LEADER=1` to test lease expiry, resume the old Monitor
 and verify a subsequent election.
 Set `OMNISTORE_TEST_ISOLATE_LEADER=1` for a separate run that disconnects
-the old Monitor from the test network and then reconnects it.
+the old Monitor from the test network. The successor must write while the
+old leader is isolated. After reconnect, the active Monitor must observe
+that revision without assuming the successor remains leader. Stopping the
+successor then requires the rejoined member to participate in quorum for
+another durable write. This exercises Monitor metadata availability, not
+the network between Monitor and OSDs.

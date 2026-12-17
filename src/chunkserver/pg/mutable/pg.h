@@ -16,14 +16,14 @@
 #include <memory>
 #include "runtime/utils.h"
 #include "pg/types.h"
-class connect_cache;
 class raft_server_t;
 class chunk_state_machine;
+class pg_manager;
 
 // One Mutable PG instance, owned by its Shard registry.
 class mutable_pg {
 public:
-    mutable_pg(uint32_t shard, std::shared_ptr<connect_cache>, std::shared_ptr<raft_server_t>,
+    mutable_pg(uint32_t shard, std::shared_ptr<raft_server_t>,
                std::shared_ptr<chunk_state_machine>);
     void activate();
     void stop(std::function<void(int)>);
@@ -32,19 +32,15 @@ public:
     void change_membership(const std::vector<pg::osd_info_t>&, utils::context*);
     pg::pg_info_type recovery_info() const;
     int request_status() const;
-    int leader_id() const;
     int stat(const std::string& object_name, uint32_t* size);
     int list(const std::string& prefix, const std::string& marker, uint32_t limit,
              std::vector<object_store::object_info>* entries, bool* has_more);
     void process(const osd::write_request*, osd::write_reply*, google::protobuf::Closure*);
     void process(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*);
     void process(const osd::delete_request*, osd::delete_reply*, google::protobuf::Closure*);
-    void process(const osd::add_node_request*, osd::add_node_response*, google::protobuf::Closure*);
-    void process(const osd::remove_node_request*, osd::remove_node_response*, google::protobuf::Closure*);
-    void process(const osd::change_nodes_request*, osd::change_nodes_response*, google::protobuf::Closure*);
 private:
+    friend class pg_manager;
     uint32_t _shard;
-    std::shared_ptr<connect_cache> _connections;
     std::shared_ptr<raft_server_t> _raft;
     std::shared_ptr<chunk_state_machine> _machine;
 };

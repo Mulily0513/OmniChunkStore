@@ -38,7 +38,7 @@ truncate -s 1G "$scratch/device"
 fixture="$repo_root/tests/infrastructure/common/config/omnistore-test-cluster/omnistore-osd-1.json"
 jq --arg local_dir "$scratch/osd" --arg data_dir "$scratch" \
     '.osd_local_dir=$local_dir | .osd_data_dir=$data_dir |
-     .log_level="info" | .log_components=["blob_log"] |
+     .osd_management_address="127.0.0.1:19300" | .log_level="info" | .log_components=["blob_log"] |
      .osd_iobuf_small_pool_count=2048 | .osd_iobuf_large_pool_count=256' \
     "$fixture" > "$scratch/config.json"
 timeout 90 "$binary" -C "$scratch/config.json" --mkfs -S 2 -N 0 \
@@ -60,7 +60,7 @@ if [[ "$status" != 244 ]] ||
     exit 1
 fi
 # Reopen the same formatted device after failure. There is intentionally no
-# Monitor cluster in this test; SIGINT ends registration retries after load.
+# Monitor cluster in this test; SIGINT stops the unassigned OSD after load.
 set +e
 timeout --preserve-status -s INT -k 10 8 "$binary" -C "$scratch/config.json" -N 0 \
     > "$result_dir/reopen.log" 2>&1

@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
@@ -35,12 +34,7 @@ func (p Placement) Immutable() bool { return p.pg.Immutable }
 
 func (p Placement) Replicas() []Target { return immutableReplicaTargets(p.cluster, p.poolID, p.pg) }
 
-// Client discovers the cluster map through the Monitor protobuf RPC and then
-// asks an OSD for the current PG leader over the shared data-plane Protobuf
-// RPC protocol.
-// Maps and discovered leaders are short-lived hints, not authority. The OSD
-// still checks leadership/membership on every request; retryable failures
-// invalidate the hints before rediscovery.
+// Client resolves placement and observed leaders from the Monitor cluster map.
 type Client struct {
 	monitors         []string
 	monitorTransport *transportgrpc.Client
@@ -48,20 +42,13 @@ type Client struct {
 	mu               sync.Mutex
 	generation       uint64
 	maps             map[uint64]cachedMap
-	leaders          map[pgKey]cachedTarget
 }
 
 const routeCacheTTL = time.Second
 
-type pgKey struct{ pool, pg uint64 }
 type cachedMap struct {
 	cluster ClusterMap
 	expires time.Time
-}
-type cachedTarget struct {
-	target                  Target
-	expires                 time.Time
-	pgMapEpoch, osdMapEpoch uint64
 }
 
 // Invalidate discards placement hints after a retryable data error. Generation
@@ -71,11 +58,7 @@ func (c *Client) Invalidate(poolID uint64) {
 	defer c.mu.Unlock()
 	c.generation++
 	delete(c.maps, poolID)
-	for key := range c.leaders {
-		if key.pool == poolID {
-			delete(c.leaders, key)
-		}
-	}
+
 }
 
 // SetMonitorStageObserver forwards bounded gRPC transport timings from the
@@ -108,7 +91,7 @@ func (c *Client) Resolve(ctx context.Context, poolID uint64, objectID string) (T
 	if err != nil {
 		return Target{}, err
 	}
-	return c.ResolveLeader(ctx, placement, nil)
+	return c.ResolveLeader(ctx, placement)
 }
 
 func (c *Client) Place(ctx context.Context, poolID uint64, objectID string) (Placement, error) {
@@ -176,7 +159,7 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error)
 			targets = append(targets, placement.Replicas())
 			continue
 		}
-		target, err := c.ResolveLeader(ctx, placement, nil)
+		target, err := c.ResolveLeader(ctx, placement)
 		if err != nil {
 			// Listing must not silently omit an unavailable PG.  Returning the
 			// error lets the caller retry after placement converges.
@@ -187,100 +170,27 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error)
 	return targets, nil
 }
 
-func (c *Client) ResolveLeader(ctx context.Context, placement Placement, excludedOSDs map[int32]struct{}) (Target, error) {
+func (c *Client) ResolveLeader(ctx context.Context, placement Placement) (Target, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return Target{}, ctx.Err()
+	}
 	cluster, poolID, pg := placement.cluster, placement.poolID, placement.pg
 	if pg.Immutable {
 		return Target{}, fmt.Errorf("pool %d PG %d is immutable and has no leader", poolID, pg.ID)
 	}
-	key := pgKey{poolID, uint64(pg.ID)}
-	c.mu.Lock()
-	generation := c.generation
-	cached, ok := c.leaders[key]
-	c.mu.Unlock()
-	_, excluded := excludedOSDs[cached.target.OSDID]
-	if ok && !excluded && time.Now().Before(cached.expires) && cached.pgMapEpoch == cluster.PGMapEpoch &&
-		cached.osdMapEpoch == cluster.OSDMapEpoch && containsReplica(pg.Replicas, cached.target.OSDID) {
-		return cached.target, nil
-	}
-	var lastErr error
-	for _, osdID := range pg.Replicas {
-		if _, excluded := excludedOSDs[osdID]; excluded {
-			continue
-		}
-		osd, ok := cluster.OSDs[osdID]
-		if !ok || !osd.Up || !osd.In {
-			continue
-		}
-		shard, ok := osd.Shards[pg.ShardID]
-		if !ok || !c.transport.Supports(shard.endpoints(osd.Address)) {
-			shard, ok = firstShard(osd.Shards, func(shard Shard) bool {
-				return c.transport.Supports(shard.endpoints(osd.Address))
-			})
-		}
-		if !ok {
-			lastErr = transport.ErrNoEndpoint
-			continue
-		}
-		request := &datapb.GetLeaderRequest{PoolId: poolID, PgId: uint64(pg.ID)}
-		response := &datapb.GetLeaderReply{}
-		callErr := c.transport.CallProto(ctx, shard.endpoints(osd.Address), "osd.rpc_service_osd", "get_leader", request, response)
-		if callErr != nil {
-			lastErr = callErr
-			continue
-		}
-		if response.GetState() != 0 {
-			lastErr = fmt.Errorf("pool %d PG %d: OSD %d get_leader state=%d: %w",
-				poolID, pg.ID, osdID, response.GetState(), dataStateError(response.GetState()))
-			continue
-		}
-		leaderID := response.GetLeaderId()
-		if _, excluded := excludedOSDs[leaderID]; excluded {
-			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises excluded leader %d: %w",
-				poolID, pg.ID, osdID, leaderID,
-				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
-			continue
-		}
-		if !containsReplica(pg.Replicas, leaderID) {
-			lastErr = fmt.Errorf("pool %d PG %d: OSD %d advertises leader %d outside replicas %v: %w",
-				poolID, pg.ID, osdID, leaderID, pg.Replicas,
-				&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
-			continue
-		}
-		leaderAddress := string(response.GetLeaderAddr())
-		leaderPort := response.GetLeaderPort()
-		var endpoints []Endpoint
-		var typed bool
-		if leader, ok := cluster.OSDs[leaderID]; ok {
-			if leaderShard, ok := leader.Shards[pg.ShardID]; ok {
-				typed = leaderShard.TypedEndpoints
-				if typed || shard.TypedEndpoints {
-					endpoints = leaderShard.endpoints(leader.Address)
+	leader := pg.ObservedLeaderID
+	if pg.ObservedLeaderTerm != 0 && containsReplica(pg.Replicas, leader) {
+		if osd, ok := cluster.OSDs[leader]; ok && osd.Up && osd.In {
+			if shard, ok := osd.Shards[pg.ShardID]; ok {
+				endpoints := shard.endpoints(osd.Address)
+				if c.transport.Supports(endpoints) {
+					return Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leader, Endpoints: endpoints}, nil
 				}
 			}
 		}
-		if !typed && !shard.TypedEndpoints && leaderAddress != "" && leaderPort > 0 && leaderPort <= 65535 {
-			endpoints = []Endpoint{{Transport: TransportTCP, Address: leaderAddress, Port: uint16(leaderPort)}}
-		}
-		if !c.transport.Supports(endpoints) {
-			lastErr = fmt.Errorf("pool %d PG %d: leader %d: %w", poolID, pg.ID, leaderID, transport.ErrNoEndpoint)
-			continue
-		}
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leaderID, Endpoints: endpoints}
-		c.mu.Lock()
-		if generation == c.generation {
-			if c.leaders == nil {
-				c.leaders = make(map[pgKey]cachedTarget)
-			}
-			c.leaders[key] = cachedTarget{target, time.Now().Add(routeCacheTTL), cluster.PGMapEpoch, cluster.OSDMapEpoch}
-		}
-		c.mu.Unlock()
-		return target, nil
 	}
-	if lastErr != nil {
-		return Target{}, lastErr
-	}
-	return Target{}, fmt.Errorf("pool %d PG %d: no eligible replica in %v (excluded=%v, OSDs=%v): %w",
-		poolID, pg.ID, pg.Replicas, excludedOSDs, cluster.OSDs,
+	return Target{}, fmt.Errorf("pool %d PG %d: Monitor has no usable leader on shard %d: %w",
+		poolID, pg.ID, pg.ShardID,
 		&status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater})
 }
 
@@ -291,19 +201,6 @@ func containsReplica(replicas []int32, osdID int32) bool {
 		}
 	}
 	return false
-}
-
-func dataStateError(state int32) error {
-	switch state {
-	case -2, -144, -162:
-		return &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusNotFound}
-	case -135:
-		return &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusNotLeader}
-	case -143, -147, -149, -150, -152, -153, -154:
-		return &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusRetryLater}
-	default:
-		return &status.StatusError{Service: status.ServiceOSD, Opcode: status.OpGetLeader, Status: status.StatusInternalError}
-	}
 }
 
 func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, error) {
@@ -442,23 +339,6 @@ func selectPG(pgs []PG, poolID uint64, objectID string) (PG, error) {
 	}
 	sort.Slice(poolPGs, func(i, j int) bool { return poolPGs[i].ID < poolPGs[j].ID })
 	return poolPGs[int(jenkinsHash(objectID)%uint32(len(poolPGs)))], nil
-}
-
-func firstShard(shards map[uint32]Shard, eligible func(Shard) bool) (Shard, bool) {
-	if len(shards) == 0 {
-		return Shard{}, false
-	}
-	ids := make([]uint32, 0, len(shards))
-	for id := range shards {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	for _, id := range ids {
-		if shard := shards[id]; eligible(shard) {
-			return shard, true
-		}
-	}
-	return Shard{}, false
 }
 
 func jenkinsHash(s string) uint32 {

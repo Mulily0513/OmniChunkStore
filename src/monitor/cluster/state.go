@@ -68,7 +68,7 @@ type Cluster struct {
 	osdCoreNum     uint32
 	heartbeats     map[OSDID]*HeartBeatInfo
 	flags          ClusterState
-	ios            clusterIos
+	ios            clusterIO
 	events         UnprocessedEvent
 	osdTasks       *CommonQueue
 	pools          PoolsInfo

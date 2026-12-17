@@ -23,7 +23,7 @@ func TestBootRejectsInvalidTypedEndpoints(t *testing.T) {
 	for name, endpoints := range tests {
 		t.Run(name, func(t *testing.T) {
 			shards := map[uint32]*msg.ShardCore{0: {Port: 9000, Endpoints: endpoints}}
-			if code := c.ProcessBootMessage(context.Background(), 7, "uuid", 1024, shards, "host", "osd-1", 1, ""); code != OSD_ERR_ADDRESS_INVALID {
+			if code := c.processOSDBoot(context.Background(), 7, "uuid", 1024, shards, "host", "osd-1", 1); code != OSD_ERR_ADDRESS_INVALID {
 				t.Fatalf("Boot returned %v, want OSD_ERR_ADDRESS_INVALID", code)
 			}
 		})
@@ -78,7 +78,7 @@ func TestProcessApplyIDMessageReusesExistingOSDID(t *testing.T) {
 	}
 }
 
-func TestProcessBootMessageRejectsUUIDForAnotherOSD(t *testing.T) {
+func TestOSDBootRejectsUUIDForAnotherOSD(t *testing.T) {
 	c := New(nil, nil)
 	previous := c.osds
 	defer func() { c.osds = previous }()
@@ -89,7 +89,7 @@ func TestProcessBootMessageRejectsUUIDForAnotherOSD(t *testing.T) {
 		},
 	}
 
-	code := c.ProcessBootMessage(
+	code := c.processOSDBoot(
 		context.Background(),
 		7,
 		"123e4567-e89b-12d3-a456-426614174001",
@@ -98,14 +98,13 @@ func TestProcessBootMessageRejectsUUIDForAnotherOSD(t *testing.T) {
 		"osd-7",
 		"127.0.0.1",
 		1,
-		"",
 	)
 	if code != OSD_ERR_ID_CONFLICT {
-		t.Fatalf("c.ProcessBootMessage() code = %v, want OSD_ERR_ID_CONFLICT", code)
+		t.Fatalf("c.processOSDBoot() code = %v, want OSD_ERR_ID_CONFLICT", code)
 	}
 }
 
-func TestProcessBootMessageAcceptsIdenticalRetry(t *testing.T) {
+func TestOSDBootAcceptsIdenticalRetry(t *testing.T) {
 	c := New(nil, nil)
 	previous := c.osds
 	defer func() { c.osds = previous }()
@@ -124,7 +123,7 @@ func TestProcessBootMessageAcceptsIdenticalRetry(t *testing.T) {
 		},
 	}
 
-	code := c.ProcessBootMessage(
+	code := c.processOSDBoot(
 		context.Background(),
 		7,
 		osdUUID,
@@ -133,9 +132,8 @@ func TestProcessBootMessageAcceptsIdenticalRetry(t *testing.T) {
 		"osd-7",
 		"127.0.0.1",
 		1,
-		"",
 	)
 	if code != SUCCESS {
-		t.Fatalf("c.ProcessBootMessage() code = %v, want SUCCESS", code)
+		t.Fatalf("c.processOSDBoot() code = %v, want SUCCESS", code)
 	}
 }

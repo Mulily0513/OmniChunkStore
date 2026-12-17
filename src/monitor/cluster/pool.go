@@ -51,12 +51,15 @@ type PoolPGsConfig struct {
 // TODO: use OSDID, not string. It requires parse change.
 // type PGConfig []int
 type PGConfig struct {
-	Version      int64   `json:"version,omitempty"`
-	PgState      PGSTATE `json:"pgstate,omitempty"`
-	CoreIndex    uint32  `json:"coreindex,omitempty"`
-	OsdList      []int   `json:"osdlist,omitempty"`
-	NewCoreIndex uint32  `json:"newcoreindex,omitempty"`
-	NewOsdList   []int   `json:"newosdlist,omitempty"`
+	ObservedLeaderID         int32   `json:"observed_leader_id,omitempty"`
+	ConfirmedMembershipIndex uint64  `json:"confirmed_membership_index,omitempty"`
+	ObservedLeaderTerm       uint64  `json:"observed_leader_term,omitempty"`
+	Version                  int64   `json:"version,omitempty"`
+	PgState                  PGSTATE `json:"pgstate,omitempty"`
+	CoreIndex                uint32  `json:"coreindex,omitempty"`
+	OsdList                  []int   `json:"osdlist,omitempty"`
+	NewCoreIndex             uint32  `json:"newcoreindex,omitempty"`
+	NewOsdList               []int   `json:"newosdlist,omitempty"`
 }
 
 // PoolID defines pool ID.
@@ -387,8 +390,20 @@ func (c *Cluster) commitPool(ctx context.Context, pool *PoolConfig) error {
 	return nil
 }
 
-func (c *Cluster) ProcessLeaderBeElected(ctx context.Context, leaderId int, poolId uint64, pgId uint64,
-	osdList []int, newOsdList []int) error {
+func (c *Cluster) ObservePGLeader(ctx context.Context, id int32, report *msg.OSDObservedPG) error {
+	if report.GetLeaderId() != id || report.GetTerm() == 0 {
+		return nil
+	}
+	members := make([]int, 0, len(report.GetMembers()))
+	leaderIsMember := false
+	for _, member := range report.GetMembers() {
+		members = append(members, int(member))
+		leaderIsMember = leaderIsMember || member == id
+	}
+	if !leaderIsMember {
+		return nil
+	}
+	poolId, pgId := report.GetPoolId(), report.GetPgId()
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
 
@@ -403,7 +418,15 @@ func (c *Cluster) ProcessLeaderBeElected(ctx context.Context, leaderId int, pool
 		}
 
 		if pgConf, gok := poolConf.PoolPgMap.PgMap[pgIdStr]; gok {
-			if pgConf.PgInState(PgCreating) {
+			if report.GetTerm() <= pgConf.ObservedLeaderTerm ||
+				report.GetShardId() != pgConf.CoreIndex ||
+				!Compare_arry(pgConf.OsdList, members) {
+				return nil
+			}
+			pgConf.ObservedLeaderTerm = report.GetTerm()
+			pgConf.ObservedLeaderID = report.GetLeaderId()
+			creating := pgConf.PgInState(PgCreating)
+			if creating {
 				if pgConf.PgInState(PgUndersize) || pgConf.PgInState(PgDown) {
 					pgConf.UnsetPgState(PgCreating)
 				} else {
@@ -411,46 +434,6 @@ func (c *Cluster) ProcessLeaderBeElected(ctx context.Context, leaderId int, pool
 				}
 				pgConf.Version++
 				observability.Info(ctx, "pg", poolId, ".", pgId, " in PgCreating.")
-			} else if pgConf.PgInState(PgRemapped) {
-				//pg remap过程中，leader down掉或切换，导致remap中断
-				if Compare_arry(pgConf.OsdList, osdList) {
-					outNum := c.getPgOsdOutNum(ctx, osdList, poolConf.PGSize)
-					observability.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. outNum ", outNum)
-					if outNum > 0 {
-						pgConf.Version++
-					} else {
-						//pg中所有osd都是in状态，停止remap
-						pgConf.NewOsdList = pgConf.NewOsdList[:0]
-						pgConf.UnsetPgState(PgRemapped)
-						if !pgConf.PgInState(PgUndersize) && !pgConf.PgInState(PgDown) {
-							pgConf.SetPgState(PgActive)
-						}
-						pgConf.NewCoreIndex = math.MaxUint32
-
-						pgConf.Version++
-					}
-				} else if Compare_arry(pgConf.NewOsdList, osdList) {
-					pgConf.OsdList = pgConf.NewOsdList
-					pgConf.NewOsdList = pgConf.NewOsdList[:0]
-					pgConf.CoreIndex = pgConf.NewCoreIndex
-					pgConf.NewCoreIndex = math.MaxUint32
-					pgConf.UnsetPgState(PgRemapped)
-					state := c.CheckPgState(ctx, pgConf.OsdList, poolConf.PGSize)
-					if state == 0 {
-						pgConf.SetPgState(PgActive)
-					} else if state == PgUndersize {
-						pgConf.SetPgState(PgUndersize)
-					} else if state == PgDown {
-						pgConf.SetPgState(PgDown)
-					}
-
-					pgConf.Version++
-					observability.Info(ctx, "pg", poolId, ".", pgId, " in PgRemapped. pg osdList == newOsdList")
-				} else {
-					return nil
-				}
-			} else {
-				return nil
 			}
 			poolConf.PoolPgMap.Version++
 			poolConf.PoolPgMap.PgMap[pgIdStr] = pgConf
@@ -458,7 +441,9 @@ func (c *Cluster) ProcessLeaderBeElected(ctx context.Context, leaderId int, pool
 				return err
 			}
 
-			c.ProcessPgTask(ctx, PoolID(poolId), pgIdStr)
+			if creating {
+				c.ProcessPgTask(ctx, PoolID(poolId), pgIdStr)
+			}
 		} else {
 			observability.Info(ctx, "not find pg ", poolId, ".", pgId)
 			return fmt.Errorf("not find pool %d.%d", poolId, pgId)
@@ -473,8 +458,20 @@ func (c *Cluster) ProcessLeaderBeElected(ctx context.Context, leaderId int, pool
 	return nil
 }
 
-func (c *Cluster) ProcessPgMemberChangeFinish(ctx context.Context, result int, poolId uint64,
-	pgId uint64, osdList []int) error {
+func (c *Cluster) ObservePGMembership(ctx context.Context, reporter int32, proof *msg.OSDObservedPG) error {
+	if proof.GetCommittedMembershipIndex() == 0 || len(proof.GetCommittedMembers()) == 0 {
+		return nil
+	}
+	members := make([]int, 0, len(proof.GetCommittedMembers()))
+	seen := make(map[int32]bool, len(proof.GetCommittedMembers()))
+	for _, member := range proof.GetCommittedMembers() {
+		if seen[member] {
+			return fmt.Errorf("duplicate member %d in PG configuration", member)
+		}
+		seen[member] = true
+		members = append(members, int(member))
+	}
+	poolId, pgId := proof.GetPoolId(), proof.GetPgId()
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
 	pgIdStr := strconv.FormatUint(pgId, 10)
@@ -489,22 +486,23 @@ func (c *Cluster) ProcessPgMemberChangeFinish(ctx context.Context, result int, p
 			return fmt.Errorf("immutable PG membership changes are not supported")
 		}
 		if pgConf, gok := poolConf.PoolPgMap.PgMap[pgIdStr]; gok {
-			if result != 0 {
-				if pgConf.PgInState(PgRemapped) {
-					observability.Info(ctx, "PgMemberChangeFinishRequest, pg", poolId, ".", pgId, " in PgRemapped. result ", result)
-				}
+			reporterAssigned := false
+			for _, id := range pgConf.OsdList {
+				reporterAssigned = reporterAssigned || id == int(reporter)
+			}
+			for _, id := range pgConf.NewOsdList {
+				reporterAssigned = reporterAssigned || id == int(reporter)
+			}
+			if !reporterAssigned || !pgConf.PgInState(PgRemapped) ||
+				proof.GetShardId() != pgConf.CoreIndex ||
+				proof.GetCommittedMembershipIndex() <= pgConf.ConfirmedMembershipIndex ||
+				!Compare_arry(pgConf.NewOsdList, members) {
 				return nil
 			}
-
-			shouldFinalize := pgConf.PgInState(PgRemapped) ||
-				!Compare_arry(pgConf.OsdList, osdList) ||
-				len(pgConf.NewOsdList) > 0
-			if !shouldFinalize {
-				return nil
-			}
+			pgConf.ConfirmedMembershipIndex = proof.GetCommittedMembershipIndex()
 
 			observability.Info(ctx, "Finalize pg member change, pg", poolId, ".", pgId,
-				" old osdList ", pgConf.OsdList, " new osdList ", osdList,
+				" old members ", pgConf.OsdList, " new members ", members,
 				" remapped ", pgConf.PgInState(PgRemapped))
 
 			pgConf.UnsetPgState(PgCreating)
@@ -513,7 +511,7 @@ func (c *Cluster) ProcessPgMemberChangeFinish(ctx context.Context, result int, p
 			pgConf.UnsetPgState(PgDown)
 			pgConf.UnsetPgState(PgRemapped)
 
-			state := c.CheckPgState(ctx, osdList, poolConf.PGSize)
+			state := c.CheckPgState(ctx, members, poolConf.PGSize)
 			if state == 0 {
 				pgConf.SetPgState(PgActive)
 			} else if state == PgUndersize {
@@ -523,7 +521,7 @@ func (c *Cluster) ProcessPgMemberChangeFinish(ctx context.Context, result int, p
 			}
 
 			pgConf.Version++
-			pgConf.OsdList = append([]int{}, osdList...)
+			pgConf.OsdList = append([]int{}, members...)
 			pgConf.NewOsdList = pgConf.NewOsdList[:0]
 			if pgConf.NewCoreIndex != math.MaxUint32 {
 				pgConf.CoreIndex = pgConf.NewCoreIndex
@@ -649,14 +647,17 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:         ppc.Mode,
-					Pgid:         int32(pgidToi),
-					Version:      pc.Version,
-					State:        int32(pc.PgState),
-					Coreindex:    pc.CoreIndex,
-					Osdid:        osdlist,
-					Newcoreindex: pc.NewCoreIndex,
-					Newosdid:     newOsdlist,
+					Mode:                     ppc.Mode,
+					Pgid:                     int32(pgidToi),
+					Version:                  pc.Version,
+					State:                    int32(pc.PgState),
+					Coreindex:                pc.CoreIndex,
+					ConfirmedMembershipIndex: pc.ConfirmedMembershipIndex,
+					ObservedLeaderId:         pc.ObservedLeaderID,
+					ObservedLeaderTerm:       pc.ObservedLeaderTerm,
+					Osdid:                    osdlist,
+					Newcoreindex:             pc.NewCoreIndex,
+					Newosdid:                 newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 				gpmr.Pgs[int32(pid)] = pginfos
@@ -699,14 +700,17 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 					newOsdlist = append(newOsdlist, int32(oid))
 				}
 				pi := &msg.PGInfo{
-					Mode:         ppc.Mode,
-					Pgid:         int32(pgidToi),
-					Version:      pc.Version,
-					State:        int32(pc.PgState),
-					Coreindex:    pc.CoreIndex,
-					Osdid:        osdlist,
-					Newcoreindex: pc.NewCoreIndex,
-					Newosdid:     newOsdlist,
+					Mode:                     ppc.Mode,
+					Pgid:                     int32(pgidToi),
+					Version:                  pc.Version,
+					State:                    int32(pc.PgState),
+					Coreindex:                pc.CoreIndex,
+					ConfirmedMembershipIndex: pc.ConfirmedMembershipIndex,
+					ObservedLeaderId:         pc.ObservedLeaderID,
+					ObservedLeaderTerm:       pc.ObservedLeaderTerm,
+					Osdid:                    osdlist,
+					Newcoreindex:             pc.NewCoreIndex,
+					Newosdid:                 newOsdlist,
 				}
 				pginfos.Pi = append(pginfos.Pi, pi)
 			}

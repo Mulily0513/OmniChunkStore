@@ -12,6 +12,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"monitor/cluster"
 	"monitor/config/settings"
@@ -25,6 +26,24 @@ import (
 
 func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.Manager, state *cluster.Cluster) (*msg.Response, error) {
 	switch payload := request.Union.(type) {
+	case *msg.Request_RegisterOsdManagement:
+		id, err := uuid.Parse(payload.RegisterOsdManagement.GetUuid())
+		if err != nil || id == uuid.Nil {
+			return nil, status.Error(codes.InvalidArgument, "expected a nonzero OSD UUID")
+		}
+		endpoint, err := cluster.NormalizeOSDManagementEndpoint(payload.RegisterOsdManagement.GetEndpoint())
+		if err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+		if err := state.RegisterOSDManagement(ctx, id, endpoint); err != nil {
+			if errors.Is(err, cluster.ErrManagementEndpointInUse) {
+				return nil, status.Error(codes.AlreadyExists, err.Error())
+			}
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		return &msg.Response{Union: &msg.Response_OsdManagementRegistration{
+			OsdManagementRegistration: &msg.OSDManagementRegistration{Uuid: id.String(), Endpoint: endpoint},
+		}}, nil
 	case *msg.Request_ConfigRequest:
 		return handleConfig(ctx, managed, payload.ConfigRequest)
 	case *msg.Request_CreatePoolRequest:
@@ -97,162 +116,14 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 
 		return response, nil
 
-	case *msg.Request_ApplyIdRequest:
-		// Access the fields of the ApplyIdRequest
-		observability.Info(ctx, "Received ApplyIdRequest")
-		_uuid := payload.ApplyIdRequest.GetUuid()
-		rc := msg.ApplyIDErrorCode_ApplyIdOk
-		oid := -1
-		_, err := uuid.Parse(_uuid)
-		if err != nil {
-			observability.Error(ctx, "Error received ApplyIdRequest, error uuid:", _uuid)
-			rc = msg.ApplyIDErrorCode_InvalidUUid
-		} else {
-			oid, rc = state.ProcessApplyIDMessage(ctx, _uuid)
-		}
-
-		// Create a ApplyIdResponse
-		response := &msg.Response{
-			Union: &msg.Response_ApplyIdResponse{
-				ApplyIdResponse: &msg.ApplyIDResponse{
-					Id:        int32(oid),
-					Uuid:      _uuid, //we should send the uuid back for redundancy
-					Errorcode: rc,
-				},
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_BootRequest:
-		// Access the fields of the BootRequest
-		id := payload.BootRequest.GetOsdId()
-		uuid := payload.BootRequest.GetUuid()
-
-		//protoc-gen-gogo seems different name here
-		size := payload.BootRequest.GetSize_()
-		sharded_ports := payload.BootRequest.GetShardedPorts()
-		addr := payload.BootRequest.GetAddress()
-		host := payload.BootRequest.GetHost()
-		core_num := payload.BootRequest.GetCoreNum()
-		osd_config := payload.BootRequest.GetConfig()
-		observability.Info(ctx, "Received BootRequest from osd ", id, " address ", addr)
-
-		errnum := state.ProcessBootMessage(ctx, id, uuid, size, sharded_ports, host, addr, core_num, osd_config)
-
-		// Create a BootResponse
-		response := &msg.Response{
-			Union: &msg.Response_BootResponse{
-				BootResponse: &msg.BootResponse{
-					Result: int32(errnum),
-				},
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_LeaderBeElectedRequest:
-		leaderId := payload.LeaderBeElectedRequest.GetLeaderId()
-		poolId := payload.LeaderBeElectedRequest.GetPoolId()
-		pgId := payload.LeaderBeElectedRequest.GetPgId()
-		osdListM := payload.LeaderBeElectedRequest.GetOsdList()
-		newOsdListM := payload.LeaderBeElectedRequest.GetNewOsdList()
-		observability.Info(ctx, "Received LeaderBeElectedRequest, pg ", poolId, ".", pgId)
-
-		var osdList []int
-		var newOsdList []int
-		for _, val := range osdListM {
-			osdList = append(osdList, int(val))
-		}
-		for _, val := range newOsdListM {
-			newOsdList = append(newOsdList, int(val))
-		}
-		isOk := true
-		err := state.ProcessLeaderBeElected(ctx, int(leaderId), poolId, pgId, osdList, newOsdList)
-		if err != nil {
-			isOk = false
-		}
-
-		response := &msg.Response{
-			Union: &msg.Response_LeaderBeElectedResponse{
-				LeaderBeElectedResponse: &msg.LeaderBeElectedResponse{
-					Ok: isOk,
-				},
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_PgMemberChangeFinishRequest:
-		result := payload.PgMemberChangeFinishRequest.GetResult()
-		poolId := payload.PgMemberChangeFinishRequest.GetPoolId()
-		pgId := payload.PgMemberChangeFinishRequest.GetPgId()
-		osdListM := payload.PgMemberChangeFinishRequest.GetOsdList()
-		observability.Info(ctx, "Received PgMemberChangeFinishRequest, pg ", poolId, ".", pgId)
-
-		var osdList []int
-		for _, val := range osdListM {
-			osdList = append(osdList, int(val))
-		}
-		isOk := true
-		err := state.ProcessPgMemberChangeFinish(ctx, int(result), poolId, pgId, osdList)
-		if err != nil {
-			isOk = false
-		}
-
-		response := &msg.Response{
-			Union: &msg.Response_PgMemberChangeFinishResponse{
-				PgMemberChangeFinishResponse: &msg.PgMemberChangeFinishResponse{
-					Ok: isOk,
-				},
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_OsdStopRequest:
-		observability.Info(ctx, "Received StopRequest")
-		id := payload.OsdStopRequest.GetId()
-
-		ok := state.ProcessOsdStopMessage(ctx, id)
-
-		// Create a StopResponse
-		response := &msg.Response{
-			Union: &msg.Response_OsdStopResponse{
-				OsdStopResponse: &msg.OsdStopResponse{
-					Ok: ok,
-				},
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_HeartbeatRequest:
-		observability.Info(ctx, "Received HeartbeatRequest:")
-		observability.Info(ctx, "ID:", payload.HeartbeatRequest.GetId())
-
-		// Create a HeartbeatResponse
-		response := &msg.Response{
-			Union: &msg.Response_HeartbeatResponse{
-				HeartbeatResponse: &msg.HeartbeatResponse{
-					Ok: true,
-				},
-			},
-		}
-
-		return response, nil
-
 	case *msg.Request_GetClusterMapRequest:
 		pv := payload.GetClusterMapRequest.GpmRequest.GetPoolVersions()
 
-		// OSD version vectors describe known pools, not a pool filter. They
-		// must also discover pools created after their initial boot.
-		gpmr, _ := state.ProcessGetPgMapMessage(ctx, pv, payload.GetClusterMapRequest.GomRequest.GetOsdid() > 0)
+		gpmr, _ := state.ProcessGetPgMapMessage(ctx, pv, false)
 
 		cv := payload.GetClusterMapRequest.GomRequest.GetCurrentversion()
-		osdId := payload.GetClusterMapRequest.GomRequest.GetOsdid()
-		odi, mapVersion, rc := state.ProcessGetOsdMapMessage(ctx, cv, osdId)
-		observability.Info(ctx, "Received GetClusterMapRequest from osd ", osdId)
+		odi, mapVersion, rc := state.ProcessGetOsdMapMessage(ctx, cv)
+		observability.Info(ctx, "Received GetClusterMapRequest")
 
 		// Create a GetPgMapResponse
 		response := &msg.Response{
@@ -288,8 +159,7 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 	case *msg.Request_GetOsdmapRequest:
 		observability.Info(ctx, "Received GetOsdMapRequest:")
 		cv := payload.GetOsdmapRequest.GetCurrentversion()
-		osdId := payload.GetOsdmapRequest.GetOsdid()
-		odi, mapVersion, rc := state.ProcessGetOsdMapMessage(ctx, cv, osdId)
+		odi, mapVersion, rc := state.ProcessGetOsdMapMessage(ctx, cv)
 
 		// Create a GetPgMapResponse
 		response := &msg.Response{
@@ -380,23 +250,6 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 		response := &msg.Response{
 			Union: &msg.Response_GetClusterStatusResponse{
 				GetClusterStatusResponse: status,
-			},
-		}
-
-		return response, nil
-
-	case *msg.Request_DataStatisticsRequest:
-		observability.Info(ctx, "Received DataStatisticsRequest")
-
-		data := payload.DataStatisticsRequest.GetData()
-
-		ok := state.PorcessDataStatisticsMessage(ctx, &data)
-
-		response := &msg.Response{
-			Union: &msg.Response_DataStatisticsResponse{
-				DataStatisticsResponse: &msg.DataStatisticsResponse{
-					Ok: ok,
-				},
 			},
 		}
 

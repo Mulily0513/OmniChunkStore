@@ -5,7 +5,6 @@ compile_library(
   SRCS
     pg.cc
     pg_io.cc
-    data_statistics.cc
     runtime.cc
     chunk_state_machine.cc
   DEPS

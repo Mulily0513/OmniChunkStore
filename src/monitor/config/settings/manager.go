@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gogo/protobuf/proto"
 )
 
 const prefix = "/config/settings/"
@@ -149,9 +151,14 @@ func (m *Manager) Apply(ctx context.Context, changes []Change) (int64, error) {
 }
 
 func (m *Manager) Dump(ctx context.Context) (Snapshot, error) {
-	entries, _, err := m.client.GetPrefixSnapshot(ctx, prefix)
+	snapshot, _, err := m.DumpWithRevision(ctx)
+	return snapshot, err
+}
+
+func (m *Manager) DumpWithRevision(ctx context.Context) (Snapshot, int64, error) {
+	entries, revision, err := m.client.GetPrefixSnapshot(ctx, prefix)
 	if err != nil {
-		return Snapshot{}, err
+		return Snapshot{}, 0, err
 	}
 	values := make(map[string]string, len(entries))
 	var rev int64
@@ -165,7 +172,7 @@ func (m *Manager) Dump(ctx context.Context) (Snapshot, error) {
 		}
 		values[strings.TrimPrefix(entry.Key, prefix)] = entry.Value
 	}
-	return Snapshot{Revision: rev, Values: values}, nil
+	return Snapshot{Revision: rev, Values: values}, revision, nil
 }
 
 func (snapshot Snapshot) Effective(instance string) (Snapshot, error) {
@@ -205,12 +212,27 @@ func (m *Manager) Report(ctx context.Context, report msg.ConfigInstanceStatus) e
 		report.AppliedRevision < -1 || report.AppliedRevision > report.ReceivedRevision {
 		return fmt.Errorf("invalid instance configuration status")
 	}
+	key := statusPrefix + report.Instance
+	value, err := m.client.Get(ctx, key)
+	if err != nil && err != metadata.ErrorKeyNotFound {
+		return err
+	}
+	if err == nil {
+		var previous msg.ConfigInstanceStatus
+		if err := json.Unmarshal([]byte(value), &previous); err != nil {
+			return err
+		}
+		previous.ReportedUnix = report.ReportedUnix
+		if proto.Equal(&previous, &report) {
+			return nil
+		}
+	}
 	report.ReportedUnix = time.Now().Unix()
 	data, err := json.Marshal(&report)
 	if err != nil {
 		return err
 	}
-	return m.client.Put(ctx, statusPrefix+report.Instance, string(data))
+	return m.client.Put(ctx, key, string(data))
 }
 
 func (m *Manager) Status(ctx context.Context, instance string) ([]*msg.ConfigInstanceStatus, error) {

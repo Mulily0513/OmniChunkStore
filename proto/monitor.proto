@@ -71,22 +71,12 @@ message DeletePoolResponse{
     bool ok = 1;
 }
 
-message ApplyIDRequest{
-    string uuid = 1;
-}
-
 enum ApplyIDErrorCode
 {
     ApplyIdOk = 0;
     UuidAlreadyExists = 1;
     InvalidUUid = 2;
     InternalError = 3;
-}
-
-message ApplyIDResponse{
-    string uuid = 1;
-    int32 id = 2;
-    ApplyIDErrorCode errorcode = 3;
 }
 
 enum EndpointTransport {
@@ -109,17 +99,6 @@ message ShardCore{
     repeated ShardEndpoint endpoints = 4;
 }
 
-message BootRequest {
-    int32 osd_id = 1;
-    string uuid = 2;
-    int64 size = 3;
-    map<uint32, ShardCore> sharded_ports = 4;
-    string address = 5;
-    string host = 6;
-    uint32 core_num = 7;
-    string config = 8;
-}
-
 message PGInfo {
     int32 pgid = 1;
     int64 version = 2;
@@ -130,6 +109,9 @@ message PGInfo {
     repeated int32 newosdid = 7;
     PoolMode mode = 8;
     reserved 9;
+    uint64 confirmed_membership_index = 10;
+    int32 observed_leader_id = 11;
+    uint64 observed_leader_term = 12;
 }
 
 message PGInfos {
@@ -166,7 +148,8 @@ message GetPgMapResponse {
 }
 
 message GetOsdMapRequest{
-    int32 osdid = 1;
+    reserved 1;
+    reserved "osdid";
     int64 currentversion = 2;
 }
 
@@ -197,48 +180,6 @@ message GetClusterMapResponse {
 }
 
 
-message BootResponse {
-    int32 result = 1;
-}
-
-message OsdStopRequest {
-    int32 id = 1;
-}
-
-
-message OsdStopResponse {
-    bool ok = 1;
-}
-
-message HeartbeatRequest {
-    int32 id = 1;
-}
-message HeartbeatResponse {
-    bool ok = 1;
-}
-
-message LeaderBeElectedRequest {
-    int32 leaderId = 1;
-    uint64 poolId = 2;
-    uint64 pgId = 3;
-    repeated int32 osdList = 4;
-    repeated int32 newOsdList = 5;
-}
-
-message LeaderBeElectedResponse {
-    bool ok = 1;
-}
-
-message PgMemberChangeFinishRequest {
-    int32  result = 1;
-    uint64 poolId = 2;
-    uint64 pgId = 3;
-    repeated int32 osdList = 4;
-}
-
-message PgMemberChangeFinishResponse {
-    bool ok = 1;
-}
 
 message OsdOutRequest {
     int32 osdid = 1;
@@ -325,14 +266,6 @@ message DataStatistics {
     uint64     recovery_obs     = 7;
 }
 
-message DataStatisticsRequest {
-    map<string, DataStatistics>  data = 1;
-}
-
-message DataStatisticsResponse {
-    bool ok = 1;
-}
-
 message OsdConfigRequest {
     int32 osdid = 1;
 }
@@ -401,54 +334,50 @@ message ConfigResponse {
 }
 
 message Request {
+    reserved 1, 2, 3, 6, 15, 16, 22;
+    reserved "boot_request", "osd_stop_request", "heartbeat_request",
+             "apply_id_request", "leader_be_elected_request",
+             "pg_member_change_finish_request", "data_statistics_request";
     oneof union {
-        BootRequest boot_request = 1;
-        OsdStopRequest osd_stop_request = 2;
-        HeartbeatRequest heartbeat_request = 3;
         GetOsdMapRequest get_osdmap_request = 4;
         ListPoolsRequest list_pools_request = 5;
-        ApplyIDRequest apply_id_request = 6;
         CreatePoolRequest create_pool_request = 7;
         GetPgMapRequest get_pgmap_request = 8;
         DeletePoolRequest delete_pool_request = 9;
         GetClusterMapRequest get_cluster_map_request = 10;
-        LeaderBeElectedRequest leader_be_elected_request=15;
-        PgMemberChangeFinishRequest pg_member_change_finish_request=16;
         OsdOutRequest  osd_out_request=17;
         OsdInRequest   osd_in_request=18;
         NoReblanceRequest  no_reblance_request=19;
         NoOutRequest   no_out_request=20;
         GetClusterStatusRequest get_cluster_status_request=21;
-        DataStatisticsRequest   data_statistics_request=22;
         OsdConfigRequest osd_config_request=23;
         GetPgOsdInfoRequest  pg_osd_info_request=24;
         ConfigRequest config_request = 25;
+        RegisterOSDManagementRequest register_osd_management = 26;
     }
 }
 
 message Response {
+    reserved 1, 2, 3, 6, 15, 16, 22;
+    reserved "boot_response", "osd_stop_response", "heartbeat_response",
+             "apply_id_response", "leader_be_elected_response",
+             "pg_member_change_finish_response", "data_statistics_response";
     oneof union {
-        BootResponse boot_response = 1;
-        OsdStopResponse osd_stop_response = 2;
-        HeartbeatResponse heartbeat_response = 3;
         GetOsdMapResponse get_osdmap_response = 4;
         ListPoolsResponse list_pools_response = 5;
-        ApplyIDResponse apply_id_response = 6;
         CreatePoolResponse create_pool_response = 7;
         GetPgMapResponse get_pgmap_response = 8;
         DeletePoolResponse delete_pool_response = 9;
         GetClusterMapResponse get_cluster_map_response = 10;
-        LeaderBeElectedResponse leader_be_elected_response=15;
-        PgMemberChangeFinishResponse pg_member_change_finish_response=16;
         OsdOutResponse osd_out_response=17;
         OsdInResponse osd_in_response=18;
         NoReblanceResponse no_reblance_response=19;
         NoOutResponse  no_out_response=20;
         GetClusterStatusResponse  get_cluster_status_response=21;
-        DataStatisticsResponse    data_statistics_response=22;
         OsdConfigResponse osd_config_response=23;
         GetPgOsdInfoResponse  pg_osd_info_response=24;
         ConfigResponse config_response = 25;
+        OSDManagementRegistration osd_management_registration = 26;
     }
 }
 
@@ -457,4 +386,114 @@ message Response {
 // migrated to gRPC without changing their business semantics in one step.
 service MonitorService {
     rpc Handle(Request) returns (Response);
+}
+
+// OSDControlService is called by the Monitor leader on a preregistered
+// management endpoint. The startup ID is unique per process incarnation.
+service OSDControlService {
+    rpc GetInfo(OSDInfoRequest) returns (OSDInfoReply);
+    rpc GetStatus(OSDStatusRequest) returns (OSDStatusReply);
+    rpc Initialize(InitializeOSDRequest) returns (OSDControlAck);
+    rpc ApplyDesiredState(OSDDesiredState) returns (OSDControlAck);
+}
+
+message OSDInfoRequest {}
+
+message OSDInfoReply {
+    string uuid = 1;
+    string startup_id = 2;
+    uint32 shard_count = 3;
+    int64 device_bytes = 4;
+    string host = 5;
+    map<uint32, ShardCore> endpoints = 6;
+    reserved 7;
+    reserved "monitor_driven";
+    string data_address = 8;
+}
+
+message OSDControlFence {
+    uint64 leader_revision = 1;
+    string osd_uuid = 2;
+    string startup_id = 3;
+}
+
+message InitializeOSDRequest {
+    OSDControlFence fence = 1;
+    int32 osd_id = 2;
+    ConfigResponse config = 3;
+}
+
+message OSDDesiredState {
+    OSDControlFence fence = 1;
+    // The etcd snapshot revision orders whole desired-state envelopes.
+    int64 revision = 2;
+    GetOsdMapResponse osd_map = 3;
+    GetPgMapResponse pg_map = 4;
+    ConfigResponse config = 5;
+}
+
+message OSDControlAck {
+    // A successful acknowledgement means accepted. Observe applied revisions
+    // through GetStatus before assuming the requested state is durable.
+    int64 accepted_revision = 1;
+}
+
+message OSDStatusRequest {
+    // The first page uses an empty cursor and binds the observation generation.
+    string cursor = 1;
+    uint32 page_size = 2;
+    uint64 observation_generation = 3;
+}
+
+enum OSDObservedPGState {
+    OSD_PG_UNKNOWN = 0;
+    OSD_PG_RECOVERED = 1;
+    OSD_PG_ACTIVE = 2;
+    OSD_PG_FROZEN = 3;
+    OSD_PG_DELETING = 4;
+}
+
+message OSDObservedPG {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    uint32 shard_id = 3;
+    uint64 term = 4;
+    int32 leader_id = 5;
+    uint64 committed_membership_index = 6;
+    repeated int32 members = 7;
+    int64 applied_revision = 8;
+    OSDObservedPGState state = 9;
+    repeated int32 committed_members = 10;
+    PoolMode mode = 11;
+}
+
+message OSDShardStatus {
+    uint32 shard_id = 1;
+    uint64 progress = 2;
+    bool ready = 3;
+}
+
+message OSDStatusReply {
+    string startup_id = 1;
+    int32 osd_id = 2;
+    bool ready = 3;
+    int64 applied_revision = 4;
+    int64 applied_config_revision = 5;
+    repeated OSDShardStatus shards = 6;
+    repeated OSDObservedPG pgs = 7;
+    string next_cursor = 8;
+    uint64 observation_generation = 9;
+    DataStatistics cumulative_io = 10;
+    ConfigInstanceStatus config_status = 11;
+}
+
+
+message RegisterOSDManagementRequest {
+    string uuid = 1;
+    string endpoint = 2;
+}
+
+message OSDManagementRegistration {
+    string uuid = 1;
+    string endpoint = 2;
 }

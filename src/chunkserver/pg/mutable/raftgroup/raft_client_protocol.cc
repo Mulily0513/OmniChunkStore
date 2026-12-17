@@ -11,64 +11,6 @@
 #include "pg/mutable/raftgroup/raft.h"
 #include "pg/mutable/raftgroup/raft_client_protocol.h"
 #include "pg/mutable/raftgroup/pg_group.h"
-#include "transport/generated/internal_osd.pb.h"
-
-namespace {
-
-class create_pg_msg_source {
-public:
-    create_pg_msg_source(
-      osd::create_pg_request* request,
-      uint32_t shard_id,
-      int32_t target_node_id,
-      std::shared_ptr<msg::rpc_connection> conn,
-      std::function<void(int)> cb,
-      raft_client_protocol* rcp)
-      : _request(request)
-      , _shard_id(shard_id)
-      , _target_node_id(target_node_id)
-      , _conn(std::move(conn))
-      , _cb(std::move(cb))
-      , _rcp(rcp) {}
-
-    ~create_pg_msg_source() {
-        if (_request) {
-            delete _request;
-        }
-    }
-
-    void process_response() {
-        auto& core_shard = core_sharded::get_core_sharded();
-        const auto rc = core_shard.invoke_on(
-          _shard_id,
-          [this]() {
-            int result = response.state();
-            if (ctrlr.Failed()) {
-                _rcp->retire_connect(_shard_id, _target_node_id, _conn);
-                result = err::PEER_NOT_CONNECTED;
-            }
-            if (_cb) {
-                _cb(result);
-            }
-            delete this;
-          });
-        if (rc)
-            delete this;
-    }
-
-    msg::rpc_controller ctrlr;
-    osd::create_pg_response response;
-
-private:
-    osd::create_pg_request* _request;
-    uint32_t _shard_id;
-    int32_t _target_node_id;
-    std::shared_ptr<msg::rpc_connection> _conn;
-    std::function<void(int)> _cb;
-    raft_client_protocol* _rcp;
-};
-
-} // namespace
 
 bool raft_can_receive_reply(raft_server_t& raft) {
     const auto state = raft.raft_get_op_state();
@@ -114,7 +56,7 @@ void heartbeat_source::process_response() {
             const auto& request = _request->heartbeats(i);
             if (failed || i >= response.meta_size() ||
                 !valid_append_confirmation(response.meta(i), request.term(), request.prev_log_idx(), 0, _target_node_id)) {
-                if (auto node = raft->raft_get_node(_target_node_id)) node->raft_set_suppress_heartbeats(false);
+                if (auto node = raft->raft_get_cfg_node(_target_node_id)) node->raft_set_suppress_heartbeats(false);
             } else {
                 raft->raft_process_appendentries_reply(response.mutable_meta(i), true);
             }
@@ -188,32 +130,6 @@ int raft_client_protocol::send_appendentries(raft_server_t *raft, int32_t target
             &common_msg_source<msg_appendentries_t, msg_appendentries_response_t>::process_response);
     rpc_service_raft_Stub stub(connection.get());
     stub.append_entries(&source->ctrlr, request, &source->response, done);
-    return err::E_SUCCESS;
-}
-
-int raft_client_protocol::send_create_pg(
-  int32_t target_node_id,
-  uint64_t pool_id,
-  uint64_t pg_id,
-  int64_t revision_id,
-  std::function<void(int)> cb) {
-    auto shard_id = _get_shard_id();
-    auto conn = _cache->get_connect(shard_id, target_node_id);
-    if (!conn) {
-        SPDK_INFOLOG(pg_group, "pg %lu.%lu not connect to node %d in shard %u\n",
-                     pool_id, pg_id, target_node_id, shard_id);
-        return err::PEER_NOT_CONNECTED;
-    }
-
-    auto* request = new osd::create_pg_request();
-    request->set_pool_id(pool_id);
-    request->set_pg_id(pg_id);
-    request->set_vision_id(revision_id);
-
-    auto* source = new create_pg_msg_source(request, shard_id, target_node_id, conn, std::move(cb), this);
-    auto* done = google::protobuf::NewCallback(source, &create_pg_msg_source::process_response);
-    osd::internal_rpc_service_osd_Stub stub(conn.get());
-    stub.process_create_pg(&source->ctrlr, request, &source->response, done);
     return err::E_SUCCESS;
 }
 

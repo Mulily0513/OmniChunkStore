@@ -42,6 +42,9 @@ func (c *client) listChunks(ctx context.Context, poolID uint64, prefix, marker s
 				return err
 			})
 			if err != nil {
+				if transport.ShouldRetry(err) {
+					c.routing.Invalidate(poolID)
+				}
 				return err
 			}
 			pages := make([]*datapb.ListReply, 0, len(targets))
