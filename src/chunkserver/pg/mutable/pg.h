@@ -32,6 +32,7 @@ public:
     void change_membership(const std::vector<pg::osd_info_t>&, utils::context*);
     pg::pg_info_type recovery_info() const;
     int request_status() const;
+    void observe_leader(osd::leader_hint&) const;
     int stat(const std::string& object_name, uint32_t* size);
     int list(const std::string& prefix, const std::string& marker, uint32_t limit,
              std::vector<object_store::object_info>* entries, bool* has_more);

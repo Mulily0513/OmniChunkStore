@@ -256,10 +256,12 @@ func (m *ImmutableReplicaRequest) GetTargetOsd() int32 {
 }
 
 type WriteReply struct {
-	State                int32    `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
-	XXX_NoUnkeyedLiteral struct{} `json:"-"`
-	XXX_unrecognized     []byte   `json:"-"`
-	XXX_sizecache        int32    `json:"-"`
+	State                int32       `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
+	NotAdmitted          bool        `protobuf:"varint,2,opt,name=not_admitted,json=notAdmitted,proto3" json:"not_admitted,omitempty"`
+	Leader               *LeaderHint `protobuf:"bytes,3,opt,name=leader,proto3" json:"leader,omitempty"`
+	XXX_NoUnkeyedLiteral struct{}    `json:"-"`
+	XXX_unrecognized     []byte      `json:"-"`
+	XXX_sizecache        int32       `json:"-"`
 }
 
 func (m *WriteReply) Reset()         { *m = WriteReply{} }
@@ -300,6 +302,20 @@ func (m *WriteReply) GetState() int32 {
 		return m.State
 	}
 	return 0
+}
+
+func (m *WriteReply) GetNotAdmitted() bool {
+	if m != nil {
+		return m.NotAdmitted
+	}
+	return false
+}
+
+func (m *WriteReply) GetLeader() *LeaderHint {
+	if m != nil {
+		return m.Leader
+	}
+	return nil
 }
 
 type ReadRequest struct {
@@ -524,11 +540,13 @@ func (m *DeleteRequest) GetTraceparent() string {
 }
 
 type DeleteReply struct {
-	State                int32    `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
-	Str                  []byte   `protobuf:"bytes,2,opt,name=str,proto3" json:"str,omitempty"`
-	XXX_NoUnkeyedLiteral struct{} `json:"-"`
-	XXX_unrecognized     []byte   `json:"-"`
-	XXX_sizecache        int32    `json:"-"`
+	State                int32       `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
+	Str                  []byte      `protobuf:"bytes,2,opt,name=str,proto3" json:"str,omitempty"`
+	NotAdmitted          bool        `protobuf:"varint,3,opt,name=not_admitted,json=notAdmitted,proto3" json:"not_admitted,omitempty"`
+	Leader               *LeaderHint `protobuf:"bytes,4,opt,name=leader,proto3" json:"leader,omitempty"`
+	XXX_NoUnkeyedLiteral struct{}    `json:"-"`
+	XXX_unrecognized     []byte      `json:"-"`
+	XXX_sizecache        int32       `json:"-"`
 }
 
 func (m *DeleteReply) Reset()         { *m = DeleteReply{} }
@@ -574,6 +592,20 @@ func (m *DeleteReply) GetState() int32 {
 func (m *DeleteReply) GetStr() []byte {
 	if m != nil {
 		return m.Str
+	}
+	return nil
+}
+
+func (m *DeleteReply) GetNotAdmitted() bool {
+	if m != nil {
+		return m.NotAdmitted
+	}
+	return false
+}
+
+func (m *DeleteReply) GetLeader() *LeaderHint {
+	if m != nil {
+		return m.Leader
 	}
 	return nil
 }
@@ -925,6 +957,171 @@ func (m *ListReply) GetHasMore() bool {
 	return false
 }
 
+type LeaderHint struct {
+	OsdId                int32    `protobuf:"varint,1,opt,name=osd_id,json=osdId,proto3" json:"osd_id,omitempty"`
+	Term                 uint64   `protobuf:"varint,2,opt,name=term,proto3" json:"term,omitempty"`
+	XXX_NoUnkeyedLiteral struct{} `json:"-"`
+	XXX_unrecognized     []byte   `json:"-"`
+	XXX_sizecache        int32    `json:"-"`
+}
+
+func (m *LeaderHint) Reset()         { *m = LeaderHint{} }
+func (m *LeaderHint) String() string { return proto.CompactTextString(m) }
+func (*LeaderHint) ProtoMessage()    {}
+func (*LeaderHint) Descriptor() ([]byte, []int) {
+	return fileDescriptor_5e8288f460907ec8, []int{12}
+}
+func (m *LeaderHint) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *LeaderHint) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_LeaderHint.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *LeaderHint) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_LeaderHint.Merge(m, src)
+}
+func (m *LeaderHint) XXX_Size() int {
+	return m.Size()
+}
+func (m *LeaderHint) XXX_DiscardUnknown() {
+	xxx_messageInfo_LeaderHint.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_LeaderHint proto.InternalMessageInfo
+
+func (m *LeaderHint) GetOsdId() int32 {
+	if m != nil {
+		return m.OsdId
+	}
+	return 0
+}
+
+func (m *LeaderHint) GetTerm() uint64 {
+	if m != nil {
+		return m.Term
+	}
+	return 0
+}
+
+type LookupLeaderRequest struct {
+	PoolId               uint64   `protobuf:"varint,1,opt,name=pool_id,json=poolId,proto3" json:"pool_id,omitempty"`
+	PgId                 uint64   `protobuf:"varint,2,opt,name=pg_id,json=pgId,proto3" json:"pg_id,omitempty"`
+	XXX_NoUnkeyedLiteral struct{} `json:"-"`
+	XXX_unrecognized     []byte   `json:"-"`
+	XXX_sizecache        int32    `json:"-"`
+}
+
+func (m *LookupLeaderRequest) Reset()         { *m = LookupLeaderRequest{} }
+func (m *LookupLeaderRequest) String() string { return proto.CompactTextString(m) }
+func (*LookupLeaderRequest) ProtoMessage()    {}
+func (*LookupLeaderRequest) Descriptor() ([]byte, []int) {
+	return fileDescriptor_5e8288f460907ec8, []int{13}
+}
+func (m *LookupLeaderRequest) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *LookupLeaderRequest) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_LookupLeaderRequest.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *LookupLeaderRequest) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_LookupLeaderRequest.Merge(m, src)
+}
+func (m *LookupLeaderRequest) XXX_Size() int {
+	return m.Size()
+}
+func (m *LookupLeaderRequest) XXX_DiscardUnknown() {
+	xxx_messageInfo_LookupLeaderRequest.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_LookupLeaderRequest proto.InternalMessageInfo
+
+func (m *LookupLeaderRequest) GetPoolId() uint64 {
+	if m != nil {
+		return m.PoolId
+	}
+	return 0
+}
+
+func (m *LookupLeaderRequest) GetPgId() uint64 {
+	if m != nil {
+		return m.PgId
+	}
+	return 0
+}
+
+type LookupLeaderReply struct {
+	State                int32       `protobuf:"varint,1,opt,name=state,proto3" json:"state,omitempty"`
+	Leader               *LeaderHint `protobuf:"bytes,2,opt,name=leader,proto3" json:"leader,omitempty"`
+	XXX_NoUnkeyedLiteral struct{}    `json:"-"`
+	XXX_unrecognized     []byte      `json:"-"`
+	XXX_sizecache        int32       `json:"-"`
+}
+
+func (m *LookupLeaderReply) Reset()         { *m = LookupLeaderReply{} }
+func (m *LookupLeaderReply) String() string { return proto.CompactTextString(m) }
+func (*LookupLeaderReply) ProtoMessage()    {}
+func (*LookupLeaderReply) Descriptor() ([]byte, []int) {
+	return fileDescriptor_5e8288f460907ec8, []int{14}
+}
+func (m *LookupLeaderReply) XXX_Unmarshal(b []byte) error {
+	return m.Unmarshal(b)
+}
+func (m *LookupLeaderReply) XXX_Marshal(b []byte, deterministic bool) ([]byte, error) {
+	if deterministic {
+		return xxx_messageInfo_LookupLeaderReply.Marshal(b, m, deterministic)
+	} else {
+		b = b[:cap(b)]
+		n, err := m.MarshalToSizedBuffer(b)
+		if err != nil {
+			return nil, err
+		}
+		return b[:n], nil
+	}
+}
+func (m *LookupLeaderReply) XXX_Merge(src proto.Message) {
+	xxx_messageInfo_LookupLeaderReply.Merge(m, src)
+}
+func (m *LookupLeaderReply) XXX_Size() int {
+	return m.Size()
+}
+func (m *LookupLeaderReply) XXX_DiscardUnknown() {
+	xxx_messageInfo_LookupLeaderReply.DiscardUnknown(m)
+}
+
+var xxx_messageInfo_LookupLeaderReply proto.InternalMessageInfo
+
+func (m *LookupLeaderReply) GetState() int32 {
+	if m != nil {
+		return m.State
+	}
+	return 0
+}
+
+func (m *LookupLeaderReply) GetLeader() *LeaderHint {
+	if m != nil {
+		return m.Leader
+	}
+	return nil
+}
+
 func init() {
 	proto.RegisterEnum("osd.ImmutableReplicaRequest_Operation", ImmutableReplicaRequest_Operation_name, ImmutableReplicaRequest_Operation_value)
 	proto.RegisterType((*WriteRequest)(nil), "osd.write_request")
@@ -939,57 +1136,68 @@ func init() {
 	proto.RegisterType((*ListRequest)(nil), "osd.list_request")
 	proto.RegisterType((*ListEntry)(nil), "osd.list_entry")
 	proto.RegisterType((*ListReply)(nil), "osd.list_reply")
+	proto.RegisterType((*LeaderHint)(nil), "osd.leader_hint")
+	proto.RegisterType((*LookupLeaderRequest)(nil), "osd.lookup_leader_request")
+	proto.RegisterType((*LookupLeaderReply)(nil), "osd.lookup_leader_reply")
 }
 
 func init() { proto.RegisterFile("chunkserver.proto", fileDescriptor_5e8288f460907ec8) }
 
 var fileDescriptor_5e8288f460907ec8 = []byte{
-	// 720 bytes of a gzipped FileDescriptorProto
-	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xc4, 0x55, 0xcd, 0x6e, 0xd3, 0x40,
-	0x10, 0x66, 0x13, 0xe7, 0x6f, 0xf2, 0xe7, 0x6c, 0x51, 0x71, 0x23, 0x51, 0x22, 0x73, 0x20, 0x5c,
-	0x72, 0x08, 0x6a, 0xe1, 0x0a, 0x34, 0x95, 0x52, 0x41, 0x5b, 0x99, 0xf6, 0x1c, 0x6d, 0xed, 0x6d,
-	0x62, 0x6a, 0x67, 0xcd, 0xee, 0x16, 0x28, 0x27, 0x78, 0x11, 0xce, 0x1c, 0x78, 0x10, 0x2e, 0x48,
-	0x1c, 0x39, 0xa2, 0x3e, 0x06, 0x27, 0xb4, 0x6b, 0x27, 0x71, 0xd2, 0xa6, 0x48, 0x88, 0xc2, 0xcd,
-	0xf3, 0x79, 0x67, 0xe7, 0x9b, 0x99, 0x6f, 0x66, 0xa1, 0xe1, 0x8e, 0x4e, 0xc7, 0x27, 0x82, 0xf2,
-	0xd7, 0x94, 0x77, 0x22, 0xce, 0x24, 0xc3, 0x59, 0x26, 0x3c, 0xfb, 0x33, 0x82, 0xea, 0x1b, 0xee,
-	0x4b, 0x3a, 0xe0, 0xf4, 0xd5, 0x29, 0x15, 0x12, 0xdf, 0x82, 0x42, 0xc4, 0x58, 0x30, 0xf0, 0x3d,
-	0x0b, 0xb5, 0x50, 0xdb, 0x70, 0xf2, 0xca, 0xec, 0x7b, 0x78, 0x05, 0x72, 0xd1, 0x50, 0xc1, 0x19,
-	0x0d, 0x1b, 0xd1, 0xb0, 0xef, 0xe1, 0x3b, 0x50, 0x66, 0x47, 0x2f, 0xa9, 0x2b, 0x07, 0x63, 0x12,
-	0x52, 0x2b, 0xdb, 0x42, 0xed, 0x8a, 0x03, 0x31, 0xb4, 0x4b, 0x42, 0x8a, 0x57, 0x21, 0xcf, 0x8e,
-	0x8f, 0x05, 0x95, 0x96, 0x11, 0xdf, 0x16, 0x5b, 0x18, 0x83, 0xe1, 0x11, 0x49, 0xac, 0x9c, 0xf6,
-	0xd0, 0xdf, 0xb8, 0x05, 0x65, 0xc9, 0x89, 0x4b, 0x23, 0xc2, 0xe9, 0x58, 0x5a, 0xf9, 0x16, 0x6a,
-	0x97, 0x9c, 0x34, 0x64, 0xff, 0xcc, 0xc0, 0x9a, 0x1f, 0x86, 0xa7, 0x92, 0x1c, 0x05, 0x8a, 0x72,
-	0x14, 0xf8, 0x2e, 0xb9, 0x2e, 0xea, 0x13, 0x8a, 0x46, 0x8a, 0xe2, 0x36, 0x94, 0x58, 0x44, 0x39,
-	0x91, 0x3e, 0x1b, 0x6b, 0xee, 0xb5, 0x6e, 0xbb, 0xc3, 0x84, 0xd7, 0x59, 0xca, 0xaa, 0xb3, 0x37,
-	0x39, 0xef, 0xcc, 0x5c, 0xf1, 0x4d, 0xc8, 0xd1, 0x88, 0xb9, 0x23, 0x9d, 0xa4, 0xe1, 0xc4, 0x86,
-	0x2a, 0x96, 0x18, 0x91, 0xee, 0xc6, 0xa6, 0x55, 0xd4, 0x31, 0x13, 0x6b, 0xb1, 0x30, 0xa5, 0x0b,
-	0x85, 0xc1, 0xb7, 0x01, 0x24, 0xe1, 0x43, 0x2a, 0x07, 0x4c, 0x78, 0x56, 0xb5, 0x85, 0xda, 0x39,
-	0xa7, 0x14, 0x23, 0x7b, 0xc2, 0xb3, 0x1f, 0x42, 0x69, 0x4a, 0x03, 0xd7, 0xa1, 0x7c, 0xb8, 0xfb,
-	0x62, 0xbf, 0xf7, 0xb4, 0xbf, 0xdd, 0xef, 0x6d, 0x99, 0x37, 0x70, 0x01, 0xb2, 0xfb, 0x87, 0x07,
-	0x66, 0x03, 0x03, 0xe4, 0xb7, 0x7a, 0xcf, 0x7a, 0x07, 0x3d, 0x13, 0xdb, 0x46, 0x11, 0x99, 0xe6,
-	0x8e, 0x51, 0x2c, 0x98, 0xc5, 0x1d, 0xa3, 0x08, 0x66, 0xd5, 0xbe, 0x0b, 0xe5, 0x89, 0x54, 0xa2,
-	0xe0, 0x4c, 0xa5, 0x20, 0x24, 0x91, 0x54, 0xd7, 0x3a, 0xe7, 0xc4, 0x86, 0xfd, 0x1d, 0x41, 0x85,
-	0x53, 0xe2, 0xfd, 0x6b, 0x3d, 0xad, 0x42, 0x3e, 0xa0, 0xe3, 0xa1, 0x1c, 0xe9, 0xae, 0x18, 0x4e,
-	0x62, 0xfd, 0x5e, 0x53, 0xf8, 0x1e, 0xd4, 0x67, 0xcd, 0x8b, 0x9b, 0x52, 0xd0, 0x57, 0xd4, 0xa6,
-	0x70, 0x4f, 0xa1, 0xf6, 0x26, 0x40, 0x92, 0xd9, 0xd2, 0xf4, 0xa7, 0x9a, 0xc9, 0xcc, 0x34, 0x63,
-	0x7f, 0x40, 0x50, 0xf3, 0x68, 0x40, 0xaf, 0x6f, 0xc8, 0x16, 0x92, 0x34, 0x2e, 0x0e, 0xce, 0x26,
-	0x54, 0xa6, 0x14, 0x96, 0xb3, 0x37, 0x21, 0x2b, 0x24, 0x4f, 0xc8, 0xab, 0x4f, 0xfb, 0x13, 0x82,
-	0x8a, 0xfa, 0xf7, 0xdf, 0x98, 0x5f, 0xd6, 0x9e, 0xdc, 0xb2, 0xf6, 0x24, 0x4c, 0xaf, 0x6c, 0x8f,
-	0xf0, 0xdf, 0x51, 0xcd, 0xb1, 0xea, 0xe8, 0x6f, 0xfb, 0x2b, 0x82, 0x4a, 0xe0, 0x8b, 0x3f, 0x4d,
-	0x71, 0x15, 0xf2, 0x11, 0xa7, 0xc7, 0xfe, 0xdb, 0x24, 0xbb, 0xc4, 0x52, 0x78, 0x48, 0xf8, 0x09,
-	0xe5, 0xc9, 0xfe, 0x48, 0x2c, 0x45, 0x2c, 0xf0, 0x43, 0x5f, 0xea, 0x2c, 0xaa, 0x4e, 0x6c, 0xfc,
-	0x4d, 0x99, 0x3e, 0x06, 0xd0, 0xe9, 0xd0, 0xb1, 0xe4, 0x67, 0x8b, 0x1d, 0x40, 0x97, 0x6d, 0xb9,
-	0x0b, 0x25, 0x19, 0x25, 0x57, 0x5c, 0x55, 0xca, 0xfb, 0x50, 0x50, 0x11, 0x7c, 0x2a, 0xac, 0x4c,
-	0x2b, 0xdb, 0x2e, 0x77, 0xeb, 0x7a, 0x0f, 0xce, 0x42, 0x3b, 0x93, 0xff, 0x78, 0x0d, 0x8a, 0x23,
-	0x22, 0x06, 0x21, 0xe3, 0xb1, 0x04, 0x8a, 0x4e, 0x61, 0x44, 0xc4, 0x73, 0xc6, 0x69, 0xf7, 0x63,
-	0x06, 0xea, 0x3c, 0x72, 0x07, 0xea, 0x65, 0xf2, 0x5d, 0xaa, 0xb6, 0x17, 0xde, 0x80, 0x6a, 0xc4,
-	0x99, 0x4b, 0x85, 0x18, 0xe8, 0x7d, 0x83, 0xb1, 0xbe, 0x79, 0xee, 0x99, 0x6a, 0x9a, 0x73, 0x98,
-	0xa2, 0xd9, 0x85, 0xca, 0xc4, 0x4d, 0x8d, 0x29, 0x6e, 0xe8, 0x13, 0xe9, 0x5d, 0xd4, 0xac, 0xa7,
-	0x21, 0xe5, 0xf3, 0x08, 0x6a, 0x13, 0x9f, 0x78, 0x3c, 0xf0, 0x8a, 0x3e, 0x32, 0x3f, 0xae, 0xcd,
-	0xc6, 0x3c, 0xb8, 0x10, 0x4d, 0xd5, 0x23, 0x89, 0x96, 0x1e, 0x95, 0x24, 0x5a, 0x4a, 0x93, 0x29,
-	0x1f, 0x55, 0xa6, 0xc4, 0x27, 0xad, 0xbd, 0x66, 0x3d, 0x0d, 0x45, 0xc1, 0xd9, 0x93, 0xfa, 0x97,
-	0xf3, 0x75, 0xf4, 0xed, 0x7c, 0x1d, 0xfd, 0x38, 0x5f, 0x47, 0xef, 0x11, 0x3a, 0xca, 0xeb, 0xd7,
-	0xfb, 0xc1, 0xaf, 0x00, 0x00, 0x00, 0xff, 0xff, 0x35, 0xd8, 0xf5, 0xaf, 0xd2, 0x07, 0x00, 0x00,
+	// 846 bytes of a gzipped FileDescriptorProto
+	0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0xff, 0xc4, 0x56, 0x4f, 0x6f, 0xdc, 0x44,
+	0x14, 0x67, 0x76, 0xbd, 0xff, 0x9e, 0xbd, 0x59, 0x67, 0x42, 0x83, 0xbb, 0x12, 0x61, 0xf1, 0x85,
+	0xe5, 0x92, 0xc3, 0xa2, 0x96, 0x5e, 0x0b, 0x75, 0xa5, 0xad, 0xa0, 0xad, 0x4c, 0x73, 0xb6, 0x26,
+	0xf6, 0x24, 0x36, 0xb1, 0x3d, 0x66, 0x66, 0x02, 0x84, 0x13, 0x88, 0x2f, 0xc3, 0x81, 0x0f, 0xc2,
+	0x05, 0x89, 0x23, 0x47, 0x14, 0x89, 0x2f, 0xc1, 0x09, 0xcd, 0x78, 0x9c, 0x78, 0x37, 0xd9, 0xad,
+	0x54, 0x11, 0x7a, 0x9b, 0xf7, 0xf3, 0xbc, 0x79, 0xbf, 0xf7, 0x7b, 0x6f, 0x9e, 0x07, 0x76, 0xe3,
+	0xf4, 0xbc, 0x3c, 0x13, 0x94, 0x7f, 0x4b, 0xf9, 0x61, 0xc5, 0x99, 0x64, 0xb8, 0xcb, 0x44, 0xe2,
+	0xff, 0x8a, 0x60, 0xfc, 0x1d, 0xcf, 0x24, 0x8d, 0x38, 0xfd, 0xe6, 0x9c, 0x0a, 0x89, 0xdf, 0x83,
+	0x41, 0xc5, 0x58, 0x1e, 0x65, 0x89, 0x87, 0x66, 0x68, 0x6e, 0x85, 0x7d, 0x65, 0x2e, 0x13, 0xbc,
+	0x07, 0xbd, 0xea, 0x54, 0xc1, 0x1d, 0x0d, 0x5b, 0xd5, 0xe9, 0x32, 0xc1, 0x1f, 0x80, 0xcd, 0x8e,
+	0xbf, 0xa6, 0xb1, 0x8c, 0x4a, 0x52, 0x50, 0xaf, 0x3b, 0x43, 0x73, 0x27, 0x84, 0x1a, 0x7a, 0x4e,
+	0x0a, 0x8a, 0xf7, 0xa1, 0xcf, 0x4e, 0x4e, 0x04, 0x95, 0x9e, 0x55, 0x9f, 0x56, 0x5b, 0x18, 0x83,
+	0x95, 0x10, 0x49, 0xbc, 0x9e, 0xf6, 0xd0, 0x6b, 0x3c, 0x03, 0x5b, 0x72, 0x12, 0xd3, 0x8a, 0x70,
+	0x5a, 0x4a, 0xaf, 0x3f, 0x43, 0xf3, 0x51, 0xd8, 0x86, 0xfc, 0x7f, 0x3a, 0x70, 0x3f, 0x2b, 0x8a,
+	0x73, 0x49, 0x8e, 0x73, 0x45, 0xb9, 0xca, 0xb3, 0x98, 0xdc, 0x15, 0xf5, 0x86, 0xa2, 0xd5, 0xa2,
+	0xf8, 0x14, 0x46, 0xac, 0xa2, 0x9c, 0xc8, 0x8c, 0x95, 0x9a, 0xfb, 0xce, 0x62, 0x7e, 0xc8, 0x44,
+	0x72, 0xb8, 0x91, 0xd5, 0xe1, 0x8b, 0x66, 0x7f, 0x78, 0xed, 0x8a, 0xdf, 0x85, 0x1e, 0xad, 0x58,
+	0x9c, 0xea, 0x24, 0xad, 0xb0, 0x36, 0x94, 0x58, 0x22, 0x25, 0x8b, 0x07, 0x0f, 0xbd, 0xa1, 0x8e,
+	0x69, 0xac, 0x75, 0x61, 0x46, 0x37, 0x84, 0xc1, 0xef, 0x03, 0x48, 0xc2, 0x4f, 0xa9, 0x8c, 0x98,
+	0x48, 0xbc, 0xf1, 0x0c, 0xcd, 0x7b, 0xe1, 0xa8, 0x46, 0x5e, 0x88, 0xc4, 0xff, 0x14, 0x46, 0x57,
+	0x34, 0xf0, 0x04, 0xec, 0xa3, 0xe7, 0x5f, 0xbd, 0x0c, 0x3e, 0x5f, 0x3e, 0x5d, 0x06, 0x4f, 0xdc,
+	0x77, 0xf0, 0x00, 0xba, 0x2f, 0x8f, 0x5e, 0xb9, 0xbb, 0x18, 0xa0, 0xff, 0x24, 0xf8, 0x22, 0x78,
+	0x15, 0xb8, 0xd8, 0xb7, 0x86, 0xc8, 0x75, 0x9f, 0x59, 0xc3, 0x81, 0x3b, 0x7c, 0x66, 0x0d, 0xc1,
+	0x1d, 0xfb, 0x15, 0xd8, 0x4d, 0xab, 0x54, 0xf9, 0x85, 0x4a, 0x41, 0x48, 0x22, 0xa9, 0xd6, 0xba,
+	0x17, 0xd6, 0x06, 0xfe, 0x10, 0x9c, 0x92, 0xc9, 0x88, 0x24, 0x45, 0x26, 0x25, 0xad, 0x15, 0x1f,
+	0x86, 0x76, 0xc9, 0xe4, 0x63, 0x03, 0xe1, 0x39, 0xf4, 0x73, 0x4a, 0x12, 0xca, 0xb5, 0xe6, 0xf6,
+	0xc2, 0xd5, 0x02, 0xd6, 0x50, 0x94, 0x66, 0xa5, 0x0c, 0xcd, 0x77, 0xff, 0x4f, 0x04, 0x0e, 0xa7,
+	0x24, 0xf9, 0xbf, 0x9b, 0x73, 0x5f, 0x31, 0x2c, 0x4f, 0x65, 0xaa, 0x4b, 0x6c, 0x85, 0xc6, 0x7a,
+	0x7d, 0x83, 0xe2, 0x8f, 0x60, 0x72, 0xdd, 0x09, 0x75, 0x85, 0x07, 0xfa, 0x88, 0x9d, 0x2b, 0x38,
+	0x50, 0xa8, 0xff, 0x10, 0xc0, 0x64, 0xb6, 0x59, 0xcb, 0xa6, 0x01, 0x3b, 0xd7, 0x0d, 0xe8, 0xff,
+	0x84, 0x60, 0x27, 0xa1, 0x39, 0xbd, 0xbb, 0x1b, 0xbb, 0x96, 0xa4, 0x75, 0xf3, 0x16, 0xfe, 0x8c,
+	0xc0, 0xb9, 0xe2, 0xb0, 0x99, 0xbe, 0x0b, 0x5d, 0x21, 0xb9, 0x61, 0xaf, 0x96, 0x37, 0x9a, 0xa3,
+	0xbb, 0xad, 0x39, 0xac, 0xd7, 0x34, 0xc7, 0x2f, 0x08, 0x1c, 0x15, 0xe8, 0xad, 0xe9, 0x70, 0x5b,
+	0xb1, 0x7b, 0x9b, 0x8a, 0x6d, 0x98, 0x6e, 0x2d, 0xb6, 0xc8, 0x7e, 0xa0, 0x9a, 0xe3, 0x38, 0xd4,
+	0x6b, 0xff, 0x77, 0x04, 0x4e, 0x9e, 0x89, 0x37, 0x4d, 0x71, 0x1f, 0xfa, 0x15, 0xa7, 0x27, 0xd9,
+	0xf7, 0x26, 0x3b, 0x63, 0x29, 0xbc, 0x20, 0xfc, 0xcc, 0x68, 0xec, 0x84, 0xc6, 0x52, 0xc4, 0xf2,
+	0xac, 0xc8, 0xa4, 0xce, 0x62, 0x1c, 0xd6, 0xc6, 0x7f, 0xd9, 0xf4, 0x8f, 0x01, 0x74, 0x3a, 0xb4,
+	0x94, 0xfc, 0x62, 0xbd, 0x02, 0xe8, 0xb6, 0x01, 0x7c, 0x43, 0x92, 0xd4, 0x1c, 0xb1, 0x4d, 0xca,
+	0x8f, 0x61, 0xa0, 0x22, 0x64, 0x54, 0x78, 0x9d, 0x59, 0x77, 0x6e, 0x2f, 0x26, 0x75, 0x13, 0x5d,
+	0x85, 0x0e, 0x9b, 0xef, 0xf8, 0x3e, 0x0c, 0x53, 0x22, 0xa2, 0x82, 0x71, 0x6a, 0xba, 0x71, 0x90,
+	0x12, 0xf1, 0x25, 0xe3, 0xd4, 0x7f, 0x04, 0x76, 0xab, 0xed, 0xf0, 0x3d, 0xe8, 0x33, 0x91, 0x34,
+	0xca, 0xf7, 0xc2, 0x1e, 0x13, 0xc9, 0x32, 0x51, 0x1c, 0x25, 0xe5, 0x45, 0xa3, 0xbb, 0x5a, 0xfb,
+	0x01, 0xdc, 0xcb, 0x19, 0x3b, 0x3b, 0xaf, 0x22, 0x73, 0xc0, 0x1b, 0x95, 0xcf, 0x3f, 0x82, 0xbd,
+	0xf5, 0x63, 0x36, 0xe7, 0x7c, 0x7d, 0x6f, 0x3a, 0xdb, 0xef, 0xcd, 0xe2, 0xef, 0x0e, 0x4c, 0x78,
+	0x15, 0x47, 0xea, 0x31, 0x90, 0xc5, 0x54, 0xfd, 0x30, 0xf0, 0x03, 0x18, 0x57, 0x9c, 0xc5, 0x54,
+	0x88, 0x48, 0x8f, 0x78, 0x8c, 0xb5, 0xfb, 0xca, 0xcb, 0x60, 0xea, 0xae, 0x60, 0x8a, 0xca, 0x02,
+	0x9c, 0xc6, 0x4d, 0x0d, 0x33, 0xbc, 0xab, 0x77, 0xb4, 0x27, 0xf6, 0x74, 0xd2, 0x86, 0x94, 0xcf,
+	0x23, 0xd8, 0x69, 0x7c, 0xea, 0x19, 0x82, 0xf7, 0xf4, 0x96, 0xd5, 0xa1, 0x36, 0xdd, 0x5d, 0x05,
+	0xd7, 0xa2, 0xa9, 0x9c, 0x4d, 0xb4, 0xf6, 0x08, 0x30, 0xd1, 0x5a, 0x77, 0xad, 0xe5, 0xa3, 0xca,
+	0x6f, 0x7c, 0xda, 0x77, 0x6a, 0x3a, 0x69, 0x43, 0xca, 0x27, 0x80, 0xf1, 0x8a, 0xee, 0x78, 0x5a,
+	0xef, 0xb8, 0xad, 0xa4, 0x53, 0xef, 0xd6, 0x6f, 0x55, 0x7e, 0xf1, 0xd9, 0xe4, 0xb7, 0xcb, 0x03,
+	0xf4, 0xc7, 0xe5, 0x01, 0xfa, 0xeb, 0xf2, 0x00, 0xfd, 0x88, 0xd0, 0x71, 0x5f, 0xbf, 0xbb, 0x3e,
+	0xf9, 0x37, 0x00, 0x00, 0xff, 0xff, 0x5b, 0x94, 0x5b, 0x55, 0x8c, 0x09, 0x00, 0x00,
 }
 
 // Reference imports to suppress errors if they are not otherwise used.
@@ -1009,6 +1217,7 @@ type RpcServiceOsdClient interface {
 	ProcessDelete(ctx context.Context, in *DeleteRequest, opts ...grpc.CallOption) (*DeleteReply, error)
 	ProcessStat(ctx context.Context, in *StatRequest, opts ...grpc.CallOption) (*StatReply, error)
 	ProcessList(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListReply, error)
+	LookupLeader(ctx context.Context, in *LookupLeaderRequest, opts ...grpc.CallOption) (*LookupLeaderReply, error)
 }
 
 type rpcServiceOsdClient struct {
@@ -1064,6 +1273,15 @@ func (c *rpcServiceOsdClient) ProcessList(ctx context.Context, in *ListRequest, 
 	return out, nil
 }
 
+func (c *rpcServiceOsdClient) LookupLeader(ctx context.Context, in *LookupLeaderRequest, opts ...grpc.CallOption) (*LookupLeaderReply, error) {
+	out := new(LookupLeaderReply)
+	err := c.cc.Invoke(ctx, "/osd.rpc_service_osd/lookup_leader", in, out, opts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // RpcServiceOsdServer is the server API for RpcServiceOsd service.
 type RpcServiceOsdServer interface {
 	ProcessWrite(context.Context, *WriteRequest) (*WriteReply, error)
@@ -1071,6 +1289,7 @@ type RpcServiceOsdServer interface {
 	ProcessDelete(context.Context, *DeleteRequest) (*DeleteReply, error)
 	ProcessStat(context.Context, *StatRequest) (*StatReply, error)
 	ProcessList(context.Context, *ListRequest) (*ListReply, error)
+	LookupLeader(context.Context, *LookupLeaderRequest) (*LookupLeaderReply, error)
 }
 
 // UnimplementedRpcServiceOsdServer can be embedded to have forward compatible implementations.
@@ -1091,6 +1310,9 @@ func (*UnimplementedRpcServiceOsdServer) ProcessStat(ctx context.Context, req *S
 }
 func (*UnimplementedRpcServiceOsdServer) ProcessList(ctx context.Context, req *ListRequest) (*ListReply, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method ProcessList not implemented")
+}
+func (*UnimplementedRpcServiceOsdServer) LookupLeader(ctx context.Context, req *LookupLeaderRequest) (*LookupLeaderReply, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method LookupLeader not implemented")
 }
 
 func RegisterRpcServiceOsdServer(s *grpc.Server, srv RpcServiceOsdServer) {
@@ -1187,6 +1409,24 @@ func _RpcServiceOsd_ProcessList_Handler(srv interface{}, ctx context.Context, de
 	return interceptor(ctx, in, info, handler)
 }
 
+func _RpcServiceOsd_LookupLeader_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(LookupLeaderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(RpcServiceOsdServer).LookupLeader(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: "/osd.rpc_service_osd/LookupLeader",
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(RpcServiceOsdServer).LookupLeader(ctx, req.(*LookupLeaderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 var _RpcServiceOsd_serviceDesc = grpc.ServiceDesc{
 	ServiceName: "osd.rpc_service_osd",
 	HandlerType: (*RpcServiceOsdServer)(nil),
@@ -1210,6 +1450,10 @@ var _RpcServiceOsd_serviceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "process_list",
 			Handler:    _RpcServiceOsd_ProcessList_Handler,
+		},
+		{
+			MethodName: "lookup_leader",
+			Handler:    _RpcServiceOsd_LookupLeader_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
@@ -1382,6 +1626,28 @@ func (m *WriteReply) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	if m.XXX_unrecognized != nil {
 		i -= len(m.XXX_unrecognized)
 		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if m.Leader != nil {
+		{
+			size, err := m.Leader.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintChunkserver(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x1a
+	}
+	if m.NotAdmitted {
+		i--
+		if m.NotAdmitted {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x10
 	}
 	if m.State != 0 {
 		i = encodeVarintChunkserver(dAtA, i, uint64(m.State))
@@ -1570,6 +1836,28 @@ func (m *DeleteReply) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	if m.XXX_unrecognized != nil {
 		i -= len(m.XXX_unrecognized)
 		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if m.Leader != nil {
+		{
+			size, err := m.Leader.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintChunkserver(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x22
+	}
+	if m.NotAdmitted {
+		i--
+		if m.NotAdmitted {
+			dAtA[i] = 1
+		} else {
+			dAtA[i] = 0
+		}
+		i--
+		dAtA[i] = 0x18
 	}
 	if len(m.Str) > 0 {
 		i -= len(m.Str)
@@ -1842,6 +2130,124 @@ func (m *ListReply) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	return len(dAtA) - i, nil
 }
 
+func (m *LeaderHint) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *LeaderHint) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *LeaderHint) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.XXX_unrecognized != nil {
+		i -= len(m.XXX_unrecognized)
+		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if m.Term != 0 {
+		i = encodeVarintChunkserver(dAtA, i, uint64(m.Term))
+		i--
+		dAtA[i] = 0x10
+	}
+	if m.OsdId != 0 {
+		i = encodeVarintChunkserver(dAtA, i, uint64(m.OsdId))
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *LookupLeaderRequest) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *LookupLeaderRequest) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *LookupLeaderRequest) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.XXX_unrecognized != nil {
+		i -= len(m.XXX_unrecognized)
+		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if m.PgId != 0 {
+		i = encodeVarintChunkserver(dAtA, i, uint64(m.PgId))
+		i--
+		dAtA[i] = 0x10
+	}
+	if m.PoolId != 0 {
+		i = encodeVarintChunkserver(dAtA, i, uint64(m.PoolId))
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
+func (m *LookupLeaderReply) Marshal() (dAtA []byte, err error) {
+	size := m.Size()
+	dAtA = make([]byte, size)
+	n, err := m.MarshalToSizedBuffer(dAtA[:size])
+	if err != nil {
+		return nil, err
+	}
+	return dAtA[:n], nil
+}
+
+func (m *LookupLeaderReply) MarshalTo(dAtA []byte) (int, error) {
+	size := m.Size()
+	return m.MarshalToSizedBuffer(dAtA[:size])
+}
+
+func (m *LookupLeaderReply) MarshalToSizedBuffer(dAtA []byte) (int, error) {
+	i := len(dAtA)
+	_ = i
+	var l int
+	_ = l
+	if m.XXX_unrecognized != nil {
+		i -= len(m.XXX_unrecognized)
+		copy(dAtA[i:], m.XXX_unrecognized)
+	}
+	if m.Leader != nil {
+		{
+			size, err := m.Leader.MarshalToSizedBuffer(dAtA[:i])
+			if err != nil {
+				return 0, err
+			}
+			i -= size
+			i = encodeVarintChunkserver(dAtA, i, uint64(size))
+		}
+		i--
+		dAtA[i] = 0x12
+	}
+	if m.State != 0 {
+		i = encodeVarintChunkserver(dAtA, i, uint64(m.State))
+		i--
+		dAtA[i] = 0x8
+	}
+	return len(dAtA) - i, nil
+}
+
 func encodeVarintChunkserver(dAtA []byte, offset int, v uint64) int {
 	offset -= sovChunkserver(v)
 	base := offset
@@ -1937,6 +2343,13 @@ func (m *WriteReply) Size() (n int) {
 	_ = l
 	if m.State != 0 {
 		n += 1 + sovChunkserver(uint64(m.State))
+	}
+	if m.NotAdmitted {
+		n += 2
+	}
+	if m.Leader != nil {
+		l = m.Leader.Size()
+		n += 1 + l + sovChunkserver(uint64(l))
 	}
 	if m.XXX_unrecognized != nil {
 		n += len(m.XXX_unrecognized)
@@ -2035,6 +2448,13 @@ func (m *DeleteReply) Size() (n int) {
 	}
 	l = len(m.Str)
 	if l > 0 {
+		n += 1 + l + sovChunkserver(uint64(l))
+	}
+	if m.NotAdmitted {
+		n += 2
+	}
+	if m.Leader != nil {
+		l = m.Leader.Size()
 		n += 1 + l + sovChunkserver(uint64(l))
 	}
 	if m.XXX_unrecognized != nil {
@@ -2162,6 +2582,61 @@ func (m *ListReply) Size() (n int) {
 	}
 	if m.HasMore {
 		n += 2
+	}
+	if m.XXX_unrecognized != nil {
+		n += len(m.XXX_unrecognized)
+	}
+	return n
+}
+
+func (m *LeaderHint) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.OsdId != 0 {
+		n += 1 + sovChunkserver(uint64(m.OsdId))
+	}
+	if m.Term != 0 {
+		n += 1 + sovChunkserver(uint64(m.Term))
+	}
+	if m.XXX_unrecognized != nil {
+		n += len(m.XXX_unrecognized)
+	}
+	return n
+}
+
+func (m *LookupLeaderRequest) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.PoolId != 0 {
+		n += 1 + sovChunkserver(uint64(m.PoolId))
+	}
+	if m.PgId != 0 {
+		n += 1 + sovChunkserver(uint64(m.PgId))
+	}
+	if m.XXX_unrecognized != nil {
+		n += len(m.XXX_unrecognized)
+	}
+	return n
+}
+
+func (m *LookupLeaderReply) Size() (n int) {
+	if m == nil {
+		return 0
+	}
+	var l int
+	_ = l
+	if m.State != 0 {
+		n += 1 + sovChunkserver(uint64(m.State))
+	}
+	if m.Leader != nil {
+		l = m.Leader.Size()
+		n += 1 + l + sovChunkserver(uint64(l))
 	}
 	if m.XXX_unrecognized != nil {
 		n += len(m.XXX_unrecognized)
@@ -2711,6 +3186,62 @@ func (m *WriteReply) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NotAdmitted", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.NotAdmitted = bool(v != 0)
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Leader", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Leader == nil {
+				m.Leader = &LeaderHint{}
+			}
+			if err := m.Leader.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipChunkserver(dAtA[iNdEx:])
@@ -3284,6 +3815,62 @@ func (m *DeleteReply) Unmarshal(dAtA []byte) error {
 			m.Str = append(m.Str[:0], dAtA[iNdEx:postIndex]...)
 			if m.Str == nil {
 				m.Str = []byte{}
+			}
+			iNdEx = postIndex
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field NotAdmitted", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.NotAdmitted = bool(v != 0)
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Leader", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Leader == nil {
+				m.Leader = &LeaderHint{}
+			}
+			if err := m.Leader.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
 			}
 			iNdEx = postIndex
 		default:
@@ -4004,6 +4591,290 @@ func (m *ListReply) Unmarshal(dAtA []byte) error {
 				}
 			}
 			m.HasMore = bool(v != 0)
+		default:
+			iNdEx = preIndex
+			skippy, err := skipChunkserver(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *LeaderHint) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowChunkserver
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: leader_hint: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: leader_hint: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field OsdId", wireType)
+			}
+			m.OsdId = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.OsdId |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Term", wireType)
+			}
+			m.Term = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.Term |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipChunkserver(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *LookupLeaderRequest) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowChunkserver
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: lookup_leader_request: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: lookup_leader_request: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PoolId", wireType)
+			}
+			m.PoolId = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.PoolId |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 2:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field PgId", wireType)
+			}
+			m.PgId = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.PgId |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		default:
+			iNdEx = preIndex
+			skippy, err := skipChunkserver(dAtA[iNdEx:])
+			if err != nil {
+				return err
+			}
+			if (skippy < 0) || (iNdEx+skippy) < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if (iNdEx + skippy) > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.XXX_unrecognized = append(m.XXX_unrecognized, dAtA[iNdEx:iNdEx+skippy]...)
+			iNdEx += skippy
+		}
+	}
+
+	if iNdEx > l {
+		return io.ErrUnexpectedEOF
+	}
+	return nil
+}
+func (m *LookupLeaderReply) Unmarshal(dAtA []byte) error {
+	l := len(dAtA)
+	iNdEx := 0
+	for iNdEx < l {
+		preIndex := iNdEx
+		var wire uint64
+		for shift := uint(0); ; shift += 7 {
+			if shift >= 64 {
+				return ErrIntOverflowChunkserver
+			}
+			if iNdEx >= l {
+				return io.ErrUnexpectedEOF
+			}
+			b := dAtA[iNdEx]
+			iNdEx++
+			wire |= uint64(b&0x7F) << shift
+			if b < 0x80 {
+				break
+			}
+		}
+		fieldNum := int32(wire >> 3)
+		wireType := int(wire & 0x7)
+		if wireType == 4 {
+			return fmt.Errorf("proto: lookup_leader_reply: wiretype end group for non-group")
+		}
+		if fieldNum <= 0 {
+			return fmt.Errorf("proto: lookup_leader_reply: illegal tag %d (wire type %d)", fieldNum, wire)
+		}
+		switch fieldNum {
+		case 1:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field State", wireType)
+			}
+			m.State = 0
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				m.State |= int32(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+		case 2:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field Leader", wireType)
+			}
+			var msglen int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowChunkserver
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				msglen |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			if msglen < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			postIndex := iNdEx + msglen
+			if postIndex < 0 {
+				return ErrInvalidLengthChunkserver
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			if m.Leader == nil {
+				m.Leader = &LeaderHint{}
+			}
+			if err := m.Leader.Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
+				return err
+			}
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipChunkserver(dAtA[iNdEx:])

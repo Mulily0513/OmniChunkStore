@@ -40,6 +40,8 @@ message immutable_replica_request {
 
 message write_reply {
     int32 state = 1;
+    bool not_admitted = 2;
+    leader_hint leader = 3;
 }
 
 message read_request {
@@ -67,6 +69,8 @@ message delete_request {
 message delete_reply {
     int32 state = 1;
     bytes str = 2;
+    bool not_admitted = 3;
+    leader_hint leader = 4;
 }
 
 message stat_request {
@@ -103,10 +107,26 @@ message list_reply {
     bool has_more = 3;
 }
 
+message leader_hint {
+    int32 osd_id = 1;
+    uint64 term = 2;
+}
+
+message lookup_leader_request {
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+}
+
+message lookup_leader_reply {
+    int32 state = 1;
+    leader_hint leader = 2;
+}
+
 service rpc_service_osd {
     rpc process_write(write_request) returns (write_reply);
     rpc process_read(read_request) returns (read_reply);
     rpc process_delete(delete_request) returns (delete_reply);
     rpc process_stat(stat_request) returns (stat_reply);
     rpc process_list(list_request) returns (list_reply);
+    rpc lookup_leader(lookup_leader_request) returns (lookup_leader_reply);
 }

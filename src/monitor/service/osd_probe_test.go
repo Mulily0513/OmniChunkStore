@@ -81,12 +81,26 @@ func TestProbeAllocatesOnlyMatchingIdentity(t *testing.T) {
 	go server.Serve(listener)
 	defer server.Stop()
 	address := listener.Addr().String()
+	nodes := make(map[string]*osdProbe)
+	defer func() {
+		for _, node := range nodes {
+			node.conn.Close()
+		}
+	}()
+	probe := func(id uuid.UUID) {
+		refreshOSDProbes(ctx, state, nodes)
+		node := nodes[id.String()]
+		if node == nil {
+			t.Fatal("missing probe for registered OSD")
+		}
+		node.probe(ctx, state, term)
+	}
 
 	unexpected := uuid.New()
 	if err := state.RegisterOSDManagement(ctx, unexpected, address); err != nil {
 		t.Fatal(err)
 	}
-	probeOSDManagementOnce(ctx, state, term)
+	probe(unexpected)
 	if _, err := store.Get(ctx, cluster.ConfigOSDMapKey); err != metadata.ErrorKeyNotFound {
 		t.Fatalf("unexpected OSD map after identity mismatch: %v", err)
 	}
@@ -98,34 +112,30 @@ func TestProbeAllocatesOnlyMatchingIdentity(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	probeOSDManagementOnce(ctx, state, term)
+	probe(actual)
 	first, err := store.Get(ctx, cluster.ConfigOSDMapKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	probeOSDManagementOnce(ctx, state, term)
+	connection := nodes[actual.String()].conn
+	probe(actual)
+	if nodes[actual.String()].conn != connection || len(calls) != 1 {
+		t.Fatal("unchanged registration did not reuse its connection and initialization")
+	}
 	if recovered, err := store.Get(ctx, cluster.ConfigOSDMapKey); err != nil || recovered != first {
 		t.Fatalf("repeated inventory probe changed identity: %q, %v", recovered, err)
 	}
-	var allocated int32
-	for i := 0; i < 2; i++ {
-		select {
-		case req := <-calls:
-			fence := req.GetFence()
-			if (i != 0 && allocated != req.GetOsdId()) || req.GetOsdId() < 0 ||
-				fence.GetOsdUuid() != actual.String() || fence.GetStartupId() != "current-process" ||
-				fence.GetLeaderRevision() != uint64(revision) || len(req.GetConfig().GetValues()) == 0 {
-				t.Fatalf("unexpected initialization request: %+v", req)
-			}
-			allocated = req.GetOsdId()
-		default:
-			t.Fatal("active leader did not initialize OSD")
-		}
+	req := <-calls
+	fence := req.GetFence()
+	if req.GetOsdId() < 0 || fence.GetOsdUuid() != actual.String() || fence.GetStartupId() != "current-process" ||
+		fence.GetLeaderRevision() != uint64(revision) || len(req.GetConfig().GetValues()) == 0 {
+		t.Fatalf("unexpected initialization request: %+v", req)
 	}
 	if err := store.Delete(ctx, electionKey); err != nil {
 		t.Fatal(err)
 	}
-	probeOSDManagementOnce(ctx, state, term)
+	nodes[actual.String()].fence = nil
+	probe(actual)
 	if len(calls) != 0 {
 		t.Fatal("expired leader sent Initialize")
 	}

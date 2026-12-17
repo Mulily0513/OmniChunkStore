@@ -362,15 +362,106 @@ func TestClientListAgainstCluster(t *testing.T) {
 	}
 }
 
+type leaderTestBackend struct {
+	call func(address, method string, response gogoproto.Message) error
+}
+
+func (backend leaderTestBackend) CallProto(_ context.Context, address, _, method string, _, response gogoproto.Message) error {
+	return backend.call(address, method, response)
+}
+
+func (leaderTestBackend) Close() error { return nil }
+
+func TestMutableWriteLeaderRecovery(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		admitted  bool
+		hint      *datapb.LeaderHint
+		wantProbe int
+	}{
+		{name: "hint", hint: &datapb.LeaderHint{OsdId: 2, Term: 4}},
+		{name: "old-term", hint: &datapb.LeaderHint{OsdId: 2, Term: 2}, wantProbe: 1},
+		{name: "not-a-member", hint: &datapb.LeaderHint{OsdId: 3, Term: 4}, wantProbe: 1},
+		{name: "same-target", hint: &datapb.LeaderHint{OsdId: 1, Term: 3}, wantProbe: 1},
+		{name: "possibly-admitted", admitted: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := grpc.NewServer()
+			fixture := &fakeMonitorServer{osdPort: 9001, replicaPort: 9002}
+			monitorpb.RegisterMonitorServiceServer(server, fixture)
+			go server.Serve(listener)
+			t.Cleanup(server.Stop)
+			api, err := New(Config{Monitors: []string{listener.Addr().String()}, MaxRetries: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer api.Close()
+			client := api.(*client)
+			var oldWrites, newWrites, probes int
+			client.transport = transportretry.NewDataRPC(leaderTestBackend{call: func(address, method string, response gogoproto.Message) error {
+				switch {
+				case address == "127.0.0.1:9001" && method == "process_write":
+					oldWrites++
+					*response.(*datapb.WriteReply) = datapb.WriteReply{State: -135, NotAdmitted: !test.admitted, Leader: test.hint}
+				case address == "127.0.0.1:9002" && method == "process_write":
+					newWrites++
+				case address == "127.0.0.1:9002" && method == "lookup_leader":
+					probes++
+					response.(*datapb.LookupLeaderReply).Leader = &datapb.LeaderHint{OsdId: 2, Term: 4}
+				default:
+					t.Fatalf("unexpected %s to %s", method, address)
+				}
+				return nil
+			}}, nil)
+			client.routing, err = routing.New([]string{listener.Addr().String()}, client.transport)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ident := ChunkRef{PoolID: 1, ChunkID: "chunk"}
+			if _, err = client.WriteAt(context.Background(), ident, 0, []byte("first")); test.admitted {
+				if !errors.Is(err, ErrUnknownOutcome) || newWrites != 0 {
+					t.Fatalf("ambiguous write replayed or misclassified: %d, %v", newWrites, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err = client.WriteAt(context.Background(), ident, 0, []byte("second")); err != nil || newWrites != 2 {
+					t.Fatalf("recovered route was not cached: %d, %v", newWrites, err)
+				}
+			}
+			if oldWrites != 1 || probes != test.wantProbe || fixture.calls.Load() != 1 {
+				t.Fatalf("old writes=%d, probes=%d, Monitor calls=%d", oldWrites, probes, fixture.calls.Load())
+			}
+		})
+	}
+}
+
 type fakeMonitorServer struct {
 	monitorpb.UnimplementedMonitorServiceServer
 	osdPort      uint32
+	replicaPort  uint32
 	missingFirst bool
 	calls        atomic.Int32
 }
 
 func (s *fakeMonitorServer) Handle(context.Context, *monitorpb.Request) (*monitorpb.Response, error) {
 	pg := &monitorpb.PGInfo{Osdid: []int32{1}}
+	osds := []*monitorpb.OsdDynamicInfo{{
+		Osdid: 1, Address: "127.0.0.1", Isin: true, Isup: true,
+		ShardedPorts: map[uint32]*monitorpb.ShardCore{0: {Port: s.osdPort}},
+	}}
+	if s.replicaPort != 0 {
+		pg.Osdid = append(pg.Osdid, 2)
+		osds = append(osds, &monitorpb.OsdDynamicInfo{
+			Osdid: 2, Address: "127.0.0.1", Isin: true, Isup: true,
+			ShardedPorts: map[uint32]*monitorpb.ShardCore{0: {Port: s.replicaPort}},
+		})
+	}
 	if call := s.calls.Add(1); !s.missingFirst || call > 1 {
 		pg.ObservedLeaderId = 1
 		pg.ObservedLeaderTerm = 3
@@ -379,10 +470,7 @@ func (s *fakeMonitorServer) Handle(context.Context, *monitorpb.Request) (*monito
 		GetClusterMapResponse: &monitorpb.GetClusterMapResponse{
 			GomResponse: &monitorpb.GetOsdMapResponse{
 				Errorcode: monitorpb.OsdMapErrorCode_ok,
-				Osds: []*monitorpb.OsdDynamicInfo{{
-					Osdid: 1, Address: "127.0.0.1", Isin: true, Isup: true,
-					ShardedPorts: map[uint32]*monitorpb.ShardCore{0: {Port: s.osdPort}},
-				}},
+				Osds:      osds,
 			},
 			GpmResponse: &monitorpb.GetPgMapResponse{
 				Errorcode: map[int32]monitorpb.GetPgMapErrorCode{1: monitorpb.GetPgMapErrorCode_pgMapGetOk},

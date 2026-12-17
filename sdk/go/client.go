@@ -339,11 +339,11 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 		return 0, nil
 	}
 	err := c.execute(ctx, ref, "write", uint64(len(p)), nil, func(ctx context.Context, target routing.Target) error {
-		state, err := mutable.Write(ctx, c.transport, target, ref.ChunkID, off, p, traceparent(ctx))
+		reply, err := mutable.Write(ctx, c.transport, target, ref.ChunkID, off, p, traceparent(ctx))
 		if err != nil {
 			return err
 		}
-		return dataStateError("write", state)
+		return mutable.MutationError(dataStateError("write", reply.GetState()), reply.GetNotAdmitted(), reply.GetLeader())
 	}, nil)
 	if err != nil {
 		return 0, err
@@ -426,11 +426,11 @@ func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 		return err
 	}
 	return c.execute(ctx, ref, "delete", 0, nil, func(ctx context.Context, target routing.Target) error {
-		state, err := mutable.Delete(ctx, c.transport, target, ref.ChunkID, traceparent(ctx))
+		reply, err := mutable.Delete(ctx, c.transport, target, ref.ChunkID, traceparent(ctx))
 		if err != nil {
 			return err
 		}
-		return dataStateError("delete", state)
+		return mutable.MutationError(dataStateError("delete", reply.GetState()), reply.GetNotAdmitted(), reply.GetLeader())
 	}, c.replicateImmutable(ref, nil, true))
 }
 
@@ -494,7 +494,9 @@ func dataStateError(operation string, state int32) error {
 		return ErrOutOfRange
 	case -84:
 		return ErrCorrupt
-	case -11, -16, -144:
+	case -144, -148:
+		statusCode = status.StatusPGRouteMiss
+	case -11, -16:
 		statusCode = status.StatusRetryLater
 	case -2, -162:
 		statusCode = status.StatusNotFound
@@ -502,7 +504,13 @@ func dataStateError(operation string, state int32) error {
 		statusCode = status.StatusInvalidRequest
 	case -135:
 		statusCode = status.StatusNotLeader
-	case -143, -147, -149, -150, -152, -153, -154, -161:
+	case -143:
+		statusCode = status.StatusNotLeader
+	case -146, -149, -150, -161:
+		statusCode = status.StatusOSDDown
+	case -152:
+		statusCode = status.StatusPGInitializing
+	case -147, -153, -154:
 		statusCode = status.StatusRetryLater
 	default:
 		statusCode = status.StatusInternalError

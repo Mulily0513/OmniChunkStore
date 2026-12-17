@@ -178,7 +178,7 @@ func TestClusterMapCacheExpiryAndInvalidation(t *testing.T) {
 		t.Fatalf("warm cache fetched %d times", got)
 	}
 	c.mu.Lock()
-	c.maps[1] = cachedMap{c.maps[1].cluster, time.Now().Add(-time.Second)}
+	c.maps[1] = cachedMap{cluster: c.maps[1].cluster, expires: time.Now().Add(-time.Second)}
 	c.mu.Unlock()
 	if _, err := c.clusterMap(context.Background(), 1); err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestResolveObservedLeaderUsesOwningShard(t *testing.T) {
 
 func TestCancelledContextDoesNotUseCachedPlacement(t *testing.T) {
 	c := &Client{monitors: []string{"unused"}, maps: map[uint64]cachedMap{
-		1: {ClusterMap{}, time.Now().Add(time.Second)},
+		1: {expires: time.Now().Add(time.Second)},
 	}}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

@@ -9,152 +9,309 @@ import (
 	etcdapi "monitor/metadata"
 	"monitor/observability"
 	msg "monitor/transport/protocol/generated"
-	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"google.golang.org/grpc"
 )
 
-const osdProbeWorkers = 16
+const (
+	osdProbeWorkers        = 16
+	osdHealthInterval      = time.Second
+	osdObservationInterval = 2 * time.Second
+	osdInventoryTimeout    = time.Second
+	osdControlTimeout      = 2 * time.Second
+	osdProbeTimeout        = 8 * time.Second
+)
 
-// ProbeOSDManagement runs only within a leadership term. A worker has one
-// bounded RPC in flight and the next scan waits for the preceding scan to drain.
+type osdProbe struct {
+	registration msg.OSDManagementRegistration
+	conn         *grpc.ClientConn
+	client       msg.OSDControlServiceClient
+
+	info            *msg.OSDInfoReply
+	fence           *msg.OSDControlFence
+	id              int32
+	nextObservation time.Time
+
+	due     time.Time
+	backoff time.Duration
+	running bool
+	retired bool
+	cancel  context.CancelFunc
+}
+
+type osdProbeResult struct {
+	node    *osdProbe
+	healthy bool
+}
+
+func newOSDProbe(ctx context.Context, node msg.OSDManagementRegistration) (*osdProbe, error) {
+	conn, err := grpc.DialContext(ctx, node.Endpoint, grpc.WithInsecure())
+	if err != nil {
+		return nil, err
+	}
+	return &osdProbe{registration: node, conn: conn, client: msg.NewOSDControlServiceClient(conn)}, nil
+}
+
 func ProbeOSDManagement(ctx context.Context, state *cluster.Cluster, metadata *etcdapi.EtcdClient) {
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
+	nodes := make(map[string]*osdProbe)
+	results := make(chan osdProbeResult, osdProbeWorkers)
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	var refresh time.Time
+	active := 0
+	defer func() {
+		for _, node := range nodes {
+			if node.running {
+				node.cancel()
+			}
+			node.conn.Close()
+		}
+		for ; active > 0; active-- {
+			<-results
+		}
+	}()
 	for ctx.Err() == nil {
-		probeOSDManagementOnce(ctx, state, metadata)
+		now := time.Now()
+		if !now.Before(refresh) {
+			refresh = now.Add(2 * time.Second)
+			refreshOSDProbes(ctx, state, nodes)
+		}
+		for active < osdProbeWorkers && ctx.Err() == nil {
+			var next *osdProbe
+			for _, node := range nodes {
+				if !node.running && !node.retired && !now.Before(node.due) &&
+					(next == nil || node.due.Before(next.due)) {
+					next = node
+				}
+			}
+			if next == nil {
+				break
+			}
+			request, cancel := context.WithTimeout(ctx, osdProbeTimeout)
+			next.running, next.cancel = true, cancel
+			active++
+			go func(node *osdProbe, request context.Context) {
+				results <- osdProbeResult{node, node.probe(request, state, metadata)}
+			}(next, request)
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case result := <-results:
+			active--
+			node := result.node
+			node.cancel()
+			node.running = false
+			if node.retired {
+				delete(nodes, node.registration.Uuid)
+				refresh = time.Time{}
+				continue
+			}
+			if result.healthy || node.backoff == 0 {
+				node.backoff = osdHealthInterval
+			} else if node.backoff < 4*osdHealthInterval {
+				node.backoff *= 2
+			}
+			node.due = time.Now().Add(node.backoff)
+		case <-tick.C:
 		}
 	}
 }
 
-func probeOSDManagementOnce(ctx context.Context, state *cluster.Cluster, metadata *etcdapi.EtcdClient) {
-	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	nodes, err := state.OSDManagementRegistrations(readCtx)
-	cancel()
+func refreshOSDProbes(ctx context.Context, state *cluster.Cluster, nodes map[string]*osdProbe) {
+	request, cancel := context.WithTimeout(ctx, osdInventoryTimeout)
+	defer cancel()
+	registrations, err := state.OSDManagementRegistrations(request)
 	if err != nil {
 		if ctx.Err() == nil {
 			observability.Warn(ctx, "cannot read OSD management registrations: ", err)
 		}
 		return
 	}
-	var workers sync.WaitGroup
-	jobs := make(chan msg.OSDManagementRegistration)
-	for i := 0; i < len(nodes) && i < osdProbeWorkers; i++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			for node := range jobs {
-				probeOSDIdentity(ctx, state, metadata, node)
-			}
-		}()
+	endpoints := make(map[string]string, len(registrations))
+	for _, registration := range registrations {
+		endpoints[registration.Uuid] = registration.Endpoint
 	}
-	defer workers.Wait()
-	defer close(jobs)
-	for _, node := range nodes {
-		select {
-		case <-ctx.Done():
-			return
-		case jobs <- node:
+	for id, node := range nodes {
+		if node.retired || endpoints[id] == node.registration.Endpoint {
+			continue
+		}
+		node.conn.Close()
+		if node.running {
+			node.retired = true
+			node.cancel()
+		} else {
+			delete(nodes, id)
+		}
+	}
+	for _, registration := range registrations {
+		if nodes[registration.Uuid] != nil {
+			continue
+		}
+		if node, err := newOSDProbe(request, registration); err == nil {
+			nodes[registration.Uuid] = node
 		}
 	}
 }
 
-func probeOSDIdentity(ctx context.Context, state *cluster.Cluster, metadata *etcdapi.EtcdClient, node msg.OSDManagementRegistration) {
-	request, cancel := context.WithTimeout(ctx, 2*time.Second)
+func (node *osdProbe) inventory(ctx context.Context) (*msg.OSDInfoReply, error) {
+	request, cancel := context.WithTimeout(ctx, osdInventoryTimeout)
 	defer cancel()
-	conn, err := grpc.DialContext(request, node.Endpoint, grpc.WithInsecure())
+	info, err := node.client.GetInfo(request, &msg.OSDInfoRequest{})
 	if err != nil {
-		return
-	}
-	defer conn.Close()
-	client := msg.NewOSDControlServiceClient(conn)
-	info, err := client.GetInfo(request, &msg.OSDInfoRequest{})
-	if err != nil {
-		return
+		return nil, err
 	}
 	actual, err := uuid.Parse(info.GetUuid())
-	if err != nil || actual.String() != node.Uuid || info.GetStartupId() == "" {
-		observability.Warn(ctx, "OSD management identity mismatch at ", node.Endpoint)
-		return
+	if err != nil || actual.String() != node.registration.Uuid || info.GetStartupId() == "" {
+		return nil, fmt.Errorf("OSD management identity mismatch at %s", node.registration.Endpoint)
 	}
-	id, code := state.ProcessApplyIDMessage(request, node.Uuid)
-	if code != msg.ApplyIDErrorCode_ApplyIdOk || metadata == nil {
-		return
-	}
-	managed := settings.New(metadata)
-	config, err := managed.Dump(request)
+	return info, nil
+}
+
+func (node *osdProbe) initialize(ctx context.Context, state *cluster.Cluster, managed *settings.Manager, metadata *etcdapi.EtcdClient) error {
+	info, err := node.inventory(ctx)
 	if err != nil {
-		return
+		return err
+	}
+	prepare, cancel := context.WithTimeout(ctx, osdControlTimeout)
+	defer cancel()
+	id, code := state.ProcessApplyIDMessage(prepare, node.registration.Uuid)
+	if code != msg.ApplyIDErrorCode_ApplyIdOk {
+		return fmt.Errorf("cannot assign OSD identity: %v", code)
+	}
+	config, err := managed.Dump(prepare)
+	if err != nil {
+		return err
 	}
 	effective, err := config.Effective(fmt.Sprintf("osd.%d", id))
 	if err != nil {
-		return
+		return err
 	}
-	revision, err := metadata.ActiveRevision(request)
+	revision, err := metadata.ActiveRevision(prepare)
 	if err != nil {
-		return
+		return err
 	}
 	fence := &msg.OSDControlFence{
-		LeaderRevision: uint64(revision), OsdUuid: node.Uuid, StartupId: info.GetStartupId(),
+		LeaderRevision: uint64(revision), OsdUuid: node.registration.Uuid, StartupId: info.GetStartupId(),
 	}
-	_, err = client.Initialize(request, &msg.InitializeOSDRequest{
-		Fence: fence,
-		OsdId: int32(id), Config: &msg.ConfigResponse{Revision: effective.Revision, Values: effective.Values},
-	})
-	if err != nil {
-		if ctx.Err() == nil {
-			observability.Warn(ctx, "OSD initialization failed at ", node.Endpoint, ": ", err)
+	request, done := context.WithTimeout(ctx, osdControlTimeout)
+	defer done()
+	if _, err := node.client.Initialize(request, &msg.InitializeOSDRequest{
+		Fence: fence, OsdId: int32(id),
+		Config: &msg.ConfigResponse{Revision: effective.Revision, Values: effective.Values},
+	}); err != nil {
+		return err
+	}
+	node.info, node.fence, node.id = info, fence, int32(id)
+	node.nextObservation = time.Time{}
+	return nil
+}
+
+func (node *osdProbe) status(ctx context.Context, query *msg.OSDStatusRequest) (*msg.OSDStatusReply, error) {
+	request, cancel := context.WithTimeout(ctx, osdInventoryTimeout)
+	defer cancel()
+	return node.client.GetStatus(request, query)
+}
+
+func (node *osdProbe) probe(ctx context.Context, state *cluster.Cluster, metadata *etcdapi.EtcdClient) bool {
+	managed := settings.New(metadata)
+	if node.fence == nil {
+		if err := node.initialize(ctx, state, managed, metadata); err != nil {
+			if ctx.Err() == nil {
+				observability.Warn(ctx, "OSD initialization failed at ", node.registration.Endpoint, ": ", err)
+			}
+			return false
 		}
-		return
 	}
-	status, err := client.GetStatus(request, &msg.OSDStatusRequest{PageSize: 64})
-	if err != nil || !state.ObserveOSDReady(request, int32(id), info, status) {
-		return
+	status, err := node.status(ctx, &msg.OSDStatusRequest{})
+	if err != nil {
+		return false
 	}
-	state.ObserveOSDIO(node.Uuid, status, time.Now())
-	if config := status.GetConfigStatus(); config != nil && config.GetInstance() == fmt.Sprintf("osd.%d", id) {
-		if err := managed.Report(request, *config); err != nil && request.Err() == nil {
+	if status.GetStartupId() != node.info.GetStartupId() || status.GetOsdId() != node.id {
+		node.fence = nil
+		return false
+	}
+	if !status.GetReady() {
+		return false
+	}
+	if len(node.info.GetEndpoints()) != int(node.info.GetShardCount()) {
+		info, err := node.inventory(ctx)
+		if err != nil {
+			return false
+		}
+		if info.GetStartupId() != status.GetStartupId() {
+			node.fence = nil
+			return false
+		}
+		node.info = info
+	}
+	health, cancel := context.WithTimeout(ctx, osdControlTimeout)
+	ready := state.ObserveOSDReady(health, node.id, node.info, status)
+	cancel()
+	if !ready {
+		return false
+	}
+	state.ObserveOSDIO(node.registration.Uuid, status, time.Now())
+	node.syncDesired(ctx, state, managed, metadata, status)
+	if !time.Now().Before(node.nextObservation) {
+		node.observePGs(ctx, state)
+		node.nextObservation = time.Now().Add(osdObservationInterval)
+	}
+	return true
+}
+
+func (node *osdProbe) syncDesired(ctx context.Context, state *cluster.Cluster, managed *settings.Manager,
+	metadata *etcdapi.EtcdClient, status *msg.OSDStatusReply) {
+	prepare, cancel := context.WithTimeout(ctx, osdControlTimeout)
+	defer cancel()
+	if config := status.GetConfigStatus(); config != nil && config.GetInstance() == fmt.Sprintf("osd.%d", node.id) {
+		if err := managed.Report(prepare, *config); err != nil && ctx.Err() == nil {
 			observability.Warn(ctx, "cannot persist observed OSD configuration: ", err)
 		}
 	}
-	desired, err := state.DesiredOSDState(request, managed, int32(id))
-	if err != nil {
+	desired, err := state.DesiredOSDState(prepare, managed, node.id)
+	if err != nil || status.GetAppliedRevision() == desired.Revision {
 		return
 	}
-	if _, err := metadata.ActiveRevision(request); err != nil {
+	if _, err := metadata.ActiveRevision(prepare); err != nil {
 		return
 	}
-	desired.Fence = fence
-	if _, err := client.ApplyDesiredState(request, desired); err != nil && ctx.Err() == nil {
-		observability.Warn(ctx, "OSD desired state rejected at ", node.Endpoint, ": ", err)
+	desired.Fence = node.fence
+	request, done := context.WithTimeout(ctx, osdControlTimeout)
+	defer done()
+	if _, err := node.client.ApplyDesiredState(request, desired); err != nil && ctx.Err() == nil {
+		observability.Warn(ctx, "OSD desired state rejected at ", node.registration.Endpoint, ": ", err)
 	}
-	for {
+}
+
+func (node *osdProbe) observePGs(ctx context.Context, state *cluster.Cluster) {
+	query := &msg.OSDStatusRequest{PageSize: 64}
+	for ctx.Err() == nil {
+		status, err := node.status(ctx, query)
+		if err != nil || !status.GetReady() || status.GetStartupId() != node.info.GetStartupId() || status.GetOsdId() != node.id {
+			return
+		}
 		for _, pg := range status.GetPgs() {
+			if ctx.Err() != nil {
+				return
+			}
 			shard := pg.GetShardId()
 			if int(shard) >= len(status.GetShards()) || !status.GetShards()[shard].GetReady() {
 				continue
 			}
-			if err := state.ObservePGMembership(request, int32(id), pg); err != nil && request.Err() == nil {
+			if err := state.ObservePGMembership(ctx, node.id, pg); err != nil && ctx.Err() == nil {
 				observability.Warn(ctx, "cannot reconcile PG membership: ", err)
 			}
-			if err := state.ObservePGLeader(request, int32(id), pg); err != nil && request.Err() == nil {
+			if err := state.ObservePGLeader(ctx, node.id, pg); err != nil && ctx.Err() == nil {
 				observability.Warn(ctx, "cannot reconcile PG leader: ", err)
 			}
 		}
 		if status.GetNextCursor() == "" {
-			break
+			return
 		}
-		status, err = client.GetStatus(request, &msg.OSDStatusRequest{
-			PageSize: 64, Cursor: status.GetNextCursor(), ObservationGeneration: status.GetObservationGeneration(),
-		})
-		if err != nil || !status.GetReady() || status.GetStartupId() != info.GetStartupId() || status.GetOsdId() != int32(id) {
-			break
-		}
+		query.Cursor = status.GetNextCursor()
+		query.ObservationGeneration = status.GetObservationGeneration()
 	}
 }

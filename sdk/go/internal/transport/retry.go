@@ -13,13 +13,13 @@ func ShouldRetry(err error) bool {
 	if err == nil || errors.Is(err, ErrUnknownOutcome) {
 		return false
 	}
-	if errors.Is(err, ErrConnect) {
+	if errors.Is(err, ErrConnect) || errors.Is(err, ErrNoEndpoint) {
 		return true
 	}
 	var statusErr *status.StatusError
 	if errors.As(err, &statusErr) {
 		switch statusErr.Status {
-		case status.StatusRetryLater, status.StatusNotLeader, status.StatusPGInitializing, status.StatusOSDDown:
+		case status.StatusRetryLater, status.StatusNotLeader, status.StatusPGInitializing, status.StatusOSDDown, status.StatusPGRouteMiss:
 			return true
 		default:
 			return false
@@ -47,10 +47,6 @@ func Do(ctx context.Context, attempts int, operation func(context.Context) error
 		if err == nil || !ShouldRetry(err) || attempt+1 == attempts {
 			return err
 		}
-		// A PG can report active before its first election has converged, and
-		// a leader can change between Resolve and the data request. Give the
-		// new leader enough time to be visible through the Monitor/OSD map
-		// before resolving and issuing the next attempt.
 		backoff := 100 * time.Millisecond
 		if shift := attempt; shift < 4 {
 			backoff <<= shift

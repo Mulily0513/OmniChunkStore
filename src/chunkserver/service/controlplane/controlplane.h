@@ -23,9 +23,9 @@ class controlplane : public std::enable_shared_from_this<controlplane>,
                      public msg::OSDControlService::AsyncService {
 public:
     using apply_config_callback = std::function<int(const msg::ConfigResponse&, std::map<std::string, std::string>&)>;
-    bool start_management(const std::string& address, msg::OSDInfoReply inventory,
+    void start_management(std::string address, msg::OSDInfoReply inventory,
                           std::string fence_path, apply_config_callback apply,
-                          std::function<void(int)> start);
+                          std::function<void(int)> start, std::function<void(bool)> listening);
     void stop_management();
 
     void set_connections(std::shared_ptr<connect_cache> connections) { _connections = std::move(connections); }
@@ -49,16 +49,27 @@ private:
     };
     void probe_management_shards();
     struct management_call;
-    template<class Request, class Reply> struct management_unary;
+    template<class Request, class Reply, auto handler> struct management_unary;
+    using management_done = std::function<void(grpc::Status)>;
     grpc::Status get_management_info(const msg::OSDInfoRequest&, msg::OSDInfoReply&);
     grpc::Status get_management_status(const msg::OSDStatusRequest&, msg::OSDStatusReply&);
-    grpc::Status initialize_management(const msg::InitializeOSDRequest&, msg::OSDControlAck&);
-    grpc::Status apply_management(const msg::OSDDesiredState&, msg::OSDControlAck&);
-    grpc::Status accept_management_fence(const msg::OSDControlFence&, int id);
+    void initialize_management(const msg::InitializeOSDRequest&, msg::OSDControlAck&, management_done);
+    void apply_management(const msg::OSDDesiredState&, msg::OSDControlAck&, management_done);
+    grpc::Status initialize_after_fence(const msg::InitializeOSDRequest&, msg::OSDControlAck&);
+    grpc::Status apply_after_fence(const msg::OSDDesiredState&, msg::OSDControlAck&);
+    void accept_management_fence(const msg::OSDControlFence&, int id, management_done);
     void arm_management_calls();
     int poll_management();
+    void finish_management_start(bool ok);
+    void shutdown_management_if_drained();
+    static bool launch_management_work(std::function<void()> work);
     std::unique_ptr<grpc::Server> _management_server;
     std::unique_ptr<grpc::ServerCompletionQueue> _management_queue;
+    std::function<void(bool)> _management_listening;
+    bool _management_opening{};
+    bool _management_stopping{};
+    bool _management_closing{};
+    bool _management_fence_pending{};
     msg::OSDInfoReply _inventory;
     std::string _management_fence_path;
     std::function<void(int)> _start_assigned_osd;
@@ -99,11 +110,12 @@ private:
 
     int poll();
     void post(std::function<void()> work);
+    void deliver(std::function<void()> work);
     void finish_pool(int pool, int rc);
     void process_pg_map(const msg::GetPgMapResponse&);
     bool process_osd_map(const msg::GetOsdMapResponse&);
     void reconcile_pg(int pool, const msg::PGInfo&);
-    void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard, int64_t revision,
+    void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
                            std::vector<pg::osd_info_t> peers, bool immutable, callback done);
     void remove_pg(int pool, uint64_t pg);
     std::optional<std::vector<pg::osd_info_t>> members(

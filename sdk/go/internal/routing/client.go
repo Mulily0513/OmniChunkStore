@@ -49,6 +49,7 @@ const routeCacheTTL = time.Second
 type cachedMap struct {
 	cluster ClusterMap
 	expires time.Time
+	leaders map[int32]LeaderHint
 }
 
 // Invalidate discards placement hints after a retryable data error. Generation
@@ -126,7 +127,7 @@ func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target 
 	return targets
 }
 
-func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error) {
+func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([]Placement, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -152,42 +153,29 @@ func (c *Client) ListPGs(ctx context.Context, poolID uint64) ([][]Target, error)
 	}
 	sort.Slice(pgs, func(i, j int) bool { return pgs[i].ID < pgs[j].ID })
 
-	targets := make([][]Target, 0, len(pgs))
+	placements := make([]Placement, 0, len(pgs))
 	for _, pg := range pgs {
-		placement := Placement{cluster, poolID, pg}
-		if placement.Immutable() {
-			targets = append(targets, placement.Replicas())
-			continue
-		}
-		target, err := c.ResolveLeader(ctx, placement)
-		if err != nil {
-			// Listing must not silently omit an unavailable PG.  Returning the
-			// error lets the caller retry after placement converges.
-			return nil, err
-		}
-		targets = append(targets, []Target{target})
+		placements = append(placements, Placement{cluster, poolID, pg})
 	}
-	return targets, nil
+	return placements, nil
 }
 
 func (c *Client) ResolveLeader(ctx context.Context, placement Placement) (Target, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return Target{}, ctx.Err()
 	}
-	cluster, poolID, pg := placement.cluster, placement.poolID, placement.pg
+	poolID, pg := placement.poolID, placement.pg
 	if pg.Immutable {
 		return Target{}, fmt.Errorf("pool %d PG %d is immutable and has no leader", poolID, pg.ID)
 	}
-	leader := pg.ObservedLeaderID
-	if pg.ObservedLeaderTerm != 0 && containsReplica(pg.Replicas, leader) {
-		if osd, ok := cluster.OSDs[leader]; ok && osd.Up && osd.In {
-			if shard, ok := osd.Shards[pg.ShardID]; ok {
-				endpoints := shard.endpoints(osd.Address)
-				if c.transport.Supports(endpoints) {
-					return Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: leader, Endpoints: endpoints}, nil
-				}
-			}
+	leader := c.knownLeader(placement)
+	if leader.Term != 0 {
+		if target, ok := c.replicaTarget(placement, leader.OSDID); ok {
+			return target, nil
 		}
+	}
+	if target, ok := c.RecoverLeader(ctx, placement, nil, nil); ok {
+		return target, nil
 	}
 	return Target{}, fmt.Errorf("pool %d PG %d: Monitor has no usable leader on shard %d: %w",
 		poolID, pg.ID, pg.ShardID,
@@ -236,7 +224,11 @@ func (c *Client) clusterMap(ctx context.Context, poolID uint64) (ClusterMap, err
 	if c.maps == nil {
 		c.maps = make(map[uint64]cachedMap)
 	}
-	c.maps[poolID] = cachedMap{cluster, time.Now().Add(routeCacheTTL)}
+	next := cachedMap{cluster: cluster, expires: time.Now().Add(routeCacheTTL)}
+	if exists && sameTopology(current.cluster, cluster) {
+		next.leaders = current.leaders
+	}
+	c.maps[poolID] = next
 	return cluster, nil
 }
 

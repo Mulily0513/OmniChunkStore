@@ -30,6 +30,7 @@ const (
 	StatusPGInitializing uint32 = 6
 	StatusOSDDown        uint32 = 7
 	StatusInternalError  uint32 = 8
+	StatusPGRouteMiss    uint32 = 9
 )
 
 type StatusError struct {

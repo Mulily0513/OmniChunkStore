@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"omnistorage/sdk/go/internal/immutable"
+	"omnistorage/sdk/go/internal/mutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/transport"
@@ -35,10 +36,10 @@ func (c *client) listChunks(ctx context.Context, poolID uint64, prefix, marker s
 				*retries += 1
 			}
 			made++
-			var targets [][]routing.Target
+			var placements []routing.Placement
 			err := c.observeStage(ctx, "list", "placement", func(ctx context.Context) error {
 				var err error
-				targets, err = c.routing.ListPGs(ctx, poolID)
+				placements, err = c.routing.ListPGs(ctx, poolID)
 				return err
 			})
 			if err != nil {
@@ -47,17 +48,27 @@ func (c *client) listChunks(ctx context.Context, poolID uint64, prefix, marker s
 				}
 				return err
 			}
-			pages := make([]*datapb.ListReply, 0, len(targets))
-			for _, replicas := range targets {
-				if len(replicas) == 1 && !replicas[0].Immutable {
-					err = list(ctx, replicas[0])
+			pages := make([]*datapb.ListReply, 0, len(placements))
+			for _, placement := range placements {
+				if !placement.Immutable() {
+					target, resolveErr := c.routing.ResolveLeader(ctx, placement)
+					if resolveErr != nil {
+						if transport.ShouldRetry(resolveErr) {
+							c.routing.Invalidate(poolID)
+						}
+						return resolveErr
+					}
+					err = mutable.ClassifyRetry(true, list(ctx, target))
+					mutable.RecoverRoute(ctx, c.routing, poolID, placement, target, err, made < c.attempts)
 				} else {
 					var count int
-					count, err = immutable.FirstReply(ctx, replicas, list)
+					count, err = immutable.FirstReply(ctx, placement.Replicas(), list)
 					*retries += count
+					if err != nil {
+						c.routing.Invalidate(poolID)
+					}
 				}
 				if err != nil {
-					c.routing.Invalidate(poolID)
 					return err
 				}
 				pages = append(pages, page)

@@ -35,6 +35,11 @@ void mutable_pg::refresh_endpoints(const std::vector<pg::osd_info_t>& peers) {
     _raft->refresh_node_endpoints(peers, _shard);
 }
 
+void mutable_pg::observe_leader(osd::leader_hint& hint) const {
+    hint.set_osd_id(_raft->raft_get_current_leader());
+    hint.set_term(_raft->raft_get_current_term());
+}
+
 int mutable_pg::request_status() const {
     if (!_raft->raft_is_leader()) return err::PG_NOT_LEADER;
     return raft_state_to_errno(_raft->raft_get_op_state());

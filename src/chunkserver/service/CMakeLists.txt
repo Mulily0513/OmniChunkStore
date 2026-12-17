@@ -6,7 +6,16 @@ compile_library(
   SRCS
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.pb.cc
     ${OMNISTORE_CPP_PROTOCOL_DIR}/monitor.grpc.pb.cc
-    controlplane/controlplane.cc controlplane/pg_lifecycle.cc dataplane/dataplane.cc
+    controlplane/controlplane.cc
+    controlplane/management_rpc.cc
+    controlplane/desired_state.cc
+    controlplane/observed_state.cc
+    controlplane/fence.cc
+    controlplane/pg_lifecycle.cc
+    dataplane/dataplane.cc
+    dataplane/object_rpc.cc
+    dataplane/raft_rpc.cc
+    dataplane/write_ring_rpc.cc
   DEPS pg transport grpcpp protobuf
 )
 

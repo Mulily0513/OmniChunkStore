@@ -534,11 +534,15 @@ void osd_app::storage_ready(int rc) {
         const auto bytes = spdk_bdev_get_num_blocks(device) * spdk_bdev_get_block_size(device);
         inventory.set_device_bytes(bytes);
     }
-    if (!_monitor->start_management(_config.settings.get<std::string>("osd_management_address"),
+    _startup_io = true;
+    _monitor->start_management(_config.settings.get<std::string>("osd_management_address"),
             std::move(inventory), _config.directory + "/monitor_fence",
             [this](const auto& snapshot, auto& effective) { return apply_cluster_config(snapshot, effective); },
-            [this](int id) { start_assigned_osd(id); }))
-        return fail("start OSD management listener", -EADDRINUSE);
+            [this](int id) { start_assigned_osd(id); }, [this](bool listening) {
+        _startup_io = false;
+        if (!listening) return fail("start OSD management listener", -EADDRINUSE);
+        if (_shutdown_requested) request_stop();
+    });
 }
 
 int osd_app::apply_cluster_config(const msg::ConfigResponse& snapshot,

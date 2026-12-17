@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <thread>
 
 namespace {
 void require(bool valid, const char* reason) {
@@ -27,8 +28,8 @@ void test_dataplane_dispatch() {
     msg::rpc_server listener;
     dataplane service(nullptr, listener);
     const auto services = service.services();
-    require(services[1]->GetDescriptor()->FindMethodByName("get_leader") == nullptr,
-      "DataPlane exposes a leader query");
+    require(services[1]->GetDescriptor()->FindMethodByName("lookup_leader") != nullptr,
+      "DataPlane does not expose Shard-local leader lookup");
     auto* methods = services[2];
     require(methods->GetDescriptor()->FindMethodByName("process_create_pg") == nullptr,
       "DataPlane exposes a management operation");
@@ -60,23 +61,48 @@ struct controlplane_test {
             control._inventory.set_uuid("disk");
             control._inventory.set_startup_id(startup);
         };
+        auto await = [](controlplane& control, auto invoke) {
+            std::optional<grpc::Status> result;
+            invoke([&result](grpc::Status status) { result = std::move(status); });
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!result && std::chrono::steady_clock::now() < deadline) {
+                control.poll();
+                if (!result) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            require(result.has_value(), "asynchronous management operation did not complete");
+            return *result;
+        };
         msg::OSDControlFence request;
+        auto fence = [&](controlplane& control, int id) {
+            return await(control, [&](auto done) { control.accept_management_fence(request, id, std::move(done)); });
+        };
         request.set_osd_uuid("disk");
         request.set_startup_id("first");
         request.set_leader_revision(10);
         {
-            controlplane control;
+            auto owner = std::make_shared<controlplane>();
+            auto& control = *owner;
             prepare(control, "first");
-            require(control.accept_management_fence(request, 0).ok(), "initial leader rejected");
-            require(control.accept_management_fence(request, 0).ok(), "same leader replay rejected");
-            require(!control.accept_management_fence(request, 1).ok(), "conflicting OSD ID accepted");
+            auto persisted = await(control, [&](auto done) {
+                control.accept_management_fence(request, 0, std::move(done));
+                require(control._management_fence_pending && !control._management_leader_revision,
+                        "fence was accepted before owner received persistence completion");
+                control.accept_management_fence(request, 0, [](grpc::Status status) {
+                    require(status.error_code() == grpc::StatusCode::RESOURCE_EXHAUSTED,
+                            "second request bypassed in-flight fence");
+                });
+            });
+            require(persisted.ok(), "initial leader rejected");
+            require(fence(control, 0).ok(), "same leader replay rejected");
+            require(!fence(control, 1).ok(), "conflicting OSD ID accepted");
         }
-        controlplane restarted;
+        auto reopened = std::make_shared<controlplane>();
+        auto& restarted = *reopened;
         prepare(restarted, "second");
-        require(!restarted.accept_management_fence(request, 0).ok(), "previous incarnation accepted");
+        require(!fence(restarted, 0).ok(), "previous incarnation accepted");
         request.set_startup_id("second");
         request.set_leader_revision(9);
-        require(!restarted.accept_management_fence(request, 0).ok(), "older leader accepted after restart");
+        require(!fence(restarted, 0).ok(), "older leader accepted after restart");
         request.set_leader_revision(11);
         int starts = 0;
         restarted._apply_config = [](const auto&, auto&) { return 0; };
@@ -88,22 +114,35 @@ struct controlplane_test {
         *initialize.mutable_fence() = request;
         initialize.mutable_config()->set_revision(42);
         msg::OSDControlAck ack;
-        require(restarted.initialize_management(initialize, ack).ok(), "newer leader rejected");
-        require(starts == 0, "initialization started OSD before the RPC handler returned");
+        auto apply = [&](int expected_starts) {
+            return await(restarted, [&](auto done) {
+                restarted.initialize_management(initialize, ack, [&, expected_starts, done = std::move(done)](grpc::Status status) {
+                    require(starts == expected_starts, "OSD started before the initialization response");
+                    done(std::move(status));
+                });
+            });
+        };
+        require(apply(0).ok(), "newer leader rejected");
         restarted.poll();
         require(ack.accepted_revision() == 42 && starts == 1, "initialization did not apply configuration");
-        require(restarted.initialize_management(initialize, ack).ok() && starts == 1,
+        require(apply(1).ok() && starts == 1,
           "initialization replay started another OSD");
         {
             std::ofstream record(path, std::ios::trunc);
             record << "invalid fence";
         }
-        controlplane corrupted;
+        auto corrupt = std::make_shared<controlplane>();
+        auto& corrupted = *corrupt;
         prepare(corrupted, "third");
         request.set_startup_id("third");
         request.set_leader_revision(12);
-        require(corrupted.accept_management_fence(request, 0).error_code() == grpc::StatusCode::DATA_LOSS,
+        require(fence(corrupted, 0).error_code() == grpc::StatusCode::DATA_LOSS,
           "corrupted fence was overwritten");
+        auto missing = std::make_shared<controlplane>();
+        prepare(*missing, "third");
+        missing->_management_fence_path = std::string(directory) + "/missing/fence";
+        require(fence(*missing, 0).error_code() == grpc::StatusCode::UNAVAILABLE &&
+                !missing->_management_leader_revision, "failed write accepted a management term");
         std::filesystem::remove_all(directory);
     }
 

@@ -4,9 +4,16 @@
 service/
 ├── controlplane/
 │   ├── controlplane.h / controlplane.cc
+│   ├── management_rpc.cc
+│   ├── desired_state.cc
+│   ├── observed_state.cc
+│   ├── fence.cc
 │   └── pg_lifecycle.h / pg_lifecycle.cc
 ├── dataplane/
-│   └── dataplane.h / dataplane.cc
+│   ├── dataplane.h / dataplane.cc
+│   ├── object_rpc.cc
+│   ├── raft_rpc.cc
+│   └── write_ring_rpc.cc
 ├── CMakeLists.txt
 └── README.md
 ```
@@ -24,15 +31,23 @@ service/
 build/bin/omnistorectl -m monitor.example osd register "$uuid" "osd-1.example:19301"
 ```
 
-Monitor 核验 UUID 和进程启动 ID 后下发 `Initialize`。OSD 恢复磁盘上的 PG 并启动各 Shard 的数据监听器。Monitor 通过 `GetInfo` 和 `GetStatus` 获取端点、Shard 进度和 PG 观察，通过 `ApplyDesiredState` 下发配置和集群视图。SDK 使用 Monitor 发布的 Raft Leader 和所属 Shard 端点直接访问数据面。
+Monitor 核验 UUID 和进程启动 ID 后下发 `Initialize`。OSD 恢复磁盘上的 PG 并启动各 Shard 的数据监听器。Monitor 通过 `GetInfo` 和 `GetStatus` 获取端点、Shard 进度和 PG 观察，通过 `ApplyDesiredState` 下发配置和集群视图。SDK 使用 Monitor 发布的 Placement 和初始 Leader 直接访问数据面。
 
-管理监听器使用明文 gRPC，应部署在受信的管理网络。旧盘如缺少 `osd_uuid` 文件，应从可信部署记录或盘上元数据取得实际 UUID，不要为生成文件而重新格式化。
+Mutable 写入和删除在 Raft 接受前被拒绝时，响应明确标记未受理；发生 Leader 变化时尽可能附带 Leader ID 和 Term。SDK 仅接受当前 Placement 中拥有可用 Shard 端点、且任期不回退的提示。没有可用提示时，SDK 在原 Placement 的副本上用有界超时调用 `lookup_leader`，它只读取本 Shard 的 Mutable PG Raft 状态。恢复的 Leader 绑定到 PG/OSD Map 版本；PG 路由缺失（包括错误 Shard）或本地 Leader 恢复失败才需要刷新 Placement。Read、Stat 和 List 也能从本地副本观察恢复，不依赖 Monitor 刷新 Leader。已受理写入即使在换主时返回拒绝式状态，也可能已经生效；缺少未受理确认的这类响应和传输结果未知都不会被 SDK 自动重放。Immutable 继续使用既有三副本路径。
+
+管理监听器使用明文 gRPC，没有客户端身份认证。UUID、启动 ID 和 Fencing Token 分别用于身份绑定、区分进程和拒绝旧任期，不是认证凭据。将 `osd_management_address` 绑定到 Monitor 可达的可信、隔离管理网络，不向公网或数据客户端发布管理端口。旧盘如缺少 `osd_uuid` 文件，应从可信部署记录或盘上元数据取得实际 UUID，不要为生成文件而重新格式化。
+
+Monitor 在每个 Leader 任期内按注册端点复用 gRPC 连接。各 OSD 独立安排下次探测，同一节点最多一个任务，全局最多 16 个任务；端点变更或注销关闭旧连接，任期结束取消任务并释放连接。高频 `GetStatus` 不读取 PG 分页，负责健康和累计 I/O；PG 状态独立限频分页读取。首次看到新进程或进入新任期时做身份检查和 `Initialize`。期望状态仅在尚未报告相同应用版本时下发，RPC 接收确认不替代应用确认。
+
+管理监听器启停和 Fencing 文件 I/O 在 Reactor 外执行。每个 OSD 同时最多一个阻塞管理任务，没有后台任务积压：新任期持久化未完成时，竞争的管理写请求返回可重试错误；相同且已确认的任期走 Owner 内快速路径。后台按原顺序写临时文件、同步文件、原子替换并同步目录，结果通过 SPDK 消息交回 Owner；只有确认持久化后才能修改管理状态并完成 RPC。客户端超时不取消可能已经写入的任期，重试由持久化状态判定。关闭时先停止接入新管理请求，允许在途 Fencing 完成，再在后台关闭 gRPC 并排空 Completion Queue；常规 CQ 轮询仍使用过期的单调时钟截止点，每次最多处理 32 个事件。
 
 累计 I/O 由每个固定核心的 Shard 本地计数，控制面随低频 Shard 探测采样，并在 `GetStatus` 返回进程启动以来的累计值。Monitor 按磁盘 UUID、进程启动 ID 和采样进度计算增量；首个样本和重启后的首个样本只建立基线，过期样本不贡献速率。该指标保留原口径，只计 Mutable Leader 成功的客户端读写，不把 Raft 复制、Immutable 三副本 ACK 或底层设备 I/O 当作客户端操作。各组件原有 Prometheus 指标继续单独维护。
 
 ## OSD 资源与生命周期
 
 一个 OSD 进程管理一个主数据设备。每个 OSD 数据核心对应一个 Shard，一个 Shard 承载多个 PG。每个 Shard 的 DataPlane 绑定独立的 PGManager；PGManager 只访问本线程的 PG 注册表。控制面的 PG lifecycle 负责定位、创建、删除、恢复和跨 Shard 管理，按 PG 实例代次防止迟到的管理消息命中新实例。恢复信息由各 Shard 在本线程采集，随后汇总到 ControlPlane。
+
+PG lifecycle 的管理路由、实例代次、恢复结果及启停状态只在 ControlPlane Owner Thread 读写。发往 Shard 的消息携带目标实例代次；Shard 完成本地 I/O 后回传结果，所有路由变更及回调汇总在 Owner 完成。仅消息投递失败时使用带锁的完成队列，由 Owner Poller 消费；关闭时先等待已接受的生命周期操作，再停止各 Shard 并注销 Poller。Raft 成员变更终态仍由所在 Shard 完成并交回控制面，不能阻挡触发其完成的 PG 停止操作。
 
 启动时依次初始化 Runtime、加载 LocalStore 与持久化 UUID、监听管理端口、等待 Monitor 分配或恢复 OSD ID、恢复 PG 并启动各 Shard 的 RPC 服务。Monitor 确认就绪后发布端点。mkfs 初始化同一个主设备，写入 Shard 布局和 UUID 后退出。
 

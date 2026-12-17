@@ -69,7 +69,7 @@ func mapWireError(err error) error {
 		return fmt.Errorf("%w: %v", ErrNotFound, err)
 	case status.StatusNotLeader:
 		return fmt.Errorf("%w: %v", ErrNotLeader, err)
-	case status.StatusRetryLater, status.StatusPGInitializing, status.StatusOSDDown:
+	case status.StatusRetryLater, status.StatusPGInitializing, status.StatusOSDDown, status.StatusPGRouteMiss:
 		return fmt.Errorf("%w: %v", ErrUnavailable, err)
 	case status.StatusInvalidRequest:
 		return fmt.Errorf("%w: %v", ErrInvalidArgument, err)

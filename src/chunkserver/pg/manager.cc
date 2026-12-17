@@ -299,6 +299,17 @@ void pg_manager::with_local_pg(uint64_t pool, uint64_t pg, int missing, Run run,
     run(entry->second.pg, routed_shard{_shard_id, entry->second.generation});
 }
 
+void pg_manager::lookup_leader(uint64_t pool, uint64_t pg, osd::lookup_leader_reply& reply) {
+    with_local_pg(pool, pg, err::PG_NOT_FOUND, [&reply](instance& entry, routed_shard) {
+        const auto* local = std::get_if<std::shared_ptr<mutable_pg>>(&entry);
+        if (!local || !*local) {
+            reply.set_state(-ENOTSUP);
+            return;
+        }
+        (*local)->observe_leader(*reply.mutable_leader());
+    }, [&reply](int rc) { reply.set_state(rc); });
+}
+
 template<typename request_type, typename reply_type>
 void pg_manager::dispatch(const request_type* request, reply_type* response, google::protobuf::Closure* done,
                          google::protobuf::RpcController* controller){
@@ -330,6 +341,7 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
 
     const auto fail = [response, done, observe_dispatch](int rc) {
         response->set_state(rc);
+        if constexpr (!std::is_same_v<reply_type, osd::read_reply>) response->set_not_admitted(true);
         observe_dispatch(rc);
         done->Run();
     };
@@ -347,7 +359,12 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
         auto* mutable_ptr = std::get_if<std::shared_ptr<mutable_pg>>(&entry);
         if (!mutable_ptr || !*mutable_ptr) return fail(err::PG_NOT_FOUND);
         auto pg = *mutable_ptr;
-        if (const auto rc = pg->request_status()) return fail(rc);
+        if (const auto rc = pg->request_status()) {
+            if constexpr (!std::is_same_v<reply_type, osd::read_reply>) {
+                if (rc == err::PG_NOT_LEADER) pg->observe_leader(*response->mutable_leader());
+            }
+            return fail(rc);
+        }
         pg->process(request, response, done);
         observe_dispatch(0);
     };
@@ -463,6 +480,7 @@ void pg_manager::process(
     const auto pool_id = request->pool_id(), pg_id = request->pg_id();
     const auto fail = [response, done](int rc) {
         response->set_state(rc);
+        response->set_not_admitted(true);
         done->Run();
     };
     with_local_pg(pool_id, pg_id, err::PG_NOT_FOUND,
@@ -470,7 +488,10 @@ void pg_manager::process(
         auto* local = std::get_if<std::shared_ptr<mutable_pg>>(&entry);
         if (!local || !*local) return fail(err::PG_NOT_FOUND);
         auto pg = *local;
-        if (const auto rc = pg->request_status()) return fail(rc);
+        if (const auto rc = pg->request_status()) {
+            if (rc == err::PG_NOT_LEADER) pg->observe_leader(*response->mutable_leader());
+            return fail(rc);
+        }
         auto* request_ptr = request.get();
         auto* ring_done = new ring_write_done(std::move(request), done);
         pg->process(request_ptr, response, ring_done);

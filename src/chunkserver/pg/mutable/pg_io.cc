@@ -121,6 +121,13 @@ struct osd_service_complete : public utils::context{
             }
         }
         response->set_state(r);
+        if constexpr (!std::is_same_v<type, osd::read_reply>) {
+            if (r == err::PG_NOT_LEADER && response->not_admitted() && leader) {
+                auto* hint = response->mutable_leader();
+                hint->set_osd_id(leader->raft_get_current_leader());
+                hint->set_term(leader->raft_get_current_term());
+            }
+        }
         span.set_error(r);
         span.end();
         done->Run();
@@ -169,7 +176,7 @@ void mutable_pg::process(
         request->data().size(), response, done,
         observability::tracing::start_server_span("osd.write", request->traceparent()));
 
-    auto write_func = [raft = std::weak_ptr{_raft}, request, write_complete](){
+    auto write_func = [raft = std::weak_ptr{_raft}, request, response, write_complete](){
         const auto proposal_started_at = std::chrono::steady_clock::now();
         osd::write_cmd cmd;
         cmd.set_object_name(request->object_name());
@@ -204,9 +211,11 @@ void mutable_pg::process(
           0);
 
         write_complete->mark_raft_submitted();
-        if (auto leader = raft.lock())
-            leader->raft_write_entry(std::move(entry_ptr), write_complete);
-        else
+        response->set_not_admitted(true);
+        if (auto leader = raft.lock()) {
+            if (leader->raft_write_entry(std::move(entry_ptr), write_complete) == 0)
+                response->set_not_admitted(false);
+        } else
             write_complete->complete(err::PG_SHUTDOWN);
     };
 
@@ -256,7 +265,7 @@ void mutable_pg::process(
         response, done,
         observability::tracing::start_server_span("osd.delete", request->traceparent()));
 
-    auto delete_func = [raft = std::weak_ptr{_raft}, request, delete_complete](){
+    auto delete_func = [raft = std::weak_ptr{_raft}, request, response, delete_complete](){
         osd::delete_cmd cmd;
         cmd.set_object_name(request->object_name());
         std::string buf;
@@ -270,9 +279,11 @@ void mutable_pg::process(
         entry_ptr->metadata = std::move(buf);
 
         delete_complete->mark_raft_submitted();
-        if (auto leader = raft.lock())
-            leader->raft_write_entry(std::move(entry_ptr), delete_complete);
-        else
+        response->set_not_admitted(true);
+        if (auto leader = raft.lock()) {
+            if (leader->raft_write_entry(std::move(entry_ptr), delete_complete) == 0)
+                response->set_not_admitted(false);
+        } else
             delete_complete->complete(err::PG_SHUTDOWN);
     };
 
