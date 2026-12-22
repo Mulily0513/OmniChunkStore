@@ -5,7 +5,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	etcdapi "monitor/metadata"
 	"monitor/observability"
 	msg "monitor/transport/protocol/generated"
 
@@ -13,7 +15,9 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/propagation"
+	grpccodes "google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 var tracer = otel.Tracer("omnistore/monitor")
@@ -24,14 +28,35 @@ type RequestHandler func(context.Context, *msg.Request) (*msg.Response, error)
 
 type monitorService struct {
 	msg.UnimplementedMonitorServiceServer
-	handler RequestHandler
-	metrics *observability.Metrics
+	handler  RequestHandler
+	metrics  *observability.Metrics
+	allocate func(context.Context) (uint64, uint64, error)
 }
 
 // NewMonitorService creates the transport-facing service implementation while
 // keeping Monitor business handling inside the service package.
-func NewMonitorService(metrics *observability.Metrics, handler RequestHandler) msg.MonitorServiceServer {
-	return &monitorService{handler: handler, metrics: metrics}
+func NewMonitorService(metrics *observability.Metrics, allocate func(context.Context) (uint64, uint64, error), handler RequestHandler) msg.MonitorServiceServer {
+	return &monitorService{handler: handler, metrics: metrics, allocate: allocate}
+}
+
+func (s *monitorService) allocateRange(ctx context.Context) (*msg.Response, error) {
+	if s.allocate == nil {
+		return nil, status.Error(grpccodes.Unimplemented, "chunk ID allocator is not configured")
+	}
+	start, end, err := s.allocate(ctx)
+	if err != nil {
+		switch {
+		case errors.Is(err, etcdapi.ErrChunkIDWatermark):
+			return nil, status.Error(grpccodes.FailedPrecondition, err.Error())
+		case errors.Is(err, etcdapi.ErrChunkIDExhausted):
+			return nil, status.Error(grpccodes.ResourceExhausted, err.Error())
+		default:
+			return nil, status.Error(grpccodes.Unavailable, err.Error())
+		}
+	}
+	return &msg.Response{Union: &msg.Response_ChunkIdRange{
+		ChunkIdRange: &msg.AllocateChunkIDRangeResponse{StartId: start, EndId: end},
+	}}, nil
 }
 
 func (s *monitorService) Handle(ctx context.Context, request *msg.Request) (*msg.Response, error) {
@@ -42,16 +67,16 @@ func (s *monitorService) Handle(ctx context.Context, request *msg.Request) (*msg
 	traceCtx = observability.WithRequestContext(traceCtx, s.metrics, operation)
 	finish := s.metrics.TrackRequest(operation)
 	stageFinish := s.metrics.TrackStage(operation, "handler")
-	if s.handler == nil {
-		err := fmt.Errorf("monitor request handler is not configured")
-		finish(err)
-		stageFinish(err)
-		span.RecordError(err)
-		span.SetStatus(codes.Error, err.Error())
-		span.End()
-		return nil, err
+	var response *msg.Response
+	var err error
+	switch {
+	case request.GetAllocateChunkIdRange() != nil:
+		response, err = s.allocateRange(traceCtx)
+	case s.handler == nil:
+		err = fmt.Errorf("monitor request handler is not configured")
+	default:
+		response, err = s.handler(traceCtx, request)
 	}
-	response, err := s.handler(traceCtx, request)
 	finish(err)
 	stageFinish(err)
 	if err != nil {
@@ -69,6 +94,8 @@ func requestOperation(request *msg.Request) string {
 		return "unknown"
 	}
 	switch request.Union.(type) {
+	case *msg.Request_AllocateChunkIdRange:
+		return "allocate_chunk_id_range"
 	case *msg.Request_CreatePoolRequest:
 		return "create_pool"
 	case *msg.Request_DeletePoolRequest:

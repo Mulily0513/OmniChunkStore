@@ -2,6 +2,7 @@ package routing
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"sort"
@@ -33,6 +34,12 @@ type Placement struct {
 func (p Placement) Immutable() bool { return p.pg.Immutable }
 
 func (p Placement) Replicas() []Target { return immutableReplicaTargets(p.cluster, p.poolID, p.pg) }
+
+func (c *Client) PlaceChunk(ctx context.Context, poolID, chunkID uint64) (Placement, error) {
+	var key [8]byte
+	binary.BigEndian.PutUint64(key[:], chunkID)
+	return c.Place(ctx, poolID, string(key[:]))
+}
 
 // Client resolves placement and observed leaders from the Monitor cluster map.
 type Client struct {
@@ -246,12 +253,30 @@ func (c *Client) fetchClusterMap(ctx context.Context, poolID uint64) (ClusterMap
 	return result.(ClusterMap), nil
 }
 
+func (c *Client) AllocateChunkIDRange(ctx context.Context) (start, end uint64, err error) {
+	request := &monitorpb.Request{Union: &monitorpb.Request_AllocateChunkIdRange{
+		AllocateChunkIdRange: &monitorpb.AllocateChunkIDRangeRequest{},
+	}}
+	response, err := queryMonitor(ctx, c, request, func(reply *monitorpb.Response) (interface{}, error) {
+		ids := reply.GetChunkIdRange()
+		if ids == nil || ids.GetStartId() == 0 || ids.GetEndId() < ids.GetStartId() {
+			return nil, fmt.Errorf("Monitor returned an invalid chunk ID range")
+		}
+		return ids, nil
+	})
+	if err != nil {
+		return 0, 0, err
+	}
+	ids := response.(*monitorpb.AllocateChunkIDRangeResponse)
+	return ids.GetStartId(), ids.GetEndId(), nil
+}
+
 func queryMonitor(ctx context.Context, c *Client, request *monitorpb.Request, decode func(*monitorpb.Response) (interface{}, error)) (interface{}, error) {
 	// Monitor gRPC is leader-only.  A follower deliberately has no serving
 	// endpoint, so trying the configured addresses serially can spend one dial
 	// timeout per follower before reaching the leader.  That is especially
-	// harmful because clusterMap is part of every data operation.  Fan out the
-	// read-only discovery request and use the first valid response instead.
+	// harmful because clusterMap is part of every data operation. Fan out to
+	// candidates and accept the first valid reply. Unselected ranges are burned.
 	if ctx == nil {
 		ctx = context.Background()
 	}

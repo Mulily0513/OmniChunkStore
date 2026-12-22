@@ -16,7 +16,8 @@ enum omni_rdma_status {
     OMNI_RDMA_INVALID,
     OMNI_RDMA_UNAVAILABLE,
     OMNI_RDMA_CONNECT_FAILED,
-    OMNI_RDMA_INTERNAL
+    OMNI_RDMA_INTERNAL,
+    OMNI_RDMA_UNSUPPORTED
 };
 
 int omni_rdma_create(omni_rdma_client** client);

@@ -42,6 +42,10 @@ public:
             result reply{OMNI_RDMA_UNKNOWN, {}};
             if (_task->controller.failure() == msg::rpc_controller::failure_kind::not_sent)
                 reply.status = OMNI_RDMA_NOT_SENT;
+            else if (_task->controller.failure() == msg::rpc_controller::failure_kind::unsupported)
+                reply.status = OMNI_RDMA_UNSUPPORTED;
+            else if (_task->controller.failure() == msg::rpc_controller::failure_kind::rejected)
+                reply.status = OMNI_RDMA_INVALID;
             else if (!_task->controller.Failed() && _task->output->SerializeToString(&reply.bytes))
                 reply.status = OMNI_RDMA_OK;
             _task->completion.set_value(std::move(reply));
@@ -193,7 +197,7 @@ extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uin
             if (replica_service->full_name() == service)
                 operation = replica_service->FindMethodByName(method);
         }
-        if (!operation) return OMNI_RDMA_INVALID;
+        if (!operation) return OMNI_RDMA_UNSUPPORTED;
         auto* factory = google::protobuf::MessageFactory::generated_factory();
         const auto* input_type = factory->GetPrototype(operation->input_type());
         const auto* output_type = factory->GetPrototype(operation->output_type());

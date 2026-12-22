@@ -124,6 +124,27 @@ message lookup_leader_reply {
     leader_hint leader = 2;
 }
 
+message native_chunk_request {
+    enum Operation { UNSPECIFIED = 0; PUT = 1; READ = 2; STAT = 3; DELETE = 4; }
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    fixed64 chunk_id = 3;
+    uint64 epoch = 4;
+    int32 target_osd = 5;
+    Operation operation = 6;
+    bytes data = 7;
+    bytes crc32c_le = 8;
+    uint64 offset = 9;
+    uint64 length = 10;
+    string traceparent = 11;
+}
+
+message native_chunk_reply {
+    int32 state = 1;
+    bytes data = 2;
+    uint32 size = 3;
+}
+
 service rpc_service_osd {
     rpc process_write(write_request) returns (write_reply);
     rpc process_read(read_request) returns (read_reply);
@@ -131,4 +152,5 @@ service rpc_service_osd {
     rpc process_stat(stat_request) returns (stat_reply);
     rpc process_list(list_request) returns (list_reply);
     rpc lookup_leader(lookup_leader_request) returns (lookup_leader_reply);
+    rpc process_native_chunk(native_chunk_request) returns (native_chunk_reply);
 }

@@ -65,6 +65,16 @@ wait_until() {
 }
 wait_until ctl --timeout 1s config dump >/dev/null 2>"$lab/monitor-wait.log"
 
+if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
+    key=$(printf %s /config/chunk_id/high_watermark | base64 -w0)
+    value=$(printf %s 0 | base64 -w0)
+    jq -nc --arg key "$key" --arg value "$value" \
+      '{compare:[{key:$key,target:"CREATE",result:"EQUAL",create_revision:"0"}],
+        success:[{request_put:{key:$key,value:$value}}]}' |
+        curl -fsS http://127.0.0.1:2379/v3beta/kv/txn -H 'Content-Type: application/json' --data-binary @- |
+        jq -e '.succeeded == true' >"$lab/native-watermark-init.txt"
+fi
+
 for id in 1 2 3; do
     directory="$lab/osd-$id"
     mkdir "$directory"
@@ -106,14 +116,39 @@ capture() {
     done
 }
 cd "$repo/tests/integration/omnistore/sdk/go"
-capture before
-go test -timeout 16m -count=1 -tags integration -run '^TestImmutablePerformanceMatrix$' -v | tee "$lab/matrix.log"
-capture after
+if [[ ${OMNISTORE_PERF_SKIP_MATRIX:-0} != 1 ]]; then
+    OMNISTORE_IMMUTABLE_PERF_OSD_PIDS=$(IFS=,; echo "${osd_pids[*]}")
+    OMNISTORE_IMMUTABLE_PERF_CLK_TCK=$(getconf CLK_TCK)
+    export OMNISTORE_IMMUTABLE_PERF_OSD_PIDS OMNISTORE_IMMUTABLE_PERF_CLK_TCK
+    capture before
+    go test -timeout "${OMNISTORE_IMMUTABLE_PERF_TIMEOUT:-85m}" -count=1 -tags integration \
+        -run "${OMNISTORE_IMMUTABLE_PERF_RUN:-^TestImmutablePerformanceMatrix$}" -v | tee "$lab/matrix.log"
+    capture after
+fi
+
+if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 0 && ${OMNISTORE_IMMUTABLE_PERF_LEGACY_WIRE:-0} == 1 ]]; then
+    (cd "$repo/sdk/go" && go test -count=1 -run '^TestNativeWireRejectsLegacy$' -v) | tee "$lab/legacy-wire.log"
+fi
+
+if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 && ${OMNISTORE_IMMUTABLE_PERF_MONITOR_BENCH:-0} == 1 ]]; then
+    (cd "$repo/sdk/go" && go test -run '^$' -bench '^BenchmarkMonitorAllocateChunkIDRange$' -benchmem -count=3) |
+        tee "$lab/monitor-range-bench.log"
+fi
 
 if [[ ${OMNISTORE_PERF_VERIFY:-0} == 1 ]]; then
-    OMNISTORE_GO_SDK_E2E=1 go test -count=1 -tags integration -run '^TestDockerImmutablePool$' -v | tee "$lab/contract.log"
+    OMNISTORE_GO_SDK_E2E=1 go test -count=1 -tags integration -run '^TestDocker(ClusterGoSDK|ImmutablePool)$' -v |
+        tee "$lab/contract.log"
+    if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
+        export OMNISTORE_NATIVE_E2E_REFERENCES="$lab/native-references.json"
+        go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-contract.log"
+    fi
     stop_osds KILL
     start_osds
     wait_until osds_up
     OMNISTORE_IMMUTABLE_RESTART_CHECK=1 go test -count=1 -tags integration -run '^TestDockerImmutableRestart$' -v | tee "$lab/restart.log"
+    if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
+        (cd "$repo/sdk/go" && go test -count=1 -run '^TestNative(WireAfterRestart|WriteOnceLostTCPAck)$' -v) |
+            tee "$lab/native-wire-restart.log"
+        OMNISTORE_NATIVE_E2E_RESTART=1 go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-restart.log"
+    fi
 fi

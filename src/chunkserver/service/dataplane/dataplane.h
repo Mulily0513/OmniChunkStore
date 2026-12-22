@@ -54,6 +54,9 @@ public:
     void process_immutable_replica(google::protobuf::RpcController*,
         const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*) override;
 
+    void process_native_chunk(google::protobuf::RpcController*,
+        const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*) override;
+
     void lookup_leader(google::protobuf::RpcController*, const osd::lookup_leader_request*,
                        osd::lookup_leader_reply*, google::protobuf::Closure*) override;
 

@@ -58,7 +58,7 @@ func serveLeader(whoAmI string, ctx context.Context, address string, client *etc
 	}()
 	managed := settings.New(client)
 	monitorgrpc.Start(term, address,
-		service.NewMonitorService(metrics, func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {
+		service.NewMonitorService(metrics, client.AllocateChunkIDRange, func(requestContext context.Context, request *msg.Request) (*msg.Response, error) {
 			return service.HandleRequest(request, requestContext, managed, state)
 		}),
 	)

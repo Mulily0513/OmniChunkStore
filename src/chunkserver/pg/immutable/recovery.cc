@@ -78,7 +78,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
             object_store::container objects,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-            std::shared_ptr<pg>* result) {
+            std::shared_ptr<pg>* result, object_store::container native_objects) {
     const void* value = nullptr;
     size_t length = 0;
     osd::immutable_config config;
@@ -87,11 +87,17 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     if (spdk_blob_get_xattr_value(config_blob, "immutable_config", &value, &length) ||
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;
+    for (const auto& [key, object] : native_objects) {
+        if (key.size() != sizeof(ChunkID) || key == std::string_view("\0\0\0\0\0\0\0\0", sizeof(ChunkID)) ||
+            !object.origin.blob || object.recover.blob || !object.snap_list.empty()) return -EILSEQ;
+    }
     take_recovered_blob(shard, config_blob);
     localstore::take_recovered_objects(shard, objects);
+    localstore::take_recovered_objects(shard, native_objects);
     // Restore the object index directly from the object blobs.
     *result = std::make_shared<pg>(node, shard, pool, id, config_blob,
-                                  std::move(config), std::move(objects), std::move(payload_pool));
+                                  std::move(config), std::move(objects), std::move(payload_pool),
+                                  std::move(native_objects));
     return 0;
 }
 }

@@ -1018,8 +1018,13 @@ public:
                       "ERROR: RPC call failed of request %d with reply status %s\n",
                       req_it->second->request_key,
                       string_status(reply_m));
-                    req_it->second->ctrlr->SetFailed(
-                      OMNISTORE_FMT_1("rpc call failed with reply status %1%", string_status(reply_m)));
+                    auto kind = rpc_controller::failure_kind::unknown;
+                    if (reply_m == status::method_not_found || reply_m == status::service_not_found)
+                        kind = rpc_controller::failure_kind::unsupported;
+                    else if (reply_m == status::bad_request_body)
+                        kind = rpc_controller::failure_kind::rejected;
+                    rpc_controller::fail(req_it->second->ctrlr, kind,
+                        OMNISTORE_FMT_1("rpc call failed with reply status %1%", string_status(reply_m)));
                     --_onflight_rpc_task_size;
                     req_it->second->closure->Run();
                     _free_server_list.push_back(req_it->second->request_key);

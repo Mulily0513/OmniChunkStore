@@ -14,6 +14,7 @@ target_link_options(test_object_destroy PRIVATE
 
 add_executable(test_immutable test_immutable.cc)
 target_link_libraries(test_immutable PRIVATE immutable_pg)
+target_link_options(test_immutable PRIVATE LINKER:--wrap=spdk_blob_sync_md)
 
 
 add_executable(test_connect_cache test_connect_cache.cc)

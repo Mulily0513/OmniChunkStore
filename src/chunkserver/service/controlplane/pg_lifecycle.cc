@@ -2,6 +2,7 @@
 
 #include "error.h"
 #include "pg/blob_recovery.h"
+#include "pg/blob_types.h"
 #include "pg/mutable_runtime.h"
 #include "spdk/env.h"
 #include "spdk/log.h"
@@ -324,8 +325,10 @@ struct pg_lifecycle::recovery_shard {
             return state->done->complete(-EINVAL);
         }
         auto objects = state->objects.extract(name);
+        auto native_objects = state->objects.extract(name + pg::native_object_namespace_suffix);
         lifecycle.load_partition(shard, key,
-          {entry.mapped(), objects.empty() ? object_store::container{} : std::move(objects.mapped())},
+          {entry.mapped(), objects.empty() ? object_store::container{} : std::move(objects.mapped()),
+           native_objects.empty() ? object_store::container{} : std::move(native_objects.mapped())},
           next, state.release());
     }
 };

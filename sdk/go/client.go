@@ -57,6 +57,14 @@ type client struct {
 // Monitor gRPC port 3333 is used.
 // Data requests use the configured transport policy and shared RPC contract.
 func New(cfg Config) (Client, error) {
+	concrete, err := newClient(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return concrete, nil
+}
+
+func newClient(cfg Config) (*client, error) {
 	if len(cfg.Monitors) == 0 {
 		return nil, ErrInvalidArgument
 	}

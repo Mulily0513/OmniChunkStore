@@ -1,8 +1,8 @@
 # Immutable replication and range verification
 
-Immutable is a create-only backing store for JuiceFS COW. Each Chunk ID is globally unique, has one legal writer and never gets reused. Retry using the original bytes. File overwrites allocate new IDs. There is no independent atomic object publication: a failed Put or Delete can leave effects on only some replicas. If two different payloads race for the same ID in violation of this contract, different replicas may keep different values; no two such writes can both succeed, and neither is guaranteed to win.
+Immutable is a create-only backing store for JuiceFS COW. The existing string-key API assumes each key has one legal writer and is not reused after deletion. Legacy callers retry using the original bytes; file overwrites allocate new keys. There is no independent atomic object publication: a failed Put or Delete can leave effects on only some replicas. If two different payloads race for the same key in violation of this contract, different replicas may keep different values; no two such writes can both succeed, and neither is guaranteed to win. The [native Write Once API](#native-write-once-v3) has a separate numeric-ID contract.
 
-## Data Path
+## Legacy Data Path
 
 - **Placement:** The SDK maps Chunk ID to PG and resolves the mode and three distinct members from one cached map. Unreachable members remain in the required set. The OSD validates the fixed epoch, request target and local PG. Monitor uses the existing health states: `active` means all three OSDs are up and in, `undersize` means one or two can serve reads but 3/3 writes cannot succeed, and `down` means none are eligible. These states are routing hints, not proof of local PG setup or durability.
 - **Put:** The SDK computes one CRC32C array and one SHA-256 identity per Put, shared by all three concurrent sends and their retries. Each OSD validates the CRC32C once for ingress and independently binds the SHA-256 identity to those bytes. A different identity or size returns conflict; CRC32C equality is never used as identity. A matching replay still verifies the local payload and needs a successful flush before ACK. A new copy or verified same-content repair writes payload, flushes data, then syncs and flushes the local `LIVE` record. The SDK returns success only after every member ACKs.
@@ -85,3 +85,184 @@ Compared baseline `42997266` and the CRC32C candidate in the same WSL2 amd64 env
 Validation passed for the Go SDK, checksum vector parity, malformed records, max-name/full-array Xattr, small pool exhaustion, random and cross-boundary reads, Bdev read counts, partial I/O failure, affected-block corruption, write/flush faults, first-barrier publication, legacy replay, three-replica API contract and restart after killing all OSDs. SDK failover and all-corrupt results are covered by mocked replies; multi-replica payload corruption was not injected into this cluster. Recovery tests cover process restart of ACKed LIVE records and tombstones, not every exact crash instruction or an actual lost network ACK. In particular, exact crash injection during payload/metadata submission, immediately around metadata flush, and between a durable tombstone and reclaim remains to be added. Repeat the matrix with larger samples, gate full-write regressions and validate device-level durability and JuiceFS integration separately on native hardware; this run does not compare against Ceph/RADOS.
 
 Future MinCopy and Chasing require a durable owner for unfinished replication and a visibility/repair contract. Future membership changes require a persisted new epoch, fencing the old configuration, and validation before a new member serves reads. V1 does not implement those mechanisms in advance.
+
+## Native Write Once (V3)
+
+```text
+Legacy/JuiceFS  → string-key SDK  → Legacy RPC → Immutable PG → <pool>.<pg> ObjectStore (V1/V2)
+Native caller   → NewNative SDK  → Native RPC → Immutable PG → <pool>.<pg>.native ObjectStore (V3)
+                       │                          │
+                       ├─ 3/3 direct replication ─┘
+                       └─ range cache → Monitor leader → etcd high water mark
+```
+
+`NewNative` exposes typed `PutChunk(pool, data) -> NativeChunkRef`, `ReadAt`,
+`StatChunk` and `DeleteChunk`. It does not expose a caller-supplied PUT ID.
+The legacy `New` API remains the interface for the current JuiceFS adapter.
+Native chunks are not listed by legacy List; there is no native enumeration API.
+
+A linearizable etcd read supplies the current watermark's value and revision;
+the 65,536-ID reservation commits only if both that revision and the Monitor
+election fence still match. No range is returned on an uncertain commit; a
+committed range whose reply was lost is burned. An SDK burns the unused portion
+of its cached ranges when it exits, so it never needs local disk state.
+
+```text
+Range cache empty → Monitor → CAS(high water, election revision) → durable inclusive range
+Current crosses 80% → one async fetch → spare → promote when current is exhausted
+
+Put → CRC32C once → allocate ID → hash big-endian ID to PG → parallel PUT to three OSDs
+  3 durable ACKs → return the reference
+  retryable failure / unknown ACK → drain replica calls → abandon ID → refresh placement
+                                    → back off → allocate a different ID
+  conflict / invalid request / corrupt metadata / unsupported protocol → fail, return no reference
+```
+
+Native mutation checks the local PG epoch and target OSD; the immutable PG
+configuration must include that OSD. Cluster membership/protocol access is a
+trusted SDK boundary. The data plane does not independently prove range ownership
+or calculate the SDK's PG from the cluster map. Local conflict detection is not
+a global commit or authorization proof. Native RPC must not be exposed to
+untrusted clients without authentication and allocation authorization.
+
+The new `process_native_chunk` method carries a `fixed64` ID and explicit
+operation. Legacy servers do not implement it; the SDK never falls back to
+legacy PUT. Auto transport may switch only on a proven pre-submission connect
+failure. TCP writes at most one frame per backend call; the RDMA adapter owns
+its serialized request before returning on timeout. SDK PUT does not return
+while replica calls still borrow the original payload or its checksums.
+
+V3 is the `immutable_record` SPDK Xattr: version `3`, numeric ID, PG epoch,
+LIVE/DELETED state, logical size, 32 KiB CRC32C blocks (LE array, at most 512
+bytes), and a trailing little-endian CRC32C covering the serialized metadata.
+LocalStore receives one eight-byte big-endian object name in the **separate PG
+namespace**; a legacy key containing exactly the same bytes resolves to a
+different store. Startup restores the two indexes independently. An old binary
+must not be used to serve a V3-bearing device: its recovery does not recognize
+the native namespace. No migration or destructive format operation is needed.
+
+Only ABSENT can become WRITING and then LIVE. A valid LIVE record returns
+`EEXIST` (without data I/O); DELETED returns `ESTALE`; active mutations return
+`EBUSY`. Staged data without a valid LIVE record is not readable and is not
+eligible for another native PUT. DELETE durably installs a tombstone before
+reclaiming payload, including on an absent ID. A local Delete can be retried
+without losing the tombstone. An interrupted multi-replica Delete is not an
+atomic global delete and may leave an older readable copy until retried.
+
+Native PUT checks supplied CRC32C on each OSD, then retains payload write →
+data Flush → LIVE metadata sync → metadata Flush → ACK. Native READ shares
+the legacy CRC range path, including DMA range leases and attachment replies.
+Native PUT/READ do not call the legacy SHA-256 identity or read verifier.
+Legacy SHA-256 remains necessary for string-key replay and V1 reads. Native
+repair, if added, must be distinct from PUT and independently enforce the
+immutable identity, current epoch, and durable tombstones.
+
+Failed IDs and never-published ranges are never reused. This implementation
+does not automatically delete abandoned objects. On timeout, lost ACK, client
+exit, failed application commit, or unknown transaction outcome, physical
+copies may exist; no TTL makes them safe to delete. GC needs an authoritative
+upper-layer reachability decision plus a barrier against delayed publishing
+and repair. The Monitor and etcd do not track per-chunk state or GC.
+
+### Provisioning And Recovery
+
+The key `/config/chunk_id/high_watermark` is absent by default. To enable
+native writes on an independently verified, never-enabled cluster, an operator
+initializes the decimal value `0` with an etcd transaction conditioned on
+`create_revision(key) == 0`, against the cluster's private management endpoint.
+Do not use an unconditional `put` or use key absence alone as evidence that
+the cluster is new. The benchmark runner uses this CAS only on its own newly
+created disposable etcd data directory.
+
+For snapshot restore or uncertain provenance, keep restored etcd/Monitor
+endpoints **isolated before booting any Monitor accepting SDK clients**. Fence
+the old cluster and stop/drain SDKs holding issued ranges before reattaching
+the same storage namespace. If a trusted, external upper bound covers all
+previously granted (not just successfully written) ranges, set a watermark
+no lower than that bound and the restored watermark before serving. Without
+that evidence, do not enable allocation in the restored namespace. A clone
+requires a separate identity, client endpoints and storage namespace; exposing
+two writers against the same physical namespace is unsafe. A rolled-back etcd
+snapshot cannot tell whether its watermark is stale. Isolation and a verified
+bound are mandatory external recovery steps, not an automatically detected
+property of a single counter.
+
+### Future JuiceFS Adapter
+
+The current adapter remains on deterministic legacy keys. A future adapter can
+allocate a new native reference for each physical chunk and publish an ordered,
+versioned vector of `(pool, chunk ID, offset, length)` in a Slice-level mapping
+with the JuiceFS logical metadata transaction. Do not store one additional TiKV
+key per chunk. COW updates publish new mappings, preserving old mappings until
+snapshots/readers and JuiceFS GC permit reclamation. If metadata commit is
+unknown, resolve it by re-reading authoritative metadata before reclaiming any
+new references. A future packed chunk can use the same reference plus a byte
+range; this does not require implementing packing in this change.
+
+### Functional Validation
+
+In a local WSL lab, C++ and Go unit suites, protocol and module checks, and
+a three-replica TCP/SPDK io_uring integration run passed. The TCP run also
+covered data recovery after stopping all OSDs and a lost write acknowledgment.
+
+Separately, QEMU 10.2.1 using TCG inside a Docker container ran three simulated
+PCIe NVMe controllers bound to `vfio-pci`, with Soft-RoCE as the data transport.
+The guest used 6 GiB RAM and 4 GiB of huge pages. The OSD and its SPDK/DPDK
+dependencies were built for `x86-64-v2` in an isolated build; the default
+build configuration was unchanged. JuiceFS FUSE and S3 Gateway both passed
+byte-for-byte checks, and the native Write Once suite passed in RDMA and Auto
+modes. This is functional validation, not a physical hardware or CI result.
+
+### Reproducing The Comparison
+
+Build the V2 baseline from `3056d13d` and V3 in separate directories. Run
+`tests/performance/immutable/run.sh` twice from the V3 checkout, pointing
+`OMNISTORE_PERF_BIN` at the respective Monitor/OSD/CLI build. Select V2 with
+`OMNISTORE_IMMUTABLE_PERF_NATIVE=0` and V3 with `=1`. This uses the same Go
+harness, TCP backend, three replicas, and file-backed SPDK io_uring in both
+runs; the V2 run exercises the unchanged legacy SDK API. Do not reuse the
+disposable OSD images or Monitor data directory.
+
+The runner accepts `OMNISTORE_IMMUTABLE_PERF_{WARMUP,DURATION,DATASET_MIB,OPS,BATCH_OPS,CONCURRENCY,REPEAT}`.
+For example, set `WARMUP=10s`, `DURATION=30s`, `DATASET_MIB=512`, `OPS=1000000`,
+`BATCH_OPS=256`, `CONCURRENCY=1,4,16,32,64` and `REPEAT=3` using that prefix.
+Execution stops on the operation cap or the measured-time target, checked
+between bounded batches. Increase `OMNISTORE_IMMUTABLE_PERF_TIMEOUT` for the
+full sustained matrix; cleanup time is outside the measurement target.
+The write “random” case permutes logical submissions; native allocation is
+always monotonic and does not provide a random physical write-address API.
+
+The WSL smoke comparison completed all 40 cells per version (256 MiB data,
+128 samples per cell). At concurrency 16, 4 MiB sequential write throughput
+was 217.3 → 228.4 MiB/s, and SDK process CPU was 2.379 → 2.068 s for the 128
+operations; random writes yielded 215.9 → 240.4 MiB/s. Some read and write
+cells moved in the opposite direction and short-run outliers were large.
+These single-repeat numbers do not establish a statistically stable throughput
+or tail-latency result. P99.9 is suppressed for fewer than 10,000 samples.
+
+### Three-repeat WSL Comparison
+
+Targeted C16 repeats used a 512 MiB data set, 256-operation batches, 10 s
+warm-up, a 30 s target and a 300,000-operation cap. Reads hit the cap in
+21.3–25.5 s; writes took 30.1–33.8 s per repeat, with 1,536–1,792 samples.
+Measurements use loopback TCP and file-backed SPDK io_uring under WSL,
+not physical NVMe or RDMA. The table shows medians of the three runs (not
+pooled latency percentiles).
+
+| Workload | Version | IOPS | MiB/s | SDK CPU/op | Average | P50 | P95 | P99 | P99.9 | IOPS with cleanup |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 KiB random read | V2 | 13,883 | 433.8 | 75.6 µs | 1.00 ms | 0.46 ms | 3.12 ms | 5.55 ms | 14.63 ms | 13,883 |
+| 32 KiB random read | V3 | 12,411 | 387.8 | 87.1 µs | 1.11 ms | 0.48 ms | 3.53 ms | 6.20 ms | 38.88 ms | 12,411 |
+| 4 MiB sequential write | V2 | 53.1 | 212.3 | 17.49 ms | 293.51 ms | 294.40 ms | 359.01 ms | 386.20 ms | insufficient samples | 38.3 |
+| 4 MiB sequential write | V3 | 53.8 | 215.1 | 16.89 ms | 290.20 ms | 291.45 ms | 357.50 ms | 378.80 ms | insufficient samples | 38.4 |
+
+Sequential write throughput and cleanup-inclusive IOPS were close;
+median SDK CPU per write fell 3.5%. Summed OSD process CPU tracked roughly
+three busy polling cores in both versions, not the cost of the checksum
+alone. V3 random reads were 10.6% slower at C16 in this comparison. The
+Bdev range-byte checks still pass, so the end-to-end regression cannot be
+explained by a return to full-chunk reads. Tail latency varied widely;
+the first V3 read run overlapped briefly with a test-only build, so the
+tail result needs independent confirmation. The other V3 read runs also
+had lower throughput than the V2 median. Do not treat this as performance
+parity or extrapolate it to physical devices.

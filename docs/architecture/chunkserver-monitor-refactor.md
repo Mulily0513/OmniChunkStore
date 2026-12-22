@@ -100,7 +100,7 @@ Use separate Release builds of the baseline and the candidate, pin the
 toolchain and dependencies, and provision fresh test directories with the same
 replica counts, Shard/core assignments, CPU placement and persistence settings.
 Alternate baseline and candidate runs on the same host; do not test both at once.
-For an Immutable end-to-end cross-check use `make performance-jfs-omni` on each
+For an Immutable end-to-end cross-check use `make performance SUITE=jfs-omni` on each
 build with the same pinned JuiceFS workload and configuration. For data-plane
 comparison, drive the same seeded Mutable and Immutable workloads at matched
 sizes, concurrency and read/write mix, and retain raw latency samples rather

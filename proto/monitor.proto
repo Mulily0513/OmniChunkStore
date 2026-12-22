@@ -333,6 +333,13 @@ message ConfigResponse {
     repeated ConfigInstanceStatus instances = 3;
 }
 
+message AllocateChunkIDRangeRequest {}
+
+message AllocateChunkIDRangeResponse {
+    fixed64 start_id = 1;
+    fixed64 end_id = 2;
+}
+
 message Request {
     reserved 1, 2, 3, 6, 15, 16, 22;
     reserved "boot_request", "osd_stop_request", "heartbeat_request",
@@ -354,6 +361,7 @@ message Request {
         GetPgOsdInfoRequest  pg_osd_info_request=24;
         ConfigRequest config_request = 25;
         RegisterOSDManagementRequest register_osd_management = 26;
+        AllocateChunkIDRangeRequest allocate_chunk_id_range = 27;
     }
 }
 
@@ -378,6 +386,7 @@ message Response {
         GetPgOsdInfoResponse  pg_osd_info_response=24;
         ConfigResponse config_response = 25;
         OSDManagementRegistration osd_management_registration = 26;
+        AllocateChunkIDRangeResponse chunk_id_range = 27;
     }
 }
 

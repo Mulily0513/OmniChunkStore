@@ -23,6 +23,7 @@ import (
 	"unsafe"
 
 	"github.com/gogo/protobuf/proto"
+	wirestatus "omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
 )
 
@@ -143,6 +144,8 @@ func (b *backend) call(host string, port uint16, service, method string, payload
 		return callResult{err: ErrNotSent}
 	case C.OMNI_RDMA_CONNECT_FAILED:
 		return callResult{err: transport.ErrConnect}
+	case C.OMNI_RDMA_UNSUPPORTED:
+		return callResult{err: wirestatus.ErrUnsupported}
 	case C.OMNI_RDMA_UNAVAILABLE:
 		return callResult{err: ErrUnavailable}
 	case C.OMNI_RDMA_UNKNOWN:

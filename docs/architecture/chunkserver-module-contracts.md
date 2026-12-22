@@ -77,12 +77,11 @@ a changed value remains pending restart.
 
 ## Module tests
 
-Configure a CMake build with the repository toolchain and dependencies. Run
-`make test-runtime`, `make test-transport`, `make test-localstore`,
-`make test-pg` or `make test-service` inside that build environment.
-`BUILD_DIR` selects the configured directory and defaults to `build`.
-The commands build the owning library and the selected test binaries. The
-legacy LocalStore demo links Raft and is a cross-module integration fixture.
+Run `make unit SUITE=runtime` in Docker, or select `transport`, `localstore`,
+`pg` or `service`. In an already configured native build environment, run
+`bash tests/unit.sh <suite>`; `BUILD_DIR` then selects the configured build
+directory and defaults to `build`. The legacy LocalStore demo links Raft and
+is a cross-module integration fixture.
 
-The manual `make test-localstore-spdk` uses a sparse temporary io_uring
+`make integration SUITE=localstore-spdk` uses a sparse temporary io_uring
 device for ObjectStore, LogStore and KVStore without launching a cluster.

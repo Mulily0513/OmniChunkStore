@@ -30,6 +30,10 @@ func ShouldRetry(err error) bool {
 }
 
 func Do(ctx context.Context, attempts int, operation func(context.Context) error) error {
+	return DoWithPolicy(ctx, attempts, ShouldRetry, operation)
+}
+
+func DoWithPolicy(ctx context.Context, attempts int, shouldRetry func(error) bool, operation func(context.Context) error) error {
 	if attempts < 1 {
 		attempts = 1
 	}
@@ -44,7 +48,7 @@ func Do(ctx context.Context, attempts int, operation func(context.Context) error
 		default:
 		}
 		err = operation(ctx)
-		if err == nil || !ShouldRetry(err) || attempt+1 == attempts {
+		if err == nil || !shouldRetry(err) || attempt+1 == attempts {
 			return err
 		}
 		backoff := 100 * time.Millisecond

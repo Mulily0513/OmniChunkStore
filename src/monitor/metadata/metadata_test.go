@@ -15,8 +15,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -158,6 +161,60 @@ func TestEtcdAPI(t *testing.T) {
 		t.Fatalf("stale term changed the value: %q, %v", value, err)
 	}
 
+	t.Run("chunk ID allocator", func(t *testing.T) {
+		if _, _, err := newLeader.AllocateChunkIDRange(ctx); !errors.Is(err, ErrChunkIDWatermark) {
+			t.Fatalf("missing watermark: %v", err)
+		}
+		if err := client.Put(ctx, ChunkIDHighWatermarkKey, "0"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := oldLeader.AllocateChunkIDRange(ctx); !errors.Is(err, ErrFenceLost) {
+			t.Fatalf("stale leader: %v", err)
+		}
+		const workers = 16
+		var pending sync.WaitGroup
+		starts := make(chan uint64, workers)
+		for worker := 0; worker < workers; worker++ {
+			pending.Add(1)
+			go func() {
+				defer pending.Done()
+				start, end, err := newLeader.AllocateChunkIDRange(ctx)
+				if err != nil || start == 0 || end-start+1 != ChunkIDRangeSize {
+					t.Errorf("range [%d,%d]: %v", start, end, err)
+					return
+				}
+				starts <- start
+			}()
+		}
+		pending.Wait()
+		close(starts)
+		seen := make(map[uint64]bool, workers)
+		for start := range starts {
+			if (start-1)%ChunkIDRangeSize != 0 || seen[start] {
+				t.Fatalf("invalid or overlapping range starting at %d", start)
+			}
+			seen[start] = true
+		}
+		if len(seen) != workers {
+			t.Fatalf("got %d ranges, want %d", len(seen), workers)
+		}
+		if err := client.Put(ctx, ChunkIDHighWatermarkKey, strconv.FormatUint(math.MaxUint64-ChunkIDRangeSize, 10)); err != nil {
+			t.Fatal(err)
+		}
+		if start, end, err := newLeader.AllocateChunkIDRange(ctx); err != nil || start != math.MaxUint64-ChunkIDRangeSize+1 || end != math.MaxUint64 {
+			t.Fatalf("last range [%d,%d]: %v", start, end, err)
+		}
+		if _, _, err := newLeader.AllocateChunkIDRange(ctx); !errors.Is(err, ErrChunkIDExhausted) {
+			t.Fatalf("overflow: %v", err)
+		}
+		if err := client.Delete(ctx, ChunkIDHighWatermarkKey); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := newLeader.AllocateChunkIDRange(ctx); !errors.Is(err, ErrChunkIDWatermark) {
+			t.Fatalf("deleted watermark: %v", err)
+		}
+	})
+
 	t.Run("committed transaction with lost response", func(t *testing.T) {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -186,6 +243,18 @@ func TestEtcdAPI(t *testing.T) {
 		if err := view.Put(ctx, key, "stale"); !errors.Is(err, context.Canceled) {
 			t.Fatalf("terminated leadership accepted another write: %v", err)
 		}
+		if err := client.Put(ctx, ChunkIDHighWatermarkKey, "0"); err != nil {
+			t.Fatal(err)
+		}
+		allocation, cancelAllocation := context.WithTimeout(ctx, time.Second)
+		defer cancelAllocation()
+		start, end, err := proxyClient.WithFence(fenceKey, secondRevision).AllocateChunkIDRange(allocation)
+		if err == nil || start != 0 || end != 0 {
+			t.Fatalf("unacknowledged allocation returned [%d,%d]: %v", start, end, err)
+		}
+		if high, err := client.Get(ctx, ChunkIDHighWatermarkKey); err != nil || high != strconv.FormatUint(ChunkIDRangeSize, 10) {
+			t.Fatalf("unacknowledged watermark: %q, %v", high, err)
+		}
 		if err := client.Revoke(ctx, secondLease); err != nil {
 			t.Fatal(err)
 		}
@@ -201,12 +270,88 @@ func TestEtcdAPI(t *testing.T) {
 		if got, err := client.WithFence(fenceKey, revision).Get(ctx, key); err != nil || got != "durable" {
 			t.Fatalf("successor did not recover the committed value: %q, %v", got, err)
 		}
+		if start, end, err := client.WithFence(fenceKey, revision).AllocateChunkIDRange(ctx); err != nil || start != ChunkIDRangeSize+1 || end != 2*ChunkIDRangeSize {
+			t.Fatalf("successor reused or skipped the committed range: [%d,%d], %v", start, end, err)
+		}
 	})
+}
+
+func TestChunkIDWatermarkSurvivesEtcdRestart(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	directory := t.TempDir()
+	open := func() (*EtcdClient, func()) {
+		cfg := embed.NewConfig()
+		cfg.Dir = directory
+		cfg.LCUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+		cfg.LPUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+		server, err := embed.StartEtcd(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var closed sync.Once
+		stop := func() { closed.Do(server.Close) }
+		t.Cleanup(stop)
+		select {
+		case <-server.Server.ReadyNotify():
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+		client, err := NewEtcdClient([]string{server.Clients[0].Addr().String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close() })
+		return client, stop
+	}
+	const fence = "/allocator-restart-election"
+	first, stop := open()
+	if err := first.Put(ctx, ChunkIDHighWatermarkKey, "0"); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := first.Grant(ctx, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := first.AcquireLeaseKey(ctx, fence, "first", lease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := first.WithFence(fence, revision)
+	if start, end, err := leader.AllocateChunkIDRange(ctx); err != nil || start != 1 || end != ChunkIDRangeSize {
+		t.Fatalf("initial range [%d,%d]: %v", start, end, err)
+	}
+	stop()
+	offline, done := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer done()
+	if start, end, err := leader.AllocateChunkIDRange(offline); err == nil || start != 0 || end != 0 {
+		t.Fatalf("offline allocation returned [%d,%d]: %v", start, end, err)
+	}
+	second, _ := open()
+	if err := second.Revoke(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	lease, err = second.Grant(ctx, 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextRevision, err := second.AcquireLeaseKey(ctx, fence, "second", lease)
+	if err != nil || nextRevision <= revision {
+		t.Fatalf("restart election: revision=%d err=%v", nextRevision, err)
+	}
+	if start, end, err := second.WithFence(fence, nextRevision).AllocateChunkIDRange(ctx); err != nil ||
+		start != ChunkIDRangeSize+1 || end != 2*ChunkIDRangeSize {
+		t.Fatalf("range after restart [%d,%d]: %v", start, end, err)
+	}
 }
 
 type lostTxnResponse struct {
 	pb.KVServer
 	target pb.KVClient
+}
+
+func (p *lostTxnResponse) Range(ctx context.Context, request *pb.RangeRequest) (*pb.RangeResponse, error) {
+	return p.target.Range(ctx, request)
 }
 
 func (p *lostTxnResponse) Txn(ctx context.Context, request *pb.TxnRequest) (*pb.TxnResponse, error) {

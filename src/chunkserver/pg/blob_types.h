@@ -15,6 +15,10 @@
 
 #include <optional>
 
+namespace pg {
+inline constexpr auto native_object_namespace_suffix = ".native";
+}
+
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
 struct log_xattr {

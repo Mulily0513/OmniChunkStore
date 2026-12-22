@@ -22,7 +22,7 @@ namespace msg {
 
 class rpc_controller : public google::protobuf::RpcController {
 public:
-    enum class failure_kind { none, not_sent, unknown };
+    enum class failure_kind { none, not_sent, unknown, unsupported, rejected };
 
     rpc_controller() = default;
 
@@ -50,8 +50,12 @@ public:
     }
 
     static void fail_unsent(google::protobuf::RpcController* controller, const std::string& error) {
+        fail(controller, failure_kind::not_sent, error);
+    }
+
+    static void fail(google::protobuf::RpcController* controller, failure_kind kind, const std::string& error) {
         if (auto* rpc = dynamic_cast<rpc_controller*>(controller)) {
-            rpc->_failure = failure_kind::not_sent;
+            rpc->_failure = kind;
             rpc->_error_reason = error;
         } else {
             controller->SetFailed(error);

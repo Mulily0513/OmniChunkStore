@@ -41,6 +41,12 @@ void dataplane::process_immutable_replica(google::protobuf::RpcController*,
     _pm->process(request, response, done);
 }
 
+void dataplane::process_native_chunk(google::protobuf::RpcController* controller,
+    const osd::native_chunk_request* request, osd::native_chunk_reply* response,
+    google::protobuf::Closure* done) {
+    _pm->process(request, response, done, controller);
+}
+
 void dataplane::process_stat(google::protobuf::RpcController*,
                                const osd::stat_request* request,
                                osd::stat_reply* response,
