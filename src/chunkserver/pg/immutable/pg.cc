@@ -8,6 +8,15 @@
 #include <cstring>
 
 namespace immutable {
+static_assert(object_store::blob_size == checksum::max_size);
+static_assert(checksum::block_size % object_store::unit_size == 0);
+
+namespace {
+std::string_view content_identity(const osd::immutable_record& record) {
+    return record.format() == checksum::format ? record.content_sha256() : record.sha256();
+}
+}
+
 pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
        osd::immutable_config config, object_store::container objects,
        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool)
@@ -45,16 +54,33 @@ std::string pg::digest(std::string_view data) {
     return std::string(reinterpret_cast<char*>(hash), size);
 }
 
+int decode_record(std::string_view value, uint64_t epoch, osd::immutable_record* out) {
+    if (value.size() > 4096 || !out->ParseFromArray(value.data(), value.size()) ||
+        out->epoch() != epoch) return -EILSEQ;
+    if (out->format() == checksum::format) {
+        if (!out->sha256().empty()) return -EILSEQ;
+    } else if (out->format() != 0 || !out->content_sha256().empty() || !out->crc32c_le().empty()) {
+        return -EILSEQ;
+    }
+    if (out->state() == osd::immutable_record::DELETED)
+        return out->size() == 0 && content_identity(*out).empty() && out->crc32c_le().empty() ? 0 : -EILSEQ;
+    if (out->state() != osd::immutable_record::LIVE || content_identity(*out).size() != 32 ||
+        out->size() > checksum::max_size) return -EILSEQ;
+    return out->format() == checksum::format && out->crc32c_le().size() != checksum::encoded_size(out->size())
+        ? -EILSEQ : 0;
+}
+
 int pg::record(const std::string& name, osd::immutable_record* out) const {
     std::string_view value;
     const auto rc = _objects.get_xattr(name, "immutable_record", value);
     if (rc) return rc;
-    if (value.size() > 4096 || !out->ParseFromArray(value.data(), value.size()) ||
-        out->epoch() != _config.epoch()) return -EILSEQ;
-    if (out->state() == osd::immutable_record::DELETED)
-        return out->size() == 0 && out->sha256().empty() ? 0 : -EILSEQ;
-    return out->state() == osd::immutable_record::LIVE && out->sha256().size() == 32 &&
-        out->size() <= object_store::blob_size ? 0 : -EILSEQ;
+    if (const auto result = decode_record(value, _config.epoch(), out)) return result;
+    if (out->state() == osd::immutable_record::LIVE && out->format() == checksum::format) {
+        uint32_t stored_size{};
+        if (!_objects.stat_size(name, &stored_size) || stored_size != std::max<uint32_t>(out->size(), 1))
+            return -EILSEQ;
+    }
+    return 0;
 }
 
 void pg::persist(const std::string& name, const osd::immutable_record& record, completion done) {
@@ -81,40 +107,62 @@ void pg::write_payload(const std::string& name, std::string_view data, completio
       }, nullptr);
 }
 
-void pg::verify(const std::string& name, const osd::immutable_record& value,
-                std::function<void(int, dma_buffer)> done) {
-    auto payload = _payload_pool->allocate(std::max<uint32_t>(value.size(), 1));
+void pg::read_verified(const std::string& name, osd::immutable_record value, checksum::range range,
+                       std::function<void(int, dma_buffer)> done) {
+    if (!range.bytes) return done(0, {});
+    const auto io_size = utils::align_up<size_t>(range.bytes, object_store::unit_size);
+    auto payload = _payload_pool->allocate_range(io_size);
     if (!payload) return done(-EBUSY, {});
     auto* bytes = payload.data();
-    _objects.read(name, 0, bytes, std::max<uint32_t>(value.size(), 1),
-      [value, payload = std::move(payload), done = std::move(done)](void*, int rc) mutable {
-          if (!rc && digest({payload.data(), value.size()}) != value.sha256()) rc = -EILSEQ;
-          done(rc, std::move(payload));
+    _objects.read(name, range.start, bytes, io_size,
+      [value = std::move(value), range, payload = std::move(payload), done = std::move(done)](void*, int rc) mutable {
+          if (rc) { payload = {}; return done(rc, {}); }
+          const std::string_view data(payload.data(), range.bytes);
+          const bool valid = value.format() == checksum::format
+              ? checksum::verify(data, std::string_view(value.crc32c_le()).substr(
+                  range.start / checksum::block_size * checksum::entry_size, checksum::encoded_size(range.bytes)))
+              : digest(data) == value.sha256();
+          if (!valid) { payload = {}; return done(-EILSEQ, {}); }
+          done(0, std::move(payload));
       }, nullptr);
 }
 
 void pg::put(const osd::immutable_replica_request& request, completion done) {
-    if (request.data().size() > object_store::blob_size || request.sha256().size() != 32 ||
-        digest(request.data()) != request.sha256()) return done(-EINVAL);
+    if (request.data().size() > checksum::max_size || request.sha256().size() != 32) return done(-EINVAL);
+    const bool has_crc = request.checksum_format() == checksum::format;
+    if (has_crc ? !checksum::verify(request.data(), request.crc32c_le())
+                : request.checksum_format() != 0 || !request.crc32c_le().empty()) return done(-EINVAL);
     const auto& name = request.object_name();
     osd::immutable_record value;
     const auto rc = record(name, &value);
     if (rc && rc != -ENOENT && rc != -ENODATA) return done(rc);
     if (!rc && value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
-    if (!rc && (value.sha256() != request.sha256() || value.size() != request.data().size())) return done(-EEXIST);
-    value.set_epoch(_config.epoch());
-    value.set_state(osd::immutable_record::LIVE);
-    value.set_sha256(request.sha256());
-    value.set_size(request.data().size());
-    auto write = [self = shared_from_this(), name, data = std::string_view(request.data()), value]
+    if (!rc && (content_identity(value) != request.sha256() || value.size() != request.data().size()))
+        return done(-EEXIST);
+    if (digest(request.data()) != request.sha256()) return done(-EINVAL);
+    auto next = value;
+    next.set_epoch(_config.epoch());
+    next.set_state(osd::immutable_record::LIVE);
+    next.set_size(request.data().size());
+    if (has_crc) {
+        next.set_format(checksum::format);
+        next.clear_sha256();
+        next.set_content_sha256(request.sha256());
+        next.set_crc32c_le(request.crc32c_le());
+    } else if (next.format() == 0) {
+        next.set_sha256(request.sha256());
+    }
+    auto write = [self = shared_from_this(), name, data = std::string_view(request.data()), next = std::move(next)]
                  (completion complete) {
-        self->write_payload(name, data, [self, name, value, complete = std::move(complete)](int rc) mutable {
+        self->write_payload(name, data, [self, name, next, complete = std::move(complete)](int rc) mutable {
             if (rc) return complete(rc);
-            self->persist(name, value, std::move(complete));
+            self->persist(name, next, std::move(complete));
         });
     };
     if (rc) return write(std::move(done));
-    verify(name, value, [shard = _shard, write = std::move(write), done = std::move(done)](int result, dma_buffer) mutable {
+    const auto full = checksum::cover(value.size(), 0, value.size());
+    read_verified(name, std::move(value), full,
+      [shard = _shard, write = std::move(write), done = std::move(done)](int result, dma_buffer) mutable {
         if (result == -EILSEQ) return write(std::move(done));
         if (result) return done(result);
         storage_flush(shard, std::move(done));
@@ -128,6 +176,7 @@ void pg::remove(const std::string& name, completion done) {
     if (!rc && value.state() == osd::immutable_record::DELETED) return _objects.release_payload(name, std::move(done));
     value.Clear();
     value.set_epoch(_config.epoch());
+    value.set_format(checksum::format);
     value.set_state(osd::immutable_record::DELETED);
     auto tombstone = [self = shared_from_this(), name, value, done = std::move(done)](int rc) mutable {
         if (rc) return done(rc);
@@ -145,9 +194,10 @@ void pg::replica(const osd::immutable_replica_request& request, completion done)
     if (const auto rc = status(request.epoch())) return done(rc);
     if (request.target_osd() != _node) return done(-EAGAIN);
     const auto& name = request.object_name();
-    if (name.empty() || name.size() > 4096 ||
+    if (name.empty() || name.size() > max_object_name_size ||
         (request.operation() != operation::PUT && request.operation() != operation::DELETE) ||
-        (request.operation() == operation::DELETE && (!request.data().empty() || !request.sha256().empty())))
+        (request.operation() == operation::DELETE && (!request.data().empty() || !request.sha256().empty() ||
+            request.checksum_format() != 0 || !request.crc32c_le().empty())))
         return done(-EINVAL);
     if (_readers.contains(name) || !_mutations.insert(name).second) return done(-EBUSY);
     auto finish = [self = shared_from_this(), name, done = std::move(done)](int rc) {
@@ -180,26 +230,33 @@ void pg::read(const osd::read_request* request, osd::read_reply* response, googl
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     osd::immutable_record value;
     if (const auto rc = live_record(request->object_name(), request->immutable_epoch(), &value)) return finish(rc);
+    auto range = checksum::cover(value.size(), request->offset(), request->length());
+    if (!range.length) return finish(0);
+    if (value.format() == 0) {
+        range.start = 0;
+        range.bytes = value.size();
+        range.skip = static_cast<uint32_t>(request->offset());
+    }
     ++_readers[request->object_name()];
-    verify(request->object_name(), value,
-      [self = shared_from_this(), request, response, finish, size = value.size(), controller](int rc, dma_buffer payload) {
+    read_verified(request->object_name(), std::move(value), range,
+      [self = shared_from_this(), request, response, finish, range, controller](int rc, dma_buffer payload) {
           auto complete = [self, finish](int result) {
               finish(result);
               self->finish_stop();
           };
           auto reader = self->_readers.find(request->object_name());
           if (--reader->second == 0) self->_readers.erase(reader);
-          if (!rc && request->offset() < size) {
-              const auto length = std::min(request->length(), size - request->offset());
+          if (!rc) {
               auto* transport = dynamic_cast<msg::rpc_controller*>(controller);
-              if (transport && length >= 1024 * 1024) {
-                  auto owner = std::make_shared<dma_buffer>(payload);
+              if (transport && range.length >= 1024 * 1024) {
+                  auto owner = std::make_shared<dma_buffer>(std::move(payload));
                   if (transport->attach_payload(msg::rpc_controller::direction::response, *response,
                         {osd::read_reply::kDataFieldNumber,
-                         std::shared_ptr<const char>(owner, owner->data() + request->offset()), length}))
+                         std::shared_ptr<const char>(owner, owner->data() + range.skip), range.length}))
                       return complete(0);
+                  payload = std::move(*owner);
               }
-              response->set_data(payload.data() + request->offset(), length);
+              response->set_data(payload.data() + range.skip, range.length);
           }
           complete(rc);
       });

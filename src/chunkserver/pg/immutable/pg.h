@@ -1,5 +1,6 @@
 #pragma once
 
+#include "checksum.h"
 #include "pg/types.h"
 #include "localstore/objectstore/object_store.h"
 #include "runtime/memory/dma_buffer_pool.h"
@@ -12,10 +13,12 @@
 namespace immutable {
 inline constexpr uint32_t disk_format = 1;
 inline constexpr int replica_count = 3;
+inline constexpr size_t max_object_name_size = 4072 - 9 - sizeof("name") + 1;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 
 bool valid_config(const osd::immutable_config&, int node);
+int decode_record(std::string_view data, uint64_t epoch, osd::immutable_record*);
 
 class pg : public std::enable_shared_from_this<pg> {
 public:
@@ -41,7 +44,8 @@ private:
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
     void write_payload(const std::string&, std::string_view, completion);
-    void verify(const std::string&, const osd::immutable_record&, std::function<void(int, dma_buffer)>);
+    void read_verified(const std::string&, osd::immutable_record, checksum::range,
+                       std::function<void(int, dma_buffer)>);
     void put(const osd::immutable_replica_request&, completion);
     void remove(const std::string&, completion);
     void finish_stop();

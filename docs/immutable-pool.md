@@ -7,7 +7,7 @@ omnistorectl --monitor <monitor>:3333 pool create \
   --name immutable --mode immutable --pg-count 8 --pg-size 3
 ```
 
-See [Heavyweight Client](architecture/heavyweight-client.md) for architecture and [Immutable replication](architecture/immutable-replication.md) for durable ACKs, weak visibility, deletion and recovery. `PutChunk` accepts zero to 4 MiB of stored bytes; `WriteAt` is unsupported. SDK API and short-read semantics are unchanged. An older Immutable disk is rejected, not modified or migrated.
+See [Heavyweight Client](architecture/heavyweight-client.md) for architecture and [Immutable replication](architecture/immutable-replication.md) for durable ACKs, verified range reads, weak visibility, deletion and recovery. `PutChunk` accepts zero to 4 MiB of stored bytes; `WriteAt` is unsupported. SDK API and short-read semantics are unchanged. New-format objects use CRC32C range verification; legacy SHA-256 object records remain readable through full-object verification. Unsupported PG and object formats fail closed and are not automatically migrated.
 
 ## JuiceFS COW
 

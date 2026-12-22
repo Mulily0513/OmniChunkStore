@@ -59,6 +59,7 @@ struct blob_rw_ctx {
 
 struct blob_create_ctx {
   bool     is_read;
+  bool     padded_write;
   char*    buf;
   uint64_t offset;
   uint64_t len;
@@ -185,7 +186,7 @@ void object_store::write_staged(std::string object_name, char* buf, uint64_t len
     observability::observe_stage("write", "blob_pool_hit", 0, 0);
   } else {
     // Preserve the fully allocated create/open path when the pool is empty.
-    write(std::move(object_name), 0, buf, len, std::move(cb_fn), arg);
+    create_blob(std::move(object_name), 0, buf, len, std::move(cb_fn), arg, false, true);
     return;
   }
 
@@ -205,7 +206,7 @@ void object_store::write_staged(std::string object_name, char* buf, uint64_t len
   }
   it->second.logical_size = static_cast<uint32_t>(len);
   blob_readwrite(this, blob.blob, channel, std::move(object_name), 0, buf, len,
-                 std::move(cb_fn), arg, false);
+                 std::move(cb_fn), arg, false, false, 0, false, true);
 }
 
 bool object_store::stat_size(const std::string& object_name, uint32_t* size) const {
@@ -689,10 +690,11 @@ void object_store::readwrite(std::string object_name,
 
 void object_store::create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
-                     object_rw_complete cb_fn, void* arg, bool is_read)
+                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write)
 {
   struct blob_create_ctx *ctx = new blob_create_ctx();
   ctx->is_read = is_read;
+  ctx->padded_write = padded_write;
   ctx->mgr = this;
   ctx->object_name = object_name;
   ctx->offset = offset;
@@ -772,7 +774,7 @@ void object_store::sync_md_done(void *arg, int bserrno) {
     // not issue a second metadata sync for every newly allocated object.
     blob_readwrite(ctx->mgr, ctx->blob.blob, ctx->mgr->channel, ctx->object_name, ctx->offset, ctx->buf, ctx->len,
                   ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read,
-                  ctx->xattr.logical_size, false);
+                  ctx->xattr.logical_size, false, ctx->padded_write);
     delete ctx;
 }
 
@@ -784,7 +786,7 @@ void object_store::blob_readwrite(object_store* mgr,
                        struct spdk_blob *blob, struct spdk_io_channel * channel,
                        std::string object_name, uint64_t offset, char* buf, uint64_t len,
                        object_rw_complete cb_fn, void* arg, bool is_read,
-                       bool size_persisted, uint32_t persisted_size, bool created)
+                       bool size_persisted, uint32_t persisted_size, bool created, bool padded_write)
 {
   struct blob_rw_ctx* ctx;
   uint64_t start_lba, num_lba, pin_buf_length;
@@ -812,7 +814,7 @@ void object_store::blob_readwrite(object_store* mgr,
   get_page_parameters(offset, len, &start_lba, &lba_size, &num_lba);
   pin_buf_length = num_lba * lba_size;
 
-  if (is_lba_aligned(offset, len)) {
+  if (padded_write || is_lba_aligned(offset, len)) {
     SPDK_DEBUGLOG(object_store, "aligned offset:%lu len:%lu\n", offset, len);
     ctx->is_aligned = true;
     SPDK_DEBUGLOG(object_store,
@@ -908,7 +910,7 @@ static void complete_blob_rw(blob_rw_ctx* ctx, const int objerrno) {
 
   if (objerrno) {
     if (ctx->mgr == nullptr || ctx->mgr->should_log_error()) {
-      SPDK_ERRLOG("%s object %s offset:%lu len:%lu failed errno:%d (%s)\n",
+      SPDK_ERRLOG("%s object %.256s offset:%lu len:%lu failed errno:%d (%s)\n",
         ctx->is_read ? "read" : "write",
         ctx->object_name.c_str(),
         ctx->offset,
@@ -920,7 +922,7 @@ static void complete_blob_rw(blob_rw_ctx* ctx, const int objerrno) {
     uint64_t suppressed = 0;
     if (ctx->mgr == nullptr || ctx->mgr->should_log_slow_io(&suppressed)) {
       SPDK_WARNLOG(
-        "slow object_store %s object %s offset %lu len %lu dur %lluus core %u suppressed %" PRIu64 "\n",
+        "slow object_store %s object %.256s offset %lu len %lu dur %lluus core %u suppressed %" PRIu64 "\n",
         ctx->is_read ? "read" : "write",
         ctx->object_name.c_str(),
         ctx->offset,
@@ -1164,7 +1166,7 @@ void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
   ctx->mgr->table.emplace(ctx->object_name, std::move(obj));
 
   blob_readwrite(ctx->mgr, blob, ctx->mgr->channel, ctx->object_name, ctx->offset, ctx->buf, ctx->len,
-                 ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read, persisted_size, !ctx->is_read);
+                 ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read, persisted_size, !ctx->is_read, ctx->padded_write);
   delete ctx;
 }
 

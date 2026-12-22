@@ -26,12 +26,18 @@ func Replicate(ctx context.Context, targets []routing.Target, object string, pay
 		return 0, err
 	}
 	operation := datapb.ImmutableReplicaRequest_PUT
-	var digest []byte
+	var digest, crc []byte
+	var format uint32
 	if deleting {
 		operation = datapb.ImmutableReplicaRequest_DELETE
 	} else {
+		if len(payload) > maxChunkSize {
+			return 0, fmt.Errorf("immutable payload exceeds %d bytes", maxChunkSize)
+		}
 		sum := sha256.Sum256(payload)
 		digest = sum[:]
+		crc = checksums(payload)
+		format = checksumFormat
 	}
 	type result struct {
 		retries int
@@ -43,6 +49,7 @@ func Replicate(ctx context.Context, targets []routing.Target, object string, pay
 			request := &datapb.ImmutableReplicaRequest{
 				PoolId: target.PoolID, PgId: target.PGID, ObjectName: []byte(object), Data: payload,
 				Operation: operation, Epoch: Epoch, TargetOsd: target.OSDID, Sha256: digest,
+				ChecksumFormat: format, Crc32CLe: crc,
 			}
 			made := 0
 			err := transport.Do(ctx, attempts, func(ctx context.Context) error {

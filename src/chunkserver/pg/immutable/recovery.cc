@@ -47,6 +47,10 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }
+    if (spdk_bs_get_io_unit_size(global_blobstore(shard)) != object_store::unit_size) {
+        complete(-ENOTSUP, {});
+        return;
+    }
     auto* ctx = new create_context{node, shard, pool, id,
         {shard, std::to_string(pool) + "." + std::to_string(id)}, config.SerializeAsString(),
         config, std::move(payload_pool), std::move(complete)};
@@ -79,6 +83,7 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     size_t length = 0;
     osd::immutable_config config;
     if (!payload_pool || !payload_pool->initialized()) return -ENOMEM;
+    if (spdk_bs_get_io_unit_size(global_blobstore(shard)) != object_store::unit_size) return -ENOTSUP;
     if (spdk_blob_get_xattr_value(config_blob, "immutable_config", &value, &length) ||
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;

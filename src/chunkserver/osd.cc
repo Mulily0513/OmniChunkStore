@@ -462,7 +462,8 @@ int osd_app::init_payload_pools() {
                     .block_size = block_size,
                     .block_count = blocks_per_shard,
                     .alignment = 4096,
-                    .name = "payload_dma_shard_" + std::to_string(shard)});
+                    .name = "payload_dma_shard_" + std::to_string(shard),
+                    .range_reads = true});
             if (!pool->init()) {
                 SPDK_ERRLOG("Failed to reserve %zu MiB DMA payload pool on Shard %u (core %u)\n",
                             blocks_per_shard * block_size / (1024 * 1024), shard, core);

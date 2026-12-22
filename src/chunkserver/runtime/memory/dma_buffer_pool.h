@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace runtime::memory {
 
@@ -21,6 +22,7 @@ public:
         size_t block_count{};
         size_t alignment{4096};
         std::string name;
+        bool range_reads{false};
     };
 
     struct statistics {
@@ -39,6 +41,7 @@ public:
 
     bool init() noexcept;
     dma_buffer allocate(size_t logical_size, bool clear = false) noexcept;
+    dma_buffer allocate_range(size_t io_size) noexcept;
     void close() noexcept;
     bool drained() const noexcept;
     statistics stats() const noexcept;
@@ -56,6 +59,7 @@ public:
 private:
     config _config;
     std::shared_ptr<detail::dma_buffer_pool_state> _state;
+    std::vector<std::unique_ptr<dma_buffer_pool>> _range_pools;
 };
 
 } // namespace runtime::memory

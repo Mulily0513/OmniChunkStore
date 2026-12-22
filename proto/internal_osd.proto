@@ -29,6 +29,9 @@ message immutable_record {
     uint32 size = 3;
     uint64 epoch = 4;
     reserved 5;
+    uint32 format = 6;
+    bytes content_sha256 = 7;
+    bytes crc32c_le = 8;
 }
 
 message write_cmd {

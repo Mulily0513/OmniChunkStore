@@ -4,6 +4,7 @@
 #include <spdk/env.h>
 #include <spdk/log.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <limits>
@@ -159,6 +160,20 @@ bool dma_buffer_pool::init() noexcept {
             slots.push_back(slot);
         }
         for (auto* slot : slots) spdk_mempool_put(state->free_slots, slot);
+        std::vector<std::unique_ptr<dma_buffer_pool>> range_pools;
+        if (_config.range_reads) {
+            for (size_t bytes = 32 * 1024; bytes <= _config.block_size / 2; bytes *= 2) {
+                auto settings = _config;
+                settings.name = "range_" + std::to_string(settings.owner_shard) + "_" + std::to_string(bytes);
+                settings.block_size = bytes;
+                settings.block_count = std::max<size_t>(1, 2 * 1024 * 1024 / bytes);
+                settings.range_reads = false;
+                auto pool = std::make_unique<dma_buffer_pool>(std::move(settings));
+                if (!pool->init()) return false;
+                range_pools.push_back(std::move(pool));
+            }
+        }
+        _range_pools = std::move(range_pools);
         _state = std::move(state);
         return true;
     } catch (...) {
@@ -191,18 +206,29 @@ dma_buffer dma_buffer_pool::allocate(size_t logical_size, bool clear) noexcept {
     return result;
 }
 
+dma_buffer dma_buffer_pool::allocate_range(size_t io_size) noexcept {
+    for (const auto& pool : _range_pools) {
+        if (io_size > pool->block_size()) continue;
+        if (auto payload = pool->allocate(io_size)) return payload;
+        if (io_size < 1024 * 1024) return {};
+    }
+    return allocate(io_size);
+}
+
 void dma_buffer_pool::close() noexcept {
     if (_state) _state->accepting.store(false, std::memory_order_release);
+    for (const auto& pool : _range_pools) pool->close();
 }
 
 bool dma_buffer_pool::drained() const noexcept {
-    return !_state || (!accepting() && _state.use_count() == 1);
+    return (!_state || (!accepting() && _state.use_count() == 1)) &&
+        std::all_of(_range_pools.begin(), _range_pools.end(), [](const auto& pool) { return pool->drained(); });
 }
 
 dma_buffer_pool::statistics dma_buffer_pool::stats() const noexcept {
     if (!_state) return {};
     const auto used = _state->in_use.load(std::memory_order_relaxed);
-    return {
+    statistics result{
         .capacity_bytes = _state->block_size * _state->block_count,
         .used_bytes = used * _state->block_size,
         .leased_payload_bytes = _state->leased_payload_bytes.load(std::memory_order_relaxed),
@@ -210,6 +236,16 @@ dma_buffer_pool::statistics dma_buffer_pool::stats() const noexcept {
         .allocations_failed = _state->allocation_failures.load(std::memory_order_relaxed),
         .blocks_in_use = used,
     };
+    for (const auto& pool : _range_pools) {
+        const auto tier = pool->stats();
+        result.capacity_bytes += tier.capacity_bytes;
+        result.used_bytes += tier.used_bytes;
+        result.leased_payload_bytes += tier.leased_payload_bytes;
+        result.peak_used_bytes += tier.peak_used_bytes;
+        result.allocations_failed += tier.allocations_failed;
+        result.blocks_in_use += tier.blocks_in_use;
+    }
+    return result;
 }
 
 size_t dma_buffer_pool::block_size() const noexcept { return _config.block_size; }

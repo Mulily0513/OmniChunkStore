@@ -36,6 +36,8 @@ message immutable_replica_request {
     bytes sha256 = 8;
     string traceparent = 9;
     int32 target_osd = 13;
+    uint32 checksum_format = 14;
+    bytes crc32c_le = 15;
 }
 
 message write_reply {

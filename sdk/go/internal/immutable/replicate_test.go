@@ -1,6 +1,7 @@
 package immutable
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -25,6 +26,9 @@ func TestReplicateWaitsForEveryMember(t *testing.T) {
 				func(ctx context.Context, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
 					if request.TargetOsd != target.OSDID || request.Epoch != Epoch || request.Operation != datapb.ImmutableReplicaRequest_PUT {
 						t.Errorf("unexpected replica request: %+v", request)
+					}
+					if request.ChecksumFormat != checksumFormat || !bytes.Equal(request.Crc32CLe, checksums(request.Data)) || len(request.Sha256) != 32 {
+						t.Errorf("replica %d missing integrity or identity metadata", target.OSDID)
 					}
 					started <- target.OSDID
 					if target.OSDID != 3 {
@@ -88,6 +92,7 @@ func TestFirstReplyDistinguishesAbsenceFromReplicaFailure(t *testing.T) {
 		{"absent everywhere", [3]error{missing, missing, missing}, missing, 2},
 		{"absent and unreachable", [3]error{missing, transport.ErrNoEndpoint, missing}, transport.ErrNoEndpoint, 2},
 		{"corrupt and unreachable", [3]error{transport.ErrNoEndpoint, status.ErrCorrupt, missing}, status.ErrCorrupt, 2},
+		{"all corrupt", [3]error{status.ErrCorrupt, status.ErrCorrupt, status.ErrCorrupt}, status.ErrCorrupt, 2},
 		{"backup succeeds", [3]error{missing, nil, transport.ErrNoEndpoint}, nil, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {

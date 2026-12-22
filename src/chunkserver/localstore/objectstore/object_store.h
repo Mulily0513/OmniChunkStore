@@ -151,14 +151,14 @@ private:
                      object_rw_complete cb_fn, void* arg, bool is_read);
   void create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
-                     object_rw_complete cb_fn, void* arg, bool is_read);
+                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write = false);
 
   static void blob_readwrite(object_store* mgr,
                        struct spdk_blob *blob, struct spdk_io_channel * channel,
                        std::string object_name, uint64_t offset, char* buf, uint64_t len,
                        object_rw_complete cb_fn, void* arg, bool is_read,
                        bool size_persisted = false, uint32_t persisted_size = 0,
-                       bool created = false);
+                       bool created = false, bool padded_write = false);
   // 下面都是一些回调函数
   static void rw_done(void *arg, int objerrno);
   static void read_done(void *arg, int objerrno);
