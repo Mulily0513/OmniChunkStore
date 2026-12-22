@@ -7,6 +7,7 @@ import (
 
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
 	"omnistorage/sdk/go/internal/transport/datardma"
 )
@@ -28,7 +29,11 @@ func ReplicateNative(ctx context.Context, targets []routing.Target, call func(co
 	}
 	var failed error
 	for range targets {
-		if err := <-done; err != nil && (failed == nil || RetryNative(failed) && !RetryNative(err)) {
+		err := <-done
+		if err == nil {
+			continue
+		}
+		if failed == nil || (RetryNative(failed) && (!RetryNative(err) || RefreshNativeRoute(err))) {
 			failed = err
 		}
 	}
@@ -38,6 +43,21 @@ func ReplicateNative(ctx context.Context, targets []routing.Target, call func(co
 func RetryNative(err error) bool {
 	return transport.ShouldRetry(err) || errors.Is(err, transport.ErrUnknownOutcome) ||
 		errors.Is(err, datardma.ErrNotSent) || errors.Is(err, context.DeadlineExceeded)
+}
+
+func RefreshNativeRoute(err error) bool {
+	if errors.Is(err, transport.ErrUnknownOutcome) {
+		return false
+	}
+	if errors.Is(err, transport.ErrNoEndpoint) {
+		return true
+	}
+	var wire *status.StatusError
+	if !errors.As(err, &wire) {
+		return false
+	}
+	return wire.Status == status.StatusPGRouteMiss || wire.Status == status.StatusOSDDown ||
+		wire.Status == status.StatusNotLeader
 }
 
 func WriteOnce(ctx context.Context, payload []byte, attempts int, next func(context.Context) (uint64, error),

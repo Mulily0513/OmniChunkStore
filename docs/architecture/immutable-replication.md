@@ -157,6 +157,12 @@ Legacy SHA-256 remains necessary for string-key replay and V1 reads. Native
 repair, if added, must be distinct from PUT and independently enforce the
 immutable identity, current epoch, and durable tombstones.
 
+A retried PUT allocates a fresh ID and recomputes placement, even when it
+reuses the cached cluster map. Replica backpressure, transient transport
+failures and unknown outcomes do not evict that map. Explicit route misses,
+OSD-down responses and missing endpoints invalidate it; normal cache expiry
+still applies.
+
 Failed IDs and never-published ranges are never reused. This implementation
 does not automatically delete abandoned objects. On timeout, lost ACK, client
 exit, failed application commit, or unknown transaction outcome, physical

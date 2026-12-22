@@ -12,7 +12,9 @@ import (
 	"github.com/gogo/protobuf/proto"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datardma"
 )
 
 func BenchmarkImmutableWriteCosts(b *testing.B) {
@@ -47,6 +49,51 @@ func nativeTargets(id uint64) []routing.Target {
 		{PoolID: 2, PGID: id % 17, OSDID: 1, Immutable: true},
 		{PoolID: 2, PGID: id % 17, OSDID: 2, Immutable: true},
 		{PoolID: 2, PGID: id % 17, OSDID: 3, Immutable: true},
+	}
+}
+
+func TestNativeRouteRefreshPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		err     error
+		refresh bool
+	}{
+		{"busy", &status.StatusError{Status: status.StatusRetryLater}, false},
+		{"initializing", &status.StatusError{Status: status.StatusPGInitializing}, false},
+		{"connection", transport.ErrConnect, false},
+		{"unknown outcome", &transport.UnknownOutcomeError{Cause: errors.New("ACK lost")}, false},
+		{"unknown wrapping transport error", &transport.UnknownOutcomeError{Cause: transport.ErrNoEndpoint}, false},
+		{"deadline", context.DeadlineExceeded, false},
+		{"not sent", datardma.ErrNotSent, false},
+		{"missing endpoint", transport.ErrNoEndpoint, true},
+		{"route miss", &status.StatusError{Status: status.StatusPGRouteMiss}, true},
+		{"OSD down", &status.StatusError{Status: status.StatusOSDDown}, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			err := fmt.Errorf("replica: %w", test.err)
+			if !RetryNative(err) || RefreshNativeRoute(err) != test.refresh {
+				t.Fatalf("retry=%v refresh=%v for %v", RetryNative(err), RefreshNativeRoute(err), err)
+			}
+		})
+	}
+}
+
+func TestReplicateNativeKeepsRouteMissUnlessFailureIsTerminal(t *testing.T) {
+	busy := &status.StatusError{Status: status.StatusRetryLater}
+	miss := &status.StatusError{Status: status.StatusPGRouteMiss}
+	terminal := errors.New("allocated ID conflicts with existing data")
+	for _, last := range []error{nil, terminal} {
+		failures := []error{busy, miss, last}
+		want := error(miss)
+		if last != nil {
+			want = last
+		}
+		err := ReplicateNative(context.Background(), nativeTargets(1), func(_ context.Context, target routing.Target) error {
+			return failures[target.OSDID-1]
+		})
+		if !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
 	}
 }
 

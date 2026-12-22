@@ -183,7 +183,7 @@ func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte)
 				c.base.metrics.observeStageDuration(operation, "crc32c", time.Since(started), nil)
 			}, func(err error) {
 				c.base.metrics.observeStageDuration(operation, "abandoned_id", 0, err)
-				if immutable.RetryNative(err) {
+				if immutable.RefreshNativeRoute(err) {
 					c.base.routing.Invalidate(poolID)
 				}
 			})
@@ -282,7 +282,7 @@ func (c *nativeClient) DeleteChunk(ctx context.Context, ref NativeChunkRef) erro
 					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "delete")
 				})
 			}
-			if immutable.RetryNative(err) {
+			if immutable.RefreshNativeRoute(err) {
 				c.base.routing.Invalidate(ref.PoolID)
 			}
 			return err
