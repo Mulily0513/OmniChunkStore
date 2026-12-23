@@ -173,7 +173,7 @@ void pg_manager::stop_instances(utils::complete_fun fun, void* arg) {
 }
 
 void pg_manager::load_pg(uint64_t pool_id, uint64_t pg_id, uint64_t incarnation, recovered_pg_partition partition, pm_complete cb_fn, void *arg){
-    auto& [blob, objects, native_objects] = partition;
+    auto& [blob, objects] = partition;
     const void* type = nullptr;
     size_t length = 0;
     blob_type blob_kind{};
@@ -182,14 +182,13 @@ void pg_manager::load_pg(uint64_t pool_id, uint64_t pg_id, uint64_t incarnation,
     if (blob_kind == blob_type::immutable_pg) {
         std::shared_ptr<immutable::pg> instance;
         int rc = immutable::restore(_node_id, _shard_id, pool_id, pg_id, blob, std::move(objects),
-                                    _payload_pool, &instance, std::move(native_objects));
+                                    _payload_pool, &instance);
         if (rc) return cb_fn(arg, rc);
         observe_freeze(*instance, pool_id, pg_id);
         _registry.emplace(pg_key{pool_id, pg_id},
           registry_entry{std::move(instance), false, incarnation, true});
         return cb_fn(arg, 0);
     }
-    if (!native_objects.empty()) return cb_fn(arg, -EUCLEAN);
     _mutable.restore(_shard_id, pool_id, pg_id, {blob, std::move(objects)}, _events,
       [this, incarnation, pool_id, pg_id, cb_fn = std::move(cb_fn), arg](int rc, std::shared_ptr<mutable_pg> instance) {
         if (!rc) _registry.emplace(pg_key{pool_id, pg_id}, registry_entry{std::move(instance), false, incarnation, true});
@@ -313,7 +312,7 @@ void pg_manager::lookup_leader(uint64_t pool, uint64_t pg, osd::lookup_leader_re
 
 template<typename request_type, typename reply_type>
 void pg_manager::dispatch(const request_type* request, reply_type* response, google::protobuf::Closure* done,
-                         google::protobuf::RpcController* controller){
+                         google::protobuf::RpcController*){
     const char* operation = "control";
     if constexpr (std::is_same_v<request_type, osd::write_request>) {
         operation = "write";
@@ -346,17 +345,8 @@ void pg_manager::dispatch(const request_type* request, reply_type* response, goo
         observe_dispatch(rc);
         done->Run();
     };
-    auto run = [request, response, done, observe_dispatch, controller, fail](instance& entry, routed_shard) {
-        if (auto* immutable_ptr = std::get_if<std::shared_ptr<immutable::pg>>(&entry)) {
-            auto immutable = *immutable_ptr;
-            if constexpr (std::is_same_v<request_type, osd::read_request>) {
-                immutable->read(request, response, done, controller);
-            } else {
-                return fail(-ENOTSUP);
-            }
-            observe_dispatch(0);
-            return;
-        }
+    auto run = [request, response, done, observe_dispatch, fail](instance& entry, routed_shard) {
+        if (std::holds_alternative<std::shared_ptr<immutable::pg>>(entry)) return fail(-ENOTSUP);
         auto* mutable_ptr = std::get_if<std::shared_ptr<mutable_pg>>(&entry);
         if (!mutable_ptr || !*mutable_ptr) return fail(err::PG_NOT_FOUND);
         auto pg = *mutable_ptr;
@@ -392,17 +382,13 @@ void pg_manager::process(const osd::delete_request* request, osd::delete_reply* 
 void pg_manager::stat(const uint64_t pool_id,
                                const uint64_t pg_id,
                                const std::string& object_name,
-                               uint64_t immutable_epoch,
                                stat_complete done) {
     auto done_holder = std::make_shared<stat_complete>(std::move(done));
     with_local_pg(pool_id, pg_id, err::PG_NOT_FOUND,
-      [object_name, immutable_epoch, done_holder](instance& entry, routed_shard) {
+      [object_name, done_holder](instance& entry, routed_shard) {
         auto& done = *done_holder;
         uint32_t size{};
-        if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(&entry)) {
-            const auto rc = (*pg)->stat(object_name, immutable_epoch, &size);
-            return done(rc, size);
-        }
+        if (std::holds_alternative<std::shared_ptr<immutable::pg>>(entry)) return done(-ENOTSUP, 0);
         if (auto* pg = std::get_if<std::shared_ptr<mutable_pg>>(&entry)) {
             auto rc = (*pg)->request_status();
             if (!rc) rc = (*pg)->stat(object_name, &size);
@@ -417,18 +403,16 @@ void pg_manager::list(const uint64_t pool_id,
                                const std::string& prefix,
                                const std::string& marker,
                                const uint32_t limit,
-                               uint64_t immutable_epoch,
                                list_complete done) {
     auto done_holder = std::make_shared<list_complete>(std::move(done));
     with_local_pg(pool_id, pg_id, err::PG_NOT_FOUND,
-      [prefix, marker, limit, immutable_epoch, done_holder](instance& entry, routed_shard) {
+      [prefix, marker, limit, done_holder](instance& entry, routed_shard) {
         auto& done = *done_holder;
         bool more{};
         std::vector<object_store::object_info> objects;
         int rc = err::PG_NOT_FOUND;
-        if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(&entry)) {
-            rc = (*pg)->list(prefix, marker, limit, immutable_epoch, &objects, &more);
-        } else if (auto* pg = std::get_if<std::shared_ptr<mutable_pg>>(&entry)) {
+        if (std::holds_alternative<std::shared_ptr<immutable::pg>>(entry)) return done(-ENOTSUP, {}, false);
+        if (auto* pg = std::get_if<std::shared_ptr<mutable_pg>>(&entry)) {
             rc = (*pg)->request_status();
             if (!rc) rc = (*pg)->list(prefix, marker, limit, &objects, &more);
             if (rc) return done(rc, {}, false);
@@ -440,18 +424,6 @@ void pg_manager::list(const uint64_t pool_id,
         }
         done(rc, std::move(entries), more);
       }, [done_holder](int rc) { (*done_holder)(rc, {}, false); });
-}
-
-void pg_manager::process(const osd::immutable_replica_request* request,
-                         osd::write_reply* response, google::protobuf::Closure* done) {
-    const auto complete = [response, done](int rc) { response->set_state(rc); done->Run(); };
-    with_local_pg(request->pool_id(), request->pg_id(), -EAGAIN, [request, complete](instance& entry, routed_shard) {
-        if (std::holds_alternative<std::monostate>(entry)) return complete(-EAGAIN);
-        auto* local = std::get_if<std::shared_ptr<immutable::pg>>(&entry);
-        if (!local) return complete(-ENOTSUP);
-        auto instance = *local;
-        instance->replica(*request, complete);
-    }, complete);
 }
 
 void pg_manager::process(const osd::native_chunk_request* request, osd::native_chunk_reply* response,

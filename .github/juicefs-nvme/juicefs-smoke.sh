@@ -72,7 +72,8 @@ mkdir "$mount_dir"
 dd if=/dev/urandom of="$work/payload" bs=1M count=9 status=none
 
 echo '[juicefs] FUSE: format, mount, write and remount'
-"$juicefs" format --storage omnistore --bucket "omnistore://rxe-nvme/fuse?pool-id=$pool_id&mon=$monitors" "$fuse_meta" ci-fuse
+"$juicefs" format --storage omnistore --bucket "omnistore://rxe-nvme?pool-id=$pool_id&mon=$monitors" "$fuse_meta" ci-fuse
+"$juicefs" status "$fuse_meta" | jq -e '.Setting.Storage == "omnistore" and .Setting.MetaVersion == 2' >/dev/null
 start_fuse write
 mkdir "$mount_dir/files"
 dd if="$work/payload" of="$mount_dir/files/staged" bs=1M conv=fsync status=none
@@ -100,7 +101,8 @@ export AWS_REQUEST_CHECKSUM_CALCULATION=when_required AWS_RESPONSE_CHECKSUM_VALI
 aws=(aws --endpoint-url "$gateway_url")
 bucket=ci-objects
 key=dir/payload
-"$juicefs" format --storage omnistore --bucket "omnistore://rxe-nvme/gateway?pool-id=$pool_id&mon=$monitors" "$gateway_meta" ci-gateway
+"$juicefs" format --storage omnistore --bucket "omnistore://rxe-nvme?pool-id=$pool_id&mon=$monitors" "$gateway_meta" ci-gateway
+"$juicefs" status "$gateway_meta" | jq -e '.Setting.Storage == "omnistore" and .Setting.MetaVersion == 2' >/dev/null
 start_gateway write
 "${aws[@]}" s3api create-bucket --bucket "$bucket"
 "${aws[@]}" s3 cp --only-show-errors "$work/payload" "s3://$bucket/$key"
@@ -111,6 +113,10 @@ jq -e --argjson size "$(stat -c %s "$work/payload")" '.ContentLength == $size an
 test "$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --prefix dir/ --query 'Contents[].Key' --output text)" = "$key"
 "${aws[@]}" s3 cp --only-show-errors "s3://$bucket/$key" "$work/download"
 cmp "$work/payload" "$work/download"
+"${aws[@]}" s3api get-object --bucket "$bucket" --key "$key" --range bytes=4194272-4194335 \\
+    "$work/gateway-range" | jq -e '.ContentLength == 64 and .ContentRange == "bytes 4194272-4194335/9437184"' >/dev/null
+dd if="$work/payload" of="$work/expected-range" bs=1 skip=4194272 count=64 status=none
+cmp "$work/expected-range" "$work/gateway-range"
 "${aws[@]}" s3api delete-object --bucket "$bucket" --key "$key"
 test "$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --prefix dir/ --query 'length(Contents || `[]`)' --output text)" -eq 0
 "${aws[@]}" s3api delete-bucket --bucket "$bucket"

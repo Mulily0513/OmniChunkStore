@@ -18,6 +18,7 @@ type sdkMetrics struct {
 	stageDuration       *prometheus.HistogramVec
 	objectStageDuration *prometheus.HistogramVec
 	bytes               *prometheus.CounterVec
+	requestSize         *prometheus.HistogramVec
 	retries             *prometheus.CounterVec
 }
 
@@ -62,6 +63,13 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Name:      "bytes_total",
 			Help:      "Bytes transferred by OmniStore SDK operations.",
 		}, []string{"operation", "direction"}),
+		requestSize: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Namespace: "omnistore",
+			Subsystem: "sdk",
+			Name:      "request_size_bytes",
+			Help:      "Logical SDK request size: requested read bytes or write payload, excluding replica retries.",
+			Buckets:   []float64{4096, 32768, 131072, 262144, 1048576, 4194304},
+		}, []string{"operation"}),
 		retries: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "omnistore",
 			Subsystem: "sdk",
@@ -69,7 +77,7 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Help:      "Retry attempts performed by OmniStore SDK operations.",
 		}, []string{"operation"}),
 	}
-	for _, collector := range []prometheus.Collector{m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.retries} {
+	for _, collector := range []prometheus.Collector{m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}
@@ -133,6 +141,7 @@ func (m *sdkMetrics) observe(operation string, started time.Time, requestBytes, 
 	m.duration.WithLabelValues(operation).Observe(time.Since(started).Seconds())
 	if requestBytes > 0 {
 		m.bytes.WithLabelValues(operation, "request").Add(float64(requestBytes))
+		m.requestSize.WithLabelValues(operation).Observe(float64(requestBytes))
 	}
 	if responseBytes > 0 {
 		m.bytes.WithLabelValues(operation, "response").Add(float64(responseBytes))

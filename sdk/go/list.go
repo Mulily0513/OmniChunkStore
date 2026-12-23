@@ -3,7 +3,6 @@ package omnistore
 import (
 	"context"
 
-	"omnistorage/sdk/go/internal/immutable"
 	"omnistorage/sdk/go/internal/mutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
@@ -19,9 +18,6 @@ func (c *client) listChunks(ctx context.Context, poolID uint64, prefix, marker s
 			request := &datapb.ListRequest{
 				PoolId: poolID, PgId: target.PGID, Prefix: []byte(prefix), Marker: []byte(marker), Limit: limit,
 				Traceparent: traceparent(ctx),
-			}
-			if target.Immutable {
-				request.ImmutableEpoch = immutable.Epoch
 			}
 			response := &datapb.ListReply{}
 			if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_list", request, response); err != nil {
@@ -50,24 +46,18 @@ func (c *client) listChunks(ctx context.Context, poolID uint64, prefix, marker s
 			}
 			pages := make([]*datapb.ListReply, 0, len(placements))
 			for _, placement := range placements {
-				if !placement.Immutable() {
-					target, resolveErr := c.routing.ResolveLeader(ctx, placement)
-					if resolveErr != nil {
-						if transport.ShouldRetry(resolveErr) {
-							c.routing.Invalidate(poolID)
-						}
-						return resolveErr
-					}
-					err = mutable.ClassifyRetry(true, list(ctx, target))
-					mutable.RecoverRoute(ctx, c.routing, poolID, placement, target, err, made < c.attempts)
-				} else {
-					var count int
-					count, err = immutable.FirstReply(ctx, placement.Replicas(), list)
-					*retries += count
-					if err != nil {
+				if placement.Immutable() {
+					return ErrUnsupported
+				}
+				target, resolveErr := c.routing.ResolveLeader(ctx, placement)
+				if resolveErr != nil {
+					if transport.ShouldRetry(resolveErr) {
 						c.routing.Invalidate(poolID)
 					}
+					return resolveErr
 				}
+				err = mutable.ClassifyRetry(true, list(ctx, target))
+				mutable.RecoverRoute(ctx, c.routing, poolID, placement, target, err, made < c.attempts)
 				if err != nil {
 					return err
 				}

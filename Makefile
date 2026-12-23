@@ -2,7 +2,7 @@ SHELL := /bin/bash
 
 TESTS_DIR := $(CURDIR)/tests
 
-.PHONY: build juicefs unit integration integration-omnistore integration-node-launcher integration-juicefs integration-juicefs-extended robustness robustness-mutable robustness-immutable performance performance-rados performance-jfs-omni performance-jfs-rados
+.PHONY: build juicefs unit integration robustness performance
 
 build:
 	@$(MAKE) -C $(TESTS_DIR) build
@@ -10,42 +10,8 @@ build:
 juicefs:
 	@$(CURDIR)/deploy/docker/juicefs/start.sh
 
-unit:
-	@$(MAKE) -C $(TESTS_DIR) unit
-
-integration:
-	@$(MAKE) -C $(TESTS_DIR) integration
-
-integration-omnistore:
-	@$(MAKE) -C $(TESTS_DIR) integration-omnistore
-
-integration-node-launcher:
-	@$(MAKE) -C $(TESTS_DIR) integration-node-launcher
-
-integration-juicefs:
-	@$(MAKE) -C $(TESTS_DIR) integration-juicefs
-
-integration-juicefs-extended:
-	@$(MAKE) -C $(TESTS_DIR) integration-juicefs-extended
-
-robustness:
-	@$(MAKE) -C $(TESTS_DIR) robustness
-
-robustness-mutable:
-	@$(MAKE) -C $(TESTS_DIR) robustness-mutable
-
-robustness-immutable:
-	@$(MAKE) -C $(TESTS_DIR) robustness-immutable
-
-performance: performance-jfs-omni
-
-performance-rados: performance-jfs-rados
-
-performance-jfs-omni:
-	@$(MAKE) -C $(TESTS_DIR) performance-jfs-omni
-
-performance-jfs-rados:
-	@$(MAKE) -C $(TESTS_DIR) performance-jfs-rados
+unit integration robustness performance:
+	@$(MAKE) -C $(TESTS_DIR) $@
 
 
 BUILD_DIR ?= build
@@ -75,12 +41,3 @@ proto-go:
 
 proto-check:
 	./proto/generate.sh check-go
-
-CHUNKSERVER_MODULE_TESTS := test-runtime test-transport test-localstore test-pg test-service
-.PHONY: $(CHUNKSERVER_MODULE_TESTS)
-$(CHUNKSERVER_MODULE_TESTS):
-	@bash tests/unit.sh $(@:test-%=%)
-
-.PHONY: test-localstore-spdk
-test-localstore-spdk:
-	@bash tests/integration/omnistore/localstore/smoke.sh

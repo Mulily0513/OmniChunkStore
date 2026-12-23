@@ -25,12 +25,12 @@ message immutable_config {
 message immutable_record {
     enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; }
     State state = 1;
-    bytes sha256 = 2;
+    reserved 2, 7;
+    reserved "sha256", "content_sha256";
     uint32 size = 3;
     uint64 epoch = 4;
     reserved 5;
     uint32 format = 6;
-    bytes content_sha256 = 7;
     bytes crc32c_le = 8;
     fixed64 chunk_id = 9;
 }
@@ -88,7 +88,6 @@ message commit_ring_write_request {
 }
 
 service internal_rpc_service_osd {
-    rpc process_immutable_replica(immutable_replica_request) returns (write_reply);
     rpc process_rpc_bench(bench_request) returns (bench_response);
     rpc process_acquire_write_ring(acquire_write_ring_request) returns (acquire_write_ring_response);
     rpc process_commit_ring_write(commit_ring_write_request) returns (write_reply);

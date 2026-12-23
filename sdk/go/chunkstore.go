@@ -22,7 +22,7 @@ type ChunkEntry struct {
 	Size    uint32
 }
 
-// ChunkAccess exposes operations shared by Mutable and Immutable pools.
+// ChunkAccess exposes string-key operations for Mutable pools.
 type ChunkAccess interface {
 	// ReadChunk returns up to length bytes. The caller owns the returned data;
 	// EOF is a short/empty result, not an error. No maximum-sized read buffer
@@ -38,16 +38,6 @@ type ChunkAccess interface {
 type ChunkStore interface {
 	ChunkAccess
 	WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error)
-}
-
-// ImmutableChunkStore is a COW backing store. Each globally unique ID has one
-// writer and is never reused. Retry Put with exactly the original content.
-// Put and Delete require durable acknowledgements from all three replicas.
-// Failed operations can leave partial effects visible to Read, Stat and List.
-// The caller controls publication and orphan collection; List is not a snapshot.
-type ImmutableChunkStore interface {
-	ChunkAccess
-	PutChunk(ctx context.Context, ref ChunkRef, data []byte) error
 }
 
 func validateRef(ref ChunkRef) error {

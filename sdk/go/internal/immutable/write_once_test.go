@@ -20,9 +20,6 @@ import (
 func BenchmarkImmutableWriteCosts(b *testing.B) {
 	payload := make([]byte, maxChunkSize)
 	crc := checksums(payload)
-	legacy := &datapb.ImmutableReplicaRequest{PoolId: 2, TargetOsd: 1, Epoch: Epoch,
-		ObjectName: []byte("perf-chunk"), Operation: datapb.ImmutableReplicaRequest_PUT,
-		Data: payload, Sha256: make([]byte, sha256.Size), ChecksumFormat: checksumFormat, Crc32CLe: crc}
 	native := NativeRequest(nativeTargets(1)[0], 1, datapb.NativeChunkRequest_PUT)
 	native.Data, native.Crc32CLe = payload, crc
 	for _, test := range []struct {
@@ -31,8 +28,7 @@ func BenchmarkImmutableWriteCosts(b *testing.B) {
 	}{
 		{"crc32c", func() { _ = checksums(payload) }},
 		{"sha256", func() { _ = sha256.Sum256(payload) }},
-		{"marshal-v2", func() { _, _ = proto.Marshal(legacy) }},
-		{"marshal-v3", func() { _, _ = proto.Marshal(native) }},
+		{"marshal", func() { _, _ = proto.Marshal(native) }},
 	} {
 		b.Run(test.name, func(b *testing.B) {
 			b.ReportAllocs()
@@ -97,6 +93,46 @@ func TestReplicateNativeKeepsRouteMissUnlessFailureIsTerminal(t *testing.T) {
 	}
 }
 
+func TestAbandonedIDClassifiesAllReplicaOutcomes(t *testing.T) {
+	terminal := errors.New("local rejection")
+	for _, test := range []struct {
+		name      string
+		placement error
+		replicas  [3]error
+		want      error
+		mayHave   bool
+		conflict  bool
+	}{
+		{name: "placement failure", placement: terminal, want: terminal},
+		{name: "none sent", replicas: [3]error{transport.ErrConnect, datardma.ErrNotSent, transport.ErrNoEndpoint}, want: transport.ErrNoEndpoint},
+		{name: "partial success", replicas: [3]error{nil, transport.ErrConnect, terminal}, want: terminal, mayHave: true},
+		{name: "unknown wraps pre-send cause", replicas: [3]error{&transport.UnknownOutcomeError{Cause: transport.ErrConnect}, transport.ErrConnect, terminal}, want: terminal, mayHave: true},
+		{name: "occupied ID", replicas: [3]error{terminal, status.ErrConflict, transport.ErrConnect}, want: status.ErrConflict, mayHave: true, conflict: true},
+		{name: "tombstoned ID", replicas: [3]error{transport.ErrConnect, status.ErrDeleted, terminal}, want: status.ErrDeleted, mayHave: true, conflict: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var events []AbandonedID
+			id, _, err := WriteOnce(context.Background(), 2, nil, 1,
+				func(context.Context) (uint64, error) { return 73, nil },
+				func(context.Context, uint64) ([]routing.Target, error) { return nativeTargets(73), test.placement },
+				func(_ context.Context, target routing.Target, _ *datapb.NativeChunkRequest) error {
+					if test.placement != nil {
+						t.Error("placement failure must not submit data")
+					}
+					return test.replicas[target.OSDID-1]
+				}, func(checksum func()) { checksum() }, func(event AbandonedID) { events = append(events, event) })
+			if id != 0 || !errors.Is(err, test.want) || len(events) != 1 {
+				t.Fatalf("id=%d err=%v events=%+v", id, err, events)
+			}
+			event := events[0]
+			if event.PoolID != 2 || event.ChunkID != 73 || !errors.Is(event.Err, test.want) ||
+				event.MayHaveData != test.mayHave || event.IDConflict != test.conflict {
+				t.Fatalf("unexpected abandoned write: %+v", event)
+			}
+		})
+	}
+}
+
 func TestWriteOnceReplicaFailures(t *testing.T) {
 	for _, failures := range []int{0, 1, 2, 3} {
 		t.Run(fmt.Sprint(failures), func(t *testing.T) {
@@ -106,7 +142,7 @@ func TestWriteOnceReplicaFailures(t *testing.T) {
 			var mutex sync.Mutex
 			var checksum *byte
 			seen := make(map[[2]uint64]int)
-			committed, retries, err := WriteOnce(context.Background(), payload, 2,
+			committed, retries, err := WriteOnce(context.Background(), 2, payload, 2,
 				func(context.Context) (uint64, error) { id++; return id, nil },
 				func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil },
 				func(_ context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
@@ -125,7 +161,12 @@ func TestWriteOnceReplicaFailures(t *testing.T) {
 						return &transport.UnknownOutcomeError{Cause: errors.New("ACK lost")}
 					}
 					return nil
-				}, func(checksum func()) { checksumPasses++; checksum() }, func(error) { abandoned++ })
+				}, func(checksum func()) { checksumPasses++; checksum() }, func(outcome AbandonedID) {
+					abandoned++
+					if outcome.PoolID != 2 || outcome.ChunkID != 1 || !outcome.MayHaveData || outcome.IDConflict {
+						t.Errorf("unexpected abandoned write: %+v", outcome)
+					}
+				})
 			wantID := uint64(1)
 			if failures > 0 {
 				wantID++
@@ -150,7 +191,7 @@ func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		id, retries, err := WriteOnce(context.Background(), payload, 2,
+		id, retries, err := WriteOnce(context.Background(), 2, payload, 2,
 			func(context.Context) (uint64, error) { return 1, nil },
 			func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil },
 			func(_ context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
@@ -163,7 +204,7 @@ func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 					return context.DeadlineExceeded
 				}
 				return reject
-			}, func(checksum func()) { checksum() }, func(error) {})
+			}, func(checksum func()) { checksum() }, func(AbandonedID) {})
 		if id != 0 || retries != 0 || !errors.Is(err, reject) {
 			t.Errorf("id=%d retries=%d err=%v", id, retries, err)
 		}

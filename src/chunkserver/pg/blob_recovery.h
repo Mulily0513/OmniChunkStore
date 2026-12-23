@@ -10,7 +10,6 @@ class pg_lifecycle;
 struct recovered_pg_partition {
     spdk_blob* blob;
     object_store::container objects;
-    object_store::container native_objects{};
 };
 
 class pg_recovery {

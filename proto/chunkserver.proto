@@ -24,22 +24,6 @@ message write_request {
     string traceparent = 6;
 }
 
-message immutable_replica_request {
-    enum Operation { UNSPECIFIED = 0; reserved 1 to 16; PUT = 17; DELETE = 18; }
-    uint64 pool_id = 1;
-    uint64 pg_id = 2;
-    bytes object_name = 3;
-    bytes data = 4;
-    Operation operation = 5;
-    uint64 epoch = 6;
-    reserved 7, 10 to 12;
-    bytes sha256 = 8;
-    string traceparent = 9;
-    int32 target_osd = 13;
-    uint32 checksum_format = 14;
-    bytes crc32c_le = 15;
-}
-
 message write_reply {
     int32 state = 1;
     bool not_admitted = 2;
@@ -53,7 +37,8 @@ message read_request {
     uint64 offset = 4;
     uint64 length = 5;
     string traceparent = 6;
-    uint64 immutable_epoch = 7;
+    reserved 7;
+    reserved "immutable_epoch";
 }
 
 message read_reply {
@@ -80,7 +65,8 @@ message stat_request {
     uint64 pg_id = 2;
     bytes object_name = 3;
     string traceparent = 4;
-    uint64 immutable_epoch = 5;
+    reserved 5;
+    reserved "immutable_epoch";
 }
 
 message stat_reply {
@@ -95,7 +81,8 @@ message list_request {
     bytes marker = 4;
     uint32 limit = 5;
     string traceparent = 6;
-    uint64 immutable_epoch = 7;
+    reserved 7;
+    reserved "immutable_epoch";
 }
 
 message list_entry {

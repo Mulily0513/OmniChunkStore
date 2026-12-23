@@ -35,12 +35,6 @@ void dataplane::process_delete(google::protobuf::RpcController *controller,
         _pm->process(request, response, done);
     }
 
-void dataplane::process_immutable_replica(google::protobuf::RpcController*,
-    const osd::immutable_replica_request* request, osd::write_reply* response,
-    google::protobuf::Closure* done) {
-    _pm->process(request, response, done);
-}
-
 void dataplane::process_native_chunk(google::protobuf::RpcController* controller,
     const osd::native_chunk_request* request, osd::native_chunk_reply* response,
     google::protobuf::Closure* done) {
@@ -64,7 +58,7 @@ void dataplane::process_stat(google::protobuf::RpcController*,
         complete(-EINVAL, 0);
         return;
     }
-    _pm->stat(request->pool_id(), request->pg_id(), request->object_name(), request->immutable_epoch(), std::move(complete));
+    _pm->stat(request->pool_id(), request->pg_id(), request->object_name(), std::move(complete));
 }
 
 void dataplane::process_list(google::protobuf::RpcController*,
@@ -93,5 +87,5 @@ void dataplane::process_list(google::protobuf::RpcController*,
         return;
     }
     _pm->list(request->pool_id(), request->pg_id(), request->prefix(), request->marker(),
-              request->limit(), request->immutable_epoch(), std::move(complete));
+              request->limit(), std::move(complete));
 }

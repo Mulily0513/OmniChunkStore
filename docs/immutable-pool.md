@@ -7,10 +7,18 @@ omnistorectl --monitor <monitor>:3333 pool create \
   --name immutable --mode immutable --pg-count 8 --pg-size 3
 ```
 
-See [Heavyweight Client](architecture/heavyweight-client.md) for architecture and [Immutable replication](architecture/immutable-replication.md) for durable ACKs, verified range reads, weak visibility, deletion and recovery. `PutChunk` accepts zero to 4 MiB of stored bytes; `WriteAt` is unsupported. SDK API and short-read semantics are unchanged. New-format objects use CRC32C range verification; legacy SHA-256 object records remain readable through full-object verification. Unsupported PG and object formats fail closed and are not automatically migrated.
+See [Heavyweight Client](architecture/heavyweight-client.md) for architecture and [Immutable replication](architecture/immutable-replication.md) for durable ACKs, verified range reads, weak visibility, deletion and recovery. `PutChunk` accepts zero to 4 MiB of stored bytes; `WriteAt` is unsupported. Use `NewNative` to get allocator-owned numeric IDs and use
+`ReadAt`, `StatChunk` and `DeleteChunk` with the returned reference. Immutable
+reads verify CRC32C over the affected 32 KiB blocks. The old string-key RPC is
+not available; legacy Immutable blobs fail recovery without migration or data
+deletion. Mutable string-key operations are unchanged.
 
 ## JuiceFS COW
 
-`JuiceFS FS/VFS → CachedStore → object/omnistore.go → ImmutableChunkStore.PutChunk` writes new data under new IDs. JuiceFS metadata, not the SDK, controls which Chunk IDs a file exposes. An incomplete Put can leave physical replicas, but is not proof of a completed file write. Reads of a referenced Chunk can fail over to another member. The filesystem's garbage collector must supply authoritative orphan/deletion decisions; do not infer them from SDK `List` or a storage timeout.
-
-Use a unique namespace per filesystem and a fresh namespace after reformatting; JuiceFS may restart its slice ID generator. Do not retry an uncertain Put with newly generated ciphertext under the same ID. The 4 MiB limit applies after compression or encryption. Mutable fallback, general object overwrite, multipart object uploads, and mutable sync checkpoints are outside this adapter contract.
+JuiceFS writes each storage Block through the numeric SDK and stores the
+returned IDs in the Slice's BlockMap. JuiceFS metadata controls publication and
+reference-aware deletion; neither the SDK nor the Monitor publishes files or
+lists the Immutable pool. A failed Put may leave unpublished replicas and is
+not a completed file write. A timeout does not make these replicas safe to
+delete. Reads can fail over to another member. The 4 MiB limit applies to the
+actual stored bytes, and there is no Mutable fallback.

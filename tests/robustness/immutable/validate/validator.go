@@ -6,31 +6,36 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 
 	omnistore "omnistorage/sdk/go"
 	"omnistorage/tests/robustness/history"
 	"omnistorage/tests/robustness/immutable/model"
 )
 
-func Validate(ctx context.Context, client omnistore.ImmutableChunkStore, operations []history.Operation, poolID uint64) error {
+type reader interface {
+	StatChunk(context.Context, omnistore.NativeChunkRef) (omnistore.ChunkInfo, error)
+	ReadAt(context.Context, omnistore.NativeChunkRef, uint32, []byte) (int, error)
+}
+
+func Validate(ctx context.Context, client reader, operations []history.Operation, poolID uint64) error {
 	objects, err := model.BuildExpected(operations)
 	if err != nil {
 		return err
 	}
 	for _, object := range model.SortedExpected(objects) {
-		ref := omnistore.ChunkRef{PoolID: poolID, ChunkID: object.ObjectID}
-		info, err := client.Stat(ctx, ref)
+		id, err := strconv.ParseUint(object.ObjectID, 10, 64)
+		if err != nil || id == 0 {
+			return fmt.Errorf("invalid acknowledged ChunkID %q", object.ObjectID)
+		}
+		ref := omnistore.NativeChunkRef{PoolID: poolID, ChunkID: omnistore.ChunkID(id)}
+		info, err := client.StatChunk(ctx, ref)
 		if object.Deleted {
 			if !errors.Is(err, omnistore.ErrNotFound) {
 				return fmt.Errorf("deleted Chunk %s must be absent: %v", object.ObjectID, err)
 			}
 			if _, err := client.ReadAt(ctx, ref, 0, make([]byte, 1)); !errors.Is(err, omnistore.ErrNotFound) {
 				return fmt.Errorf("deleted Chunk %s remains readable: %v", object.ObjectID, err)
-			}
-			// A different payload must also be rejected: tombstones protect
-			// the identity, not merely its previous content hash.
-			if err := client.PutChunk(ctx, ref, []byte("resurrection probe")); !errors.Is(err, omnistore.ErrDeleted) {
-				return fmt.Errorf("tombstone lost for %s: %v", object.ObjectID, err)
 			}
 			continue
 		}
@@ -40,21 +45,7 @@ func Validate(ctx context.Context, client omnistore.ImmutableChunkStore, operati
 			if errors.Is(err, omnistore.ErrNotFound) {
 				continue
 			}
-		} else if !object.Required {
-			// Resolve only unacknowledged creates using the exact recorded
-			// bytes. Never repair/recreate a missing acknowledged Chunk.
-			if err != nil && !errors.Is(err, omnistore.ErrNotFound) && !errors.Is(err, omnistore.ErrUnavailable) {
-				return fmt.Errorf("probe unknown Put %s: %w", object.ObjectID, err)
-			}
-			if err == nil {
-				if err := checkContent(ctx, client, ref, object, info); err != nil {
-					return err
-				}
-			}
-			if err := client.PutChunk(ctx, ref, object.Data); err != nil {
-				return fmt.Errorf("resolve unknown Put %s: %w", object.ObjectID, err)
-			}
-			info, err = client.Stat(ctx, ref)
+
 		}
 		if err != nil {
 			return fmt.Errorf("required Chunk %s missing/unavailable: %w", object.ObjectID, err)
@@ -66,7 +57,7 @@ func Validate(ctx context.Context, client omnistore.ImmutableChunkStore, operati
 	return nil
 }
 
-func checkContent(ctx context.Context, client omnistore.ChunkAccess, ref omnistore.ChunkRef, object model.ExpectedObject, info omnistore.ChunkInfo) error {
+func checkContent(ctx context.Context, client reader, ref omnistore.NativeChunkRef, object model.ExpectedObject, info omnistore.ChunkInfo) error {
 	if info.Size != object.Size {
 		return fmt.Errorf("size mismatch for %s: got %d want %d", object.ObjectID, info.Size, object.Size)
 	}

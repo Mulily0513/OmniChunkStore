@@ -7,6 +7,7 @@
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include <boost/property_tree/ptree.hpp>
+#include <cstring>
 
 SPDK_LOG_REGISTER_COMPONENT(osd)
 
@@ -324,11 +325,23 @@ struct pg_lifecycle::recovery_shard {
         } catch (const std::logic_error&) {
             return state->done->complete(-EINVAL);
         }
-        auto objects = state->objects.extract(name);
-        auto native_objects = state->objects.extract(name + pg::native_object_namespace_suffix);
+        auto* blob = entry.mapped();
+        const void* type = nullptr;
+        size_t length = 0;
+        blob_type kind{};
+        if (!spdk_blob_get_xattr_value(blob, "type", &type, &length) && length == sizeof(kind))
+            std::memcpy(&kind, type, length);
+        const auto immutable_name = name + pg::native_object_namespace_suffix;
+        const auto immutable = kind == blob_type::immutable_pg;
+        if (immutable && state->objects.contains(name)) {
+            SPDK_ERRLOG("Unsupported legacy Immutable objects for PG %s on shard %u; refusing recovery\n",
+                        name.c_str(), shard);
+            return state->done->complete(-ENOTSUP);
+        }
+        if (!immutable && state->objects.contains(immutable_name)) return state->done->complete(-EUCLEAN);
+        auto objects = state->objects.extract(immutable ? immutable_name : name);
         lifecycle.load_partition(shard, key,
-          {entry.mapped(), objects.empty() ? object_store::container{} : std::move(objects.mapped()),
-           native_objects.empty() ? object_store::container{} : std::move(native_objects.mapped())},
+          {blob, objects.empty() ? object_store::container{} : std::move(objects.mapped())},
           next, state.release());
     }
 };

@@ -16,9 +16,7 @@ import (
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
-	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
-	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
 func TestNativeCloseCancelsAndDrainsActiveOperations(t *testing.T) {
@@ -112,33 +110,28 @@ func TestNativeWireAfterRestart(t *testing.T) {
 	}
 }
 
-func TestNativeWireRejectsLegacy(t *testing.T) {
-	if os.Getenv("OMNISTORE_IMMUTABLE_PERF_LEGACY_WIRE") != "1" {
-		t.Skip("requires an isolated V2 cluster")
+func TestImmutableRejectsStringKeyRPC(t *testing.T) {
+	if os.Getenv("OMNISTORE_NATIVE_E2E_REFERENCES") == "" {
+		t.Skip("requires an isolated native cluster")
 	}
-	client, err := newClient(Config{Monitors: strings.Split(os.Getenv("OMNISTORE_E2E_MONITORS"), ","),
+	sdk, err := newClient(Config{Monitors: strings.Split(os.Getenv("OMNISTORE_E2E_MONITORS"), ","),
 		DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"), RequestTimeout: 5 * time.Second})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer client.Close()
+	defer sdk.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	placement, err := client.routing.PlaceChunk(ctx, 2, 1)
+	placement, err := sdk.routing.PlaceChunk(ctx, 2, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	targets := placement.Replicas()
-	if err := immutable.ValidateTargets(targets); err != nil {
-		t.Fatal(err)
-	}
-	for _, target := range targets {
-		request := immutable.NativeRequest(target, 1, datapb.NativeChunkRequest_PUT)
-		var reply datapb.NativeChunkReply
-		err := client.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_native_chunk", request, &reply)
-		var rpcError *datatcp.ProtoRPCError
-		if (!errors.As(err, &rpcError) && !errors.Is(err, status.ErrUnsupported)) || immutable.RetryNative(err) {
-			t.Fatalf("OSD %d must reject a native PUT with a terminal protocol error: %v", target.OSDID, err)
+	for _, target := range placement.Replicas() {
+		request := &datapb.ReadRequest{PoolId: target.PoolID, PgId: target.PGID, ObjectName: []byte("old-key"), Length: 1}
+		var reply datapb.ReadReply
+		err := sdk.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_read", request, &reply)
+		if err != nil || reply.State != -int32(syscall.ENOTSUP) {
+			t.Fatalf("OSD %d string-key Read: state=%d, error=%v", target.OSDID, reply.State, err)
 		}
 	}
 }
@@ -187,14 +180,19 @@ func TestNativeWriteOnceLostTCPAck(t *testing.T) {
 		}
 		return transport.ErrNoEndpoint
 	}
-	second, retries, err := immutable.WriteOnce(ctx, payload, 2, client.ids.Next,
+	var abandoned []immutable.AbandonedID
+	second, retries, err := immutable.WriteOnce(ctx, pool, payload, 2, client.ids.Next,
 		func(ctx context.Context, id uint64) ([]routing.Target, error) {
 			targets, err := client.place(ctx, NativeChunkRef{PoolID: pool, ChunkID: ChunkID(id)}, "native_put")
 			if first == 0 {
 				first, firstTargets = id, targets
 			}
 			return targets, err
-		}, write, func(checksum func()) { checksum() }, func(error) {})
+		}, write, func(checksum func()) { checksum() }, func(value immutable.AbandonedID) { abandoned = append(abandoned, value) })
+	if len(abandoned) != 1 || abandoned[0].PoolID != pool || abandoned[0].ChunkID != first ||
+		!abandoned[0].MayHaveData || abandoned[0].IDConflict || !errors.Is(abandoned[0].Err, transport.ErrUnknownOutcome) {
+		t.Fatalf("lost ACK must report only its unpublished ID with possible replicas: %+v", abandoned)
+	}
 	if err != nil || retries != 1 || second <= first || !errors.Is(dropped, transport.ErrUnknownOutcome) {
 		t.Fatalf("expected a fresh ID after a lost ACK: first=%d final=%d retries=%d dropped=%v err=%v",
 			first, second, retries, dropped, err)

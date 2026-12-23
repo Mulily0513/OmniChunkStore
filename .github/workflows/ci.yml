@@ -33,7 +33,7 @@ jobs:
           df -h .
           git init -q juicefs
           git -C juicefs remote add origin https://github.com/Mulily0513/juicefs.git
-          git -C juicefs fetch --depth 1 origin 893c8803db33da86216f68c7b6e37e784fc1ae21
+          git -C juicefs fetch --depth 1 origin d410c07f257ed6d83b44fda0fef3ec209c483fda
           git -C juicefs checkout --detach FETCH_HEAD
           mkdir -p "$RUNNER_TEMP/juicefs-nvme/payload"
           docker build --tag juicefs-nvme-build --file OmniChunkStore/deploy/docker/images/omnistore-build.Dockerfile OmniChunkStore/deploy/docker
@@ -57,7 +57,7 @@ jobs:
           ls -l /dev/kvm
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
-          make -C OmniChunkStore integration-juicefs JUICEFS_BACKEND=rdma-nvme \
+          make -C OmniChunkStore integration SUITE=juicefs JUICEFS_BACKEND=rdma-nvme \
             JUICEFS_NVME_WORK_DIR="$RUNNER_TEMP/juicefs-nvme"
 
       - name: Upload diagnostics
@@ -85,7 +85,7 @@ jobs:
       - name: Prepare FUSE
         run: sudo modprobe fuse
       - name: Run FUSE and Gateway
-        run: make -C OmniChunkStore integration-juicefs JUICEFS_BACKEND=tcp-uring
+        run: make -C OmniChunkStore integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring
       - uses: actions/upload-artifact@v4
         if: always()
         with:

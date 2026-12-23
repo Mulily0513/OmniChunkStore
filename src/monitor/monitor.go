@@ -51,6 +51,9 @@ func Run(ctx context.Context, configPath, id string) error {
 	defer client.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	if err := client.BootstrapChunkIDs(ctx); err != nil {
+		return fmt.Errorf("load chunk ID allocator: %w", err)
+	}
 	if err := StartConfigSync(ctx, client, cfg.HostName); err != nil {
 		return fmt.Errorf("load initial cluster configuration: %w", err)
 	}

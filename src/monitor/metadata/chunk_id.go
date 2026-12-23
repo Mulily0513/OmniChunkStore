@@ -12,11 +12,50 @@ import (
 
 const ChunkIDHighWatermarkKey = "/config/chunk_id/high_watermark"
 const ChunkIDRangeSize uint64 = 65536
+const chunkIDClusterKey = "/config/chunk_id/cluster_id"
 
 var (
 	ErrChunkIDWatermark = errors.New("chunk ID high watermark missing or invalid")
 	ErrChunkIDExhausted = errors.New("chunk ID space exhausted")
+	ErrChunkIDCluster   = errors.New("chunk ID allocator cannot initialize on non-pristine etcd or with a mismatched cluster identity")
 )
+
+func (c *EtcdClient) BootstrapChunkIDs(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		state, err := c.client.Txn(ctx).Then(
+			clientv3.OpGet(chunkIDClusterKey), clientv3.OpGet(ChunkIDHighWatermarkKey),
+		).Commit()
+		if err != nil {
+			return err
+		}
+		identity := strconv.FormatUint(state.Header.ClusterId, 16)
+		cluster := state.Responses[0].GetResponseRange().Kvs
+		watermark := state.Responses[1].GetResponseRange().Kvs
+		if len(cluster) != 0 {
+			if string(cluster[0].Value) != identity {
+				return ErrChunkIDCluster
+			}
+			if len(watermark) == 0 {
+				return ErrChunkIDWatermark
+			}
+			if _, err := strconv.ParseUint(string(watermark[0].Value), 10, 64); err != nil {
+				return ErrChunkIDWatermark
+			}
+			return nil
+		}
+		if state.Header.Revision != 1 || len(watermark) != 0 {
+			return ErrChunkIDCluster
+		}
+		commit, err := c.client.Txn(ctx).If(clientv3.Compare(clientv3.CreateRevision("\x00"), "=", 0).WithRange("\x00")).Then(
+			clientv3.OpPut(chunkIDClusterKey, identity), clientv3.OpPut(ChunkIDHighWatermarkKey, "0"),
+		).Commit()
+		if err != nil || commit.Succeeded {
+			return err
+		}
+	}
+}
 
 func (c *EtcdClient) AllocateChunkIDRange(ctx context.Context) (start, end uint64, err error) {
 	if c.fence == nil {

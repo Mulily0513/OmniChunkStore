@@ -5,60 +5,108 @@ COMPOSE_FILE ?= $(CURDIR)/../deploy/docker/compose/runtime.yml
 COMPOSE := docker compose -p $(PROJECT_NAME) -f $(COMPOSE_FILE)
 BUILD_IMAGE ?= omnistorage-build:local
 
-.PHONY: build unit integration integration-omnistore integration-node-launcher integration-juicefs integration-juicefs-extended robustness robustness-mutable robustness-immutable performance performance-rados performance-jfs-omni performance-jfs-rados
+export SUITE ?= all
+export JUICEFS_BACKEND ?= both
 
-build:
-	@if docker image inspect "$(BUILD_IMAGE)" >/dev/null 2>&1; then \
+.PHONY: build unit integration robustness performance
+
+define build_project
+	if docker image inspect "$(BUILD_IMAGE)" >/dev/null 2>&1; then \
 		echo "[build] reusing $(BUILD_IMAGE)"; \
 	else \
-		$(COMPOSE) build omnistore-build build; \
-	fi
-	@$(COMPOSE) run --rm --no-deps omnistore-build
+		$(COMPOSE) build omnistore-build build || return $$?; \
+	fi; \
+	$(COMPOSE) run --rm --no-deps omnistore-build
+endef
 
-unit: build
-	@$(COMPOSE) run --rm --no-deps build bash /workspace/OmniChunkStore/tests/unit.sh
+build:
+	@build_project() { $(build_project); }; build_project
+
+define run_suites
+run_suites() { \
+	local selected="$$1"; shift; \
+	local suite failed=(); \
+	for suite in "$$@"; do \
+		if [[ "$$selected" == all || "$$selected" == "$$suite" ]]; then \
+			echo "[$@] $$suite"; \
+			run_suite "$$suite" || failed+=("$$suite"); \
+		fi; \
+	done; \
+	if (( $${#failed[@]} )); then \
+		echo "[$@] failed: $${failed[*]}" >&2; return 1; \
+	fi; \
+}
+endef
+
+unit:
+	@build_project() { $(build_project); }; \
+	case "$$SUITE" in \
+	    all|runtime|transport|localstore|pg|service) build_project || exit $$? ;; \
+	    protocol|go) $(COMPOSE) build build || exit $$? ;; \
+	    *) echo "Unknown unit SUITE: $$SUITE" >&2; exit 2 ;; \
+	esac; \
+	$(COMPOSE) run --rm --no-deps build bash /workspace/OmniChunkStore/tests/unit.sh "$$SUITE"
 
 integration:
-	@$(MAKE) integration-omnistore
-	@$(MAKE) integration-juicefs
-
-integration-omnistore:
-	@./integration/omnistore/run.sh
-
-integration-node-launcher: build
-	@bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
-		bash -lc '/workspace/OmniChunkStore/tests/integration/omnistore/cluster/run-node-launcher.sh'
-
-JUICEFS_BACKEND ?= both
-integration-juicefs:
-	@case "$(JUICEFS_BACKEND)" in \
-	    tcp-uring) bash ./integration/juicefs/run.sh ;; \
-	    rdma-nvme) bash ./integration/juicefs/run-nvme.sh ;; \
-	    both) status=0; \
-	        bash ./integration/juicefs/run.sh || status=1; \
-	        bash ./integration/juicefs/run-nvme.sh || status=1; \
-	        exit $$status ;; \
-	    *) echo "Unknown JUICEFS_BACKEND: $(JUICEFS_BACKEND)" >&2; exit 2 ;; \
-	esac
-
-integration-juicefs-extended:
-	@./integration/juicefs/run.sh --extended
+	@build_project() { $(build_project); }; \
+	case "$$SUITE" in \
+	    all|omnistore|node-launcher|localstore-spdk|juicefs|juicefs-extended) ;; \
+	    *) echo "Unknown integration SUITE: $$SUITE" >&2; exit 2 ;; \
+	esac; \
+	if [[ "$$SUITE" == all || "$$SUITE" == juicefs ]]; then \
+	    case "$$JUICEFS_BACKEND" in \
+	        both|tcp-uring|rdma-nvme) ;; \
+	        *) echo "Unknown JUICEFS_BACKEND: $$JUICEFS_BACKEND" >&2; exit 2 ;; \
+	    esac; \
+	fi; \
+	run_suite() { \
+	    case "$$1" in \
+	        omnistore) ./integration/omnistore/run.sh ;; \
+	        node-launcher|localstore-spdk) \
+	            if [[ -z "$${build_status+x}" ]]; then \
+	                build_status=0; build_project || build_status=$$?; \
+	            fi; \
+	            if (( build_status )); then return "$$build_status"; fi; \
+	            case "$$1" in \
+	                node-launcher) script=integration/omnistore/cluster/run-node-launcher.sh ;; \
+	                localstore-spdk) script=integration/omnistore/localstore/smoke.sh ;; \
+	            esac; \
+	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
+	                bash "/workspace/OmniChunkStore/tests/$$script" ;; \
+	        juicefs-tcp-uring) bash ./integration/juicefs/run.sh ;; \
+	        juicefs-rdma-nvme) bash ./integration/juicefs/run-nvme.sh ;; \
+	        juicefs-extended) bash ./integration/juicefs/run.sh --extended ;; \
+	    esac; \
+	}; \
+	juicefs_suites=(); \
+	if [[ "$$JUICEFS_BACKEND" != rdma-nvme ]]; then juicefs_suites+=(juicefs-tcp-uring); fi; \
+	if [[ "$$JUICEFS_BACKEND" != tcp-uring ]]; then juicefs_suites+=(juicefs-rdma-nvme); fi; \
+	$(run_suites); \
+	if [[ "$$SUITE" == juicefs ]]; then \
+	    run_suites all "$${juicefs_suites[@]}"; \
+	else \
+	    run_suites "$$SUITE" omnistore node-launcher localstore-spdk "$${juicefs_suites[@]}" juicefs-extended; \
+	fi
 
 robustness:
-	@./robustness/run.sh
+	@case "$$SUITE" in \
+	    all|mutable|immutable) ;; \
+	    *) echo "Unknown robustness SUITE: $$SUITE" >&2; exit 2 ;; \
+	esac; \
+	run_suite() { ./robustness/run.sh "$$1"; }; \
+	$(run_suites); \
+	run_suites "$$SUITE" mutable immutable
 
-robustness-mutable:
-	@./robustness/run.sh mutable
-
-robustness-immutable:
-	@./robustness/run.sh immutable
-
-performance: performance-jfs-omni
-
-performance-rados: performance-jfs-rados
-
-performance-jfs-omni:
-	@./performance/juicefs/run.sh
-
-performance-jfs-rados:
-	@./performance/rados/run.sh
+performance:
+	@case "$$SUITE" in \
+	    all|jfs-omni|jfs-rados) ;; \
+	    *) echo "Unknown performance SUITE: $$SUITE" >&2; exit 2 ;; \
+	esac; \
+	run_suite() { \
+	    case "$$1" in \
+	        jfs-omni) ./performance/juicefs/run.sh ;; \
+	        jfs-rados) ./performance/rados/run.sh ;; \
+	    esac; \
+	}; \
+	$(run_suites); \
+	run_suites "$$SUITE" jfs-omni jfs-rados

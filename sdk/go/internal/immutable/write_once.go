@@ -14,12 +14,24 @@ import (
 
 type NativeCall func(context.Context, routing.Target, *datapb.NativeChunkRequest) error
 
+type AbandonedID struct {
+	PoolID      uint64
+	ChunkID     uint64
+	Err         error
+	MayHaveData bool
+	IDConflict  bool
+}
+
 func NativeRequest(target routing.Target, chunkID uint64, op datapb.NativeChunkRequest_Operation) *datapb.NativeChunkRequest {
 	return &datapb.NativeChunkRequest{PoolId: target.PoolID, PgId: target.PGID,
 		ChunkId: chunkID, Epoch: Epoch, TargetOsd: target.OSDID, Operation: op}
 }
 
 func ReplicateNative(ctx context.Context, targets []routing.Target, call func(context.Context, routing.Target) error) error {
+	return replicateNative(ctx, targets, call, nil)
+}
+
+func replicateNative(ctx context.Context, targets []routing.Target, call func(context.Context, routing.Target) error, abandoned *AbandonedID) error {
 	if err := ValidateTargets(targets); err != nil {
 		return err
 	}
@@ -31,7 +43,21 @@ func ReplicateNative(ctx context.Context, targets []routing.Target, call func(co
 	for range targets {
 		err := <-done
 		if err == nil {
+			if abandoned != nil {
+				abandoned.MayHaveData = true
+			}
 			continue
+		}
+		if abandoned != nil {
+			if errors.Is(err, transport.ErrUnknownOutcome) ||
+				(!errors.Is(err, transport.ErrConnect) && !errors.Is(err, transport.ErrNoEndpoint) && !errors.Is(err, datardma.ErrNotSent)) {
+				abandoned.MayHaveData = true
+			}
+			if errors.Is(err, status.ErrConflict) || errors.Is(err, status.ErrDeleted) {
+				abandoned.IDConflict = true
+				failed = err
+				continue
+			}
 		}
 		if failed == nil || (RetryNative(failed) && (!RetryNative(err) || RefreshNativeRoute(err))) {
 			failed = err
@@ -60,9 +86,9 @@ func RefreshNativeRoute(err error) bool {
 		wire.Status == status.StatusNotLeader
 }
 
-func WriteOnce(ctx context.Context, payload []byte, attempts int, next func(context.Context) (uint64, error),
+func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int, next func(context.Context) (uint64, error),
 	place func(context.Context, uint64) ([]routing.Target, error), send NativeCall,
-	observeChecksum func(func()), abandoned func(error)) (uint64, int, error) {
+	observeChecksum func(func()), abandoned func(AbandonedID)) (uint64, int, error) {
 	if len(payload) > maxChunkSize {
 		return 0, 0, fmt.Errorf("immutable payload exceeds %d bytes", maxChunkSize)
 	}
@@ -77,16 +103,18 @@ func WriteOnce(ctx context.Context, payload []byte, attempts int, next func(cont
 		if err != nil {
 			return err
 		}
+		outcome := AbandonedID{PoolID: poolID, ChunkID: id}
 		targets, err := place(ctx, id)
 		if err == nil {
-			err = ReplicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
+			err = replicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
 				request := NativeRequest(target, id, datapb.NativeChunkRequest_PUT)
 				request.Data, request.Crc32CLe = payload, crc
 				return send(ctx, target, request)
-			})
+			}, &outcome)
 		}
 		if err != nil {
-			abandoned(err)
+			outcome.Err = err
+			abandoned(outcome)
 		}
 		return err
 	})

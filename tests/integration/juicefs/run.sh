@@ -20,7 +20,7 @@ export OMNISTORE_TEST_DOCKERFILE="$repo_root/tests/infrastructure/integration/do
 export OMNISTORE_TEST_CACHE_VOLUMES="omnistore-test-juicefs-go-mod-cache omnistore-test-juicefs-go-build-cache"
 
 case "${1:-}" in
-    '') export JUICEFS_COMMIT=893c8803db33da86216f68c7b6e37e784fc1ae21 ;;
+    '') export JUICEFS_COMMIT="${JUICEFS_COMMIT:-d410c07f257ed6d83b44fda0fef3ec209c483fda}" ;;
     --extended)
         export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/extended.sh"
         export OMNISTORE_TEST_COMPOSE_PROFILE=extended

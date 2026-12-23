@@ -8,6 +8,8 @@ import (
 var (
 	ErrCorrupt     = errors.New("omnistore: chunk checksum or metadata is corrupt")
 	ErrUnsupported = errors.New("omnistore: operation is not supported")
+	ErrConflict    = errors.New("omnistore: chunk ID already belongs to different content")
+	ErrDeleted     = errors.New("omnistore: chunk ID has been permanently deleted")
 )
 
 // These status values are shared by the Protobuf RPC clients and the public

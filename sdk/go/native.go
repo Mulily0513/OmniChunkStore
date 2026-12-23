@@ -169,7 +169,7 @@ func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte)
 		resolve := func(ctx context.Context, id uint64) ([]routing.Target, error) {
 			return c.place(ctx, NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(id)}, operation)
 		}
-		id, count, err := immutable.WriteOnce(ctx, data, c.base.attempts, c.ids.Next, resolve,
+		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
 				err := c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put")
 				if errors.Is(err, ErrConflict) {
@@ -181,10 +181,17 @@ func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte)
 				started := time.Now()
 				checksum()
 				c.base.metrics.observeStageDuration(operation, "crc32c", time.Since(started), nil)
-			}, func(err error) {
-				c.base.metrics.observeStageDuration(operation, "abandoned_id", 0, err)
-				if immutable.RefreshNativeRoute(err) {
-					c.base.routing.Invalidate(poolID)
+			}, func(outcome immutable.AbandonedID) {
+				c.base.metrics.observeStageDuration(operation, "abandoned_id", 0, outcome.Err)
+				stage := "abandoned_id_not_sent"
+				if outcome.IDConflict {
+					stage = "abandoned_id_conflict"
+				} else if outcome.MayHaveData {
+					stage = "abandoned_id_possible_data"
+				}
+				c.base.metrics.observeStageDuration(operation, stage, 0, outcome.Err)
+				if immutable.RefreshNativeRoute(outcome.Err) {
+					c.base.routing.Invalidate(outcome.PoolID)
 				}
 			})
 		*retries = count

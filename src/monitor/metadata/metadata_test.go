@@ -306,8 +306,22 @@ func TestChunkIDWatermarkSurvivesEtcdRestart(t *testing.T) {
 	}
 	const fence = "/allocator-restart-election"
 	first, stop := open()
-	if err := first.Put(ctx, ChunkIDHighWatermarkKey, "0"); err != nil {
-		t.Fatal(err)
+	results := make(chan error, 6)
+	for count := 0; count < cap(results); count++ {
+		go func() { results <- first.BootstrapChunkIDs(ctx) }()
+	}
+	for count := 0; count < cap(results); count++ {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	cluster, err := first.client.Get(ctx, chunkIDClusterKey)
+	if err != nil || len(cluster.Kvs) != 1 {
+		t.Fatalf("bootstrap identity: %v, %v", cluster, err)
+	}
+	watermark, err := first.client.Get(ctx, ChunkIDHighWatermarkKey)
+	if err != nil || len(watermark.Kvs) != 1 || watermark.Kvs[0].CreateRevision != cluster.Kvs[0].CreateRevision {
+		t.Fatalf("watermark and identity must be created atomically: %v, %v", watermark, err)
 	}
 	lease, err := first.Grant(ctx, 60)
 	if err != nil {
@@ -328,6 +342,9 @@ func TestChunkIDWatermarkSurvivesEtcdRestart(t *testing.T) {
 		t.Fatalf("offline allocation returned [%d,%d]: %v", start, end, err)
 	}
 	second, _ := open()
+	if err := second.BootstrapChunkIDs(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if err := second.Revoke(ctx, lease); err != nil {
 		t.Fatal(err)
 	}
@@ -342,6 +359,42 @@ func TestChunkIDWatermarkSurvivesEtcdRestart(t *testing.T) {
 	if start, end, err := second.WithFence(fence, nextRevision).AllocateChunkIDRange(ctx); err != nil ||
 		start != ChunkIDRangeSize+1 || end != 2*ChunkIDRangeSize {
 		t.Fatalf("range after restart [%d,%d]: %v", start, end, err)
+	}
+	if err := second.Delete(ctx, ChunkIDHighWatermarkKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BootstrapChunkIDs(ctx); !errors.Is(err, ErrChunkIDWatermark) {
+		t.Fatalf("missing watermark: %v", err)
+	}
+	if err := second.Put(ctx, ChunkIDHighWatermarkKey, "invalid"); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BootstrapChunkIDs(ctx); !errors.Is(err, ErrChunkIDWatermark) {
+		t.Fatalf("invalid watermark: %v", err)
+	}
+	if err := second.Put(ctx, ChunkIDHighWatermarkKey, strconv.FormatUint(2*ChunkIDRangeSize, 10)); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Put(ctx, chunkIDClusterKey, "not-this-cluster"); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BootstrapChunkIDs(ctx); !errors.Is(err, ErrChunkIDCluster) {
+		t.Fatalf("foreign identity: %v", err)
+	}
+	if err := second.Delete(ctx, chunkIDClusterKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Delete(ctx, ChunkIDHighWatermarkKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.Delete(ctx, fence); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.BootstrapChunkIDs(ctx); !errors.Is(err, ErrChunkIDCluster) {
+		t.Fatalf("used etcd with deleted keys: %v", err)
+	}
+	if _, err := second.Get(ctx, ChunkIDHighWatermarkKey); !errors.Is(err, ErrorKeyNotFound) {
+		t.Fatalf("failed bootstrap must not recreate watermark: %v", err)
 	}
 }
 

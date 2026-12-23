@@ -46,7 +46,7 @@ export OMNISTORE_OSD_3_CORE_ID="${OMNISTORE_PERF_OSD_3_CORE_ID:-$((perf_core_siz
 export OMNISTORE_TEST_OSD_DISK_SIZE="${OMNISTORE_PERF_OSD_DISK_SIZE:-4G}"
 export OMNISTORE_TEST_PG_TIMEOUT_SEC="${OMNISTORE_PERF_PG_TIMEOUT_SEC:-600}"
 
-export JUICEFS_COMMIT=893c8803db33da86216f68c7b6e37e784fc1ae21
+export JUICEFS_COMMIT="${JUICEFS_COMMIT:-d410c07f257ed6d83b44fda0fef3ec209c483fda}"
 source "$repo_root/deploy/docker/juicefs/prepare.sh"
 prepare_juicefs_checkout
 

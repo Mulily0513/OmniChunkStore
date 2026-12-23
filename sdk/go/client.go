@@ -14,7 +14,6 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 
-	"omnistorage/sdk/go/internal/immutable"
 	"omnistorage/sdk/go/internal/mutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
@@ -32,7 +31,6 @@ var tracer = otel.Tracer("omnistore/sdk/go")
 // refresh, and retry handling. Callers use chunk operations, not transport details.
 type Client interface {
 	ChunkStore
-	ImmutableChunkStore
 	// ReadChunkInto has ReadChunk's range/EOF semantics, but reuses buffer's
 	// capacity when possible. The caller owns the returned bytes, which may
 	// alias buffer or use a new allocation when the response is larger.
@@ -190,10 +188,9 @@ func (c *client) observeStage(ctx context.Context, operation, stage string, run 
 }
 
 type targetCall func(context.Context, routing.Target) error
-type directCall func(context.Context, routing.Placement, targetCall) (int, error)
 
 func (c *client) execute(ctx context.Context, ref ChunkRef, operation string, size uint64,
-	responseBytes *uint64, call targetCall, direct directCall) error {
+	responseBytes *uint64, call targetCall) error {
 	if err := c.checkOpen(); err != nil {
 		return err
 	}
@@ -222,14 +219,6 @@ func (c *client) execute(ctx context.Context, ref ChunkRef, operation string, si
 			return err
 		}
 		if placement.Immutable() {
-			if direct == nil {
-				return ErrUnsupported
-			}
-			count, err := direct(ctx, placement, c.observeRPC(operation, call))
-			*retries += count
-			return err
-		}
-		if call == nil {
 			return ErrUnsupported
 		}
 		count, err := mutable.Execute(ctx, c.routing, ref.PoolID, placement, c.attempts-*retries,
@@ -254,10 +243,6 @@ func (c *client) observeRPC(operation string, call targetCall) targetCall {
 			return call(ctx, target)
 		})
 	}
-}
-
-func backupRead(ctx context.Context, placement routing.Placement, call targetCall) (int, error) {
-	return immutable.FirstReply(ctx, placement.Replicas(), call)
 }
 
 func (c *client) ReadAt(ctx context.Context, ref ChunkRef, off uint32, p []byte) (int, error) {
@@ -310,9 +295,6 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 			Length:      uint64(length),
 			Traceparent: traceparent(ctx),
 		}
-		if target.Immutable {
-			request.ImmutableEpoch = immutable.Epoch
-		}
 		response := &datapb.ReadReply{}
 		var message gogoproto.Message = response
 		if destination != nil {
@@ -332,7 +314,7 @@ func (c *client) readChunk(ctx context.Context, ref ChunkRef, off, length uint32
 		body = response.GetData()
 		responseBytes = uint64(len(body))
 		return nil
-	}, backupRead)
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -352,38 +334,11 @@ func (c *client) WriteAt(ctx context.Context, ref ChunkRef, off uint32, p []byte
 			return err
 		}
 		return mutable.MutationError(dataStateError("write", reply.GetState()), reply.GetNotAdmitted(), reply.GetLeader())
-	}, nil)
+	})
 	if err != nil {
 		return 0, err
 	}
 	return len(p), nil
-}
-
-func (c *client) PutChunk(ctx context.Context, ref ChunkRef, data []byte) error {
-	if err := validateRange(ref, 0, len(data)); err != nil {
-		return err
-	}
-	return c.execute(ctx, ref, "put", uint64(len(data)), nil, nil, c.replicateImmutable(ref, data, false))
-}
-
-func (c *client) replicateImmutable(ref ChunkRef, data []byte, deleting bool) directCall {
-	return func(ctx context.Context, placement routing.Placement, _ targetCall) (int, error) {
-		operation := "put"
-		if deleting {
-			operation = "delete"
-		}
-		return immutable.Replicate(ctx, placement.Replicas(), ref.ChunkID, data, deleting, c.attempts,
-			func(ctx context.Context, target routing.Target, request *datapb.ImmutableReplicaRequest) error {
-				return c.observeStage(ctx, operation, "data_rpc", func(ctx context.Context) error {
-					request.Traceparent = traceparent(ctx)
-					state, err := immutable.Send(ctx, c.transport, target, request)
-					if err != nil {
-						return err
-					}
-					return dataStateError(operation, state)
-				})
-			})
-	}
 }
 
 func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
@@ -399,9 +354,6 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 			ObjectName:  []byte(ref.ChunkID),
 			Traceparent: traceparent(ctx),
 		}
-		if target.Immutable {
-			request.ImmutableEpoch = immutable.Epoch
-		}
 		response := &datapb.StatReply{}
 		if err := c.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_stat", request, response); err != nil {
 			return err
@@ -411,7 +363,7 @@ func (c *client) Stat(ctx context.Context, ref ChunkRef) (ChunkInfo, error) {
 		}
 		info.Size = response.GetSize_()
 		return nil
-	}, backupRead)
+	})
 	return info, err
 }
 
@@ -439,7 +391,7 @@ func (c *client) Delete(ctx context.Context, ref ChunkRef) error {
 			return err
 		}
 		return mutable.MutationError(dataStateError("delete", reply.GetState()), reply.GetNotAdmitted(), reply.GetLeader())
-	}, c.replicateImmutable(ref, nil, true))
+	})
 }
 
 const dataRPCService = "osd.rpc_service_osd"

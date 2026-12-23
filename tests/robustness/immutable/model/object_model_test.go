@@ -14,28 +14,16 @@ func put(id, status string, at int64, data string) history.Operation {
 		Size: len(data), Data: []byte(data), SHA256: hex.EncodeToString(sum[:])}
 }
 
-func TestIdempotentAndUnknownPuts(t *testing.T) {
-	first := put("a", "success", 1, "same")
-	retry := put("a", "unknown", 2, "same")
-	got, err := BuildExpected([]history.Operation{retry, first, put("b", "unknown", 3, "pending")})
-	if err != nil {
-		t.Fatal(err)
+func TestUnknownPutDoesNotPublishAnID(t *testing.T) {
+	first := put("1", "success", 1, "original")
+	unknown := put("", "unknown", 2, "pending")
+	got, err := BuildExpected([]history.Operation{unknown, first})
+	if err != nil || len(got) != 1 || got["1"].SHA256 != first.SHA256 {
+		t.Fatalf("wrong model: %+v, %v", got, err)
 	}
-	if !got["a"].Required || got["a"].Deleted || got["b"].Required {
-		t.Fatalf("wrong model: %+v", got)
-	}
-}
-
-func TestRejectedConflictIsNotCandidate(t *testing.T) {
-	got, err := BuildExpected([]history.Operation{
-		put("a", "success", 1, "original"),
-		{Type: "put-conflict", ObjectID: "a", Status: "conflict", SHA256: "different", StartedAt: 2},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got["a"].Data) != "original" {
-		t.Fatalf("conflict changed value: %+v", got["a"])
+	unknown.ObjectID = "2"
+	if _, err := BuildExpected([]history.Operation{first, unknown}); err == nil {
+		t.Fatal("accepted a reference without a durable acknowledgement")
 	}
 }
 

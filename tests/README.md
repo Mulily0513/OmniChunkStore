@@ -85,42 +85,46 @@ make unit
 make integration
 make robustness
 make performance
-make performance-jfs-rados
 ```
 
-其中：
+默认 `SUITE=all`，可用下表中的名称单跑。全量运行按顺序执行可独立运行的套件，汇总失败并返回非零；缺少 Docker、KVM 等依赖时不会跳过相关套件。
 
-- `make unit`：编译并运行 Protocol Check 和 C++、Monitor、CLI、SDK 单元测试；
-- `make integration`：依次运行 OmniStore 和 JuiceFS 集成测试；
-- `make robustness`：顺序运行 Mutable、Immutable 故障恢复测试，各自使用全新 Docker 临时集群；
-- `make performance-jfs-omni`：在 8 PG、3 副本的 Docker 集群上运行 JuiceFS benchmark。
-- `make performance-rados`：在 Ceph RADOS Pool 上运行相同参数的 JuiceFS benchmark，作为对照基线。
+| 入口 | `SUITE` 可选值 | 默认覆盖 |
+| --- | --- | --- |
+| `unit` | `protocol`、`go`、`runtime`、`transport`、`localstore`、`pg`、`service` | 协议与模块边界检查、C++ 和 Go 单测 |
+| `integration` | `omnistore`、`node-launcher`、`localstore-spdk`、`juicefs`、`juicefs-extended` | 所列全部套件，含 JuiceFS 两套后端 |
+| `robustness` | `mutable`、`immutable` | 两个池的故障恢复，各用独立测试集群 |
+| `performance` | `jfs-omni`、`jfs-rados` | 两个后端的 JuiceFS 压测，使用同一组负载参数 |
 
-默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `893c8803db33da86216f68c7b6e37e784fc1ae21`，链接当前 checkout 的 SDK 和原生 RDMA 库。
+默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `d410c07f257ed6d83b44fda0fef3ec209c483fda`，链接当前 checkout 的 SDK 和原生 RDMA 库。
 
-两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB 和 Chunk 前缀，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
+两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB，并由 SDK 为两者分配互不复用的物理 ChunkID，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
+
+固定的 JuiceFS 版本使用数值 ChunkID 和 BlockMap v2；本地可用 `JUICEFS_COMMIT` 指定其他兼容提交。
 
 本地 Docker 集成、扩展测试、故障恢复和性能测试仍可手动执行：
 
 ```bash
-make integration-omnistore
-make integration-juicefs
-make integration-juicefs-extended
+make unit SUITE=localstore
+make integration SUITE=omnistore
+make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring
+make integration SUITE=juicefs-extended
+make robustness SUITE=immutable
+make performance SUITE=jfs-rados
 ```
 
-故障恢复可以单独运行 `make robustness-mutable` 和
-`make robustness-immutable`，具体契约与参数见 [robustness/README.md](robustness/README.md)。
+故障恢复的契约与参数见 [robustness/README.md](robustness/README.md)。
 
-`make integration-juicefs` 固定 JuiceFS `893c8803db33da86216f68c7b6e37e784fc1ae21`，
+`make integration SUITE=juicefs` 默认使用 JuiceFS 提交 `d410c07f257ed6d83b44fda0fef3ec209c483fda`，
 使用当前 OmniChunkStore checkout 的 `sdk/go`（`go.mod` 的本地替换），不会下载另一版 SDK。
 如果 `../juicefs` 不存在，会拉取固定提交；已有 checkout 不符合时直接失败，不自动切换或覆盖。
-`make integration-juicefs-extended` 保留旧的分层测试、Compact、WebDAV 和 ioctl，可用 `JUICEFS_REPOSITORY`、`JUICEFS_REF` 指定手动版本。
+`make integration SUITE=juicefs-extended` 使用 TCP + SPDK io_uring 跑分层测试、Compact、WebDAV 和 ioctl，可用 `JUICEFS_REPOSITORY`、`JUICEFS_REF` 指定手动版本。
 
-默认 `make integration-juicefs` 依次运行 TCP + SPDK io_uring 和 Soft-RoCE + SPDK NVMe，两套都覆盖 FUSE 和 Gateway。任一套失败时最终返回失败。CI 可分别准备环境，再用同一入口指定 `JUICEFS_BACKEND=tcp-uring` 或 `JUICEFS_BACKEND=rdma-nvme`。NVMe 路径需要 KVM、QEMU、cloud-localds、genisoimage 和 AWS CLI v2；CI 可以通过 `JUICEFS_NVME_WORK_DIR` 传入预构建的 payload 目录的父目录。
+`make integration SUITE=juicefs` 默认 `JUICEFS_BACKEND=both`，依次运行 TCP + SPDK io_uring 和 Soft-RoCE + SPDK NVMe，两套都覆盖 FUSE 和 Gateway。CI 用同一入口指定 `JUICEFS_BACKEND=tcp-uring` 或 `JUICEFS_BACKEND=rdma-nvme`，不运行其他集成套件。NVMe 路径需要 KVM、QEMU、cloud-localds、genisoimage 和 AWS CLI v2；CI 可以通过 `JUICEFS_NVME_WORK_DIR` 传入预构建的 payload 目录的父目录。
 
 Docker 的 `JUICEFS_BACKEND=tcp-uring` 路径中，两项 E2E 共用一个 TCP + SPDK `io_uring` 测试集群、同一个固定三副本 Immutable Pool，
-分别使用 Redis DB 1、2 和不同的 Chunk 前缀。FUSE 实际挂载并在卸载重挂后逐字节比对；
-Gateway 通过 S3 客户端写入、重启后做 HEAD/List/下载比对和删除。不允许回退到 Mutable 或 AIO。
+分别使用 Redis DB 1、2，由 SDK 分配互不复用的物理 ChunkID。FUSE 实际挂载并在卸载重挂后逐字节比对；
+两项测试均确认使用 BlockMap v2。Gateway 通过 S3 客户端写入、重启后做 HEAD/List/下载比对、跨 4 MiB 边界的 Range GET 和删除。不允许回退到 Mutable 或 AIO。
 默认 Docker seccomp 会拦截 `io_uring`，导致 OSD 在 mkfs 阶段退出，Monitor 只能返回 `noOsdsExist`。
 测试入口从固定且校验过的 Moby 默认 profile 放行三个 `io_uring` 系统调用，只应用到执行存储测试的临时容器。
 运行主机需要 `curl`、`jq`、`shasum`、`/dev/fuse`，并且 Linux 内核允许 `io_uring`。
@@ -208,11 +212,10 @@ tests/infrastructure/performance/
 
 ## 性能测试
 
-在同一台 AMD64 主机上分别执行 `make performance-jfs-omni` 和
-`make performance-jfs-rados`。两者固定同一 JuiceFS 提交，并依次用官方
+在同一台 AMD64 主机执行 `make performance`，或用 `SUITE=jfs-omni` 和
+`SUITE=jfs-rados` 分开执行。两者固定同一 JuiceFS 提交，并依次用官方
 `juicefs bench` 测 FUSE、用 `juicefs objbench --storage s3` 测 Gateway。
 FUSE 与 Gateway 各自使用独立 Redis DB，按同一访问路径比较两种后端。
-旧入口 `make performance` 和 `make performance-rados` 仍可使用。
 
 性能测试默认参数：
 
@@ -238,7 +241,7 @@ OMNISTORE_PERF_BIG_FILE_SIZE=256M \
 
 性能结果和 Compose 日志默认写入 `tests/results/`，该目录不提交 Git。
 
-`make performance-jfs-rados` 使用固定版本的原生 AMD64 Ceph Umbrella 21.2.0 镜像启动三节点 RADOS 对照集群：
+`make performance SUITE=jfs-rados` 使用固定版本的原生 AMD64 Ceph Umbrella 21.2.0 镜像启动三节点 RADOS 对照集群：
 独立运行 3 个 Monitor 容器和 3 个文件型 OSD 容器，数据副本数为 3、PG 数为 8。
 它与 OmniStore 的三 Monitor、三 OSD 测试拓扑保持一致，用于 Docker Desktop 上的相对性能
 对比；RADOS benchmark 不额外启动 Manager，避免引入 OmniStore 没有的常驻数据路径组件，

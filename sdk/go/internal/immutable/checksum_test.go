@@ -2,12 +2,8 @@ package immutable
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"testing"
-
-	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
-	"omnistorage/sdk/go/internal/routing"
 )
 
 func TestChecksumEncoding(t *testing.T) {
@@ -24,18 +20,6 @@ func TestChecksumEncoding(t *testing.T) {
 	payload := append(make([]byte, checksumBlock), []byte("123456789")...)
 	if got := checksums(payload); !bytes.Equal(got, []byte{0xad, 0xba, 0x43, 0xbc, 0x83, 0x92, 0x06, 0xe3}) {
 		t.Fatalf("two-block wire vector: %x", got)
-	}
-}
-
-func TestOversizedPayloadDoesNotSend(t *testing.T) {
-	targets := []routing.Target{{OSDID: 1, Immutable: true}, {OSDID: 2, Immutable: true}, {OSDID: 3, Immutable: true}}
-	_, err := Replicate(context.Background(), targets, "oversized", make([]byte, maxChunkSize+1), false, 1,
-		func(context.Context, routing.Target, *datapb.ImmutableReplicaRequest) error {
-			t.Error("sent oversized payload")
-			return nil
-		})
-	if err == nil {
-		t.Fatal("accepted oversized payload")
 	}
 }
 

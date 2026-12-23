@@ -61,18 +61,24 @@ func main() {
 		if err != nil {
 			fatal(err)
 		}
-		client, err := omnistore.New(omnistore.Config{
+		config := omnistore.Config{
 			Monitors: monitors, DialTimeout: 2 * time.Second,
 			RequestTimeout: *requestTimeout, MaxRetries: *maxRetries,
 			ConnectionsPerOSD: *connections,
-		})
-		if err != nil {
-			fatal(err)
 		}
-		defer client.Close()
 		if *poolMode == "immutable" {
+			client, createErr := omnistore.NewNative(config)
+			if createErr != nil {
+				fatal(createErr)
+			}
+			defer client.Close()
 			err = immutablevalidate.Validate(context.Background(), client, operations, *poolID)
 		} else {
+			client, createErr := omnistore.New(config)
+			if createErr != nil {
+				fatal(createErr)
+			}
+			defer client.Close()
 			err = mutablevalidate.Validate(context.Background(), client, operations, *poolID)
 		}
 		if err != nil {

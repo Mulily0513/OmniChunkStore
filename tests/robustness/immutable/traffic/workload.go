@@ -7,19 +7,17 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	omnistore "omnistorage/sdk/go"
 	"omnistorage/tests/robustness/history"
 )
 
-// Step creates a new identity, retries the exact bytes and tests conflicts.
-// Every fourth identity is deleted and tested for permanent non-reuse.
-// The narrow interface deliberately excludes WriteAt.
-func Step(ctx context.Context, client omnistore.ImmutableChunkStore, recorder *history.Recorder, poolID uint64, worker int, sequence uint64) error {
-	id := fmt.Sprintf("robustness/immutable-%03d-%020d", worker, sequence)
-	ref := omnistore.ChunkRef{PoolID: poolID, ChunkID: id}
-	payload := []byte("immutable object=" + id)
+func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.Recorder, poolID uint64, worker int, sequence uint64) error {
+	payload := []byte(fmt.Sprintf("immutable worker=%d sequence=%d", worker, sequence))
+	var id string
+	var ref omnistore.NativeChunkRef
 	record := func(kind string, data []byte, expected error, call func() error) (bool, error) {
 		started := time.Now().UnixNano()
 		callErr := call()
@@ -34,10 +32,6 @@ func Step(ctx context.Context, client omnistore.ImmutableChunkStore, recorder *h
 		switch {
 		case expected != nil && errors.Is(callErr, expected):
 			switch kind {
-			case "put-conflict":
-				op.Status = "conflict"
-			case "put-deleted":
-				op.Status = "deleted"
 			case "stat-deleted":
 				op.Status = "not-found"
 			}
@@ -55,18 +49,17 @@ func Step(ctx context.Context, client omnistore.ImmutableChunkStore, recorder *h
 		}
 		return op.Status != "unknown", nil
 	}
-	put := func() error { return client.PutChunk(ctx, ref, payload) }
-	ok, err := record("put", payload, nil, put)
-	if err != nil || !ok {
+	ok, err := record("put", payload, nil, func() error {
+		var err error
+		ref, err = client.PutChunk(ctx, poolID, payload)
+		if ref.ChunkID != 0 {
+			id = strconv.FormatUint(uint64(ref.ChunkID), 10)
+		} else if err == nil {
+			return fmt.Errorf("successful Put returned no ChunkID")
+		}
 		return err
-	}
-	ok, err = record("put", payload, nil, put)
+	})
 	if err != nil || !ok {
-		return err
-	}
-	_, err = record("put-conflict", []byte("different content"), omnistore.ErrConflict,
-		func() error { return client.PutChunk(ctx, ref, []byte("different content")) })
-	if err != nil {
 		return err
 	}
 
@@ -96,16 +89,12 @@ func Step(ctx context.Context, client omnistore.ImmutableChunkStore, recorder *h
 		return nil
 	}
 
-	ok, err = record("delete", nil, nil, func() error { return client.Delete(ctx, ref) })
+	ok, err = record("delete", nil, nil, func() error { return client.DeleteChunk(ctx, ref) })
 	if err != nil || !ok {
 		return err
 	}
-	_, err = record("put-deleted", payload, omnistore.ErrDeleted, put)
-	if err != nil {
-		return err
-	}
 	_, err = record("stat-deleted", nil, omnistore.ErrNotFound,
-		func() error { _, err := client.Stat(ctx, ref); return err })
+		func() error { _, err := client.StatChunk(ctx, ref); return err })
 	return err
 }
 

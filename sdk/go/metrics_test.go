@@ -33,6 +33,7 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 	want := map[string]bool{
 		"omnistore_sdk_requests_total":           false,
 		"omnistore_sdk_request_duration_seconds": false,
+		"omnistore_sdk_request_size_bytes":       false,
 		"omnistore_sdk_stage_duration_seconds":   false,
 		"omnistore_sdk_bytes_total":              false,
 		"omnistore_sdk_retries_total":            false,
@@ -40,6 +41,14 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 	for _, family := range families {
 		if _, ok := want[family.GetName()]; ok {
 			want[family.GetName()] = true
+		}
+		if family.GetName() == "omnistore_sdk_request_size_bytes" {
+			for _, metric := range family.Metric {
+				if metric.Label[0].GetValue() == "read" &&
+					(metric.GetHistogram().GetSampleSum() != 4096 || metric.GetHistogram().GetSampleCount() != 1) {
+					t.Errorf("unexpected logical read request size: %v", metric)
+				}
+			}
 		}
 		if family.GetName() == "omnistore_sdk_stage_duration_seconds" {
 			found := false

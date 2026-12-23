@@ -17,7 +17,7 @@ if [[ -z "$work_dir" ]]; then
     work_dir="$(mktemp -d)"
     echo "[juicefs] NVMe build and guest logs: $work_dir"
     mkdir -p "$work_dir/payload"
-    export JUICEFS_COMMIT=893c8803db33da86216f68c7b6e37e784fc1ae21
+    export JUICEFS_COMMIT="${JUICEFS_COMMIT:-d410c07f257ed6d83b44fda0fef3ec209c483fda}"
     source "$repo/deploy/docker/juicefs/prepare.sh"
     prepare_juicefs_checkout
     docker build -t juicefs-nvme-build -f "$repo/deploy/docker/images/omnistore-build.Dockerfile" "$repo/deploy/docker"

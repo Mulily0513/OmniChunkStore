@@ -166,15 +166,13 @@ docker compose -p omnichunkstore-juicefs-demo \
 ## Testing
 
 ```bash
-make unit                  # C++, Monitor, and Go SDK unit tests
-make integration-omnistore # OmniChunkStore integration tests
-make integration-juicefs   # JuiceFS integration tests
-make integration           # Run all integration suites
-make performance           # JuiceFS performance tests
-make performance-rados     # RADOS comparison tests
+make unit          # Protocol checks and C++ and Go unit tests
+make integration   # All integration suites
+make robustness    # Mutable and Immutable fault recovery
+make performance   # JuiceFS Omni and RADOS benchmarks
 ```
 
-Integration and performance suites use Docker. A meaningful performance comparison must record the hardware, container topology, PG count, protection policy, and exact command.
+Each command runs all suites in its category by default. Select one with `SUITE`, for example `make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring`. See the [test guide](tests/README.md) for suites and prerequisites.
 
 ## Repository Layout
 

@@ -27,29 +27,37 @@ type workloadConfig struct {
 }
 
 func runWorkload(ctx context.Context, cfg workloadConfig, historyPath string) error {
-	client, err := omnistore.New(omnistore.Config{
-		Monitors: cfg.Monitors, DialTimeout: 2 * time.Second,
-		RequestTimeout: cfg.RequestTimeout, MaxRetries: cfg.MaxRetries,
-		ConnectionsPerOSD: cfg.ConnectionsPerOSD,
-	})
-	if err != nil {
-		return fmt.Errorf("create OmniStore client: %w", err)
-	}
-	defer client.Close()
 	recorder, err := history.NewRecorder(historyPath)
 	if err != nil {
 		return err
 	}
 	defer recorder.Close()
-	// Scheduling and durable history are shared; storage semantics are not.
-	step := func(ctx context.Context, worker int, sequence uint64) error {
-		return mutabletraffic.Step(ctx, client, recorder, cfg.PoolID, worker, sequence)
+	config := omnistore.Config{
+		Monitors: cfg.Monitors, DialTimeout: 2 * time.Second,
+		RequestTimeout: cfg.RequestTimeout, MaxRetries: cfg.MaxRetries,
+		ConnectionsPerOSD: cfg.ConnectionsPerOSD,
 	}
-	if cfg.PoolMode == "immutable" {
+	var step func(context.Context, int, uint64) error
+	switch cfg.PoolMode {
+	case "immutable":
+		client, err := omnistore.NewNative(config)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
 		step = func(ctx context.Context, worker int, sequence uint64) error {
 			return immutabletraffic.Step(ctx, client, recorder, cfg.PoolID, worker, sequence)
 		}
-	} else if cfg.PoolMode != "mutable" {
+	case "mutable":
+		client, err := omnistore.New(config)
+		if err != nil {
+			return err
+		}
+		defer client.Close()
+		step = func(ctx context.Context, worker int, sequence uint64) error {
+			return mutabletraffic.Step(ctx, client, recorder, cfg.PoolID, worker, sequence)
+		}
+	default:
 		return fmt.Errorf("unknown pool mode %q", cfg.PoolMode)
 	}
 	deadlineCtx, cancel := context.WithTimeout(ctx, cfg.Duration)

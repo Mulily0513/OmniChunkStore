@@ -51,9 +51,6 @@ public:
                        osd::write_reply *response,
                        google::protobuf::Closure *done) override;
 
-    void process_immutable_replica(google::protobuf::RpcController*,
-        const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*) override;
-
     void process_native_chunk(google::protobuf::RpcController*,
         const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*) override;
 

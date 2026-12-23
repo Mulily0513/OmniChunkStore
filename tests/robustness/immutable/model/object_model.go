@@ -13,21 +13,17 @@ type ExpectedObject struct {
 	ObjectID     string
 	Size         uint32
 	SHA256       string
-	Data         []byte
-	Required     bool
 	Deleted      bool
 	MayBeDeleted bool
 }
 
-// The workload owns each new ID exclusively. Rejected conflict probes never
-// become candidate values; an unknown Put can only create its original bytes.
+// Only allocator references returned by successful Put calls are published.
 func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, error) {
 	ordered := append([]history.Operation(nil), operations...)
 	sort.SliceStable(ordered, func(i, j int) bool {
 		return ordered[i].StartedAt < ordered[j].StartedAt
 	})
 	expected := make(map[string]ExpectedObject)
-	acknowledged := 0
 	for _, op := range ordered {
 		if op.Status == "mismatch" {
 			return nil, fmt.Errorf("recorded integrity failure: %s", op.ID)
@@ -41,20 +37,19 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 			if op.Size < 0 || op.Size > 4*1024*1024 || len(op.Data) != op.Size || hex.EncodeToString(sum[:]) != op.SHA256 {
 				return nil, fmt.Errorf("invalid Put payload history: %s", op.ID)
 			}
-			object, exists := expected[op.ObjectID]
-			if exists && (object.SHA256 != op.SHA256 || object.Size != uint32(op.Size)) {
-				return nil, fmt.Errorf("different content submitted as normal Put for %s", op.ObjectID)
+			if op.Status == "unknown" {
+				if op.ObjectID != "" {
+					return nil, fmt.Errorf("unacknowledged Put published an ID: %s", op.ID)
+				}
+				continue
 			}
-			if object.Deleted && op.Status == "success" {
-				return nil, fmt.Errorf("successful resurrection of %s", op.ObjectID)
+			if op.ObjectID == "" {
+				return nil, fmt.Errorf("acknowledged Put missing ID: %s", op.ID)
 			}
-			object.ObjectID, object.Size, object.SHA256 = op.ObjectID, uint32(op.Size), op.SHA256
-			object.Data = append([]byte(nil), op.Data...)
-			if op.Status == "success" {
-				object.Required = true
-				acknowledged++
+			if _, exists := expected[op.ObjectID]; exists {
+				return nil, fmt.Errorf("allocator reused ChunkID %s", op.ObjectID)
 			}
-			expected[op.ObjectID] = object
+			expected[op.ObjectID] = ExpectedObject{ObjectID: op.ObjectID, Size: uint32(op.Size), SHA256: op.SHA256}
 		case "delete":
 			object, exists := expected[op.ObjectID]
 			if !exists {
@@ -79,16 +74,6 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 			if !exists || object.Deleted || op.Size != int(object.Size) || op.SHA256 != object.SHA256 {
 				return nil, fmt.Errorf("invalid successful read: %s", op.ID)
 			}
-			object.Required = true
-			expected[op.ObjectID] = object
-		case "put-conflict":
-			if op.Status != "conflict" && op.Status != "unknown" {
-				return nil, fmt.Errorf("conflicting Put was not rejected: %s", op.ID)
-			}
-		case "put-deleted":
-			if op.Status != "deleted" && op.Status != "unknown" {
-				return nil, fmt.Errorf("deleted ID was reused: %s", op.ID)
-			}
 		case "stat-deleted":
 			if op.Status != "not-found" && op.Status != "unknown" {
 				return nil, fmt.Errorf("deleted object remains visible: %s", op.ID)
@@ -97,7 +82,7 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 			return nil, fmt.Errorf("unexpected Immutable operation type %q", op.Type)
 		}
 	}
-	if acknowledged == 0 {
+	if len(expected) == 0 {
 		return nil, fmt.Errorf("history contains no successful Immutable Puts")
 	}
 	return expected, nil

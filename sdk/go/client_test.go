@@ -196,7 +196,7 @@ func TestRetryRefreshesMissingAndStaleMonitorLeader(t *testing.T) {
 				return dataStateError("read", -135)
 			}
 			return nil
-		}, nil)
+		})
 	if err != nil || calls != 2 || fixture.calls.Load() != 3 {
 		t.Fatalf("read made %d data calls and %d map calls, error %v; want two data calls, three map calls and success", calls, fixture.calls.Load(), err)
 	}

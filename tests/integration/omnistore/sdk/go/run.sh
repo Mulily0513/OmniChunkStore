@@ -23,6 +23,9 @@ if [[ "${OMNISTORE_GO_SDK_E2E:-0}" != "1" ]]; then
   exit 0
 fi
 
+result_dir="${OMNISTORE_TEST_RESULT_DIR:?test orchestrator required}"
+env_args+=(-e "OMNISTORE_NATIVE_E2E_REFERENCES=/workspace/OmniChunkStore/tests/results/$(basename "$result_dir")/native-refs.json")
+
 docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" \
   omnistore-build \
@@ -46,5 +49,5 @@ echo "[go-sdk] crash and restart all three OSDs; preserve only this run's volume
 docker compose "${compose_args[@]}" kill -s SIGKILL "${survivors[@]}"
 docker compose "${compose_args[@]}" start omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
 docker compose "${compose_args[@]}" run --rm --no-deps \
-  "${env_args[@]}" -e OMNISTORE_IMMUTABLE_RESTART_CHECK=1 \
-  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableRestart$' ./..."
+  "${env_args[@]}" -e OMNISTORE_NATIVE_E2E_RESTART=1 \
+  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestNativeWriteOnceCluster$' ./..."

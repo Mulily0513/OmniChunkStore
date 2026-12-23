@@ -192,11 +192,6 @@ extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uin
         const auto deadline = clock_type::now() + std::chrono::milliseconds(timeout_ms);
         const auto* descriptor = osd::rpc_service_osd::descriptor();
         const auto* operation = descriptor->full_name() == service ? descriptor->FindMethodByName(method) : nullptr;
-        if (!operation && std::string_view(method) == "process_immutable_replica") {
-            const auto* replica_service = osd::internal_rpc_service_osd::descriptor();
-            if (replica_service->full_name() == service)
-                operation = replica_service->FindMethodByName(method);
-        }
         if (!operation) return OMNI_RDMA_UNSUPPORTED;
         auto* factory = google::protobuf::MessageFactory::generated_factory();
         const auto* input_type = factory->GetPrototype(operation->input_type());

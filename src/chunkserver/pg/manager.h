@@ -42,11 +42,10 @@ public:
     using list_entry = pg::object_list_entry;
     using list_complete = std::function<void(int, std::vector<list_entry>, bool)>;
 
-    void stat(uint64_t pool, uint64_t pg, const std::string& name, uint64_t immutable_epoch, stat_complete done);
+    void stat(uint64_t pool, uint64_t pg, const std::string& name, stat_complete done);
     void lookup_leader(uint64_t pool, uint64_t pg, osd::lookup_leader_reply&);
     void list(uint64_t pool, uint64_t pg, const std::string& prefix, const std::string& marker,
-              uint32_t limit, uint64_t immutable_epoch, list_complete done);
-    void process(const osd::immutable_replica_request*, osd::write_reply*, google::protobuf::Closure*);
+              uint32_t limit, list_complete done);
     void process(const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*,
                  google::protobuf::RpcController*);
     void process(std::unique_ptr<osd::write_request>, osd::write_reply*, google::protobuf::Closure*);

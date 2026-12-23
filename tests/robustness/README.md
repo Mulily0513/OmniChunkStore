@@ -8,8 +8,8 @@
 在仓库根目录执行：
 
 ```bash
-make robustness-mutable
-make robustness-immutable
+make robustness SUITE=mutable
+make robustness SUITE=immutable
 make robustness                 # Mutable 清理完成后，再启动 Immutable
 ```
 
@@ -26,9 +26,9 @@ robustness/
 │   ├── model/                  # 确认写入及未知结果候选值
 │   └── validate/               # 恢复后大小和内容校验
 ├── immutable/
-│   ├── traffic/workload.go     # 新 ID Put、幂等、冲突、删除及防复活
+│   ├── traffic/workload.go     # SDK 分配 ID、读取、删除及不可见验证
 │   ├── model/                  # 唯一内容、发布结果和永久删除
-│   └── validate/               # 校验确认数据与 tombstone；重试未知 Put
+│   └── validate/               # 校验确认数据和删除结果；不重放未知 Put
 ├── history/                    # 共用 JSONL 格式和持久化记录器
 ├── traffic/                    # 共用 CLI、并发调度与模型分发
 ├── fault/                      # 共用进程、网络及保留数据卷重启
@@ -52,22 +52,22 @@ flowchart LR
 
 | 项目 | Mutable | Immutable |
 | --- | --- | --- |
-| 写入 | 每个 worker 连续覆盖自己拥有的同一 Chunk | 每步创建新 ID，重复 Put 相同字节 |
+| 写入 | 每个 worker 连续覆盖自己拥有的同一 Chunk | 每步由 SDK 分配新 ChunkID 并记录确认的引用 |
 | 成功写入 | 恢复后保留最终确认内容，允许后续超时写入的已记录候选值 | 确认创建必须仍可读取，内容不能改变 |
-| 未知结果 | 超时写入可能已提交，不等于未写入 | 仅对未确认创建用原 ID、原字节重试 |
-| 删除 | 当前流量不生成删除 | 每四步删除一个 ID，验证不可见和永久禁止复用 |
-| 冲突 | 当前模型为单 worker 拥有一个 ID | 不同内容必须冲突；冲突内容不是合法候选值 |
-| 恢复 | 原有 Mutable/Raft 恢复路径 | 固定 Primary、固定副本成员全部回来后验证 |
+| 未知结果 | 超时写入可能已提交，不等于未写入 | 不发布未知结果，不重用旧 ID |
+| 删除 | 当前流量不生成删除 | 每四步删除一个 ID，验证不可见 |
+| 冲突 | 当前模型为单 worker 拥有一个 ID | 同一 ID 的重复 PUT 和 tombstone 防复活由 RPC 测试验证 |
+| 恢复 | 原有 Mutable/Raft 恢复路径 | 固定三副本成员全部回来后验证 |
 
 Immutable 验证器不会通过重新 Put 来修复“已经确认、后来丢失”的数据。
-确认删除后即使对象不存在，也必须拒绝创建，确保 tombstone 没有丢失。
+确认删除后，验证器检查 Stat 和 Read 均不可见；迟到 PUT 的拒绝语义由存储层测试覆盖。
 超时 Delete 允许对象仍是原内容或已经不可见，不允许变成其他内容。
 
 ## 故障和参数
 
 ```bash
-OMNISTORE_ROBUSTNESS_FAULT=network-isolate make robustness-immutable
-OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness-mutable
+OMNISTORE_ROBUSTNESS_FAULT=network-isolate make robustness SUITE=immutable
+OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness SUITE=mutable
 ```
 
 | 参数 | 默认值／含义 |

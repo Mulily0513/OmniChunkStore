@@ -81,16 +81,17 @@ echo "[performance] mounting $volume_name at $mount_dir"
 mount_args=(mount
     --no-usage-report \
     --cache-size "$cache_size" \
-    --cache-dir "$cache_dir" \
-    "$metadata_url" "$mount_dir")
+    --cache-dir "$cache_dir")
 sdk_metrics_addr=""
 if [[ "${OMNISTORE_PERF_SDK_METRICS:-0}" == 1 ]]; then
     sdk_metrics_addr="127.0.0.1:9598"
+    mount_args+=(--metrics "$sdk_metrics_addr")
 fi
+mount_args+=("$metadata_url" "$mount_dir")
 if [[ "${OMNISTORE_PERF_PROFILE:-0}" == 1 || -n "$sdk_metrics_addr" ]]; then
     # Avoid sampling a daemon supervisor with the same command line as the
     # FUSE worker. Diagnostic mode keeps exactly one foreground mount worker.
-    JFS_SUPERVISOR=test OMNISTORE_SDK_METRICS_ADDR="$sdk_metrics_addr" \
+    JFS_SUPERVISOR=test \
         "$juicefs_bin" "${mount_args[@]}" >/tmp/juicefs-profile-mount.log 2>&1 &
     mount_pid=$!
 else
@@ -203,9 +204,13 @@ if [[ -n "$sdk_metrics_addr" ]]; then
         -o "$sdk_metrics_dir/sdk-after.prom"
     # Reject an empty registry or a supervisor-only sample. The real mount
     # worker must have completed both reads and immutable puts.
-    awk '/^omnistore_sdk_requests_total.*operation="read"/ { read += $NF }
-         /^omnistore_sdk_requests_total.*operation="put"/ { put += $NF }
+    awk '/^juicefs_omnistore_sdk_requests_total.*result="ok"/ {
+             if ($0 ~ /operation="native_read"/) read += $NF
+             if ($0 ~ /operation="native_put"/) put += $NF
+         }
          END { exit(read > 0 && put > 0 ? 0 : 1) }' "$sdk_metrics_dir/sdk-after.prom"
+    grep -E '^juicefs_omnistore_sdk_request_size_bytes_(bucket|sum|count).*operation="native_(read|put)"' \
+        "$sdk_metrics_dir/sdk-after.prom" > "$sdk_metrics_dir/sdk-request-sizes.prom"
 fi
 
 echo "[performance] JuiceFS FUSE bench passed"

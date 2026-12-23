@@ -65,16 +65,6 @@ wait_until() {
 }
 wait_until ctl --timeout 1s config dump >/dev/null 2>"$lab/monitor-wait.log"
 
-if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
-    key=$(printf %s /config/chunk_id/high_watermark | base64 -w0)
-    value=$(printf %s 0 | base64 -w0)
-    jq -nc --arg key "$key" --arg value "$value" \
-      '{compare:[{key:$key,target:"CREATE",result:"EQUAL",create_revision:"0"}],
-        success:[{request_put:{key:$key,value:$value}}]}' |
-        curl -fsS http://127.0.0.1:2379/v3beta/kv/txn -H 'Content-Type: application/json' --data-binary @- |
-        jq -e '.succeeded == true' >"$lab/native-watermark-init.txt"
-fi
-
 for id in 1 2 3; do
     directory="$lab/osd-$id"
     mkdir "$directory"
@@ -93,20 +83,35 @@ EOF
     ctl osd register "$uuid" "127.0.0.1:$((19300 + id))"
 done
 
-start_osds() {
-    local id
+osds_booted() {
+    local phase=$1 id
     for id in 1 2 3; do
-        OMNISTORE_NODE_CORES="${cores[id-1]}" "$osd" -C "$lab/osd-$id.json" >>"$lab/osd-$id/osd.log" 2>&1 &
+        kill -0 "${osd_pids[id-1]}" 2>/dev/null || return 1
+        grep -q 'is booted' "$lab/osd-$id/$phase.log" || return 1
+    done
+}
+start_osds() {
+    local phase=$1 id
+    for id in 1 2 3; do
+        OMNISTORE_NODE_CORES="${cores[id-1]}" "$osd" -C "$lab/osd-$id.json" >"$lab/osd-$id/$phase.log" 2>&1 &
         osd_pids+=("$!")
     done
+    wait_until osds_booted "$phase"
 }
 osds_up() {
     ctl --timeout 2s -o json osd list | jq -e '.osds | length == 3 and all(.isin and .isup)' >/dev/null
 }
-start_osds
+start_osds initial
 wait_until osds_up
 ctl pool create --name reserve-first-pool --pg-count 1 --pg-size 3 --failure-domain osd
 ctl pool create --name immutable-performance --mode immutable --pg-count 2 --pg-size 3 --failure-domain osd
+pgs_ready() {
+    ctl --timeout 2s -o json pg list | jq -e '
+      .pools["2"] == "immutable-performance" and
+      (.pgs["2"].pi | length == 2 and all(.mode == 1 and .state == 2 and (.osdid | unique | length) == 3))
+    ' >/dev/null
+}
+wait_until pgs_ready
 
 capture() {
     local label=$1 id
@@ -126,29 +131,19 @@ if [[ ${OMNISTORE_PERF_SKIP_MATRIX:-0} != 1 ]]; then
     capture after
 fi
 
-if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 0 && ${OMNISTORE_IMMUTABLE_PERF_LEGACY_WIRE:-0} == 1 ]]; then
-    (cd "$repo/sdk/go" && go test -count=1 -run '^TestNativeWireRejectsLegacy$' -v) | tee "$lab/legacy-wire.log"
-fi
-
-if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 && ${OMNISTORE_IMMUTABLE_PERF_MONITOR_BENCH:-0} == 1 ]]; then
+if [[ ${OMNISTORE_IMMUTABLE_PERF_MONITOR_BENCH:-0} == 1 ]]; then
     (cd "$repo/sdk/go" && go test -run '^$' -bench '^BenchmarkMonitorAllocateChunkIDRange$' -benchmem -count=3) |
         tee "$lab/monitor-range-bench.log"
 fi
 
 if [[ ${OMNISTORE_PERF_VERIFY:-0} == 1 ]]; then
-    OMNISTORE_GO_SDK_E2E=1 go test -count=1 -tags integration -run '^TestDocker(ClusterGoSDK|ImmutablePool)$' -v |
-        tee "$lab/contract.log"
-    if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
-        export OMNISTORE_NATIVE_E2E_REFERENCES="$lab/native-references.json"
-        go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-contract.log"
-    fi
+    export OMNISTORE_NATIVE_E2E_REFERENCES="$lab/native-references.json"
+    go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-contract.log"
     stop_osds KILL
-    start_osds
+    start_osds restart
     wait_until osds_up
-    OMNISTORE_IMMUTABLE_RESTART_CHECK=1 go test -count=1 -tags integration -run '^TestDockerImmutableRestart$' -v | tee "$lab/restart.log"
-    if [[ ${OMNISTORE_IMMUTABLE_PERF_NATIVE:-0} == 1 ]]; then
-        (cd "$repo/sdk/go" && go test -count=1 -run '^TestNative(WireAfterRestart|WriteOnceLostTCPAck)$' -v) |
-            tee "$lab/native-wire-restart.log"
-        OMNISTORE_NATIVE_E2E_RESTART=1 go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-restart.log"
-    fi
+    wait_until pgs_ready
+    (cd "$repo/sdk/go" && go test -count=1 -run '^Test(Native(WireAfterRestart|WriteOnceLostTCPAck)|ImmutableRejectsStringKeyRPC)$' -v) |
+        tee "$lab/native-wire-restart.log"
+    OMNISTORE_NATIVE_E2E_RESTART=1 go test -count=1 -tags integration -run '^TestNativeWriteOnceCluster$' -v | tee "$lab/native-restart.log"
 fi
