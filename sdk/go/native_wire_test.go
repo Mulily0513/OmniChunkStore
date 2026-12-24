@@ -188,7 +188,7 @@ func TestNativeWriteOnceLostTCPAck(t *testing.T) {
 				first, firstTargets = id, targets
 			}
 			return targets, err
-		}, write, func(checksum func()) { checksum() }, func(value immutable.AbandonedID) { abandoned = append(abandoned, value) })
+		}, nil, write, func(checksum func()) { checksum() }, func(value immutable.AbandonedID) { abandoned = append(abandoned, value) })
 	if len(abandoned) != 1 || abandoned[0].PoolID != pool || abandoned[0].ChunkID != first ||
 		!abandoned[0].MayHaveData || abandoned[0].IDConflict || !errors.Is(abandoned[0].Err, transport.ErrUnknownOutcome) {
 		t.Fatalf("lost ACK must report only its unpublished ID with possible replicas: %+v", abandoned)

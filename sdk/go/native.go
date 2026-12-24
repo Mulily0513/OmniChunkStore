@@ -7,6 +7,7 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gogo/protobuf/proto"
@@ -37,15 +38,76 @@ type NativeClient interface {
 	Close() error
 }
 
+type NativeLeaseClient interface {
+	NativeClient
+	ReadLease(ctx context.Context, ref NativeChunkRef, offset, length uint32) (ChunkReadLease, error)
+}
+
+type ChunkReadLease interface {
+	WithBytes(func([]byte) error) error
+	Close()
+}
+
+const maxReadLeases = 8
+
+type chunkReadLease struct {
+	mu      sync.RWMutex
+	payload transport.PayloadLease
+	data    []byte
+	closed  bool
+	release func()
+}
+
+func (l *chunkReadLease) WithBytes(use func([]byte) error) error {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	if l.closed || use == nil {
+		return ErrInvalidArgument
+	}
+	if l.payload != nil {
+		return use(l.payload.Bytes())
+	}
+	return use(l.data)
+}
+
+func (l *chunkReadLease) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.payload != nil {
+		l.payload.Close()
+		l.payload = nil
+	}
+	l.data = nil
+	l.closed = true
+	if l.release != nil {
+		l.release()
+		l.release = nil
+	}
+}
+
+type NativeWriteAttempt struct {
+	Ref    NativeChunkRef
+	PGID   uint64
+	Epoch  uint64
+	OSDIDs [3]int32
+}
+
+type NativeIntentClient interface {
+	NativeClient
+	PutChunkWithIntent(ctx context.Context, poolID uint64, data []byte, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error)
+	ReclaimChunkAttempt(ctx context.Context, attempt NativeWriteAttempt) error
+}
+
 type nativeClient struct {
-	base     *client
-	ids      *immutable.ChunkIDAllocator
-	mu       sync.Mutex
-	closed   bool
-	requests map[*context.CancelFunc]struct{}
-	active   sync.WaitGroup
-	close    sync.Once
-	closeErr error
+	base       *client
+	ids        *immutable.ChunkIDAllocator
+	mu         sync.Mutex
+	closed     bool
+	requests   map[*context.CancelFunc]struct{}
+	active     sync.WaitGroup
+	close      sync.Once
+	closeErr   error
+	readLeases int32
 }
 
 func NewNative(cfg Config) (NativeClient, error) {
@@ -141,6 +203,8 @@ type nativeReply interface {
 type nativeReadReplyInto struct {
 	datapb.NativeChunkReply
 	destination []byte
+	payload     transport.PayloadLease
+	limit       int
 }
 
 func (r *nativeReadReplyInto) Reset() {
@@ -148,11 +212,32 @@ func (r *nativeReadReplyInto) Reset() {
 	r.Data = r.destination[:0]
 }
 
+func (r *nativeReadReplyInto) AcceptPayload(payload transport.PayloadLease) error {
+	if len(payload.Bytes()) > r.limit || len(r.Data) != 0 {
+		return ErrCorrupt
+	}
+	r.payload = payload
+	return nil
+}
+
 func (c *nativeClient) call(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest,
 	reply nativeReply, operation, wireOperation string) error {
+	return c.callWithPayload(ctx, target, request, reply, operation, wireOperation, nil)
+}
+
+func (c *nativeClient) callWithPayload(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest,
+	reply nativeReply, operation, wireOperation string, payload transport.PreparedPayload) error {
 	return c.base.observeStage(ctx, operation, "data_rpc", func(ctx context.Context) error {
 		request.Traceparent = traceparent(ctx)
-		if err := c.base.transport.CallProto(ctx, target.Endpoints, dataRPCService, "process_native_chunk", request, reply); err != nil {
+		var fallback func() proto.Message
+		if payload != nil {
+			original := request
+			metadata := *request
+			metadata.Data = nil
+			request = &metadata
+			fallback = func() proto.Message { return original }
+		}
+		if err := c.base.transport.CallWithPayload(ctx, target.Endpoints, dataRPCService, "process_native_chunk", request, reply, payload, fallback); err != nil {
 			return err
 		}
 		return dataStateError(wireOperation, reply.GetState())
@@ -160,6 +245,17 @@ func (c *nativeClient) call(ctx context.Context, target routing.Target, request 
 }
 
 func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte) (NativeChunkRef, error) {
+	return c.putChunk(ctx, poolID, data, nil)
+}
+
+func (c *nativeClient) PutChunkWithIntent(ctx context.Context, poolID uint64, data []byte, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
+	if register == nil {
+		return NativeChunkRef{}, ErrInvalidArgument
+	}
+	return c.putChunk(ctx, poolID, data, register)
+}
+
+func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
 	if poolID == 0 || poolID > math.MaxInt32 || len(data) > int(MaxChunkSize) {
 		return NativeChunkRef{}, ErrInvalidArgument
 	}
@@ -169,9 +265,28 @@ func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte)
 		resolve := func(ctx context.Context, id uint64) ([]routing.Target, error) {
 			return c.place(ctx, NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(id)}, operation)
 		}
-		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve,
+		var registerAttempt func(context.Context, uint64, []routing.Target) error
+		if register != nil {
+			registerAttempt = func(ctx context.Context, id uint64, targets []routing.Target) error {
+				return register(ctx, writeAttempt(ChunkID(id), targets))
+			}
+		}
+		var prepare sync.Once
+		var payload transport.PreparedPayload
+		defer func() {
+			if payload != nil {
+				payload.Close()
+			}
+		}()
+		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve, registerAttempt,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
-				err := c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put")
+				prepare.Do(func() {
+					payload = c.base.transport.PreparePayload(data)
+					if payload != nil {
+						c.base.metrics.observePayloadPath(payloadNativeCopy, len(data))
+					}
+				})
+				err := c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put", payload)
 				if errors.Is(err, ErrConflict) {
 					c.base.metrics.observeStageDuration(operation, "allocated_id_conflict", 0, err)
 					return fmt.Errorf("allocated ChunkID %d already exists on OSD %d: %w", request.ChunkId, target.OSDID, err)
@@ -214,35 +329,88 @@ func (c *nativeClient) ReadAt(ctx context.Context, ref NativeChunkRef, offset ui
 	if uint64(offset)+uint64(len(dst)) > uint64(MaxChunkSize) {
 		return 0, ErrOutOfRange
 	}
-	if len(dst) == 0 {
-		return 0, nil
+	_, size, err := c.readChunk(ctx, ref, offset, uint32(len(dst)), dst[:len(dst):len(dst)])
+	return size, err
+}
+
+func (c *nativeClient) ReadLease(ctx context.Context, ref NativeChunkRef, offset, length uint32) (ChunkReadLease, error) {
+	if !validNativeRef(ref) {
+		return nil, ErrInvalidArgument
+	}
+	if uint64(offset)+uint64(length) > uint64(MaxChunkSize) {
+		return nil, ErrOutOfRange
+	}
+	if length == 0 {
+		return &chunkReadLease{}, nil
+	}
+	for {
+		active := atomic.LoadInt32(&c.readLeases)
+		if active >= maxReadLeases {
+			return nil, ErrUnavailable
+		}
+		if atomic.CompareAndSwapInt32(&c.readLeases, active, active+1) {
+			break
+		}
+	}
+	lease, _, err := c.readChunk(ctx, ref, offset, length, nil)
+	if lease == nil {
+		atomic.AddInt32(&c.readLeases, -1)
+		return nil, err
+	}
+	lease.release = func() { atomic.AddInt32(&c.readLeases, -1) }
+	return lease, err
+}
+
+func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset, length uint32, dst []byte) (*chunkReadLease, int, error) {
+	if length == 0 {
+		return nil, 0, nil
 	}
 	const operation = "native_read"
 	var size uint64
-	err := c.run(ctx, operation, uint64(len(dst)), &size, func(ctx context.Context, retries *int) error {
+	var lease *chunkReadLease
+	err := c.run(ctx, operation, uint64(length), &size, func(ctx context.Context, retries *int) error {
 		targets, err := c.place(ctx, ref, operation)
 		if err != nil {
 			return err
 		}
 		*retries, err = immutable.FirstReply(ctx, targets, func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
-			request.Offset, request.Length = uint64(offset), uint64(len(dst))
-			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)]}
+			request.Offset, request.Length = uint64(offset), uint64(length)
+			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length)}
 			if err := c.call(ctx, target, request, &reply, operation, "read"); err != nil {
+				if reply.payload != nil {
+					reply.payload.Close()
+				}
 				return err
 			}
-			if len(reply.Data) > len(dst) {
+			if len(reply.Data) > int(length) {
 				return ErrCorrupt
 			}
-			size = uint64(len(reply.Data))
+			data := reply.Data
+			if reply.payload != nil {
+				data = reply.payload.Bytes()
+			}
+			size = uint64(len(data))
+			if dst == nil {
+				lease = &chunkReadLease{payload: reply.payload, data: reply.Data}
+				if reply.payload != nil {
+					c.base.metrics.observePayloadPath(payloadReadLease, len(data))
+				}
+			} else if reply.payload != nil {
+				copy(dst, data)
+				c.base.metrics.observePayloadPath(payloadReadInto, len(data))
+				reply.payload.Close()
+			} else if len(data) != 0 && &data[0] != &dst[0] {
+				copy(dst, data)
+			}
 			return nil
 		})
 		return err
 	})
-	if err == nil && size < uint64(len(dst)) {
+	if err == nil && size < uint64(length) {
 		err = io.EOF
 	}
-	return int(size), err
+	return lease, int(size), err
 }
 
 func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (ChunkInfo, error) {
@@ -273,7 +441,44 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 	return result, err
 }
 
+func writeAttempt(id ChunkID, targets []routing.Target) NativeWriteAttempt {
+	attempt := NativeWriteAttempt{
+		Ref:  NativeChunkRef{PoolID: targets[0].PoolID, ChunkID: id},
+		PGID: targets[0].PGID, Epoch: immutable.Epoch,
+	}
+	for idx, target := range targets {
+		attempt.OSDIDs[idx] = target.OSDID
+	}
+	return attempt
+}
+
+func (attempt NativeWriteAttempt) checkPlacement(targets []routing.Target) error {
+	if err := immutable.ValidateTargets(targets); err != nil {
+		return err
+	}
+	if attempt.Ref.PoolID != targets[0].PoolID || attempt.PGID != targets[0].PGID || attempt.Epoch != immutable.Epoch {
+		return fmt.Errorf("write attempt %d placement has changed: %w", attempt.Ref.ChunkID, ErrConflict)
+	}
+	for _, target := range targets {
+		if target.OSDID != attempt.OSDIDs[0] && target.OSDID != attempt.OSDIDs[1] && target.OSDID != attempt.OSDIDs[2] {
+			return fmt.Errorf("write attempt %d replica set has changed: %w", attempt.Ref.ChunkID, ErrConflict)
+		}
+	}
+	return nil
+}
+
 func (c *nativeClient) DeleteChunk(ctx context.Context, ref NativeChunkRef) error {
+	return c.deleteChunk(ctx, ref, nil)
+}
+
+func (c *nativeClient) ReclaimChunkAttempt(ctx context.Context, attempt NativeWriteAttempt) error {
+	if attempt.Epoch != immutable.Epoch {
+		return ErrInvalidArgument
+	}
+	return c.deleteChunk(ctx, attempt.Ref, attempt.checkPlacement)
+}
+
+func (c *nativeClient) deleteChunk(ctx context.Context, ref NativeChunkRef, check func([]routing.Target) error) error {
 	if !validNativeRef(ref) {
 		return ErrInvalidArgument
 	}
@@ -283,6 +488,9 @@ func (c *nativeClient) DeleteChunk(ctx context.Context, ref NativeChunkRef) erro
 		err := transport.DoWithPolicy(ctx, c.base.attempts, immutable.RetryNative, func(ctx context.Context) error {
 			made++
 			targets, err := c.place(ctx, ref, operation)
+			if err == nil && check != nil {
+				err = check(targets)
+			}
 			if err == nil {
 				err = immutable.ReplicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
 					request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_DELETE)

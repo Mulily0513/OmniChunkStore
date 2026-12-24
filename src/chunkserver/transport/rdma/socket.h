@@ -15,6 +15,7 @@
 #include "transport/rdma/provider/mlx5dv.h"
 #include "transport/rdma/provider/verbs.h"
 #include "transport/rdma/pd.h"
+#include "transport/rdma/split_frame.h"
 #include "transport/rdma/provider.h"
 #include "runtime/fmt.h"
 
@@ -530,7 +531,6 @@ public:
         case RDMA_CM_EVENT_ADDR_RESOLVED:
         case RDMA_CM_EVENT_ROUTE_RESOLVED:
         case RDMA_CM_EVENT_CONNECT_REQUEST:
-        case RDMA_CM_EVENT_ESTABLISHED:
         case RDMA_CM_EVENT_MULTICAST_JOIN:
         case RDMA_CM_EVENT_TIMEWAIT_EXIT:
             break;
@@ -544,7 +544,11 @@ public:
             is_bad_evt = true;
             break;
         case RDMA_CM_EVENT_CONNECT_RESPONSE:
-            _provider->complete_qp_connect(_id);
+        case RDMA_CM_EVENT_ESTABLISHED:
+            _split_frame_enabled = offers_split_frame(evt->param.conn.private_data,
+                                                      evt->param.conn.private_data_len);
+            if (evt->event == RDMA_CM_EVENT_CONNECT_RESPONSE)
+                _provider->complete_qp_connect(_id);
             break;
         case RDMA_CM_EVENT_DISCONNECTED:
             SPDK_ERRLOG("ERROR: Got event 'RDMA_CM_EVENT_DISCONNECTED'\n");
@@ -568,13 +572,17 @@ public:
         return is_bad_evt ? -1 : 0;
     }
 
-    std::optional<std::error_code> accept() noexcept {
-        int ret = ::rdma_accept(_id, nullptr);
+    bool split_frame_enabled() const noexcept { return _split_frame_enabled; }
+
+    std::optional<std::error_code> accept(bool peer_offered_split_frame) noexcept {
+        auto params = split_frame_params();
+        int ret = ::rdma_accept(_id, peer_offered_split_frame ? &params : nullptr);
 
         if (ret) [[unlikely]] {
             return std::make_error_code(static_cast<std::errc>(errno));
         }
 
+        _split_frame_enabled = peer_offered_split_frame;
         return std::nullopt;
     }
 
@@ -586,8 +594,9 @@ public:
     }
 
     std::optional<std::error_code>
-    start_connect(rdma_conn_param* conn_param = nullptr) noexcept {
-        int ret = ::rdma_connect(_id, conn_param);
+    start_connect() noexcept {
+        auto params = split_frame_params();
+        int ret = ::rdma_connect(_id, &params);
 
         if (ret) [[unlikely]] {
             return std::make_error_code(static_cast<std::errc>(errno));
@@ -746,6 +755,17 @@ public:
 
 private:
 
+    static rdma_conn_param split_frame_params() noexcept {
+        rdma_conn_param params{};
+        params.private_data = split_frame_offer.data();
+        params.private_data_len = split_frame_offer.size();
+        params.responder_resources = RDMA_MAX_RESP_RES;
+        params.initiator_depth = RDMA_MAX_INIT_DEPTH;
+        params.retry_count = 7;
+        params.rnr_retry_count = 7;
+        return params;
+    }
+
     bool validate_cm_event(
       ::rdma_cm_event_type expected_event,
       ::rdma_cm_event* reaped_event) noexcept {
@@ -894,6 +914,7 @@ private:
     std::unique_ptr<::pollfd> _cm_poll_fd{nullptr};
     bool _closed{false};
     bool _connected{false};
+    bool _split_frame_enabled{false};
     /*
      * 通过 RDMA_CM_EVENT_CONNECT_REQUEST 创建的 rdma_socket 会和
      * 作为 listener 的 rdma_socket 共用一个 event channel，

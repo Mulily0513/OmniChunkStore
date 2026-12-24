@@ -249,3 +249,75 @@ func TestLiveCloseWhilePeerPaused(t *testing.T) {
 		t.Fatalf("closed client accepted a new call: %v", err)
 	}
 }
+
+func TestLivePreparedPayloadCancellation(t *testing.T) {
+	address := os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINT")
+	peerPID := os.Getenv("OMNISTORE_RDMA_TEST_PEER_PID")
+	if address == "" || peerPID == "" {
+		t.Skip("requires an isolated RDMA peer controlled by the test runner")
+	}
+	pid, err := strconv.Atoi(peerPID)
+	if err != nil || pid <= 1 || pid == os.Getpid() {
+		t.Fatal("requires a dedicated peer process ID")
+	}
+	peer, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := New(15 * time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	backend := client.(*backend)
+	const service = "osd.rpc_service_osd"
+	if err := client.CallProto(context.Background(), address, service, "process_stat",
+		&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{}); err != nil {
+		t.Fatal(err)
+	}
+	prepared := backend.PreparePayload(make([]byte, 4*1024*1024))
+	if prepared == nil {
+		t.Fatal("could not acquire a Native payload slot")
+	}
+	defer prepared.Close()
+	if err := peer.Signal(syscall.SIGSTOP); err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Signal(syscall.SIGCONT)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		request := &datapb.NativeChunkRequest{Operation: datapb.NativeChunkRequest_PUT}
+		result <- prepared.CallProto(ctx, address, service, "process_native_chunk", request, &datapb.NativeChunkReply{})
+	}()
+	select {
+	case err := <-result:
+		t.Fatalf("paused peer completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("prepared call cancellation: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("prepared call blocked on cancellation")
+	}
+	prepared.Close()
+	for index := 0; index < 7; index++ {
+		slot := backend.PreparePayload([]byte{byte(index)})
+		if slot == nil {
+			t.Fatalf("free slot %d unavailable", index)
+		}
+		defer slot.Close()
+	}
+	if slot := backend.PreparePayload([]byte{0}); slot != nil {
+		slot.Close()
+		t.Fatal("in-flight write slot recycled before completion")
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+}

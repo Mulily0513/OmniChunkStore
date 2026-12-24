@@ -254,6 +254,16 @@ size_t dma_buffer_pool::available_blocks() const noexcept {
     const auto used = _state ? _state->in_use.load(std::memory_order_relaxed) : 0;
     return used <= _config.block_count ? _config.block_count - used : 0;
 }
+std::vector<dma_buffer_pool::region> dma_buffer_pool::regions() const {
+    if (!_state) return {};
+    std::vector<region> result;
+    result.reserve(1 + _range_pools.size());
+    result.push_back({region_data(), region_capacity_bytes()});
+    for (const auto& pool : _range_pools)
+        result.push_back({pool->region_data(), pool->region_capacity_bytes()});
+    return result;
+}
+
 void* dma_buffer_pool::region_data() const noexcept { return _state ? _state->region : nullptr; }
 size_t dma_buffer_pool::region_capacity_bytes() const noexcept {
     return _state ? _state->block_size * _state->block_count : 0;

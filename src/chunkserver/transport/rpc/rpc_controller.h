@@ -33,6 +33,7 @@ public:
         _request_bytes.reset();
         _response_bytes.reset();
         _priority = false;
+        _accept_external_response = false;
     }
 
     bool Failed() const override { return _failure != failure_kind::none; }
@@ -95,6 +96,9 @@ public:
         return rpc ? std::move(rpc->_request_bytes) : nullptr;
     }
 
+    void accept_external_response() noexcept { _accept_external_response = true; }
+    bool accepts_external_response() const noexcept { return _accept_external_response; }
+
     void set_priority() noexcept { _priority = true; }
     bool priority() const noexcept { return _priority; }
 
@@ -102,6 +106,8 @@ public:
     std::unique_ptr<rpc_payload> take_response_bytes() noexcept { return std::move(_response_bytes); }
 
 private:
+    bool _accept_external_response{};
+
     static bool attach_bytes(std::unique_ptr<rpc_payload>& bytes, const google::protobuf::Message& message,
                              rpc_payload payload) {
         const auto* field = message.GetDescriptor()->FindFieldByNumber(payload.field_number);

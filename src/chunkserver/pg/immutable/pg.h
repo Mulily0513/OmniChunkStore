@@ -10,6 +10,8 @@
 #include <set>
 #include <string_view>
 
+namespace msg { struct rpc_payload; }
+
 namespace immutable {
 inline constexpr uint32_t disk_format = 1;
 inline constexpr uint32_t native_record_format = 3;
@@ -39,10 +41,10 @@ private:
     int record(const std::string&, osd::immutable_record*, ChunkID) const;
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*, ChunkID) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
-    void write_payload(const std::string&, std::string_view, completion);
+    void write_payload(const std::string&, std::string_view, completion, dma_buffer = {});
     void read_verified(const std::string&, osd::immutable_record, checksum::range,
                        std::function<void(int, dma_buffer)>);
-    void put_native(const std::string&, const osd::native_chunk_request&, completion);
+    void put_native(const std::string&, const osd::native_chunk_request&, const msg::rpc_payload*, completion);
     void remove(const std::string&, completion, ChunkID);
     template<class Mutation>
     void mutate(const std::string& name, completion, Mutation&&);

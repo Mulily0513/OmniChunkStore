@@ -87,7 +87,8 @@ func RefreshNativeRoute(err error) bool {
 }
 
 func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int, next func(context.Context) (uint64, error),
-	place func(context.Context, uint64) ([]routing.Target, error), send NativeCall,
+	place func(context.Context, uint64) ([]routing.Target, error),
+	register func(context.Context, uint64, []routing.Target) error, send NativeCall,
 	observeChecksum func(func()), abandoned func(AbandonedID)) (uint64, int, error) {
 	if len(payload) > maxChunkSize {
 		return 0, 0, fmt.Errorf("immutable payload exceeds %d bytes", maxChunkSize)
@@ -96,7 +97,10 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 	observeChecksum(func() { crc = checksums(payload) })
 	var id uint64
 	made := 0
-	err := transport.DoWithPolicy(ctx, attempts, RetryNative, func(ctx context.Context) error {
+	registrationFailed := false
+	err := transport.DoWithPolicy(ctx, attempts, func(err error) bool {
+		return !registrationFailed && RetryNative(err)
+	}, func(ctx context.Context) error {
 		made++
 		var err error
 		id, err = next(ctx)
@@ -105,6 +109,16 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		}
 		outcome := AbandonedID{PoolID: poolID, ChunkID: id}
 		targets, err := place(ctx, id)
+		if err == nil && register != nil {
+			err = ValidateTargets(targets)
+			if err == nil {
+				if err := register(ctx, id, targets); err != nil {
+					registrationFailed = true
+					return fmt.Errorf("register native write attempt %d: %w", id, err)
+				}
+				err = ctx.Err()
+			}
+		}
 		if err == nil {
 			err = replicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
 				request := NativeRequest(target, id, datapb.NativeChunkRequest_PUT)

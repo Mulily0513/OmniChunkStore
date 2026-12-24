@@ -16,6 +16,24 @@ type Backend interface {
 	Close() error
 }
 
+type PayloadLease interface {
+	Bytes() []byte
+	Close()
+}
+
+type PayloadReceiver interface {
+	AcceptPayload(PayloadLease) error
+}
+
+type PreparedPayload interface {
+	CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error
+	Close()
+}
+
+type payloadPreparer interface {
+	PreparePayload(data []byte) PreparedPayload
+}
+
 type Transport string
 
 const (
@@ -69,7 +87,19 @@ func (d *DataRPC) Supports(endpoints []Endpoint) bool {
 	return false
 }
 
+func (d *DataRPC) PreparePayload(data []byte) PreparedPayload {
+	if backend, ok := d.rdma.(payloadPreparer); ok && len(data) != 0 {
+		return backend.PreparePayload(data)
+	}
+	return nil
+}
+
 func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, method string, request, response proto.Message) error {
+	return d.CallWithPayload(ctx, endpoints, service, method, request, response, nil, nil)
+}
+
+func (d *DataRPC) CallWithPayload(ctx context.Context, endpoints []Endpoint, service, method string,
+	request, response proto.Message, prepared PreparedPayload, fallback func() proto.Message) error {
 	var connectErr error
 	for _, kind := range []Transport{RDMA, TCP} {
 		backend := d.rdma
@@ -88,7 +118,16 @@ func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, 
 				continue
 			}
 			address := net.JoinHostPort(endpoint.Address, strconv.Itoa(int(endpoint.Port)))
-			err := backend.CallProto(ctx, address, service, method, request, response)
+			var err error
+			if kind == RDMA && prepared != nil {
+				err = prepared.CallProto(ctx, address, service, method, request, response)
+			} else {
+				input := request
+				if fallback != nil {
+					input = fallback()
+				}
+				err = backend.CallProto(ctx, address, service, method, input, response)
+			}
 			if !errors.Is(err, ErrConnect) || ctx.Err() != nil {
 				return err
 			}

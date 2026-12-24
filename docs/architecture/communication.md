@@ -40,6 +40,19 @@ sdk/go/
 tests/integration/omnistore/sdk/go/
 ```
 
+## Immutable RDMA payloads
+
+Both RDMA CM peers must agree on `OMNIDMA` v1. A split frame describes a
+single external Protobuf field by address, key and length, with separately
+serialized metadata. The requester holds an advertised write source until
+the reply or QP destruction; the responder holds an advertised read source
+until release or QP destruction. The reader sends release only after RDMA
+READ completion. Neither TCP nor the legacy RDMA frame changes, and no change
+is required to Monitor routing, LocalStore or the disk format.
+
+See [DMA memory](dma-memory.md) for copy counts, MR coverage, backpressure,
+`NativeLeaseClient`, and validation boundaries.
+
 ## Deployment and compatibility
 
 ```json

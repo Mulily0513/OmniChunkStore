@@ -17,6 +17,8 @@
 #include <spdk/string.h>
 #include "transport/rdma/work_request_id.h"
 #include "transport/rdma/controller.h"
+#include "transport/transport_metrics.h"
+#include "runtime/observability/io_metrics.h"
 #include "runtime/simple_poller.h"
 #include "runtime/utils.h"
 
@@ -27,6 +29,7 @@
 #include <boost/property_tree/ptree.hpp>
 
 #include <chrono>
+#include <deque>
 #include <memory>
 #include <unordered_map>
 
@@ -63,6 +66,7 @@ private:
         std::unique_ptr<memory_pool<::ibv_recv_wr>::net_context*[]> recv_ctx{nullptr};
         std::unordered_map<work_request_id::value_type, memory_pool<::ibv_recv_wr>::net_context*> recv_ctx_map{};
         std::unordered_map<transport_data::correlation_index_type, active_rpc> rpc_tasks{};
+        std::deque<transport_data*> split_reads;
         bool should_signal{false};
         int32_t unsignaled_posted_wr{0};
     };
@@ -305,6 +309,7 @@ private:
     void release_connection_buffers(connection_record& conn) noexcept {
         conn.sock->close();
         conn.recv_ctx_map.clear();
+        conn.split_reads.clear();
         if (conn.recv_ctx) conn.recv_pool->put_bulk(std::move(conn.recv_ctx), _opts->per_post_recv_num);
         conn.rpc_tasks.clear();
     }
@@ -362,6 +367,8 @@ private:
     }
 
     void handle_connect_request(::rdma_cm_event* evt) {
+        const auto peer_offered_split_frame = offers_split_frame(evt->param.conn.private_data,
+                                                               evt->param.conn.private_data_len);
         auto* id = evt->id;
         ::rdma_ack_cm_event(evt);
         id->pd = _pd->value();
@@ -371,7 +378,7 @@ private:
           "add cm observer with id %p, current observers' size is %ld\n",
           sock->id(), _cm_records.size());
 
-        auto rc = sock->accept();
+        auto rc = sock->accept(peer_offered_split_frame);
         if (rc) {
             SPDK_ERRLOG(
               "ERROR: Accept error on fd(id: %p): %s\n",
@@ -522,6 +529,16 @@ private:
         return ret;
     }
 
+    static size_t immutable_payload_bytes(const google::protobuf::Message& message) {
+        const auto* descriptor = message.GetDescriptor();
+        const auto& type = descriptor->full_name();
+        if (type != "osd.native_chunk_request" && type != "osd.native_chunk_reply") return 0;
+        const auto* field = descriptor->FindFieldByName("data");
+        if (!field) return 0;
+        std::string scratch;
+        return message.GetReflection()->GetStringReference(message, field, &scratch).size();
+    }
+
     auto send_reply(rpc_task* task) {
         if (!task->reply_serialized) {
             const auto result = task->reply_status.value();
@@ -534,6 +551,9 @@ private:
                 // Registered response_data owns the encoded bytes after this call.
                 task->response_data->serialize_data(&header, reply_meta_size, task->response_body.get(),
                                                     bytes.get());
+                if (!task->response_data->split_source_bytes())
+                    observability::observe_payload(observability::payload_stage::rdma_encode,
+                        bytes ? bytes->size : immutable_payload_bytes(*task->response_body));
             }
             task->reply_serialized = true;
         }
@@ -549,9 +569,21 @@ private:
             return;
         }
 
-        auto response_size = reply_meta_size + task->response_body->ByteSizeLong();
+        const auto body_size = task->response_body->ByteSizeLong();
+        const auto* attached = task->rpc_ctrlr->attached_response_bytes();
+        if (task->conn->sock->split_frame_enabled() && attached && attached->dma_owner &&
+            attached->size <= split_frame::max_payload_size && body_size <= UINT16_MAX &&
+            sizeof(split_frame) + body_size <= _meta_pool->element_size() &&
+            _data_pool->can_borrow(*attached->dma_owner, attached->dma_offset, attached->size)) {
+            task->response_data = std::make_unique<transport_data>(task->id, body_size, _meta_pool, _data_pool);
+            task->response_data->set_split_source(std::move(*task->rpc_ctrlr->take_response_bytes()));
+            return;
+        }
+        auto response_size = reply_meta_size + body_size;
         if (const auto* bytes = task->rpc_ctrlr->attached_response_bytes()) {
             response_size += bytes->encoded_size();
+            if (!task->conn->sock->split_frame_enabled())
+                observability::observe_payload(observability::payload_stage::protocol_fallback, bytes->size);
         }
         SPDK_DEBUGLOG(msg, "task id is %d, status is success\n", task->id);
         task->response_data = std::make_unique<transport_data>(
@@ -574,6 +606,7 @@ private:
                     return;
                 }
                 bytes->materialize(*task->response_body);
+                observability::observe_payload(observability::payload_stage::rdma_staging, bytes->size);
             }
         }
     }
@@ -675,13 +708,24 @@ private:
             is_parsed = task->request_data->unserialize_data(task->request_body.get(), request_meta_size);
         }
 
-        task->request_data.reset(nullptr);
         task->response_body = std::unique_ptr<google::protobuf::Message>{
           service_it->second->data->GetResponsePrototype(method).New()};
         task->rpc_ctrlr = std::make_unique<rpc_controller>();
         task->rpc_ctrlr->attach_pd(task->conn->sock->pd());
         task->rpc_ctrlr->attach_connection(task->conn);
         task->rpc_ctrlr->attach_peer_address(task->conn->sock->peer_address());
+        if (is_parsed && !is_inlined && task->request_data->is_split_request()) {
+            auto payload = task->request_data->split_request_payload();
+            is_parsed = payload && task->rpc_ctrlr->attach_payload(rpc_controller::direction::request,
+                *task->request_body, std::move(*payload));
+        }
+        if (is_parsed) {
+            const auto bytes = immutable_payload_bytes(*task->request_body);
+            observability::observe_payload(observability::payload_stage::rpc_decode, bytes);
+            if (!task->conn->sock->split_frame_enabled())
+                observability::observe_payload(observability::payload_stage::protocol_fallback, bytes);
+        }
+        task->request_data.reset(nullptr);
         if (not is_parsed) {
             SPDK_ERRLOG("ERROR: Unserialize request body failed\n");
             make_response_data(task.get(), status::bad_request_body);
@@ -842,6 +886,8 @@ private:
             _task_list.pop_front();
             return SPDK_POLLER_BUSY;
         }
+        if (task->request_data->is_split_request())
+            task->conn->split_reads.push_back(task->request_data.get());
         _read_task_list.push_back(std::move(task));
         _task_list.pop_front();
         return SPDK_POLLER_BUSY;
@@ -854,6 +900,12 @@ private:
         case ::IBV_WC_SEND: {
             return false;
         }
+        case ::IBV_WC_RDMA_READ:
+            if (!conn->split_reads.empty() && conn->split_reads.front()->split_read_wr_id() == cqe->wr_id) {
+                conn->split_reads.front()->complete_split_read();
+                conn->split_reads.pop_front();
+            }
+            return true;
         case ::IBV_WC_RECV: {
             auto it = conn->recv_ctx_map.find(cqe->wr_id);
             if (it == conn->recv_ctx_map.end()) {
@@ -866,6 +918,12 @@ private:
             }
 
             auto recv_ctx = it->second;
+            if (cqe->byte_len > recv_ctx->sge.length) {
+                close_connection(conn.get());
+                return true;
+            }
+            const std::span<const char> received{recv_ctx->data, cqe->byte_len};
+            if (split_frame::identifies(received)) return handle_split_request(conn, recv_ctx, received);
             auto task_id = transport_data::read_correlation_index(recv_ctx);
             bool is_new_task = transport_data::is_new(recv_ctx);
             bool is_inlined = transport_data::is_inlined(recv_ctx);
@@ -888,8 +946,11 @@ private:
                     close_connection(conn.get());
                 }
                 auto record = conn->rpc_tasks.find(task_id);
-                if (record != conn->rpc_tasks.end() && record->second.sent_reply)
+                if (record != conn->rpc_tasks.end() && record->second.sent_reply) {
+                    if (const auto bytes = record->second.sent_reply->split_source_bytes())
+                        observability::observe_rdma_zero_copy_read(bytes);
                     conn->rpc_tasks.erase(record);
+                }
                 return true;
             }
 
@@ -971,6 +1032,39 @@ private:
         default:
             return true;
         }
+    }
+
+    bool handle_split_request(const std::shared_ptr<connection_record>& conn,
+                              memory_pool<ibv_recv_wr>::net_context* recv_ctx, std::span<const char> received) {
+        const auto frame = conn->sock->split_frame_enabled() ? split_frame::decode(received) : std::nullopt;
+        if (!frame || frame->metadata_size < request_meta_size || conn->rpc_tasks.contains(frame->correlation) ||
+            _task_list.size() + _read_task_list.size() + _on_fligh_tasks.size() + _reply_task_list.size() >=
+                _opts->metadata_memory_pool_capacity) {
+            close_connection(conn.get());
+            return true;
+        }
+        const auto metadata = received.subspan(sizeof(split_frame));
+        const auto rpc = load_request_meta(metadata.data());
+        if (rpc.data_size != metadata.size() - request_meta_size ||
+            rpc.service_name_size > max_rpc_meta_string_size || rpc.method_name_size > max_rpc_meta_string_size ||
+            std::string_view(rpc.service_name, rpc.service_name_size) != "rpc_service_osd" ||
+            std::string_view(rpc.method_name, rpc.method_name_size) != "process_native_chunk") {
+            close_connection(conn.get());
+            return true;
+        }
+        auto task = std::make_unique<rpc_task>(_task_id_gen++, frame->correlation, conn);
+        task->this_server = this;
+        conn->rpc_tasks.try_emplace(task->id);
+        if (_is_terminated) {
+            make_response_data(task.get(), status::terminating);
+            _reply_task_list.push_back(std::move(task));
+        } else {
+            task->request_data = std::make_unique<transport_data>(_data_pool);
+            task->request_data->set_split_destination(*frame, metadata, true);
+            _task_list.push_back(std::move(task));
+        }
+        if (post_recv(conn.get(), recv_ctx)) close_connection(conn.get());
+        return true;
     }
 
     int handle_stop_timeout() {
@@ -1191,7 +1285,7 @@ public:
         work_request_id::dispatch_id_type dis_id{};
         for (int i{0}; i < rc; ++i) {
             cqe = &(_wcs[i]);
-            if (cqe->status == ::IBV_WC_SUCCESS && cqe->opcode != ::IBV_WC_RECV) {
+            if (cqe->status == ::IBV_WC_SUCCESS && cqe->opcode != ::IBV_WC_RECV && cqe->opcode != ::IBV_WC_RDMA_READ) {
                 continue;
             }
 

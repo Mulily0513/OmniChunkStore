@@ -20,6 +20,7 @@ using endpoint_key = std::pair<std::string, uint16_t>;
 struct result {
     int status;
     std::string bytes;
+    std::unique_ptr<msg::rpc_payload> payload{};
 };
 
 struct request {
@@ -46,8 +47,10 @@ public:
                 reply.status = OMNI_RDMA_UNSUPPORTED;
             else if (_task->controller.failure() == msg::rpc_controller::failure_kind::rejected)
                 reply.status = OMNI_RDMA_INVALID;
-            else if (!_task->controller.Failed() && _task->output->SerializeToString(&reply.bytes))
+            else if (!_task->controller.Failed() && _task->output->SerializeToString(&reply.bytes)) {
                 reply.status = OMNI_RDMA_OK;
+                reply.payload = _task->controller.take_response_bytes();
+            }
             _task->completion.set_value(std::move(reply));
         } catch (...) {
             _task->completion.set_exception(std::current_exception());
@@ -59,6 +62,12 @@ private:
 };
 }
 
+struct omni_rdma_payload {
+    std::shared_ptr<msg::rdma::native_payload_pool> pool;
+    std::shared_ptr<const char> bytes;
+    size_t size;
+};
+
 struct omni_rdma_client {
     std::mutex lock;
     std::condition_variable wake;
@@ -69,6 +78,7 @@ struct omni_rdma_client {
     std::map<endpoint_key, std::vector<std::shared_ptr<request>>> connecting;
     std::vector<std::weak_ptr<request>> outstanding;
     std::thread worker;
+    std::shared_ptr<msg::rdma::native_payload_pool> payloads;
 
     void send(std::shared_ptr<request> task, const std::shared_ptr<channel>& connection) {
         if (!connection || clock_type::now() >= task->deadline) {
@@ -125,6 +135,7 @@ struct omni_rdma_client {
             options->shutdown_timeout = std::chrono::seconds(2);
             core = std::make_shared<msg::rdma::client>("native", nullptr, std::move(options));
             core->start();
+            payloads = core->native_payloads();
             ready.set_value(OMNI_RDMA_OK);
         } catch (const msg::rdma::unavailable&) {
             ready.set_value(OMNI_RDMA_UNAVAILABLE);
@@ -180,12 +191,15 @@ extern "C" int omni_rdma_create(omni_rdma_client** client) {
     }
 }
 
-extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uint16_t port,
-                             const char* service, const char* method, const void* input,
-                             size_t input_size, uint32_t timeout_ms, void** output, size_t* output_size) {
+extern "C" int omni_rdma_call_with_payload(omni_rdma_client* client, const char* address, uint16_t port,
+                                          const char* service, const char* method, const void* input,
+                                          size_t input_size, const omni_rdma_payload* payload,
+                                          uint32_t timeout_ms, void** output, size_t* output_size,
+                                          omni_rdma_payload** reply_payload) {
     if (!output || !output_size) return OMNI_RDMA_INVALID;
     *output = nullptr;
     *output_size = 0;
+    if (reply_payload) *reply_payload = nullptr;
     if (!client || !address || !*address || !port || !service || !method ||
         (!input && input_size) || input_size > INT_MAX || !timeout_ms) return OMNI_RDMA_INVALID;
     try {
@@ -203,6 +217,17 @@ extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uin
         task->input.reset(input_type->New());
         task->output.reset(output_type->New());
         if (!task->input->ParseFromArray(input, static_cast<int>(input_size))) return OMNI_RDMA_INVALID;
+        if (payload) {
+            auto* put = dynamic_cast<osd::native_chunk_request*>(task->input.get());
+            if (!put || put->operation() != osd::native_chunk_request::PUT || payload->pool != client->payloads ||
+                !task->controller.attach_request_bytes(*put, put->kDataFieldNumber, payload->bytes, payload->size))
+                return OMNI_RDMA_INVALID;
+        }
+        if (reply_payload) {
+            const auto* read = dynamic_cast<const osd::native_chunk_request*>(task->input.get());
+            if (!read || read->operation() != osd::native_chunk_request::READ) return OMNI_RDMA_INVALID;
+            task->controller.accept_external_response();
+        }
         task->deadline = deadline;
         auto response = task->completion.get_future();
         {
@@ -216,16 +241,59 @@ extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uin
         task.reset();
         if (response.wait_until(deadline) != std::future_status::ready) return OMNI_RDMA_UNKNOWN;
         auto reply = response.get();
-        if (reply.status != OMNI_RDMA_OK || reply.bytes.empty()) return reply.status;
-        *output = std::malloc(reply.bytes.size());
-        if (!*output) return OMNI_RDMA_UNKNOWN;
-        std::memcpy(*output, reply.bytes.data(), reply.bytes.size());
-        *output_size = reply.bytes.size();
+        if (reply.status != OMNI_RDMA_OK) return reply.status;
+        std::unique_ptr<omni_rdma_payload> received;
+        if (reply.payload) {
+            if (!reply_payload || reply.payload->field_number != osd::native_chunk_reply::kDataFieldNumber)
+                return OMNI_RDMA_UNKNOWN;
+            received = std::make_unique<omni_rdma_payload>(omni_rdma_payload{
+                {}, std::move(reply.payload->data), reply.payload->size});
+        }
+        if (!reply.bytes.empty()) {
+            *output = std::malloc(reply.bytes.size());
+            if (!*output) return OMNI_RDMA_UNKNOWN;
+            std::memcpy(*output, reply.bytes.data(), reply.bytes.size());
+            *output_size = reply.bytes.size();
+        }
+        if (reply_payload) *reply_payload = received.release();
         return OMNI_RDMA_OK;
     } catch (...) {
         return OMNI_RDMA_UNKNOWN;
     }
 }
+
+extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uint16_t port,
+                             const char* service, const char* method, const void* input,
+                             size_t input_size, uint32_t timeout_ms, void** output, size_t* output_size) {
+    return omni_rdma_call_with_payload(client, address, port, service, method, input, input_size,
+                                     nullptr, timeout_ms, output, output_size, nullptr);
+}
+
+extern "C" int omni_rdma_copy_payload(omni_rdma_client* client, const void* data, size_t size,
+                                     omni_rdma_payload** payload) {
+    if (!payload) return OMNI_RDMA_INVALID;
+    *payload = nullptr;
+    if (!client || !data || !size || size > msg::rdma::native_payload_pool::slot_size) return OMNI_RDMA_INVALID;
+    try {
+        auto pool = client->payloads;
+        if (!pool) return OMNI_RDMA_UNAVAILABLE;
+        auto slot = pool->acquire(size);
+        if (!slot) return OMNI_RDMA_NOT_SENT;
+        std::memcpy(slot.get(), data, size);
+        *payload = new omni_rdma_payload{std::move(pool), std::move(slot), size};
+        return OMNI_RDMA_OK;
+    } catch (...) {
+        return OMNI_RDMA_NOT_SENT;
+    }
+}
+
+extern "C" const void* omni_rdma_payload_data(const omni_rdma_payload* payload, size_t* size) {
+    if (!payload || !size) return nullptr;
+    *size = payload->size;
+    return payload->bytes.get();
+}
+
+extern "C" void omni_rdma_release_payload(omni_rdma_payload* payload) { delete payload; }
 
 extern "C" void omni_rdma_free(void* output) { std::free(output); }
 

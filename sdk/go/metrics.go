@@ -12,7 +12,16 @@ import (
 
 // sdkMetrics is deliberately private: the SDK emits bounded, reusable metric
 // families, while the application owns the registry and the /metrics server.
+const (
+	payloadNativeCopy = iota
+	payloadReadInto
+	payloadReadLease
+	payloadPathCount
+)
+
 type sdkMetrics struct {
+	payloadOps          [payloadPathCount]prometheus.Counter
+	payloadBytes        [payloadPathCount]prometheus.Counter
 	requests            *prometheus.CounterVec
 	duration            *prometheus.HistogramVec
 	stageDuration       *prometheus.HistogramVec
@@ -77,12 +86,31 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Help:      "Retry attempts performed by OmniStore SDK operations.",
 		}, []string{"operation"}),
 	}
-	for _, collector := range []prometheus.Collector{m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries} {
+	payloadOps := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "omnistore", Subsystem: "sdk", Name: "payload_path_total",
+		Help: "Immutable payload operations by SDK copy or lease stage.",
+	}, []string{"stage"})
+	payloadBytes := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "omnistore", Subsystem: "sdk", Name: "payload_path_bytes_total",
+		Help: "Immutable logical payload bytes copied or leased at the SDK boundary.",
+	}, []string{"stage"})
+	for index, stage := range [payloadPathCount]string{"native_prepare_copy", "go_read_into_copy", "native_read_lease"} {
+		m.payloadOps[index] = payloadOps.WithLabelValues(stage)
+		m.payloadBytes[index] = payloadBytes.WithLabelValues(stage)
+	}
+	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}
 	}
 	return m, nil
+}
+
+func (m *sdkMetrics) observePayloadPath(stage int, bytes int) {
+	if m != nil && bytes != 0 {
+		m.payloadOps[stage].Inc()
+		m.payloadBytes[stage].Add(float64(bytes))
+	}
 }
 
 func objectSizeClass(size uint64) string {

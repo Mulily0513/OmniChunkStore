@@ -17,12 +17,15 @@ public:
     void observe_transport_event(const char* transport, const char* event) noexcept;
     void observe_transport_pool_lookup(const char* transport, const bool hit) noexcept;
     void sample_rdma() noexcept;
+    void observe_rdma_zero_copy_read(uint64_t bytes) noexcept;
 
 private:
     prometheus::Family<prometheus::Counter>* transport_connections;
     prometheus::Family<prometheus::Histogram>* transport_connect_duration;
     prometheus::Family<prometheus::Counter>* transport_pool_lookups;
     prometheus::Gauge* rdma_shared_payload_mrs;
+    prometheus::Counter* rdma_zero_copy_reads;
+    prometheus::Counter* rdma_zero_copy_read_bytes;
 };
 
 
@@ -32,5 +35,6 @@ void observe_transport_connect(const char* transport,
                                bool success) noexcept;
 void observe_transport_event(const char* transport, const char* event) noexcept;
 void observe_transport_pool_lookup(const char* transport, bool hit) noexcept;
+void observe_rdma_zero_copy_read(uint64_t bytes) noexcept;
 
 }  // namespace observability

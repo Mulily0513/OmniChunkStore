@@ -51,12 +51,80 @@ func New(timeout time.Duration) (transport.Backend, error) {
 	return &backend{client: client, timeout: timeout, closed: make(chan struct{})}, nil
 }
 
+type preparedPayload struct {
+	backend *backend
+	mu      sync.Mutex
+	payload *C.omni_rdma_payload
+	refs    int
+	closed  bool
+}
+
+func (b *backend) PreparePayload(data []byte) transport.PreparedPayload {
+	if len(data) == 0 {
+		return nil
+	}
+	b.mu.Lock()
+	if b.closing {
+		b.mu.Unlock()
+		return nil
+	}
+	b.active.Add(1)
+	b.mu.Unlock()
+	defer b.active.Done()
+	var payload *C.omni_rdma_payload
+	if C.omni_rdma_copy_payload(b.client, unsafe.Pointer(&data[0]), C.size_t(len(data)), &payload) != C.OMNI_RDMA_OK {
+		return nil
+	}
+	return &preparedPayload{backend: b, payload: payload, refs: 1}
+}
+
+func (p *preparedPayload) release() {
+	p.refs--
+	if p.refs == 0 {
+		C.omni_rdma_release_payload(p.payload)
+		p.payload = nil
+	}
+}
+
+func (p *preparedPayload) Close() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.closed {
+		p.closed = true
+		p.release()
+	}
+}
+
+func (p *preparedPayload) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	return p.backend.callProto(ctx, address, service, method, request, response, p)
+}
+
+type replyPayload struct {
+	ref *C.omni_rdma_payload
+}
+
+func (p *replyPayload) Bytes() []byte {
+	var size C.size_t
+	data := C.omni_rdma_payload_data(p.ref, &size)
+	return unsafe.Slice((*byte)(data), int(size))
+}
+
+func (p *replyPayload) Close() {
+	C.omni_rdma_release_payload(p.ref)
+	p.ref = nil
+}
+
 type callResult struct {
-	data []byte
-	err  error
+	data    []byte
+	payload *replyPayload
+	err     error
 }
 
 func (b *backend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	return b.callProto(ctx, address, service, method, request, response, nil)
+}
+
+func (b *backend) callProto(ctx context.Context, address, service, method string, request, response proto.Message, prepared *preparedPayload) error {
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 	if err := ctx.Err(); err != nil {
@@ -70,38 +138,64 @@ func (b *backend) CallProto(ctx context.Context, address, service, method string
 	if err != nil || port == 0 || host == "" || strings.ContainsRune(host+service+method, 0) {
 		return fmt.Errorf("invalid RDMA RPC endpoint or method")
 	}
-	payload, err := proto.Marshal(request)
-	if err != nil {
-		return err
-	}
 	b.mu.Lock()
 	if b.closing || b.count >= 128 {
 		b.mu.Unlock()
 		return ErrNotSent
 	}
+	var external *C.omni_rdma_payload
+	if prepared != nil {
+		prepared.mu.Lock()
+		if prepared.closed {
+			prepared.mu.Unlock()
+			b.mu.Unlock()
+			return ErrNotSent
+		}
+		external = prepared.payload
+		prepared.refs++
+		prepared.mu.Unlock()
+	}
 	b.count++
 	b.active.Add(1)
 	b.mu.Unlock()
-	completed := make(chan callResult, 1)
+	finish := func() {
+		if prepared != nil {
+			prepared.mu.Lock()
+			prepared.release()
+			prepared.mu.Unlock()
+		}
+		b.mu.Lock()
+		b.count--
+		b.mu.Unlock()
+		b.active.Done()
+	}
+	payload, err := proto.Marshal(request)
+	if err != nil {
+		finish()
+		return err
+	}
+	receiver, zeroCopy := response.(transport.PayloadReceiver)
+	completed := make(chan callResult)
 	go func() {
-		defer b.active.Done()
-		defer func() {
-			b.mu.Lock()
-			b.count--
-			b.mu.Unlock()
-		}()
+		defer finish()
 		deadline, _ := ctx.Deadline()
 		remaining := time.Until(deadline)
 		if err := ctx.Err(); err != nil {
-			completed <- callResult{err: err}
 			return
 		}
 		if remaining <= 0 {
-			completed <- callResult{err: context.DeadlineExceeded}
+			<-ctx.Done()
 			return
 		}
 		millis := uint32(math.Min(math.Ceil(float64(remaining)/float64(time.Millisecond)), math.MaxUint32))
-		completed <- b.call(host, uint16(port), service, method, payload, millis)
+		result := b.call(host, uint16(port), service, method, payload, external, millis, zeroCopy)
+		select {
+		case completed <- result:
+		case <-ctx.Done():
+			if result.payload != nil {
+				result.payload.Close()
+			}
+		}
 	}()
 	select {
 	case <-ctx.Done():
@@ -116,11 +210,23 @@ func (b *backend) CallProto(ctx context.Context, address, service, method string
 			}
 			return result.err
 		}
-		return proto.Unmarshal(result.data, response)
+		if err := proto.Unmarshal(result.data, response); err != nil {
+			if result.payload != nil {
+				result.payload.Close()
+			}
+			return err
+		}
+		if result.payload != nil {
+			if err := receiver.AcceptPayload(result.payload); err != nil {
+				result.payload.Close()
+				return err
+			}
+		}
+		return nil
 	}
 }
 
-func (b *backend) call(host string, port uint16, service, method string, payload []byte, millis uint32) callResult {
+func (b *backend) call(host string, port uint16, service, method string, payload []byte, external *C.omni_rdma_payload, millis uint32, zeroCopy bool) callResult {
 	nativeHost, nativeService, nativeMethod := C.CString(host), C.CString(service), C.CString(method)
 	defer C.free(unsafe.Pointer(nativeHost))
 	defer C.free(unsafe.Pointer(nativeService))
@@ -131,15 +237,25 @@ func (b *backend) call(host string, port uint16, service, method string, payload
 	}
 	var output unsafe.Pointer
 	var size C.size_t
-	status := C.omni_rdma_call(b.client, nativeHost, C.uint16_t(port), nativeService, nativeMethod,
-		input, C.size_t(len(payload)), C.uint32_t(millis), &output, &size)
+	var lease *C.omni_rdma_payload
+	var leaseOut **C.omni_rdma_payload
+	if zeroCopy {
+		leaseOut = &lease
+	}
+	status := C.omni_rdma_call_with_payload(b.client, nativeHost, C.uint16_t(port), nativeService, nativeMethod,
+		input, C.size_t(len(payload)), external, C.uint32_t(millis), &output, &size, leaseOut)
 	defer C.omni_rdma_free(output)
 	switch status {
 	case C.OMNI_RDMA_OK:
 		if size > math.MaxInt32 {
+			C.omni_rdma_release_payload(lease)
 			return callResult{err: ErrUnknown}
 		}
-		return callResult{data: C.GoBytes(output, C.int(size))}
+		result := callResult{data: C.GoBytes(output, C.int(size))}
+		if lease != nil {
+			result.payload = &replyPayload{ref: lease}
+		}
+		return result
 	case C.OMNI_RDMA_NOT_SENT:
 		return callResult{err: ErrNotSent}
 	case C.OMNI_RDMA_CONNECT_FAILED:

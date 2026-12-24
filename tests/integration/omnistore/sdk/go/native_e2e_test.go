@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	omnistore "omnistorage/sdk/go"
 )
 
@@ -72,6 +74,7 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		t.Fatalf("deleted native chunk visible: %v", err)
 	}
 	checkImmutableRead(t, ctx, client, refs.Live, payload)
+	checkImmutableReadLeases(t, ctx, cfg, refs.Live, payload)
 	if restart {
 		if err := client.DeleteChunk(ctx, refs.Live); err != nil {
 			t.Fatal(err)
@@ -94,6 +97,87 @@ func checkImmutableRead(t *testing.T, ctx context.Context, client omnistore.Nati
 		if count, err := client.ReadAt(ctx, ref, uint32(start), buffer); err != nil || count != end-start ||
 			!bytes.Equal(buffer[:count], payload[start:end]) {
 			t.Fatalf("range offset=%d length=%d n=%d: %v", start, length, count, err)
+		}
+	}
+}
+
+func checkImmutableReadLeases(t *testing.T, ctx context.Context, cfg omnistore.Config, ref omnistore.NativeChunkRef, payload []byte) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	cfg.MetricsRegisterer = registry
+	client, err := omnistore.NewNative(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	reader, ok := client.(omnistore.NativeLeaseClient)
+	if !ok {
+		t.Fatal("native client lacks read lease API")
+	}
+	var leases []omnistore.ChunkReadLease
+	const leaseSize = 1024*1024 + 19
+	for index := 0; index < 8; index++ {
+		lease, err := reader.ReadLease(ctx, ref, uint32(index), leaseSize)
+		if err != nil || lease == nil {
+			t.Fatalf("read lease %d: %v", index, err)
+		}
+		defer lease.Close()
+		leases = append(leases, lease)
+	}
+	if extra, err := reader.ReadLease(ctx, ref, 0, leaseSize); !errors.Is(err, omnistore.ErrUnavailable) || extra != nil {
+		if extra != nil {
+			extra.Close()
+		}
+		t.Fatalf("read lease limit: %v", err)
+	}
+	dst := make([]byte, leaseSize)
+	if count, err := client.ReadAt(ctx, ref, 0, dst); err != nil || count != leaseSize || !bytes.Equal(dst, payload[:leaseSize]) {
+		t.Fatalf("ReadAt while leases are held: %d, %v", count, err)
+	}
+	leases[0].Close()
+	lease, err := reader.ReadLease(ctx, ref, 0, leaseSize)
+	if err != nil {
+		t.Fatalf("read lease after release: %v", err)
+	}
+	defer lease.Close()
+	leases[0] = lease
+	if os.Getenv("OMNISTORE_E2E_REQUIRE_SPLIT") == "1" {
+		families, err := registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var leasedBytes float64
+		for _, family := range families {
+			if family.GetName() != "omnistore_sdk_payload_path_bytes_total" {
+				continue
+			}
+			for _, metric := range family.GetMetric() {
+				for _, label := range metric.GetLabel() {
+					if label.GetName() == "stage" && label.GetValue() == "native_read_lease" {
+						leasedBytes = metric.GetCounter().GetValue()
+					}
+				}
+			}
+		}
+		if leasedBytes != 9*leaseSize {
+			t.Fatalf("native read leased bytes: got %.0f, want %d", leasedBytes, 9*leaseSize)
+		}
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for index, lease := range leases {
+		if err := lease.WithBytes(func(data []byte) error {
+			if !bytes.Equal(data, payload[index:index+leaseSize]) {
+				t.Fatalf("read lease %d: stale or corrupt bytes after closing client", index)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		lease.Close()
+		if err := lease.WithBytes(func([]byte) error { return nil }); !errors.Is(err, omnistore.ErrInvalidArgument) {
+			t.Fatalf("closed read lease still usable: %v", err)
 		}
 	}
 }

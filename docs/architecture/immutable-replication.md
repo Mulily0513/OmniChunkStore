@@ -14,6 +14,20 @@ JuiceFS         → NewNative SDK  → Native RPC → Immutable PG → <pool>.<p
 `New` exposes only Mutable string-key operations. Immutable has no List API;
 JuiceFS owns the logical namespace and physical references.
 
+Applications that need to recover unpublished data can use the optional
+`NativeIntentClient` interface. `PutChunkWithIntent` calls the supplied journal
+callback after valid placement is resolved and before any replica PUT. It calls
+it once per fresh attempt ID, including retry IDs. The callback must return
+success only after durable registration. If registration fails or its outcome is
+unknown, that call stops without submitting the attempt or allocating another ID.
+The returned reference still requires three durable acknowledgements.
+
+`ReclaimChunkAttempt` compares the recorded pool, PG, epoch and three OSDs with
+the placement used for DELETE. A mismatch fails without sending DELETE. The
+application must first fence publication in its authoritative metadata and must
+not reclaim an adopted or conflicted ID. The SDK guard is not a journal, an
+authorization check, or a replacement for that transaction.
+
 A linearizable etcd read supplies the current watermark's value and revision;
 the 65,536-ID reservation commits only if both that revision and the Monitor
 election fence still match. No range is returned on an uncertain commit; a

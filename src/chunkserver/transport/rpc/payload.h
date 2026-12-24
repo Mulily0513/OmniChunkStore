@@ -5,6 +5,10 @@
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/wire_format_lite.h>
 #include <memory>
+#include <optional>
+#include <utility>
+
+#include "runtime/memory/dma_buffer.h"
 
 namespace msg {
 // A singular bytes field whose immutable storage is retained through sending.
@@ -13,6 +17,17 @@ struct rpc_payload {
     int field_number;
     std::shared_ptr<const char> data;
     size_t size;
+    std::shared_ptr<const runtime::memory::dma_buffer> dma_owner{};
+    size_t dma_offset{};
+
+    static std::optional<rpc_payload> from_dma(int field_number,
+                                               runtime::memory::dma_buffer buffer,
+                                               size_t offset, size_t size) {
+        if (!buffer || !size || !buffer.view(offset, size)) return std::nullopt;
+        auto owner = std::make_shared<const runtime::memory::dma_buffer>(std::move(buffer));
+        auto bytes = std::shared_ptr<const char>(owner, owner->data() + offset);
+        return rpc_payload{field_number, std::move(bytes), size, std::move(owner), offset};
+    }
 
     void write_prefix(google::protobuf::io::CodedOutputStream& output) const {
         using wire = google::protobuf::internal::WireFormatLite;

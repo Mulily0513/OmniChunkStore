@@ -113,7 +113,7 @@ jq -e --argjson size "$(stat -c %s "$work/payload")" '.ContentLength == $size an
 test "$("${aws[@]}" s3api list-objects-v2 --bucket "$bucket" --prefix dir/ --query 'Contents[].Key' --output text)" = "$key"
 "${aws[@]}" s3 cp --only-show-errors "s3://$bucket/$key" "$work/download"
 cmp "$work/payload" "$work/download"
-"${aws[@]}" s3api get-object --bucket "$bucket" --key "$key" --range bytes=4194272-4194335 \\
+"${aws[@]}" s3api get-object --bucket "$bucket" --key "$key" --range bytes=4194272-4194335 \
     "$work/gateway-range" | jq -e '.ContentLength == 64 and .ContentRange == "bytes 4194272-4194335/9437184"' >/dev/null
 dd if="$work/payload" of="$work/expected-range" bs=1 skip=4194272 count=64 status=none
 cmp "$work/expected-range" "$work/gateway-range"

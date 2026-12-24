@@ -44,7 +44,7 @@ public:
 
     // Without payload_pool, each context owns one registered DMA slice. With
     // payload_pool, contexts borrow slices from a shared Runtime allocation and
-    // the entire Runtime region is registered once for this Protection Domain.
+    // each Runtime region is registered at startup for this Protection Domain.
     memory_pool(ibv_pd* pd, std::string name, size_t capacity, size_t element_size,
                 size_t cache_size = 0, int sock_id = SPDK_ENV_SOCKET_ID_ANY,
                 std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {},
@@ -67,26 +67,24 @@ public:
                 new (&_net_ctx_ptr[_constructed_count]) net_context{};
 
             if (_payload_pool) {
-                const auto region_size = _payload_pool->region_capacity_bytes();
-                auto* region = _payload_pool->region_data();
-                if (!region || region_size < _element_size ||
+                const auto regions = _payload_pool->regions();
+                if (regions.empty() || regions.front().size < _element_size ||
                     _payload_pool->block_size() < _element_size)
                     throw std::invalid_argument("Runtime DMA payload pool is smaller than RDMA element size");
-                _shared_mr = ::ibv_reg_mr(
-                    pd, region, region_size,
-                    IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
-                if (!_shared_mr) {
-                    const int error = errno;
-                    throw unavailable("register Runtime DMA pool failed: " +
-                                             std::string(std::strerror(error)));
+                _shared_mrs.reserve(regions.size());
+                for (const auto& region : regions) {
+                    auto* mr = ::ibv_reg_mr(pd, region.data, region.size,
+                                            IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ);
+                    if (!mr) {
+                        const int error = errno;
+                        throw unavailable("register Runtime DMA pool failed: " +
+                                                 std::string(std::strerror(error)));
+                    }
+                    _shared_mrs.push_back(mr);
+                    shared_payload_mr_count.fetch_add(1, std::memory_order_relaxed);
                 }
-                shared_payload_mr_count.fetch_add(1, std::memory_order_relaxed);
-                for (size_t i = 0; i < _capacity; ++i) {
-                    auto* ctx = &_net_ctx_ptr[i];
-                    ctx->mr = _shared_mr;
-                    ctx->sge.lkey = _shared_mr->lkey;
-                    _available.push_back(ctx);
-                }
+                for (size_t i = 0; i < _capacity; ++i)
+                    _available.push_back(&_net_ctx_ptr[i]);
             } else {
                 _data_ptr = allocate_storage(_element_size * _capacity, sock_id);
                 if (!_data_ptr) throw unavailable("allocate RDMA payload region failed");
@@ -134,6 +132,7 @@ public:
         auto* ctx = _available.back();
         _available.pop_back();
         if (_payload_pool) {
+            ctx->mr = _shared_mrs.front();
             ctx->payload = std::move(payload);
             ctx->data = ctx->payload.data();
             ctx->sge.addr = reinterpret_cast<uint64_t>(ctx->data);
@@ -146,18 +145,28 @@ public:
         return ctx;
     }
 
+    net_context* get_contiguous(size_t length) noexcept {
+        if (!_payload_pool || !length || length > _payload_pool->block_size() ||
+            _available.empty() || !has_payload_capacity(length)) return nullptr;
+        return get(_payload_pool->allocate(length), 0, length);
+    }
+
+    bool can_borrow(const runtime::memory::dma_buffer& payload,
+                    size_t offset, size_t length) const noexcept {
+        return borrow_region(payload, offset, length) != nullptr;
+    }
+
     // Borrow an existing Runtime allocation without copying or allocating
     // another payload slot. The context keeps the same lease until put().
     net_context* get(runtime::memory::dma_buffer payload,
                      size_t offset, size_t length) noexcept {
-        if (_closing || !_payload_pool || !_payload_pool->accepting() || _available.empty() ||
-            !_payload_pool->owns(payload) || !length ||
-            offset > payload.size() || length > payload.size() - offset ||
-            length > _element_size || length > std::numeric_limits<uint32_t>::max())
-            return nullptr;
+        if (_available.empty()) return nullptr;
+        auto* region = borrow_region(payload, offset, length);
+        if (!region) return nullptr;
 
         auto* ctx = _available.back();
         _available.pop_back();
+        ctx->mr = region;
         ctx->payload = std::move(payload);
         ctx->data = ctx->payload.data() + offset;
         ctx->sge.addr = reinterpret_cast<uint64_t>(ctx->data);
@@ -176,6 +185,7 @@ public:
             ctx->payload = {};
             ctx->data = nullptr;
         }
+        ctx->sge.length = static_cast<uint32_t>(_element_size);
         _available.push_back(ctx); // Capacity was reserved during construction.
     }
 
@@ -211,6 +221,7 @@ public:
             auto* ctx = _available.back();
             _available.pop_back();
             if (_payload_pool) {
+                ctx->mr = _shared_mrs.front();
                 ctx->payload = shared_payload;
                 ctx->data = shared_payload.data() + offset;
                 ctx->sge.addr = reinterpret_cast<uint64_t>(ctx->data);
@@ -247,6 +258,20 @@ public:
     }
 
 private:
+    ibv_mr* borrow_region(const runtime::memory::dma_buffer& payload, size_t offset,
+                          size_t length) const noexcept {
+        if (_closing || !_payload_pool || !_payload_pool->accepting() || !payload || !length ||
+            offset > payload.size() || length > payload.size() - offset ||
+            length > std::numeric_limits<uint32_t>::max()) return nullptr;
+        const auto addr = reinterpret_cast<uintptr_t>(payload.data() + offset);
+        for (auto* mr : _shared_mrs) {
+            const auto base = reinterpret_cast<uintptr_t>(mr->addr);
+            if (addr >= base && length <= mr->length && addr - base <= mr->length - length)
+                return mr;
+        }
+        return nullptr;
+    }
+
     void* allocate_storage(size_t size, int socket) const noexcept {
         constexpr size_t alignment = 4096;
         if (_backend == memory_backend::spdk_dma)
@@ -290,14 +315,15 @@ public:
 
 private:
     bool release_storage() noexcept {
-        if (_shared_mr) {
-            if (::ibv_dereg_mr(_shared_mr) != 0) {
-                SPDK_ERRLOG("Cannot deregister shared DMA MR for pool %s" "\n", _name.c_str());
+        while (!_shared_mrs.empty()) {
+            if (::ibv_dereg_mr(_shared_mrs.back()) != 0) {
+                SPDK_ERRLOG("Cannot deregister shared DMA MR for pool %s\n", _name.c_str());
                 return false;
             }
-            _shared_mr = nullptr;
+            _shared_mrs.pop_back();
             shared_payload_mr_count.fetch_sub(1, std::memory_order_relaxed);
-        } else if (_net_ctx_ptr) {
+        }
+        if (!_payload_pool && _net_ctx_ptr) {
             for (size_t i = 0; i < _registered_count; ++i) {
                 if (_net_ctx_ptr[i].mr) {
                     if (::ibv_dereg_mr(_net_ctx_ptr[i].mr) != 0) {
@@ -335,7 +361,7 @@ private:
     size_t _constructed_count{};
     void* _data_ptr{};
     net_context* _net_ctx_ptr{};
-    ibv_mr* _shared_mr{};
+    std::vector<ibv_mr*> _shared_mrs;
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     std::vector<net_context*> _available;
 };

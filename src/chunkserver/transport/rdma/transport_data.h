@@ -11,8 +11,9 @@
 #pragma once
 
 #include "transport/rdma/memory_pool.h"
+#include "transport/rdma/split_frame.h"
 #include "transport/rdma/types.h"
-#include "transport/rpc/payload.h"
+#include "transport/rpc/rpc_controller.h"
 
 #include <google/protobuf/message.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -93,6 +94,34 @@ public:
       , _data_chunk_size{_data_pool->element_size()}
       , _metas(0)
       , _datas(0) {}
+
+    void set_split_source(rpc_payload bytes, std::optional<uint32_t> native_key = std::nullopt) {
+        _split_native_key = native_key;
+        _split_source.emplace(std::move(bytes));
+        _meta_count = 1;
+        _data_count = 1;
+        _is_inlined = false;
+        _metas.reserve(1);
+        _datas.reserve(1);
+    }
+
+    void set_split_destination(split_frame frame, std::span<const char> metadata, bool request = false) {
+        _split_request = request;
+        _split_destination = frame;
+        _split_metadata.assign(metadata.begin(), metadata.end());
+        _correlation_index = frame.correlation;
+        _transport_size = frame.payload_size;
+        _data_count = _split_request ? 1 : 1 + (_transport_size - 1) / _data_chunk_size;
+        if (_split_request) _datas.reserve(1);
+        _is_metadata_complete = true;
+    }
+
+    void set_native_read_destination(std::shared_ptr<char> bytes, uint32_t lkey) {
+        _native_read_bytes = std::move(bytes);
+        _native_read_sge = {reinterpret_cast<uint64_t>(_native_read_bytes.get()),
+                            static_cast<uint32_t>(_transport_size), lkey};
+        _data_count = 1;
+    }
 
     transport_data(const transport_data&) = delete;
 
@@ -185,6 +214,7 @@ public:
     }
 
     bool fits_pool_capacity() const noexcept {
+        if (_split_source || _native_read_bytes) return true;
         return (!_meta_pool || _meta_pool->supports_payload(_meta_count, 0)) &&
             (_is_inlined || _data_pool->supports_payload(_data_count, _transport_size));
     }
@@ -194,6 +224,25 @@ public:
     }
 
     bool is_ready(bool preserve_receive_slot = false) noexcept {
+        if (_split_source) {
+            if (!_metas.empty()) return true;
+            auto* metadata = _meta_pool->get();
+            if (!metadata) return false;
+            if (_split_native_key) {
+                _metas.push_back(metadata);
+                return true;
+            }
+            auto* payload = _data_pool->get(*_split_source->dma_owner, _split_source->dma_offset,
+                                           _split_source->size);
+            if (!payload) {
+                _meta_pool->put(metadata);
+                return false;
+            }
+            _metas.push_back(metadata);
+            _datas.push_back(payload);
+            return true;
+        }
+        if (_split_destination) return _native_read_bytes || !_datas.empty() || alloc_reply_data();
         bool is_ready{false};
 
         if (not _is_inlined) {
@@ -238,12 +287,25 @@ public:
         return _is_metadata_complete;
     }
 
+    size_t split_source_bytes() const noexcept { return _split_source ? _split_source->size : 0; }
+    uint64_t split_read_wr_id() const noexcept { return _split_read_wr_id; }
+    bool is_split_destination() const noexcept { return _split_destination.has_value(); }
+    void complete_split_read() noexcept { _split_read_complete = true; }
+
     bool is_rdma_read_complete() noexcept {
+        if (_split_destination) return _split_read_complete;
         return *_head_tag == _complete_tag and *_tail_tag == _complete_tag;
     }
 
     request_meta read_request_meta() noexcept {
-        return load_request_meta(_data_head);
+        return load_request_meta(_split_request ? _split_metadata.data() : _data_head);
+    }
+
+    bool is_split_request() const noexcept { return _split_request; }
+
+    std::optional<rpc_payload> split_request_payload() const {
+        if (!_split_request || !_split_read_complete) return std::nullopt;
+        return rpc_payload::from_dma(_split_destination->field, _datas.front()->payload, 0, _transport_size);
     }
 
     void from_net_context(memory_pool<::ibv_recv_wr>::net_context* ctx) {
@@ -287,6 +349,26 @@ public:
 
     void serialize_data(void* meta_src, const size_t meta_size, const google::protobuf::Message* request,
                         const rpc_payload* bytes = nullptr) {
+        if (_split_source) {
+            auto* metadata = _metas.front();
+            const auto size = request->ByteSizeLong();
+            const auto request_prefix = _split_native_key ? meta_size : 0;
+            const auto address = _split_native_key ? reinterpret_cast<uint64_t>(_split_source->data.get()) :
+                _datas.front()->sge.addr;
+            const auto key = _split_native_key ? *_split_native_key : _datas.front()->mr->rkey;
+            const auto wire = split_frame::encode(_correlation_index, static_cast<uint16_t>(size + request_prefix),
+                _split_source->field_number, _split_source->size, address, key);
+            std::memcpy(metadata->data, &wire, sizeof(wire));
+            if (request_prefix) std::memcpy(metadata->data + sizeof(wire), meta_src, request_prefix);
+            if (!request->SerializeToArray(metadata->data + sizeof(wire) + request_prefix, static_cast<int>(size)))
+                throw std::runtime_error("serialize split RDMA metadata failed");
+            metadata->sge.length = static_cast<uint32_t>(sizeof(wire) + request_prefix + size);
+            if (!_split_native_key) {
+                _split_source->data.reset();
+                _split_source->dma_owner.reset();
+            }
+            return;
+        }
         std::ptrdiff_t off{0};
         if (meta_src) {
             off = meta_size;
@@ -333,7 +415,30 @@ public:
         std::memcpy(content, meta, reply_meta_size);
     }
 
-    bool unserialize_data(google::protobuf::Message* m, const std::ptrdiff_t start_off = 0) {
+    bool unserialize_data(google::protobuf::Message* m, const std::ptrdiff_t start_off = 0,
+                          rpc_controller* controller = nullptr) {
+        if (_split_request) {
+            return _split_read_complete && _split_metadata.size() >= request_meta_size &&
+                m->ParseFromArray(_split_metadata.data() + request_meta_size,
+                                  static_cast<int>(_split_metadata.size() - request_meta_size));
+        }
+        if (_split_destination) {
+            if (!_split_read_complete ||
+                !m->ParseFromArray(_split_metadata.data(), static_cast<int>(_split_metadata.size()))) return false;
+            if (_native_read_bytes) {
+                return controller && controller->attach_response_bytes(*m, _split_destination->field,
+                    std::move(_native_read_bytes), _transport_size);
+            }
+            const auto* field = m->GetDescriptor()->FindFieldByNumber(_split_destination->field);
+            std::string scratch;
+            if (!field || field->is_repeated() || field->type() != google::protobuf::FieldDescriptor::TYPE_BYTES ||
+                !m->GetReflection()->GetStringReference(*m, field, &scratch).empty()) return false;
+            std::string bytes;
+            bytes.reserve(_split_destination->payload_size);
+            for (const auto* segment : _datas) bytes.append(segment->data, segment->sge.length);
+            m->GetReflection()->SetString(m, field, std::move(bytes));
+            return true;
+        }
         if (start_off < 0 || static_cast<size_t>(start_off) > _serialized_size) return false;
         if (_data_count == 1) {
             return m->ParseFromArray(_data_head + start_off, _serialized_size - start_off);
@@ -351,6 +456,7 @@ public:
     }
 
     bool mark_bad_read(::ibv_send_wr* bad) noexcept {
+        if (_native_read_bytes) return !bad || bad == &_native_read_wr;
         return mark_bad_post(
           bad,
           _data_start_offset,
@@ -367,6 +473,16 @@ public:
     }
 
     ::ibv_send_wr* make_read_request(std::function<uint64_t()> wr_id_gen, const bool should_signal = false) noexcept {
+        if (_native_read_bytes) {
+            _native_read_wr.wr_id = _split_read_wr_id = wr_id_gen();
+            _native_read_wr.sg_list = &_native_read_sge;
+            _native_read_wr.num_sge = 1;
+            _native_read_wr.opcode = IBV_WR_RDMA_READ;
+            _native_read_wr.send_flags = IBV_SEND_SIGNALED;
+            _native_read_wr.wr.rdma.remote_addr = _split_destination->remote_address;
+            _native_read_wr.wr.rdma.rkey = _split_destination->remote_key;
+            return &_native_read_wr;
+        }
         SPDK_DEBUGLOG(msg,
           "_data_start_offset: %ld, wrs_length: %ld\n",
           _data_start_offset, _data_count);
@@ -385,9 +501,15 @@ public:
             _datas[i]->wr.wr_id = wr_id_gen();
             _datas[i]->wr.opcode = IBV_WR_RDMA_READ;
             _datas[i]->wr.send_flags = 0;
-            _datas[i]->wr.wr.rdma.remote_addr = uint64_t(rm_infos[i].raddr);
-            _datas[i]->wr.wr.rdma.rkey = rm_infos[i].rkey;
-            _datas[i]->sge.length = std::min(tmp_sge_len, _data_pool->element_size());
+            if (_split_destination) {
+                _datas[i]->wr.wr.rdma.remote_addr = _split_destination->remote_address +
+                    (_transport_size - tmp_sge_len);
+                _datas[i]->wr.wr.rdma.rkey = _split_destination->remote_key;
+            } else {
+                _datas[i]->wr.wr.rdma.remote_addr = uint64_t(rm_infos[i].raddr);
+                _datas[i]->wr.wr.rdma.rkey = rm_infos[i].rkey;
+            }
+            _datas[i]->sge.length = _split_request ? tmp_sge_len : std::min(tmp_sge_len, _data_pool->element_size());
             tmp_sge_len -= _datas[i]->sge.length;
         }
 
@@ -396,6 +518,11 @@ public:
             _datas[i]->wr.next = &(_datas[i + 1]->wr);
         }
         _datas[_data_count - 1]->wr.next = nullptr;
+        if (_split_destination) {
+            auto& last = _datas.back()->wr;
+            last.send_flags |= IBV_SEND_SIGNALED;
+            _split_read_wr_id = last.wr_id;
+        }
 
         if (should_signal) {
             _datas[0]->wr.send_flags = IBV_SEND_SIGNALED;
@@ -624,6 +751,12 @@ private:
     }
 
     bool alloc_reply_data() {
+        if (_split_request) {
+            auto* destination = _data_pool->get_contiguous(_transport_size);
+            if (!destination) return false;
+            _datas.push_back(destination);
+            return true;
+        }
         if (!_data_count) return false;
         _datas.resize(_data_count);
         auto contexts = _data_pool->get_bulk(_data_count, _transport_size);
@@ -632,9 +765,10 @@ private:
             return false;
         }
         for (size_t i = 0; i < _data_count; ++i) _datas[i] = contexts[i];
-        set_rdma_read_tag();
-        fill_rdma_read_tag(&_un_complete_tag);
-        SPDK_DEBUGLOG(msg, "_head_tag is %p, _tail_tag is %p\n", _head_tag, _tail_tag);
+        if (!_split_destination) {
+            set_rdma_read_tag();
+            fill_rdma_read_tag(&_un_complete_tag);
+        }
         return true;
     }
 
@@ -818,6 +952,17 @@ private:
     char* _data_head{nullptr};
     size_t _meta_start_offset{0};
     size_t _data_start_offset{0};
+
+    std::shared_ptr<char> _native_read_bytes;
+    ibv_sge _native_read_sge{};
+    ibv_send_wr _native_read_wr{};
+    std::optional<rpc_payload> _split_source;
+    std::optional<uint32_t> _split_native_key;
+    std::optional<split_frame> _split_destination;
+    std::string _split_metadata;
+    uint64_t _split_read_wr_id{};
+    bool _split_read_complete{};
+    bool _split_request{};
 
     static constexpr uint32_t _magic_no{0xffff};
 };

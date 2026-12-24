@@ -3,6 +3,146 @@
 This page describes the current implementation. It is not a claim of full
 end-to-end zero-copy.
 
+## Immutable data-plane baseline (dcc6db44)
+
+The following counts track logical payload copies, not metadata encoding,
+CRC32C reads, SPDK/RNIC DMA, or initialization of disk padding. A logical
+copy can consist of several calls over the existing RDMA segments.
+
+```text
+Write: Go caller -> replica Protobuf -> serialized Go request
+       -> C++ Protobuf request -> native registered send segments
+       -> RDMA READ into OSD Runtime slots -> OSD Protobuf bytes
+       -> Immutable Prepare DMA lease -> SPDK BlobStore -> device
+
+Read: device -> SPDK BlobStore -> Immutable DMA lease -> CRC32C/range
+      -> OSD registered send segments -> RDMA READ into native receive segments
+      -> C++ Protobuf bytes -> serialized C++ string -> C ABI allocation
+      -> Go response bytes -> Go Protobuf bytes -> caller ReadAt buffer
+```
+
+| Boundary | Baseline ownership and copies |
+| --- | --- |
+| Go write fanout | Replicas may refer to the same immutable slice, but each RDMA call marshals its own complete request. The cgo call passes the serialized Go slice synchronously; native parses it before returning control to Go and the task owns the C++ request. |
+| Native RDMA write | Native RPC encodes the C++ bytes into registered send segments. Posted source buffers remain live until the existing remote release handshake or QP teardown. |
+| OSD RDMA receive | The peer pull fills registered Runtime DMA slots. `transport_data::unserialize_data` reads the segmented stream, but Protobuf materializes its `bytes` field separately. |
+| Immutable Prepare | `pg::write_payload` allocates another Runtime DMA slot, copies the logical body, initializes only trailing physical padding, and holds the slot through the BlobStore callback. |
+| Immutable Read | `pg::read_verified` allocates a Runtime range/large slot. BlobStore reads the checksum-covered range into it. CRC32C reads the original bytes. Large responses attach the requested subrange while small replies materialize it into Protobuf. |
+| OSD RDMA reply | Encoding copies large attached bytes into registered transport segments. Under staging pressure it can first materialize them into Protobuf. A posted reply source is released only on the peer release message or after QP teardown. TCP keeps the attachment and sends segments without that encoding copy. |
+| Native RDMA read | The receive segments become a C++ Protobuf response. Native then serializes it to a string and copies it into the C ABI result allocation. |
+| Go read | `C.GoBytes` copies before the C allocation is freed. Go Protobuf decodes another byte slice; `ReadAt` must ultimately fill caller-owned storage. |
+
+The existing RDMA stream uses a head and tail marker around bytes split at
+fixed-size segment boundaries; remote descriptors carry an address and key,
+not an independent length and destination offset per segment. A plain SGE
+substitution cannot represent arbitrary metadata/payload boundaries or route
+incoming payload directly to a disk-aligned offset. Any split frame must
+establish both peers' support before use. It must retain the current release
+ordering and register each eligible Runtime range region in the correct PD;
+retaining a C++ lease alone does not make a region remotely accessible.
+
+## Split RDMA read replies
+
+RDMA peers exchange the `OMNIDMA` version 1 token in connection-manager
+private data. A listener echoes the token only on a matching offer. Without
+the token, peers continue using the original frame, including its payload
+encoding copy. TCP does not use this negotiation.
+
+For a successful response with a registered DMA attachment that fits the split
+format, the server sends a fixed 32-byte header and the Protobuf metadata in
+one SEND. The header identifies the logical `bytes` field and describes the
+exact DMA address, length and remote key. It does not include the payload.
+The Native SDK normally issues one RDMA READ into a contiguous registered
+slot. Other clients and the Native slot-exhaustion fallback use segmented
+registered receive contexts. Both wait for the last signaled READ CQE before
+decoding and sending the release message. The server owns the source lease
+through peer release or QP destruction, not through metadata SEND completion.
+Replies smaller than 1 MiB retain ordinary Protobuf framing to avoid an extra
+network round trip for small reads.
+
+`omnistore_chunkserver_rdma_zero_copy_reads_total` and
+`omnistore_chunkserver_rdma_zero_copy_read_bytes_total` count only split replies
+for which the server received peer release. No per-request metric labels are
+created.
+
+## Split RDMA write receive
+
+The server also accepts version 1 split request metadata for Native Chunk
+RPCs. It reserves one existing Runtime DMA slot on the receive Shard, pulls
+only the logical payload in one signaled RDMA READ, then passes a typed lease
+through the RPC controller to the owning PG. The protobuf contains metadata
+and CRC32C entries but no materialized payload. Only PUT consumes a payload
+attachment. The PG checks its checksum over the original bytes and submits
+the same aligned address to BlobStore, zeroing only physical tail padding.
+The write callback holds the lease through SPDK completion; data Flush and
+record persistence keep the original acknowledgement order. No RDMA key or
+network context crosses into the PG or LocalStore.
+
+The receive slot is bounded by the existing DMA pool and admission queues.
+Exhaustion keeps the existing bounded wait; a completion error or disconnect
+destroys the QP before a posted destination can be recycled. Legacy requests
+still decode Protobuf bytes and copy into the PG's DMA buffer. A foreign
+Shard can use the received lease for local SPDK I/O without depending on the
+receive Shard's MR. A new network export checks its own PD's coverage.
+
+## Native SDK and copy accounting
+
+```text
+PUT  Go slice -- one synchronous copy --> Native registered slot
+        three independent RPCs with metadata and the same read-only source lease
+        -- remote READ --> OSD Runtime DMA slot --> CRC32C --> SPDK write
+        --> Flush --> persist record --> ACK; SDK waits for all three ACKs
+
+READ SPDK read --> OSD Runtime DMA slot --> CRC32C --> requested payload view
+        -- remote READ --> Native registered slot --> Go ReadLease.WithBytes
+                                      or -- one copy --> caller's ReadAt buffer
+```
+
+`rpc_payload` describes a Protobuf `bytes` field by field number, logical size,
+and owning reference. `from_dma` also retains the typed Runtime DMA lease and
+its offset. Protobuf itself encodes metadata only on the split path. The
+server does not allocate a second large RDMA or SPDK pool. The standalone
+Native client has no SPDK Runtime; it registers eight 4 MiB client slots once
+in its PD, shared by prepared PUTs and contiguous reads. This registration is
+not used by any ChunkServer.
+
+`omni_rdma_copy_payload` copies Go bytes synchronously into a Native-owned
+slot. The C ABI never holds a Go pointer after returning. The SDK prepares
+once per logical nonempty PUT after write-intent registration and retains
+the slot across retries. Each C++ request independently owns its reference
+through transmission, even if the Go context returns first. Legacy peers
+can encode the same attachment in the original wire format. A TCP fallback
+receives the original Go request. The Native prepare can fall back to the
+bounded ordinary RPC path when no slot is available; admission precedes
+Protobuf marshaling. ChunkID allocation, intent registration, CRC32C, and
+three durable ACKs are unchanged.
+
+The Native response ABI returns metadata separately from a `omni_rdma_payload`
+lease. Its data is the RDMA SGE destination, not a Protobuf reconstruction.
+The ABI still copies small metadata. `NativeClient` and `ReadAt` remain
+source-compatible. Callers may assert `NativeLeaseClient` to use `ReadLease`;
+call `Close` even for a short read that returns both a lease and `io.EOF`.
+Treat the slice in `WithBytes` as read-only and do not retain it or close the
+same lease from inside the callback. A delivered lease remains valid after
+closing the client: QP destruction and MR deregistration end network access,
+while storage stays allocated until the last lease closes. At most eight
+outstanding nonempty reads can be borrowed per client; further `ReadLease`
+calls return `ErrUnavailable`. `ReadAt` can use bounded segmented decoding
+when the registered slots are busy. TCP, old peers and small reads can return
+a Go-backed lease with the same API and byte semantics.
+
+| Logical CPU payload copies | Baseline | Negotiated fast path |
+| --- | ---: | ---: |
+| PUT preparation and encoding, three replicas, no retry | 9 × size (Go marshal, Native decode and RDMA encode per replica) | 1 × size shared across all three |
+| PUT on OSDs | 6 × size (RPC decode and PG Prepare per replica) | 0 |
+| Large READ on serving OSD | 1 × size (RDMA encode, plus optional staging) | 0 |
+| Large READ at Native/Go boundary | 5 × size (Native decode, Native encode, ABI copy, `C.GoBytes`, Go decode into destination) | 0 for `ReadLease`; 1 × size for `ReadAt` |
+
+Counts are the logical explicit copies on the stated paths, not a tally of
+every internal Protobuf allocation or any kernel/device copy. The remaining
+small-read, old-protocol, alignment and pool-capacity fallbacks are not
+counted as zero-copy.
+
 ## Ownership and layout
 
 The Runtime memory layer provides two types:
@@ -13,8 +153,9 @@ The Runtime memory layer provides two types:
   asynchronous user of the view.
 
 dma_buffer_pool is a fixed-capacity, per-Shard large-payload pool. At startup
-it reserves one NUMA-aware SPDK DMA region per Shard and uses an SPDK mempool
-of slot descriptors with caches disabled. It never falls back to an unbounded
+it reserves a NUMA-aware large SPDK DMA region per Shard and bounded smaller
+regions for range reads. Each region uses an SPDK mempool of slot descriptors
+with caches disabled. It never falls back to an unbounded
 allocator. Allocation failure is immediate, so a caller must return its
 existing resource-exhaustion status or apply its own bounded backpressure.
 
@@ -45,21 +186,24 @@ large-payload budget.
   does not start request-serving PGs.
 - PG Manager passes only a Shard's pool to its Immutable PGs. Mutable PG and
   LocalStore APIs do not learn about RDMA or MR registration.
-- Immutable Prepare copies the protobuf-owned request bytes once into a
-  pooled DMA buffer, clears only the physical-I/O padding, and passes that same
-  address to ObjectStore. The lease ends in the BlobStore completion callback.
+- Immutable PUT consumes a transferred DMA lease on the split receive path;
+  legacy requests copy their protobuf-owned bytes into a pooled DMA buffer.
+  Both clear only physical-I/O padding and retain the write buffer through the
+  BlobStore completion callback.
 - Immutable Read fills a pooled buffer from ObjectStore and keeps its owning
   handle attached to large responses until the transport releases it.
 - RDMA Transport owns WR/SGE/network contexts separately. Its per-Shard data
-  pool registers the Runtime region once for that data pool's Protection
-  Domain, then contexts borrow slices from a shared dma_buffer lease. The
-  memory-pool API can also retain an existing dma_buffer and expose a bounded
-  slice as an SGE without allocating another payload slot. This exact-address
-  borrow path is covered by a software test, but transport_data does not yet
-  route normal RPC response payloads through it. Receive and metadata contexts
+  pool registers the Shard's large and range regions during construction for
+  that data pool's Protection Domain. Ordinary contexts use the large region;
+  an existing dma_buffer lease can be borrowed as an SGE only if the entire
+  slice is covered by a registered region. The SGE uses that region's lkey
+  and does not allocate another payload slot. A foreign Shard lease is not
+  directly usable by a pool that did not register its region. This exact-address
+  borrow path is used for negotiated split read replies. Receive and metadata contexts
   keep Transport-owned registered storage. Each distinct Protection Domain
   needs its own MR and lkey; keys are never shared across domains.
-- TCP and RDMA keep their current wire framing and protocol.
+- TCP framing is unchanged. RDMA uses the original framing unless both peers
+  negotiate split requests and replies.
 
 ## Thread and shutdown lifetime
 
@@ -84,13 +228,11 @@ SPDK teardown. The same rule applies if MR rollback fails during construction.
 
 ## Known copies and validation boundary
 
-The protobuf parser still materializes request bytes fields on the heap, so
-Immutable Prepare has one protobuf-to-DMA copy. Immutable Read's attached
-response owner avoids building another large protobuf std::string; TCP keeps
-the external bytes with its segmented frame. RDMA currently serializes the
-attached response into its registered transport payload region, so that path
-still copies. This work does not change the protobuf wire format or the
-RDMA remote-read protocol.
+TCP preserves its segmented replies and legacy requests. Legacy RDMA requests
+still materialize the Protobuf field and copy into an aligned DMA slot. Legacy
+RDMA replies still encode into transport storage. If no permitted MR covers a
+read attachment, RDMA uses the ordinary encoding path rather than sharing a
+foreign key. The Protobuf schema, TCP framing and disk format are unchanged.
 
 The Runtime/RDMA unit test verifies that several network contexts point into
 one Runtime region, share its MR/lkey, and retain one slot until the final
@@ -103,6 +245,85 @@ real RNIC/NVMe DMA, NUMA placement, IOMMU behavior, or performance. No
 real-hardware zero-copy claim is made.
 
 ## Integration verification
+
+### Split read and write: three-replica Soft-RoCE and SPDK io_uring
+
+The combined three-replica run `soft-roce.5mLDBB` passed 4 MiB PUT and readback,
+concurrent one-byte PUTs, partial reads across CRC boundaries, and held read
+leases through client close. All three OSDs reported at least 4 MiB of borrowed
+write payload and zero PG-copy write bytes. The server recorded 12 split read
+releases totaling 15,728,849 bytes. The `rw-address-current.sZUH1z` test used
+real SPDK io_uring with an error bdev and wrapped BlobStore read and write
+calls. It checked the exact write address, zero padding, the SPDK read address
+plus its RPC payload offset, and durability faults. The RDMA pool test checks
+the exact source and destination SGE addresses, that the three write frames
+share one Native source, and that neither the write source nor the read
+destination is surrendered before its terminal event.
+
+`bench-current.MOaOvk` re-ran `TestNativeWriteOnceCluster` with an assertion
+that the SDK delivered nine Native read leases (including one after reuse),
+checked `ReadAt` with all eight slots held, and re-ran the live deadline,
+client-close and prepared-write cancellation tests with a paused peer. A
+cancelled Go call did not recycle the Native source while the peer was paused.
+`bench-current-to-baseline.ypqNC9` passed the cluster test against `d8d8fa3e`
+OSDs; `bench-baseline-to-current.DJlWoL` verified bytes with the old SDK and
+new OSDs and reported the legacy decode and copy stages. These are
+point-to-point compatibility tests, not a mixed-version rolling upgrade.
+
+`tcp-juicefs.ZC1knF` passed `TestNativeWriteOnceCluster` plus the pinned JuiceFS
+`d410c07f` FUSE mount/remount and S3 Gateway put, restart, full/partial read and
+delete smoke tests over TCP + SPDK io_uring on three Immutable replicas.
+The S3 smoke script's range command needed a corrected line continuation;
+the length, range and byte assertions were kept.
+
+The final `BUILD_DIR=<portable-build> bash tests/unit.sh` passed all 23 listed
+C++ targets, protobuf generation check, module boundaries and Go CLI,
+Monitor and SDK unit tests. From `sdk/go`, `go test -count=1 -tags omnistore_rdma ./...`
+also passed against the rebuilt Native library. The live suite was compiled
+from `tests/integration/omnistore/sdk/go` with `-tags 'integration omnistore_rdma'`;
+its performance harness is in the WSL experiment directory below.
+
+### Comparable software experiment
+
+The same WSL Soft-RoCE/io_uring setup used three single-Shard OSDs, the same
+Immutable three-ACK policy, 4 MiB payloads, four warm-up PUT/read pairs, then
+48 sequential PUTs and 96 sequential `ReadAt` calls with byte verification.
+CPU time is user plus system time of the client process (including Native),
+not the RNIC, kernel softirq or OSD cost. Results below are one paired run,
+not a sustained-load, tail-latency or hardware benchmark.
+
+| Measure | d8d8fa3e | Split path |
+| --- | ---: | ---: |
+| Logical PUT MiB/s | 134.08 | 301.23 |
+| PUT client CPU ms/op | 7.227 | 2.196 |
+| PUT Go allocations, bytes/op | 12,616,730 | 8,678 |
+| ReadAt MiB/s | 356.07 | 660.02 |
+| ReadAt client CPU ms/op | 5.215 | 1.049 |
+| ReadAt Go allocations, bytes/op | 4,206,388 | 3,946 |
+| Max observed OSD DMA peak, bytes | 8,396,800 | 4,198,400 |
+| OSD DMA allocation failures | 0 | 0 |
+
+The Native slot region reserves 32 MiB per RDMA client, outside the OSD DMA
+peak. Parallel software tests may reach a higher peak than this sequential
+run. Raw logs and samples are in `bench-baseline.xaniQK/` and
+`bench-current.MOaOvk/` under the WSL experiment directory
+`.cache/immutable-zero-copy.gmviuZI6/`.
+
+### Earlier split-read-only checkpoints
+
+On WSL, `TestNativeWriteOnceCluster` ran with RDMA-only data listeners on
+three OSDs using Soft-RoCE (`rxe0`) and SPDK io_uring backing files. It checked
+the bytes of a 4 MiB object and reads crossing CRC block boundaries. The server
+reported two peer-released split replies totaling 5,242,899 logical bytes
+(the full 4 MiB and the 1 MiB + 19-byte partial read). Smaller responses used
+the existing path. The transport unit test separately verifies address
+identity for the exported DMA lease and RDMA descriptor, including a nonzero
+offset. This does not measure physical NVMe or RNIC performance and does not
+exercise a split write request.
+
+The same byte checks also passed on the same Soft-RoCE/io_uring setup with the
+new client and pre-split `d8d8fa3e` OSDs, exercising client fallback when the
+server does not echo the version token.
 
 ### Latest TCP/AIO and JuiceFS validation
 
@@ -146,9 +367,15 @@ It excludes slot capacity reserved for alignment and unused room and does
 not measure bytes actively being transferred by a device.
 
 The RDMA gauge counts active MRs for shared Runtime payload regions across
-Protection Domains. It excludes dedicated metadata and receive pools. The
-Immutable Prepare counters record the explicit protobuf-to-DMA copies and
-their byte totals. Remaining copies are described above.
+Protection Domains. It excludes dedicated metadata and receive pools.
+`immutable_payload_write{,_bytes}_total` distinguishes borrowed writes from
+PG copy writes. `immutable_payload_path{,_bytes}_total` reports per-stage
+RPC decode, PG Prepare, inline read, RDMA encode and staging copy volume,
+plus alignment and legacy-protocol events. The latter two identify the cause
+and can overlap copy stages. SDK counters `omnistore_sdk_payload_path{,_bytes}_total`
+distinguish the one Native preparation copy, copy into caller storage, and
+delivered Native read leases. These counters do not measure every compatibility
+copy inside Protobuf; the table above explains those paths.
 
 When RDMA cannot reserve a reply encoding slot, it materializes the external
 bytes into the existing protobuf response and returns the source DMA slot.
@@ -275,8 +502,8 @@ pressure client exited with status 5 after its own capacity rejection;
 this verifies recovery after finite pressure, not successful completion
 of both write streams under sustained load.
 
-RDMA READ readiness is determined by the head and tail tags, not by a
-tail CQE. On a partial post the retry starts at the first unposted WR;
+Legacy RDMA READ readiness uses head and tail tags. Split-frame READs use a
+signaled last READ CQE, not legacy head and tail tags. On a partial post the retry starts at the first unposted WR;
 server timeout destroys the QP before releasing partially posted READ
 destinations. Selective signaling counts successfully posted WRs after
 the last signaled head and does not subtract a batch on SEND completion.
@@ -291,10 +518,10 @@ passed and all three OSDs exited cleanly. The client read log recorded
 zero-progress posts. This run does not cover sustained bidirectional
 traffic, recovery from Payload admission rejection on the same connection,
 or physical hardware completion ordering.
-The receive path needs an owning payload representation that can survive
-protobuf decoding and retain an aligned view through BlobStore completion.
-The send path needs a framing design that can advertise application-owned
-slices without first copying them into an encoding slot. Both paths need
-explicit accounting for DMA completion and remote access revocation. Compare
-throughput, CPU utilization and tail latency against 7a42b8d7 on a physical
-RNIC/NVMe host after validating byte equality and release ordering.
+Physical RNIC + NVMe testing is still needed to validate hardware DMA,
+IOMMU/NUMA behavior, and throughput and CPU trends; WSL uses software RDMA
+and files. JuiceFS still uses `ReadAt`. A future integration can borrow large
+physical chunks via `ReadLease`, consume the range synchronously while the
+lease is held, and retain `ReadAt` for paths needing writable or long-lived
+page buffers. Packing, FUSE page management, and kernel zero-copy are out of
+scope here.

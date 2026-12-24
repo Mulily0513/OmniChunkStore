@@ -1,5 +1,6 @@
 // Copyright (c) 2026 OmniStore contributors. Licensed under Mulan PSL v2.
 #include "transport/rdma/memory_pool.h"
+#include "transport/rdma/native_payload_pool.h"
 #include "transport/rdma/transport_data.h"
 #include "transport/rdma/socket.h"
 #include <google/protobuf/wrappers.pb.h>
@@ -103,6 +104,36 @@ void spdk_log(spdk_log_level, const char*, int, const char*, const char*, ...) {
 }
 
 int main() {
+    {
+        using namespace msg::rdma;
+        auto offer = split_frame_offer;
+        if (!offers_split_frame(offer.data(), offer.size()) ||
+            offers_split_frame(nullptr, offer.size()) || offers_split_frame(offer.data(), offer.size() - 1)) return 1;
+        ++offer.back();
+        if (offers_split_frame(offer.data(), offer.size())) return 1;
+
+        const auto wire = split_frame::encode(0x12345678, 3, 2, split_frame::max_payload_size, 0x10203040, 42);
+        std::array<char, sizeof(split_frame) + 3> frame{};
+        std::memcpy(frame.data(), &wire, sizeof(wire));
+        const auto parsed = split_frame::decode(frame);
+        if (!split_frame::identifies(frame) || !parsed || parsed->correlation != 0x12345678 ||
+            parsed->metadata_size != 3 || parsed->field != 2 || parsed->payload_size != split_frame::max_payload_size ||
+            parsed->remote_address != 0x10203040 || parsed->remote_key != 42 ||
+            split_frame::decode(std::span{frame}.first(frame.size() - 1))) return 1;
+        auto invalid = wire;
+        ++invalid.version;
+        std::memcpy(frame.data(), &invalid, sizeof(invalid));
+        if (split_frame::decode(frame)) return 1;
+        invalid = wire;
+        invalid.payload_size = htobe32(split_frame::max_payload_size + 1);
+        std::memcpy(frame.data(), &invalid, sizeof(invalid));
+        if (split_frame::decode(frame)) return 1;
+        invalid = wire;
+        invalid.remote_address = htobe64(UINT64_MAX - 1);
+        std::memcpy(frame.data(), &invalid, sizeof(invalid));
+        if (split_frame::decode(frame)) return 1;
+    }
+
     using pool_type = msg::rdma::memory_pool<ibv_send_wr>;
     auto* pd = reinterpret_cast<ibv_pd*>(uintptr_t{0x1000});
     for (bool fail_registration_rollback : {false, true}) {
@@ -369,6 +400,198 @@ int main() {
                 output.value() != input.value()) return 1;
         }
         }
+    }
+
+    {
+        auto dma = std::make_shared<runtime::memory::dma_buffer_pool>(
+            runtime::memory::dma_buffer_pool::config{0, 0, 65536, 2, 4096, "range_rdma", true});
+        if (!dma->init() || dma->regions().size() != 2) return 1;
+        const auto previous_deregistrations = deregister_calls;
+        fail_registration_call = register_calls + 2;
+        bool range_registration_failed = false;
+        try {
+            pool_type pool(pd, "range-rollback", 1, 4096, 0, 0, dma);
+        } catch (const std::runtime_error&) {
+            range_registration_failed = true;
+        }
+        fail_registration_call = 0;
+        if (!range_registration_failed || deregister_calls != previous_deregistrations + 1 ||
+            msg::rdma::shared_payload_mr_count.load() != 0) return 1;
+
+        pool_type pool(pd, "range", 1, 4096, 0, 0, dma);
+        auto range = dma->allocate_range(32768);
+        if (!range || dma->owns(range) || msg::rdma::shared_payload_mr_count.load() != 2 ||
+            msg::rpc_payload::from_dma(1, range, 32768, 1)) return 1;
+        auto* address = range.data() + 4096;
+        auto bytes = msg::rpc_payload::from_dma(1, std::move(range), 4096, 24576);
+        if (!bytes || bytes->data.get() != address) return 1;
+        auto* borrowed = pool.get(*bytes->dma_owner, bytes->dma_offset, bytes->size);
+        if (!borrowed || borrowed->mr->addr != dma->regions()[1].data ||
+            borrowed->sge.addr != reinterpret_cast<uintptr_t>(address) ||
+            borrowed->sge.lkey != borrowed->mr->lkey || borrowed->sge.length != 24576) return 1;
+        bytes.reset();
+        if (dma->stats().blocks_in_use != 1 || pool.free()) return 1;
+        pool.put(borrowed);
+        auto* root = pool.get();
+        if (!root || root->mr->addr != dma->region_data() || root->sge.lkey != root->mr->lkey) return 1;
+        pool.put(root);
+        if (dma->stats().blocks_in_use || !pool.free()) return 1;
+    }
+
+    {
+        using namespace msg::rdma;
+        auto registered = native_payload_pool::create(pd);
+        if (!registered) return 1;
+        auto slot = registered->acquire(native_payload_pool::slot_size);
+        if (!slot) return 1;
+        const auto* address = slot.get();
+        *slot = 0x5a;
+        const auto key = registered->remote_key(address, native_payload_pool::slot_size);
+        if (!key || registered->remote_key(address + 1, native_payload_pool::slot_size)) return 1;
+        auto meta = std::make_shared<pool_type>(pd, "native_shared_meta", 3, 1024);
+        auto data = std::make_shared<pool_type>(pd, "native_shared_data", 1, 8192);
+        std::array<std::unique_ptr<transport_data>, 3> replicas;
+        google::protobuf::BytesValue body;
+        request_meta prefix{};
+        for (size_t idx = 0; idx != replicas.size(); ++idx) {
+            auto call = std::make_unique<transport_data>(idx, request_meta_size, meta, data);
+            call->set_split_source(msg::rpc_payload{1, slot, native_payload_pool::slot_size}, key);
+            if (!call->is_ready()) return 1;
+            call->serialize_data(&prefix, request_meta_size, &body);
+            const auto* wr = call->make_send_request([idx] { return idx + 1; });
+            auto frame = split_frame::decode({reinterpret_cast<const char*>(wr->sg_list->addr), wr->sg_list->length});
+            if (!frame || frame->remote_address != reinterpret_cast<uint64_t>(address) || frame->remote_key != *key ||
+                frame->payload_size != native_payload_pool::slot_size) return 1;
+            replicas[idx] = std::move(call);
+        }
+        slot.reset();
+        std::array<std::shared_ptr<char>, native_payload_pool::slot_count - 1> remaining;
+        for (auto& held : remaining) {
+            held = registered->acquire(1);
+            if (!held || held.get() == address) return 1;
+        }
+        replicas[0].reset();
+        replicas[1].reset();
+        if (registered->acquire(1) || *address != 0x5a) return 1;
+        replicas[2].reset();
+        auto recycled = registered->acquire(1);
+        if (!recycled || recycled.get() != address) return 1;
+        registered->deregister();
+        registered.reset();
+        if (*recycled != 0x5a) return 1;
+    }
+
+    {
+        using msg::rdma::split_frame;
+        using msg::rdma::transport_data;
+        auto dma = std::make_shared<runtime::memory::dma_buffer_pool>(
+            runtime::memory::dma_buffer_pool::config{0, 0, 4 * 1024 * 1024 + 4096, 1, 4096, "split_rdma", true});
+        if (!dma->init()) return 1;
+        auto source_pool = std::make_shared<pool_type>(pd, "split_source", 1, 8192, 0, 0, dma);
+        auto meta = std::make_shared<pool_type>(pd, "split_metadata", 1, 1024);
+        auto destination = std::make_shared<pool_type>(pd, "split_destination", 512, 8192);
+        for (const auto logical_size : {24579u, split_frame::max_payload_size}) {
+            const size_t skip = logical_size < split_frame::max_payload_size ? 221 : 0;
+            auto payload = dma->allocate_range(logical_size + skip);
+            if (!payload) return 1;
+            auto* address = payload.data() + skip;
+            std::memset(address, 0x5a, logical_size);
+            google::protobuf::BytesValue metadata, output;
+            {
+                transport_data sender(19, 0, meta, source_pool);
+                auto bytes = msg::rpc_payload::from_dma(1, std::move(payload), skip, logical_size);
+                if (!bytes) return 1;
+                sender.set_split_source(std::move(*bytes));
+                if (!sender.is_ready()) return 1;
+                sender.serialize_data(nullptr, 0, &metadata);
+                auto* send = sender.make_send_request([] { return 1; });
+                const std::span<const char> wire{reinterpret_cast<const char*>(send->sg_list->addr),
+                                                   send->sg_list->length};
+                const auto frame = split_frame::decode(wire);
+                if (!frame || send->next || frame->remote_address != reinterpret_cast<uint64_t>(address) ||
+                    frame->payload_size != logical_size || dma->stats().blocks_in_use != 1) return 1;
+
+                transport_data receiver(destination);
+                receiver.set_split_destination(*frame, wire.subspan(sizeof(split_frame)));
+                if (!receiver.is_ready()) return 1;
+                uint64_t id = 0;
+                auto* read = receiver.make_read_request([&id] { return ++id; });
+                if (!read->next || !receiver.mark_bad_read(read->next) ||
+                    receiver.make_read_request([] { return 0; }) != read->next) return 1;
+                size_t copied = 0;
+                for (auto* wr = read; wr; wr = wr->next) {
+                    if (wr->wr.rdma.remote_addr != frame->remote_address + copied ||
+                        wr->wr.rdma.rkey != frame->remote_key ||
+                        (!wr->next && (!(wr->send_flags & IBV_SEND_SIGNALED) ||
+                                       wr->wr_id != receiver.split_read_wr_id()))) return 1;
+                    std::memcpy(reinterpret_cast<void*>(wr->sg_list->addr),
+                                reinterpret_cast<const void*>(wr->wr.rdma.remote_addr), wr->sg_list->length);
+                    copied += wr->sg_list->length;
+                }
+                if (copied != logical_size || receiver.is_rdma_read_complete() || receiver.unserialize_data(&output))
+                    return 1;
+                receiver.complete_split_read();
+                if (!receiver.is_rdma_read_complete() || !receiver.unserialize_data(&output) ||
+                    output.value() != std::string(logical_size, 0x5a) || dma->stats().blocks_in_use != 1) return 1;
+                auto slot = std::shared_ptr<char>(new char[logical_size], std::default_delete<char[]>());
+                auto* slot_address = slot.get();
+                transport_data contiguous(destination);
+                contiguous.set_split_destination(*frame, wire.subspan(sizeof(split_frame)));
+                contiguous.set_native_read_destination(std::move(slot), 123);
+                if (!contiguous.is_ready()) return 1;
+                auto* single = contiguous.make_read_request([&id] { return ++id; });
+                if (single->next || single->sg_list->addr != reinterpret_cast<uint64_t>(slot_address) ||
+                    single->sg_list->length != logical_size || single->sg_list->lkey != 123 ||
+                    !(single->send_flags & IBV_SEND_SIGNALED) || !contiguous.mark_bad_read(single)) return 1;
+                std::memcpy(slot_address, address, logical_size);
+                msg::rpc_controller controller;
+                if (contiguous.unserialize_data(&output, 0, &controller)) return 1;
+                contiguous.complete_split_read();
+                if (!contiguous.unserialize_data(&output, 0, &controller) || !output.value().empty()) return 1;
+                auto lease = controller.take_response_bytes();
+                if (!lease || lease->data.get() != slot_address || lease->size != logical_size ||
+                    std::memcmp(lease->data.get(), address, logical_size)) return 1;
+            }
+            if (dma->stats().blocks_in_use) return 1;
+            auto* recycled = meta->get();
+            if (!recycled || recycled->sge.length != meta->element_size()) return 1;
+            meta->put(recycled);
+        }
+    }
+
+    {
+        using namespace msg::rdma;
+        auto dma = std::make_shared<runtime::memory::dma_buffer_pool>(
+            runtime::memory::dma_buffer_pool::config{0, 0, 4 * 1024 * 1024 + 4096, 1, 4096, "split_write"});
+        if (!dma->init()) return 1;
+        auto destination = std::make_shared<pool_type>(pd, "split-write", 2, 8192, 0, 0, dma);
+        const auto metadata = make_request_meta("rpc_service_osd", "process_native_chunk", 0);
+        const size_t logical_size = split_frame::max_payload_size - 3;
+        std::optional<msg::rpc_payload> payload;
+        uint64_t address{};
+        {
+            transport_data receiver(destination);
+            receiver.set_split_destination(split_frame{.field = 1, .payload_size = static_cast<uint32_t>(logical_size),
+                .remote_key = 11, .remote_address = 0x2000},
+                {reinterpret_cast<const char*>(&metadata), request_meta_size}, true);
+            auto held = dma->allocate(1);
+            if (!held || !receiver.fits_pool_capacity() || receiver.is_ready()) return 1;
+            held = {};
+            if (!receiver.is_ready() || receiver.split_request_payload()) return 1;
+            auto* read = receiver.make_read_request([] { return 52; });
+            address = read->sg_list->addr;
+            if (!address || address % 4096 || read->next || read->sg_list->length != logical_size ||
+                !(read->send_flags & IBV_SEND_SIGNALED) || receiver.read_request_meta().data_size != 0) return 1;
+            std::memset(reinterpret_cast<void*>(address), 0x5a, logical_size);
+            receiver.complete_split_read();
+            payload = receiver.split_request_payload();
+            google::protobuf::BytesValue request;
+            if (!receiver.unserialize_data(&request, request_meta_size) || !request.value().empty()) return 1;
+        }
+        if (!payload || payload->data.get() != reinterpret_cast<const char*>(address) ||
+            payload->size != logical_size || !payload->dma_owner || dma->available_blocks() != 0) return 1;
+        payload.reset();
+        if (dma->available_blocks() != 1) return 1;
     }
 
     const auto previous_allocations = allocation_calls;

@@ -16,6 +16,7 @@
 #include "transport/rdma/probe.h"
 #include "transport/rdma/work_request_id.h"
 #include "transport/rdma/socket.h"
+#include "transport/rdma/native_payload_pool.h"
 #include "transport/rdma/transport_data.h"
 #include "transport/rpc/rpc_controller.h"
 #include "transport/rdma/types.h"
@@ -426,6 +427,19 @@ public:
               req->request_key,
               req->body_size + request_meta_size,
               _meta_pool, _data_pool);
+            if (_sock->split_frame_enabled() && req->bytes && _master->_native_payload_pool &&
+                req->method->full_name() == "osd.rpc_service_osd.process_native_chunk") {
+                const auto size = req->request->ByteSizeLong();
+                const auto key = _master->_native_payload_pool->remote_key(req->bytes->data.get(), req->bytes->size);
+                if (key && size + request_meta_size <= UINT16_MAX &&
+                    sizeof(split_frame) + request_meta_size + size <= _meta_pool->element_size()) {
+                    auto metadata = load_request_meta(req->meta.get());
+                    metadata.data_size = static_cast<uint32_t>(size);
+                    store_request_meta(req->meta.get(), metadata);
+                    req->request_data->set_split_source(std::move(*req->bytes), key);
+                    req->bytes.reset();
+                }
+            }
             if (!req->request_data->fits_pool_capacity()) {
                 msg::rpc_controller::fail_unsent(req->ctrlr, "RDMA request exceeds configured pool capacity");
                 req->closure->Run();
@@ -817,6 +831,8 @@ public:
               "request key of %d start rdma reading, _wait_read_requests addr is %p\n",
               req->request_key,
               &_wait_read_requests);
+            if (req->reply_data->is_split_destination())
+                _split_reads.push_back(req->reply_data.get());
             _wait_read_requests.push_back(std::move(req));
             _send_read_requests.pop_front();
 
@@ -849,7 +865,8 @@ public:
               stack_ptr->request_key);
 
             SPDK_DEBUGLOG(msg, "_onflight_rpc_task_size: %ld\n", _onflight_rpc_task_size);
-            is_parsed = stack_ptr->reply_data->unserialize_data(stack_ptr->response, reply_meta_size);
+            is_parsed = stack_ptr->reply_data->unserialize_data(stack_ptr->response, reply_meta_size,
+                dynamic_cast<msg::rpc_controller*>(stack_ptr->ctrlr));
             if (not is_parsed) {
                 SPDK_ERRLOG(
                   "ERROR: Unserialize the response body of request key %d failed\n",
@@ -897,6 +914,12 @@ public:
             case ::IBV_WC_SEND: {
                 break;
             }
+            case ::IBV_WC_RDMA_READ:
+                if (!_split_reads.empty() && _split_reads.front()->split_read_wr_id() == cqe->wr_id) {
+                    _split_reads.front()->complete_split_read();
+                    _split_reads.pop_front();
+                }
+                break;
             case ::IBV_WC_RECV: {
                 SPDK_DEBUGLOG(msg, "handle cqe of wr id '%ld'\n", cqe->wr_id);
                 auto it = _recv_ctx_map.find(cqe->wr_id);
@@ -906,7 +929,18 @@ public:
                 }
 
                 auto* recv_ctx = it->second;
-                auto req_key = transport_data::read_correlation_index(recv_ctx);
+                if (cqe->byte_len > recv_ctx->sge.length) {
+                    request_shutdown(state::bad_event);
+                    return true;
+                }
+                const std::span<const char> received{recv_ctx->data, cqe->byte_len};
+                const auto split = split_frame::identifies(received);
+                const auto frame = split && _sock->split_frame_enabled() ? split_frame::decode(received) : std::nullopt;
+                if (split && !frame) {
+                    request_shutdown(state::bad_event);
+                    return true;
+                }
+                auto req_key = frame ? frame->correlation : transport_data::read_correlation_index(recv_ctx);
                 auto req_it = _unresponsed_requests.find(req_key);
                 if (req_it == _unresponsed_requests.end()) {
                     SPDK_ERRLOG("ERROR: Cant find the request stack of key '%d'\n", req_key);
@@ -923,7 +957,7 @@ public:
                 }
 
                 req_it->second->request_data.reset(nullptr);
-                auto reply_m = transport_data::read_reply_meta(it->second);
+                auto reply_m = frame ? status::success : transport_data::read_reply_meta(it->second);
                 SPDK_INFOLOG(
                   msg,
                   "Received reply of request %d, status is %s\n",
@@ -958,6 +992,28 @@ public:
                 case status::success: {
                     auto* response = req_it->second->response;
                     bool is_parsed{false};
+                    if (frame) {
+                        if (req_it->second->reply_data) {
+                            fail_after_disconnect(*req_it->second, "duplicate split RDMA response metadata");
+                            return true;
+                        }
+                        auto data = std::make_unique<transport_data>(_data_pool);
+                        data->set_split_destination(*frame, received.subspan(sizeof(split_frame)));
+                        const auto* controller = dynamic_cast<const msg::rpc_controller*>(req_it->second->ctrlr);
+                        if (controller && controller->accepts_external_response() && _master->_native_payload_pool) {
+                            auto& pool = *_master->_native_payload_pool;
+                            if (auto slot = pool.acquire(frame->payload_size))
+                                data->set_native_read_destination(std::move(slot), pool.local_key());
+                        }
+                        if (!data->fits_pool_capacity()) {
+                            fail_after_disconnect(*req_it->second, "split RDMA response exceeds pool capacity");
+                            return true;
+                        }
+                        req_it->second->reply_data = std::move(data);
+                        _send_read_requests.push_back(std::move(req_it->second));
+                        _unresponsed_requests.erase(req_it);
+                        break;
+                    }
                     if (transport_data::is_inlined(it->second)) {
                         auto* inlined_data = transport_data::read_inlined_content(it->second);
                         auto unserialize_size = transport_data::read_inlined_content_length(it->second);
@@ -1138,6 +1194,7 @@ public:
             }
             _priority_onflight_requests.clear();
 
+            _split_reads.clear();
             for (auto& task : _wait_read_requests) {
                 if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
                 task->closure->Run();
@@ -1268,6 +1325,7 @@ public:
         std::list<rpc_request::key_type> _free_server_list{};
         std::unordered_map<rpc_request::key_type, std::unique_ptr<rpc_request>> _unresponsed_requests{};
         std::list<std::unique_ptr<rpc_request>> _send_read_requests{};
+        std::deque<transport_data*> _split_reads;
         std::list<std::unique_ptr<rpc_request>> _wait_read_requests{};
         std::list<std::unique_ptr<control_operation>> _ctrl_ops{};
 
@@ -1369,7 +1427,11 @@ public:
       , _data_pool{std::make_shared<memory_pool<::ibv_send_wr>>(
         _pd->value(), OMNISTORE_FMT_1("%1%_d", name),
         _opts->data_memory_pool_capacity,
-        _opts->data_memory_pool_element_size, 0, _sock_id, std::move(payload_pool), _memory_backend)} {}
+        _opts->data_memory_pool_element_size, 0, _sock_id, std::move(payload_pool), _memory_backend)} {
+        if (!thread) _native_payload_pool = native_payload_pool::create(_pd->value());
+    }
+
+    std::shared_ptr<native_payload_pool> native_payloads() const noexcept { return _native_payload_pool; }
 
     client(const client&) = delete;
 
@@ -1431,6 +1493,7 @@ private:
             _data_pool->close();
             _data_pool.reset();
         }
+        if (_native_payload_pool) _native_payload_pool->deregister();
         _wcs.reset();
         _cq.reset();
         _pd.reset();
@@ -2068,6 +2131,8 @@ private:
     memory_backend _memory_backend;
     std::shared_ptr<memory_pool<::ibv_send_wr>> _meta_pool{nullptr};
     std::shared_ptr<memory_pool<::ibv_send_wr>> _data_pool{nullptr};
+
+    std::shared_ptr<native_payload_pool> _native_payload_pool;
 
     std::shared_ptr<std::list<std::weak_ptr<connection>>> _busy_connections{
       std::make_shared<std::list<std::weak_ptr<connection>>>()};

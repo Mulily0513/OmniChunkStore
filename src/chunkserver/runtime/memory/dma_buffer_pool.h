@@ -25,6 +25,11 @@ public:
         bool range_reads{false};
     };
 
+    struct region {
+        void* data;
+        size_t size;
+    };
+
     struct statistics {
         size_t capacity_bytes{};
         size_t used_bytes{};
@@ -48,6 +53,7 @@ public:
     size_t block_size() const noexcept;
     size_t block_count() const noexcept;
     size_t available_blocks() const noexcept;
+    std::vector<region> regions() const;
     void* region_data() const noexcept;
     size_t region_capacity_bytes() const noexcept;
     bool owns(const dma_buffer& buffer) const noexcept;

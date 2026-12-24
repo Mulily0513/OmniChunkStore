@@ -2,6 +2,7 @@
 #include "pg/immutable/pg.h"
 #include "localstore/core/blob_manager.h"
 #include "runtime/core_sharded.h"
+#include "transport/rpc/rpc_controller.h"
 #include <spdk/bdev.h>
 #include <spdk/event.h>
 #include <cstdio>
@@ -22,6 +23,8 @@ struct vbdev_error_inject_opts {
 };
 int vbdev_error_inject_error(char*, const vbdev_error_inject_opts*);
 void __real_spdk_blob_sync_md(spdk_blob*, spdk_blob_op_complete, void*);
+void __real_spdk_blob_io_write(spdk_blob*, spdk_io_channel*, void*, uint64_t, uint64_t, spdk_blob_op_complete, void*);
+void __real_spdk_blob_io_read(spdk_blob*, spdk_io_channel*, void*, uint64_t, uint64_t, spdk_blob_op_complete, void*);
 }
 
 namespace {
@@ -34,11 +37,33 @@ void check(bool condition, const char* message, int rc = 0) {
 enum class metadata_fault { none, sync, flush };
 metadata_fault live_metadata_fault = metadata_fault::none;
 char* metadata_flush_bdev = nullptr;
+char* expected_dma_write = nullptr;
+size_t expected_dma_write_bytes = 0;
+bool capture_dma_read{};
+const char* observed_dma_read{};
 
 struct metadata_sync_context {
     spdk_blob_op_complete complete;
     void* arg;
 };
+}
+
+extern "C" void __wrap_spdk_blob_io_read(spdk_blob* blob, spdk_io_channel* channel, void* data,
+                                         uint64_t offset, uint64_t blocks, spdk_blob_op_complete done, void* arg) {
+    if (std::exchange(capture_dma_read, false)) observed_dma_read = static_cast<const char*>(data);
+    __real_spdk_blob_io_read(blob, channel, data, offset, blocks, done, arg);
+}
+
+extern "C" void __wrap_spdk_blob_io_write(spdk_blob* blob, spdk_io_channel* channel, void* data,
+                                          uint64_t offset, uint64_t blocks, spdk_blob_op_complete done, void* arg) {
+    if (expected_dma_write && blocks * object_store::unit_size == immutable::checksum::max_size) {
+        check(data == expected_dma_write && offset == 0, "SPDK receives the exact input DMA address");
+        const auto* bytes = static_cast<const char*>(data);
+        for (size_t index = expected_dma_write_bytes; index < immutable::checksum::max_size; ++index)
+            check(bytes[index] == 0, "physical padding must be zero without overwriting the logical size");
+        expected_dma_write = nullptr;
+    }
+    __real_spdk_blob_io_write(blob, channel, data, offset, blocks, done, arg);
 }
 
 extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete complete, void* arg) {
@@ -135,6 +160,7 @@ struct fixture {
     std::string expected_data;
     osd::native_chunk_request native_request;
     osd::native_chunk_reply native_reply;
+    msg::rpc_controller read_controller;
     size_t range_index{};
     size_t counted_read{};
     size_t native_stage{};
@@ -174,6 +200,24 @@ struct fixture {
             const auto [next_offset, next_length] = ranges[range_index];
             return read_range(next_offset, next_length, &fixture::check_range);
         }
+        native_request.set_offset(123);
+        native_request.set_length((1U << 20) + 19);
+        native_reply.Clear();
+        capture_dma_read = true;
+        pg->native(&native_request, &native_reply, google::protobuf::NewCallback(this, &fixture::check_attached_read),
+                   &read_controller);
+    }
+
+    void check_attached_read() {
+        auto bytes = read_controller.take_response_bytes();
+        check(!native_reply.state() && native_reply.data().empty() && bytes && observed_dma_read && bytes->dma_owner,
+              "verified SPDK read attaches an owning DMA view");
+        check(observed_dma_read == bytes->dma_owner->data() && bytes->dma_offset == native_request.offset() &&
+              bytes->data.get() == observed_dma_read + bytes->dma_offset && bytes->size == native_request.length() &&
+              std::string_view(bytes->data.get(), bytes->size) ==
+                  std::string_view(expected_data).substr(native_request.offset(), native_request.length()),
+              "read attachment and SPDK use the same underlying address");
+        bytes.reset();
         native_corrupt_read();
     }
 
@@ -185,7 +229,22 @@ struct fixture {
         std::mt19937 random(12345);
         for (auto& byte : expected_data) byte = static_cast<char>(random());
         set_native_put();
-        native_next();
+        auto direct = native_request;
+        direct.clear_data();
+        auto lease = payload_pool->allocate(expected_data.size());
+        check(bool(lease), "allocate simulated RDMA receive lease");
+        std::memcpy(lease.data(), expected_data.data(), expected_data.size());
+        std::memset(lease.data() + expected_data.size(), 0x5a, lease.capacity() - expected_data.size());
+        expected_dma_write = lease.data();
+        expected_dma_write_bytes = lease.size();
+        auto bytes = msg::rpc_payload::from_dma(osd::native_chunk_request::kDataFieldNumber,
+                                               std::move(lease), 0, expected_data.size());
+        msg::rpc_controller controller;
+        check(bytes && controller.attach_payload(msg::rpc_controller::direction::request, direct, std::move(*bytes)),
+              "attach DMA lease without materializing the request");
+        native_reply.Clear();
+        pg->native(&direct, &native_reply, google::protobuf::NewCallback(this, &fixture::check_native), &controller);
+        check(payload_pool->stats().blocks_in_use == 1, "write holds its DMA slot across asynchronous I/O");
         osd::native_chunk_reply busy;
         pg->native(&native_request, &busy, google::protobuf::NewCallback(+[] {}), nullptr);
         check(busy.state() == -EBUSY, "in-flight PUT cannot be overwritten", busy.state());
@@ -209,7 +268,9 @@ struct fixture {
         const auto rc = native_reply.state();
         switch (native_stage++) {
         case 0:
-            check(!rc, "native PUT", rc);
+            check(!rc, "native DMA PUT", rc);
+            check(!expected_dma_write && payload_pool->stats().blocks_in_use == 0,
+                  "direct write reaches SPDK and releases the final lease");
             return native_next();
         case 1:
             check(rc == -EEXIST, "identical native PUT is a conflict", rc);
@@ -320,6 +381,25 @@ struct fixture {
 
     void check_native_stale() {
         check(native_reply.state() == -ESTALE, "native tombstone rejects delayed PUT", native_reply.state());
+        native_request.set_chunk_id(100);
+        native_request.clear_data();
+        native_request.clear_crc32c_le();
+        native_request.set_operation(osd::native_chunk_request::DELETE);
+        native_reply.Clear();
+        pg->native(&native_request, &native_reply,
+                   google::protobuf::NewCallback(this, &fixture::check_absent_native_delete), nullptr);
+    }
+
+    void check_absent_native_delete() {
+        check(!native_reply.state(), "native Delete of an absent ID", native_reply.state());
+        set_native_put();
+        native_reply.Clear();
+        pg->native(&native_request, &native_reply,
+                   google::protobuf::NewCallback(this, &fixture::check_absent_native_stale), nullptr);
+    }
+
+    void check_absent_native_stale() {
+        check(native_reply.state() == -ESTALE, "absent ID tombstone rejects late first PUT", native_reply.state());
         native_request.set_chunk_id(2);
         inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
         native_next();

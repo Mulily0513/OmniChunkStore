@@ -34,6 +34,14 @@ transport_metrics::transport_metrics(prometheus::Registry& registry)
   , rdma_shared_payload_mrs(&prometheus::BuildGauge()
           .Name("omnistore_chunkserver_rdma_shared_payload_mrs")
           .Help("Active RDMA registrations of shared Runtime payload regions.")
+          .Register(registry).Add({}))
+  , rdma_zero_copy_reads(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_rdma_zero_copy_reads_total")
+          .Help("Split RDMA read replies released by the peer.")
+          .Register(registry).Add({}))
+  , rdma_zero_copy_read_bytes(&prometheus::BuildCounter()
+          .Name("omnistore_chunkserver_rdma_zero_copy_read_bytes_total")
+          .Help("Logical DMA payload bytes in split RDMA read replies released by the peer.")
           .Register(registry).Add({})) {}
 
 void transport_metrics::observe_transport_connect(const char* transport,
@@ -64,6 +72,11 @@ void transport_metrics::observe_transport_pool_lookup(const char* transport, con
     }
 }
 
+void transport_metrics::observe_rdma_zero_copy_read(uint64_t bytes) noexcept {
+    rdma_zero_copy_reads->Increment();
+    rdma_zero_copy_read_bytes->Increment(static_cast<double>(bytes));
+}
+
 void transport_metrics::sample_rdma() noexcept {
     const auto count = msg::rdma::shared_payload_mr_count.load(std::memory_order_relaxed);
     rdma_shared_payload_mrs->Set(static_cast<double>(count));
@@ -91,6 +104,11 @@ void observe_transport_event(const char* transport, const char* event) noexcept 
 void observe_transport_pool_lookup(const char* transport, const bool hit) noexcept {
     auto* metrics = active_metrics.load(std::memory_order_acquire);
     if (metrics) metrics->observe_transport_pool_lookup(transport, hit);
+}
+
+void observe_rdma_zero_copy_read(uint64_t bytes) noexcept {
+    auto* metrics = active_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_rdma_zero_copy_read(bytes);
 }
 
 }  // namespace observability

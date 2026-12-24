@@ -115,6 +115,7 @@ func TestAbandonedIDClassifiesAllReplicaOutcomes(t *testing.T) {
 			id, _, err := WriteOnce(context.Background(), 2, nil, 1,
 				func(context.Context) (uint64, error) { return 73, nil },
 				func(context.Context, uint64) ([]routing.Target, error) { return nativeTargets(73), test.placement },
+				nil,
 				func(_ context.Context, target routing.Target, _ *datapb.NativeChunkRequest) error {
 					if test.placement != nil {
 						t.Error("placement failure must not submit data")
@@ -142,12 +143,23 @@ func TestWriteOnceReplicaFailures(t *testing.T) {
 			var mutex sync.Mutex
 			var checksum *byte
 			seen := make(map[[2]uint64]int)
+			registered := make(map[uint64]bool)
 			committed, retries, err := WriteOnce(context.Background(), 2, payload, 2,
 				func(context.Context) (uint64, error) { id++; return id, nil },
 				func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil },
+				func(_ context.Context, id uint64, targets []routing.Target) error {
+					if registered[id] || len(targets) != 3 || targets[0].PGID != id%17 {
+						t.Errorf("unexpected registration id=%d targets=%v", id, targets)
+					}
+					registered[id] = true
+					return nil
+				},
 				func(_ context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
 					mutex.Lock()
 					defer mutex.Unlock()
+					if !registered[request.ChunkId] {
+						t.Errorf("sent PUT for unregistered ID %d", request.ChunkId)
+					}
 					key := [2]uint64{request.ChunkId, uint64(target.OSDID)}
 					seen[key]++
 					if checksum == nil {
@@ -183,6 +195,30 @@ func TestWriteOnceReplicaFailures(t *testing.T) {
 	}
 }
 
+func TestWriteOnceStopsWhenRegistrationFails(t *testing.T) {
+	want := context.DeadlineExceeded
+	allocations := 0
+	id, retries, err := WriteOnce(context.Background(), 2, []byte("payload"), 3,
+		func(context.Context) (uint64, error) {
+			allocations++
+			return 42, nil
+		},
+		func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil },
+		func(_ context.Context, id uint64, targets []routing.Target) error {
+			if id != 42 || len(targets) != 3 {
+				t.Errorf("invalid attempt: id=%d targets=%v", id, targets)
+			}
+			return want
+		},
+		func(context.Context, routing.Target, *datapb.NativeChunkRequest) error {
+			t.Error("replica PUT attempted after journal rejection")
+			return nil
+		}, func(checksum func()) { checksum() }, func(AbandonedID) { t.Error("reported an unsent write as abandoned") })
+	if id != 0 || retries != 0 || allocations != 1 || !errors.Is(err, want) {
+		t.Fatalf("id=%d retries=%d allocations=%d err=%v", id, retries, allocations, err)
+	}
+}
+
 func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 	payload := []byte("payload")
 	reject := errors.New("new ID already exists")
@@ -194,6 +230,7 @@ func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 		id, retries, err := WriteOnce(context.Background(), 2, payload, 2,
 			func(context.Context) (uint64, error) { return 1, nil },
 			func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil },
+			nil,
 			func(_ context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
 				if target.OSDID == 1 {
 					close(started)

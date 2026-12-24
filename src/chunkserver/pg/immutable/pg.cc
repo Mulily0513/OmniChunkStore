@@ -2,6 +2,7 @@
 #include "localstore/storage_manager.h"
 #include "pg/blob_types.h"
 #include "runtime/utils.h"
+#include "runtime/observability/io_metrics.h"
 #include "transport/rpc/rpc_controller.h"
 
 #include <algorithm>
@@ -89,13 +90,24 @@ void pg::persist(const std::string& name, const osd::immutable_record& record, c
       });
 }
 
-void pg::write_payload(const std::string& name, std::string_view data, completion done) {
+void pg::write_payload(const std::string& name, std::string_view data, completion done, dma_buffer payload) {
     const auto logical_size = std::max<size_t>(1, data.size());
-    auto payload = _payload_pool->allocate(logical_size);
-    if (!payload) return done(-EBUSY);
-    if (!data.empty()) std::memcpy(payload.data(), data.data(), data.size());
     const auto io_size = utils::align_up<size_t>(logical_size, object_store::unit_size);
+    const bool borrowed = payload && payload.data() == data.data() && io_size <= payload.capacity() &&
+        reinterpret_cast<uintptr_t>(payload.data()) % object_store::unit_size == 0;
+    if (!borrowed) {
+        auto destination = _payload_pool->allocate(logical_size);
+        if (!destination) return done(-EBUSY);
+        if (!data.empty()) {
+            std::memcpy(destination.data(), data.data(), data.size());
+            observability::observe_payload(observability::payload_stage::pg_prepare, data.size());
+            if (payload)
+                observability::observe_payload(observability::payload_stage::alignment_fallback, data.size());
+        }
+        payload = std::move(destination);
+    }
     if (io_size > data.size()) std::memset(payload.data() + data.size(), 0, io_size - data.size());
+    observability::observe_immutable_write(data.size(), borrowed);
     auto* bytes = payload.data();
     _objects.write_staged(name, bytes, logical_size,
       [self = shared_from_this(), payload = std::move(payload), done = std::move(done)](void*, int rc) mutable {
@@ -123,25 +135,27 @@ void pg::read_verified(const std::string& name, osd::immutable_record value, che
       }, nullptr);
 }
 
-void pg::put_native(const std::string& name, const osd::native_chunk_request& request, completion done) {
+void pg::put_native(const std::string& name, const osd::native_chunk_request& request,
+                    const msg::rpc_payload* external, completion done) {
     const auto id = request.chunk_id();
     osd::immutable_record value;
     const auto rc = record(name, &value, id);
     if (!rc) return done(value.state() == osd::immutable_record::LIVE ? -EEXIST : -ESTALE);
     if (rc != -ENOENT) return done(rc == -ENODATA ? -EILSEQ : rc);
-    if (!checksum::verify(request.data(), request.crc32c_le())) return done(-EINVAL);
+    const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
+    if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
     value.set_format(native_record_format);
     value.set_state(osd::immutable_record::LIVE);
-    value.set_size(request.data().size());
+    value.set_size(bytes.size());
     value.set_crc32c_le(request.crc32c_le());
-    write_payload(name, request.data(),
+    write_payload(name, bytes,
       [self = shared_from_this(), name, value = std::move(value), done = std::move(done)](int result) mutable {
         if (result) return done(result);
         self->persist(name, value, std::move(done));
-      });
+      }, external && external->dma_owner ? *external->dma_owner : dma_buffer{});
 }
 
 void pg::remove(const std::string& name, completion done, ChunkID id) {
@@ -204,14 +218,14 @@ void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offs
           if (!rc) {
               auto* transport = dynamic_cast<msg::rpc_controller*>(controller);
               if (transport && range.length >= 1024 * 1024) {
-                  auto owner = std::make_shared<dma_buffer>(std::move(payload));
-                  if (transport->attach_payload(msg::rpc_controller::direction::response, *response,
-                        {osd::native_chunk_reply::kDataFieldNumber,
-                         std::shared_ptr<const char>(owner, owner->data() + range.skip), range.length}))
+                  auto attached = msg::rpc_payload::from_dma(osd::native_chunk_reply::kDataFieldNumber,
+                        payload, range.skip, range.length);
+                  if (attached && transport->attach_payload(msg::rpc_controller::direction::response,
+                                                              *response, std::move(*attached)))
                       return complete(0);
-                  payload = std::move(*owner);
               }
               response->set_data(payload.data() + range.skip, range.length);
+              observability::observe_payload(observability::payload_stage::pg_read_inline, range.length);
           }
           complete(rc);
       });
@@ -223,7 +237,10 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     const auto id = request->chunk_id();
     const auto op = request->operation();
-    if (!id || (op != operation::PUT && (!request->data().empty() || !request->crc32c_le().empty())) ||
+    auto external = msg::rpc_controller::take_request_bytes(controller);
+    if (!id || (external && (op != operation::PUT || !request->data().empty() ||
+                             external->field_number != operation::kDataFieldNumber)) ||
+        (op != operation::PUT && (!request->data().empty() || !request->crc32c_le().empty())) ||
         (op != operation::READ && (request->offset() || request->length()))) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
@@ -238,8 +255,8 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         return finish(rc);
     }
     if (op != operation::PUT && op != operation::DELETE) return finish(-EINVAL);
-    mutate(name, std::move(finish), [this, request, id, op](const auto& key, completion complete) {
-        if (op == operation::PUT) return put_native(key, *request, std::move(complete));
+    mutate(name, std::move(finish), [this, request, id, op, external = std::move(external)](const auto& key, completion complete) {
+        if (op == operation::PUT) return put_native(key, *request, external.get(), std::move(complete));
         remove(key, std::move(complete), id);
     });
 }
