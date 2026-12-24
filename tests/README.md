@@ -96,7 +96,7 @@ make performance
 | `robustness` | `mutable`、`immutable` | 两个池的故障恢复，各用独立测试集群 |
 | `performance` | `jfs-omni`、`jfs-rados` | 两个后端的 JuiceFS 压测，使用同一组负载参数 |
 
-默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `d410c07f257ed6d83b44fda0fef3ec209c483fda`，链接当前 checkout 的 SDK 和原生 RDMA 库。
+默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `25de0a8cde8fdd133827c7ee43cd57699694e01d`，链接当前 checkout 的 SDK 和原生 RDMA 库。
 
 两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB，并由 SDK 为两者分配互不复用的物理 ChunkID，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
 
@@ -115,7 +115,7 @@ make performance SUITE=jfs-rados
 
 故障恢复的契约与参数见 [robustness/README.md](robustness/README.md)。
 
-`make integration SUITE=juicefs` 默认使用 JuiceFS 提交 `d410c07f257ed6d83b44fda0fef3ec209c483fda`，
+`make integration SUITE=juicefs` 默认使用 JuiceFS 提交 `25de0a8cde8fdd133827c7ee43cd57699694e01d`，
 使用当前 OmniChunkStore checkout 的 `sdk/go`（`go.mod` 的本地替换），不会下载另一版 SDK。
 如果 `../juicefs` 不存在，会拉取固定提交；已有 checkout 不符合时直接失败，不自动切换或覆盖。
 `make integration SUITE=juicefs-extended` 使用 TCP + SPDK io_uring 跑分层测试、Compact、WebDAV 和 ioctl，可用 `JUICEFS_REPOSITORY`、`JUICEFS_REF` 指定手动版本。

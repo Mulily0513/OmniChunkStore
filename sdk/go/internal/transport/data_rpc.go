@@ -168,6 +168,12 @@ func (d *DataRPC) CallWithPayload(ctx context.Context, endpoints []Endpoint, ser
 				}
 				err = backend.CallProto(ctx, address, service, method, input, response)
 			}
+			if err == nil {
+				if receiver, ok := response.(interface{ SetReplyTransport(Transport) }); ok {
+					receiver.SetReplyTransport(kind)
+				}
+				return nil
+			}
 			if !errors.Is(err, ErrConnect) || ctx.Err() != nil {
 				return err
 			}

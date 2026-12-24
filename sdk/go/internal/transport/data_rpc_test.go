@@ -21,6 +21,13 @@ func (backend *policyBackend) CallProto(_ context.Context, address, _, _ string,
 
 func (*policyBackend) Close() error { return nil }
 
+type policyReply struct {
+	proto.Message
+	transport Transport
+}
+
+func (reply *policyReply) SetReplyTransport(kind Transport) { reply.transport = kind }
+
 func TestDataRPCFallbackOnlyBeforeSubmission(t *testing.T) {
 	unknown := errors.New("outcome unknown")
 	endpoints := []Endpoint{{TCP, "127.0.0.1", 14000}, {RDMA, "127.0.0.2", 15000}}
@@ -29,17 +36,22 @@ func TestDataRPCFallbackOnlyBeforeSubmission(t *testing.T) {
 		rdmaError error
 		wantError error
 		tcpCalls  int
+		replyKind Transport
 	}{
-		{"rdma success", nil, nil, 0},
-		{"connect failure", ErrConnect, nil, 1},
-		{"unknown outcome", unknown, unknown, 0},
+		{"rdma success", nil, nil, 0, RDMA},
+		{"connect failure", ErrConnect, nil, 1, TCP},
+		{"unknown outcome", unknown, unknown, 0, ""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			tcp, rdma := &policyBackend{}, &policyBackend{err: test.rdmaError}
-			err := NewDataRPC(tcp, rdma).CallProto(context.Background(), endpoints, "service", "method", nil, nil)
+			reply := &policyReply{}
+			err := NewDataRPC(tcp, rdma).CallProto(context.Background(), endpoints, "service", "method", nil, reply)
 			if !errors.Is(err, test.wantError) || len(tcp.addresses) != test.tcpCalls ||
 				len(rdma.addresses) != 1 || rdma.addresses[0] != "127.0.0.2:15000" {
 				t.Fatalf("error=%v TCP=%v RDMA=%v", err, tcp.addresses, rdma.addresses)
+			}
+			if reply.transport != test.replyKind {
+				t.Fatalf("reply transport=%q, want %q", reply.transport, test.replyKind)
 			}
 		})
 	}

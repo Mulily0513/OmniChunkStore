@@ -33,7 +33,7 @@ jobs:
           df -h .
           git init -q juicefs
           git -C juicefs remote add origin https://github.com/Mulily0513/juicefs.git
-          git -C juicefs fetch --depth 1 origin d410c07f257ed6d83b44fda0fef3ec209c483fda
+          git -C juicefs fetch --depth 1 origin 25de0a8cde8fdd133827c7ee43cd57699694e01d
           git -C juicefs checkout --detach FETCH_HEAD
           mkdir -p "$RUNNER_TEMP/juicefs-nvme/payload"
           docker build --tag juicefs-nvme-build --file OmniChunkStore/deploy/docker/images/omnistore-build.Dockerfile OmniChunkStore/deploy/docker

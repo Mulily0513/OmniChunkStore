@@ -258,7 +258,10 @@ its last reader. Client close drains the QPs and deregisters the MR; application
 leases can keep the backing allocation alive until released. The SDK metrics
 distinguish writes submitted from an existing lease (`native_write_lease`)
 from copied Go slices (`native_prepare_copy`); only OSD transport metrics verify
-that an SDK lease used the negotiated wire fast path.
+that an SDK lease used the negotiated wire fast path. `PageReadReplyTransport`
+reports the transport of the successful reply, not the configured preference.
+The caller can use it with `NativeBacked` and `NativeSlotUnavailable` to
+distinguish TCP replies, non-split RDMA replies, and shared-slot exhaustion.
 
 The SDK also exposes registered capacity, free/used/peak slots, live slot
 owners by operation and native allocation rejections. Each slot is 4 MiB;

@@ -63,6 +63,13 @@ type PageReadLease interface {
 	NativeSlotUnavailable() bool
 }
 
+func PageReadReplyTransport(lease PageReadLease) string {
+	if reply, ok := lease.(interface{ ReplyTransport() string }); ok {
+		return reply.ReplyTransport()
+	}
+	return ""
+}
+
 type NativePageLeaseClient interface {
 	NativeClient
 	SharedReadLeaseSlots() int
@@ -83,9 +90,12 @@ type chunkReadLease struct {
 	closed          bool
 	release         func()
 	slotUnavailable bool
+	replyTransport  transport.Transport
 }
 
 func (l *chunkReadLease) NativeSlotUnavailable() bool { return l.slotUnavailable }
+
+func (l *chunkReadLease) ReplyTransport() string { return string(l.replyTransport) }
 
 func (l *chunkReadLease) NativeBacked() bool {
 	l.mu.RLock()
@@ -379,7 +389,10 @@ type nativeReadReplyInto struct {
 	limit           int
 	sharedSlot      bool
 	slotUnavailable bool
+	replyTransport  transport.Transport
 }
+
+func (r *nativeReadReplyInto) SetReplyTransport(kind transport.Transport) { r.replyTransport = kind }
 
 func (r *nativeReadReplyInto) SharedPayloadSlot() bool { return r.sharedSlot }
 
@@ -597,7 +610,7 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 			}
 			size = uint64(len(data))
 			if dst == nil {
-				lease = &chunkReadLease{payload: reply.payload, data: reply.Data, slotUnavailable: reply.slotUnavailable}
+				lease = &chunkReadLease{payload: reply.payload, data: reply.Data, slotUnavailable: reply.slotUnavailable, replyTransport: reply.replyTransport}
 				if reply.payload != nil {
 					c.base.metrics.observePayloadPath(payloadReadLease, len(data))
 				}
