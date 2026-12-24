@@ -275,7 +275,7 @@ func TestLivePreparedPayloadCancellation(t *testing.T) {
 		&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{}); err != nil {
 		t.Fatal(err)
 	}
-	prepared, err := backend.AcquirePayload(4 * 1024 * 1024)
+	prepared, err := backend.AcquirePayload(4*1024*1024, false)
 	if err != nil {
 		t.Fatalf("could not acquire a Native payload slot: %v", err)
 	}

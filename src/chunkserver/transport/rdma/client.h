@@ -999,11 +999,13 @@ public:
                         }
                         auto data = std::make_unique<transport_data>(_data_pool);
                         data->set_split_destination(*frame, received.subspan(sizeof(split_frame)));
-                        const auto* controller = dynamic_cast<const msg::rpc_controller*>(req_it->second->ctrlr);
+                        auto* controller = dynamic_cast<msg::rpc_controller*>(req_it->second->ctrlr);
                         if (controller && controller->accepts_external_response() && _master->_native_payload_pool) {
                             auto& pool = *_master->_native_payload_pool;
-                            if (auto slot = pool.acquire(frame->payload_size, false))
+                            if (auto slot = pool.acquire(frame->payload_size, false, controller->shared_response_slot()))
                                 data->set_native_read_destination(std::move(slot), pool.local_key());
+                            else if (controller->shared_response_slot())
+                                controller->mark_response_slot_unavailable();
                         }
                         if (!data->fits_pool_capacity()) {
                             fail_after_disconnect(*req_it->second, "split RDMA response exceeds pool capacity");

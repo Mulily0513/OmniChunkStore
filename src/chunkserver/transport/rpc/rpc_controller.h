@@ -34,6 +34,8 @@ public:
         _response_bytes.reset();
         _priority = false;
         _accept_external_response = false;
+        _shared_response_slot = false;
+        _response_slot_unavailable = false;
     }
 
     bool Failed() const override { return _failure != failure_kind::none; }
@@ -96,8 +98,14 @@ public:
         return rpc ? std::move(rpc->_request_bytes) : nullptr;
     }
 
-    void accept_external_response() noexcept { _accept_external_response = true; }
+    void accept_external_response(bool shared_slot = false) noexcept {
+        _accept_external_response = true;
+        _shared_response_slot = shared_slot;
+    }
     bool accepts_external_response() const noexcept { return _accept_external_response; }
+    bool shared_response_slot() const noexcept { return _shared_response_slot; }
+    void mark_response_slot_unavailable() noexcept { _response_slot_unavailable = true; }
+    bool response_slot_unavailable() const noexcept { return _response_slot_unavailable; }
 
     void set_priority() noexcept { _priority = true; }
     bool priority() const noexcept { return _priority; }
@@ -107,6 +115,8 @@ public:
 
 private:
     bool _accept_external_response{};
+    bool _shared_response_slot{};
+    bool _response_slot_unavailable{};
 
     static bool attach_bytes(std::unique_ptr<rpc_payload>& bytes, const google::protobuf::Message& message,
                              rpc_payload payload) {

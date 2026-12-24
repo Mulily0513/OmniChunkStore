@@ -36,10 +36,11 @@ public:
 
     ~native_payload_pool() { deregister(); }
 
-    std::shared_ptr<char> acquire(size_t size, bool write) {
+    std::shared_ptr<char> acquire(size_t size, bool write, bool shared_only = false) {
         if (!size || size > slot_size || !_accepting.load(std::memory_order_acquire)) return {};
-        const auto reserved = uint32_t{1} << (write ? 0 : _slots - 1);
-        const auto preferred = uint32_t{1} << (write ? _slots - 1 : 0);
+        const auto dedicated = uint32_t{1} << (write ? _slots - 1 : 0);
+        const auto reserved = (uint32_t{1} << (write ? 0 : _slots - 1)) | (shared_only ? dedicated : 0);
+        const auto preferred = shared_only ? 0 : dedicated;
         auto available = _available.load(std::memory_order_relaxed);
         while (available & ~reserved) {
             const auto candidates = (available & preferred) ? preferred : (available & ~reserved);

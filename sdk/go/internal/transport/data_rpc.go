@@ -25,6 +25,12 @@ type PayloadReceiver interface {
 	AcceptPayload(PayloadLease) error
 }
 
+type SharedPayloadReceiver interface {
+	PayloadReceiver
+	SharedPayloadSlot() bool
+	MarkPayloadSlotUnavailable()
+}
+
 type PreparedPayload interface {
 	CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error
 	Close()
@@ -37,7 +43,7 @@ type WritablePayload interface {
 }
 
 type payloadAllocator interface {
-	AcquirePayload(uint32) (WritablePayload, error)
+	AcquirePayload(uint32, bool) (WritablePayload, error)
 }
 
 type PayloadPoolUsage struct {
@@ -97,6 +103,13 @@ func NewDataRPC(tcp, rdma Backend) *DataRPC {
 	return &DataRPC{tcp: tcp, rdma: rdma, retryAt: make(map[Endpoint]time.Time)}
 }
 
+func (d *DataRPC) PayloadPoolCapacity() uint32 {
+	if pool, ok := d.rdma.(PayloadPoolReporter); ok {
+		return pool.PayloadPoolUsage().Capacity
+	}
+	return 0
+}
+
 func (d *DataRPC) Supports(endpoints []Endpoint) bool {
 	for _, endpoint := range endpoints {
 		if (endpoint.Transport == TCP && d.tcp != nil) || (endpoint.Transport == RDMA && d.rdma != nil) {
@@ -113,12 +126,12 @@ func (d *DataRPC) PreparePayload(data []byte) PreparedPayload {
 	return nil
 }
 
-func (d *DataRPC) AcquirePayload(size uint32) (WritablePayload, error) {
+func (d *DataRPC) AcquirePayload(size uint32, shared bool) (WritablePayload, error) {
 	backend, ok := d.rdma.(payloadAllocator)
 	if !ok {
 		return nil, ErrNoEndpoint
 	}
-	return backend.AcquirePayload(size)
+	return backend.AcquirePayload(size, shared)
 }
 
 func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, method string, request, response proto.Message) error {

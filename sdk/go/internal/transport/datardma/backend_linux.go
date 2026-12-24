@@ -81,22 +81,22 @@ func (b *backend) PreparePayload(data []byte) transport.PreparedPayload {
 	if len(data) == 0 {
 		return nil
 	}
-	payload, err := b.acquirePayload(uint32(len(data)), data)
+	payload, err := b.acquirePayload(uint32(len(data)), data, false)
 	if err != nil {
 		return nil
 	}
 	return payload
 }
 
-func (b *backend) AcquirePayload(size uint32) (transport.WritablePayload, error) {
-	payload, err := b.acquirePayload(size, nil)
+func (b *backend) AcquirePayload(size uint32, shared bool) (transport.WritablePayload, error) {
+	payload, err := b.acquirePayload(size, nil, shared)
 	if err != nil {
 		return nil, err
 	}
 	return payload, nil
 }
 
-func (b *backend) acquirePayload(size uint32, data []byte) (*preparedPayload, error) {
+func (b *backend) acquirePayload(size uint32, data []byte, shared bool) (*preparedPayload, error) {
 	b.mu.Lock()
 	if b.closing {
 		b.mu.Unlock()
@@ -107,7 +107,9 @@ func (b *backend) acquirePayload(size uint32, data []byte) (*preparedPayload, er
 	defer b.active.Done()
 	var payload *C.omni_rdma_payload
 	var status C.int
-	if data == nil {
+	if shared {
+		status = C.omni_rdma_alloc_shared_payload(b.client, C.size_t(size), &payload)
+	} else if data == nil {
 		status = C.omni_rdma_alloc_payload(b.client, C.size_t(size), &payload)
 	} else {
 		status = C.omni_rdma_copy_payload(b.client, unsafe.Pointer(&data[0]), C.size_t(size), &payload)
@@ -165,9 +167,10 @@ func (p *replyPayload) Close() {
 }
 
 type callResult struct {
-	data    []byte
-	payload *replyPayload
-	err     error
+	data            []byte
+	payload         *replyPayload
+	err             error
+	slotUnavailable bool
 }
 
 func (b *backend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
@@ -225,6 +228,8 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 		return err
 	}
 	receiver, zeroCopy := response.(transport.PayloadReceiver)
+	shared, _ := receiver.(transport.SharedPayloadReceiver)
+	sharedReply := shared != nil && shared.SharedPayloadSlot()
 	completed := make(chan callResult)
 	go func() {
 		defer finish()
@@ -238,7 +243,7 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 			return
 		}
 		millis := uint32(math.Min(math.Ceil(float64(remaining)/float64(time.Millisecond)), math.MaxUint32))
-		result := b.call(host, uint16(port), service, method, payload, external, millis, zeroCopy)
+		result := b.call(host, uint16(port), service, method, payload, external, millis, zeroCopy, sharedReply)
 		select {
 		case completed <- result:
 		case <-ctx.Done():
@@ -272,11 +277,14 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 				return err
 			}
 		}
+		if sharedReply && result.slotUnavailable {
+			shared.MarkPayloadSlotUnavailable()
+		}
 		return nil
 	}
 }
 
-func (b *backend) call(host string, port uint16, service, method string, payload []byte, external *C.omni_rdma_payload, millis uint32, zeroCopy bool) callResult {
+func (b *backend) call(host string, port uint16, service, method string, payload []byte, external *C.omni_rdma_payload, millis uint32, zeroCopy, sharedReply bool) callResult {
 	nativeHost, nativeService, nativeMethod := C.CString(host), C.CString(service), C.CString(method)
 	defer C.free(unsafe.Pointer(nativeHost))
 	defer C.free(unsafe.Pointer(nativeService))
@@ -292,8 +300,15 @@ func (b *backend) call(host string, port uint16, service, method string, payload
 	if zeroCopy {
 		leaseOut = &lease
 	}
-	status := C.omni_rdma_call_with_payload(b.client, nativeHost, C.uint16_t(port), nativeService, nativeMethod,
-		input, C.size_t(len(payload)), external, C.uint32_t(millis), &output, &size, leaseOut)
+	var status C.int
+	var slotUnavailable C.int
+	if sharedReply {
+		status = C.omni_rdma_call_with_shared_reply(b.client, nativeHost, C.uint16_t(port), nativeService, nativeMethod,
+			input, C.size_t(len(payload)), C.uint32_t(millis), &output, &size, leaseOut, &slotUnavailable)
+	} else {
+		status = C.omni_rdma_call_with_payload(b.client, nativeHost, C.uint16_t(port), nativeService, nativeMethod,
+			input, C.size_t(len(payload)), external, C.uint32_t(millis), &output, &size, leaseOut)
+	}
 	defer C.omni_rdma_free(output)
 	switch status {
 	case C.OMNI_RDMA_OK:
@@ -301,7 +316,7 @@ func (b *backend) call(host string, port uint16, service, method string, payload
 			C.omni_rdma_release_payload(lease)
 			return callResult{err: ErrUnknown}
 		}
-		result := callResult{data: C.GoBytes(output, C.int(size))}
+		result := callResult{data: C.GoBytes(output, C.int(size)), slotUnavailable: slotUnavailable != 0}
 		if lease != nil {
 			result.payload = &replyPayload{ref: lease}
 		}

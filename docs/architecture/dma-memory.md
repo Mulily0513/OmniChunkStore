@@ -241,10 +241,15 @@ operations to drop their in-flight references or re-expose writable memory.
 
 `NativePayloadSlots` controls the single registered region (2–32 4 MiB slots,
 8 by default). One slot is reserved for reads and another for writes; the
-remaining slots are shared. Exhausted write lease acquisition returns
-`ErrUnavailable` rather than waiting on memory or registering a new region.
-The SDK admits up to `NativePayloadSlots - 1` simultaneous read leases. Its
-ordinary APIs retain bounded compatibility paths.
+remaining slots are shared. Previously, long-lived callers could use their
+direction's reserved slot. Now `NativePageLeaseClient.ReadPageLease` and
+`NativeWriteBuilderClient.AcquireWriteBuilder` use only shared slots. Short
+reads prefer the read reservation; packing and ordinary SDK write preparation
+can use the write reservation. The SDK owns admission, does not wait for a
+slot or register another region, and keeps bounded compatibility paths.
+The caller can derive its long-lived page budget from `SharedReadLeaseSlots`;
+JuiceFS uses half of that capacity, rounded down. This leaves a protected
+short-I/O path, not a guarantee of zero-copy for every concurrent request.
 
 `TransferableReadLease.TakeBytes` moves the read-only memory and release
 responsibility to one new owner, rather than extending the lifetime of a
@@ -552,7 +557,7 @@ traffic, recovery from Payload admission rejection on the same connection,
 or physical hardware completion ordering.
 Physical RNIC + NVMe testing is still needed to validate hardware DMA,
 IOMMU/NUMA behavior, and throughput and CPU trends; WSL uses software RDMA
-and files. JuiceFS can now transfer a large `ReadLease` into a short-lived
+and files. JuiceFS can transfer a large `ReadPageLease` result into a short-lived
 VFS Page; it retains `ReadAt` for paths needing writable buffers and copies
 into ordinary Pages when admitting data to the long-lived block cache.
 Kernel zero-copy is outside the scope of the Native lease design.

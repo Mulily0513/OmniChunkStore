@@ -77,6 +77,7 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 	checkImmutableReadLeases(t, ctx, cfg, refs.Live, payload)
 	if !restart && os.Getenv("OMNISTORE_E2E_REQUIRE_SPLIT") == "1" {
 		checkImmutableWriteLease(t, ctx, cfg, payload)
+		checkPageLeaseReservations(t, ctx, cfg, refs.Live, payload)
 	}
 	if restart {
 		if err := client.DeleteChunk(ctx, refs.Live); err != nil {
@@ -84,6 +85,79 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		}
 		if _, err := client.StatChunk(ctx, refs.Live); !errors.Is(err, omnistore.ErrNotFound) {
 			t.Fatalf("deleted native data remains visible after restart: %v", err)
+		}
+	}
+}
+
+func checkPageLeaseReservations(t *testing.T, ctx context.Context, cfg omnistore.Config, ref omnistore.NativeChunkRef, payload []byte) {
+	t.Helper()
+	cfg.NativePayloadSlots = 4
+	client, err := omnistore.NewNative(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	reader := client.(omnistore.NativePageLeaseClient)
+	if shared := reader.SharedReadLeaseSlots(); shared != 2 {
+		t.Fatalf("shared slots = %d; want 2", shared)
+	}
+	const size = 1 << 20
+	var retained [][]byte
+	for index := 0; index < 3; index++ {
+		lease, err := reader.ReadPageLease(ctx, ref, uint32(index), size)
+		if err != nil || lease == nil {
+			t.Fatalf("page lease %d: %v", index, err)
+		}
+		defer lease.Close()
+		if lease.NativeBacked() != (index < 2) {
+			t.Fatalf("page lease %d used the wrong reservation", index)
+		}
+		if lease.NativeSlotUnavailable() != (index == 2) {
+			t.Fatalf("page lease %d reported unexpected slot availability", index)
+		}
+		data, release, err := lease.TakeBytes()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if index == 2 {
+			release()
+		}
+		retained = append(retained, data)
+	}
+	short, err := client.(omnistore.NativeLeaseClient).ReadLease(ctx, ref, 0, size)
+	if err != nil || short == nil {
+		t.Fatalf("short read under shared-slot pressure: %v", err)
+	}
+	defer short.Close()
+	if !short.(omnistore.PageReadLease).NativeBacked() {
+		t.Fatal("short read did not use its reserved Native slot")
+	}
+	writer := client.(omnistore.NativeWriteBuilderClient)
+	if rejected, err := writer.AcquireWriteBuilder(ctx, size); !errors.Is(err, omnistore.ErrUnavailable) || rejected != nil {
+		if rejected != nil {
+			rejected.Close()
+		}
+		t.Fatalf("long-lived write builder used a reserved slot: %v", err)
+	}
+	write, err := writer.AcquireWriteBuffer(ctx, size)
+	if err != nil {
+		t.Fatalf("write under read-slot pressure: %v", err)
+	}
+	defer write.Close()
+	if err := write.WithWritableBytes(func(data []byte) error { copy(data, payload[:size]); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	written, err := writer.PutChunkLease(ctx, ref.PoolID, write, size)
+	if err != nil || written.ChunkID == 0 {
+		t.Fatalf("write with read slots held: %+v %v", written, err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for index, data := range retained {
+		if !bytes.Equal(data, payload[index:index+size]) {
+			t.Fatalf("page data changed after client close: %d", index)
 		}
 	}
 }

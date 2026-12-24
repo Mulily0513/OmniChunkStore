@@ -57,6 +57,18 @@ type TransferableReadLease interface {
 	TakeBytes() (data []byte, release func(), err error)
 }
 
+type PageReadLease interface {
+	TransferableReadLease
+	NativeBacked() bool
+	NativeSlotUnavailable() bool
+}
+
+type NativePageLeaseClient interface {
+	NativeClient
+	SharedReadLeaseSlots() int
+	ReadPageLease(ctx context.Context, ref NativeChunkRef, offset, length uint32) (PageReadLease, error)
+}
+
 func nativePayloadSlots(cfg Config) int {
 	if cfg.NativePayloadSlots == 0 {
 		return 8
@@ -65,11 +77,20 @@ func nativePayloadSlots(cfg Config) int {
 }
 
 type chunkReadLease struct {
-	mu      sync.RWMutex
-	payload transport.PayloadLease
-	data    []byte
-	closed  bool
-	release func()
+	mu              sync.RWMutex
+	payload         transport.PayloadLease
+	data            []byte
+	closed          bool
+	release         func()
+	slotUnavailable bool
+}
+
+func (l *chunkReadLease) NativeSlotUnavailable() bool { return l.slotUnavailable }
+
+func (l *chunkReadLease) NativeBacked() bool {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	return l.payload != nil
 }
 
 func (l *chunkReadLease) WithBytes(use func([]byte) error) error {
@@ -179,14 +200,27 @@ func (lease *chunkWriteLease) Close() {
 	}
 }
 
+type NativeWriteBuilderClient interface {
+	NativeWriteLeaseClient
+	AcquireWriteBuilder(ctx context.Context, size uint32) (ChunkWriteLease, error)
+}
+
 func (c *nativeClient) AcquireWriteBuffer(ctx context.Context, size uint32) (ChunkWriteLease, error) {
+	return c.acquireWriteBuffer(ctx, size, false)
+}
+
+func (c *nativeClient) AcquireWriteBuilder(ctx context.Context, size uint32) (ChunkWriteLease, error) {
+	return c.acquireWriteBuffer(ctx, size, true)
+}
+
+func (c *nativeClient) acquireWriteBuffer(ctx context.Context, size uint32, shared bool) (ChunkWriteLease, error) {
 	if size == 0 || size > MaxChunkSize {
 		return nil, ErrInvalidArgument
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	payload, err := c.base.transport.AcquirePayload(size)
+	payload, err := c.base.transport.AcquirePayload(size, shared)
 	if errors.Is(err, transport.ErrNoEndpoint) {
 		return nil, ErrUnsupported
 	}
@@ -340,10 +374,16 @@ type nativeReply interface {
 
 type nativeReadReplyInto struct {
 	datapb.NativeChunkReply
-	destination []byte
-	payload     transport.PayloadLease
-	limit       int
+	destination     []byte
+	payload         transport.PayloadLease
+	limit           int
+	sharedSlot      bool
+	slotUnavailable bool
 }
+
+func (r *nativeReadReplyInto) SharedPayloadSlot() bool { return r.sharedSlot }
+
+func (r *nativeReadReplyInto) MarkPayloadSlotUnavailable() { r.slotUnavailable = true }
 
 func (r *nativeReadReplyInto) Reset() {
 	r.NativeChunkReply.Reset()
@@ -470,11 +510,35 @@ func (c *nativeClient) ReadAt(ctx context.Context, ref NativeChunkRef, offset ui
 	if uint64(offset)+uint64(len(dst)) > uint64(MaxChunkSize) {
 		return 0, ErrOutOfRange
 	}
-	_, size, err := c.readChunk(ctx, ref, offset, uint32(len(dst)), dst[:len(dst):len(dst)])
+	_, size, err := c.readChunk(ctx, ref, offset, uint32(len(dst)), dst[:len(dst):len(dst)], false)
 	return size, err
 }
 
 func (c *nativeClient) ReadLease(ctx context.Context, ref NativeChunkRef, offset, length uint32) (ChunkReadLease, error) {
+	lease, err := c.readLease(ctx, ref, offset, length, false)
+	if lease == nil {
+		return nil, err
+	}
+	return lease, err
+}
+
+func (c *nativeClient) SharedReadLeaseSlots() int {
+	capacity := int(c.base.transport.PayloadPoolCapacity())
+	if capacity <= 2 {
+		return 0
+	}
+	return capacity - 2
+}
+
+func (c *nativeClient) ReadPageLease(ctx context.Context, ref NativeChunkRef, offset, length uint32) (PageReadLease, error) {
+	lease, err := c.readLease(ctx, ref, offset, length, true)
+	if lease == nil {
+		return nil, err
+	}
+	return lease, err
+}
+
+func (c *nativeClient) readLease(ctx context.Context, ref NativeChunkRef, offset, length uint32, shared bool) (*chunkReadLease, error) {
 	if !validNativeRef(ref) {
 		return nil, ErrInvalidArgument
 	}
@@ -493,7 +557,7 @@ func (c *nativeClient) ReadLease(ctx context.Context, ref NativeChunkRef, offset
 			break
 		}
 	}
-	lease, _, err := c.readChunk(ctx, ref, offset, length, nil)
+	lease, _, err := c.readChunk(ctx, ref, offset, length, nil, shared)
 	if lease == nil {
 		atomic.AddInt32(&c.readLeases, -1)
 		return nil, err
@@ -502,7 +566,7 @@ func (c *nativeClient) ReadLease(ctx context.Context, ref NativeChunkRef, offset
 	return lease, err
 }
 
-func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset, length uint32, dst []byte) (*chunkReadLease, int, error) {
+func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset, length uint32, dst []byte, shared bool) (*chunkReadLease, int, error) {
 	if length == 0 {
 		return nil, 0, nil
 	}
@@ -517,7 +581,7 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 		*retries, err = immutable.FirstReply(ctx, targets, func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
 			request.Offset, request.Length = uint64(offset), uint64(length)
-			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length)}
+			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length), sharedSlot: shared}
 			if err := c.call(ctx, target, request, &reply, operation, "read"); err != nil {
 				if reply.payload != nil {
 					reply.payload.Close()
@@ -533,7 +597,7 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 			}
 			size = uint64(len(data))
 			if dst == nil {
-				lease = &chunkReadLease{payload: reply.payload, data: reply.Data}
+				lease = &chunkReadLease{payload: reply.payload, data: reply.Data, slotUnavailable: reply.slotUnavailable}
 				if reply.payload != nil {
 					c.base.metrics.observePayloadPath(payloadReadLease, len(data))
 				}
