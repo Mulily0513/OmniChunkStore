@@ -127,13 +127,14 @@ struct omni_rdma_client {
           });
     }
 
-    void run(std::promise<int> ready) noexcept {
+    void run(std::promise<int> ready, unsigned slots) noexcept {
         std::shared_ptr<msg::rdma::client> core;
         try {
             boost::property_tree::ptree settings;
             auto options = msg::rdma::client::make_options(settings);
             options->shutdown_timeout = std::chrono::seconds(2);
-            core = std::make_shared<msg::rdma::client>("native", nullptr, std::move(options));
+            core = std::make_shared<msg::rdma::client>("native", nullptr, std::move(options),
+                SPDK_ENV_SOCKET_ID_ANY, nullptr, slots);
             core->start();
             payloads = core->native_payloads();
             ready.set_value(OMNI_RDMA_OK);
@@ -172,13 +173,18 @@ struct omni_rdma_client {
 };
 
 extern "C" int omni_rdma_create(omni_rdma_client** client) {
+    return omni_rdma_create_with_slots(client, msg::rdma::native_payload_pool::slot_count);
+}
+
+extern "C" int omni_rdma_create_with_slots(omni_rdma_client** client, unsigned slots) {
     if (!client) return OMNI_RDMA_INVALID;
     *client = nullptr;
+    if (slots < 2 || slots > msg::rdma::native_payload_pool::max_slot_count) return OMNI_RDMA_INVALID;
     try {
         auto instance = std::make_unique<omni_rdma_client>();
         std::promise<int> ready;
         auto status = ready.get_future();
-        instance->worker = std::thread(&omni_rdma_client::run, instance.get(), std::move(ready));
+        instance->worker = std::thread(&omni_rdma_client::run, instance.get(), std::move(ready), slots);
         const auto code = status.get();
         if (code != OMNI_RDMA_OK) {
             instance->worker.join();
@@ -269,22 +275,47 @@ extern "C" int omni_rdma_call(omni_rdma_client* client, const char* address, uin
                                      nullptr, timeout_ms, output, output_size, nullptr);
 }
 
-extern "C" int omni_rdma_copy_payload(omni_rdma_client* client, const void* data, size_t size,
-                                     omni_rdma_payload** payload) {
+extern "C" int omni_rdma_alloc_payload(omni_rdma_client* client, size_t size, omni_rdma_payload** payload) {
     if (!payload) return OMNI_RDMA_INVALID;
     *payload = nullptr;
-    if (!client || !data || !size || size > msg::rdma::native_payload_pool::slot_size) return OMNI_RDMA_INVALID;
+    if (!client || !size || size > msg::rdma::native_payload_pool::slot_size) return OMNI_RDMA_INVALID;
     try {
         auto pool = client->payloads;
         if (!pool) return OMNI_RDMA_UNAVAILABLE;
-        auto slot = pool->acquire(size);
+        auto slot = pool->acquire(size, true);
         if (!slot) return OMNI_RDMA_NOT_SENT;
-        std::memcpy(slot.get(), data, size);
         *payload = new omni_rdma_payload{std::move(pool), std::move(slot), size};
         return OMNI_RDMA_OK;
     } catch (...) {
         return OMNI_RDMA_NOT_SENT;
     }
+}
+
+extern "C" int omni_rdma_get_pool_usage(const omni_rdma_client* client, omni_rdma_pool_usage* usage) {
+    if (!client || !usage) return OMNI_RDMA_INVALID;
+    if (!client->payloads) return OMNI_RDMA_UNAVAILABLE;
+    auto snapshot = client->payloads->stats();
+    *usage = {snapshot.capacity, snapshot.free, snapshot.peak, snapshot.reads, snapshot.writes,
+              snapshot.read_failures, snapshot.write_failures};
+    return OMNI_RDMA_OK;
+}
+
+extern "C" int omni_rdma_copy_payload(omni_rdma_client* client, const void* data, size_t size,
+                                     omni_rdma_payload** payload) {
+    if (!data) return OMNI_RDMA_INVALID;
+    auto status = omni_rdma_alloc_payload(client, size, payload);
+    if (status == OMNI_RDMA_OK) std::memcpy(omni_rdma_writable_payload(*payload), data, size);
+    return status;
+}
+
+extern "C" void* omni_rdma_writable_payload(omni_rdma_payload* payload) {
+    return payload ? const_cast<char*>(payload->bytes.get()) : nullptr;
+}
+
+extern "C" int omni_rdma_shrink_payload(omni_rdma_payload* payload, size_t size) {
+    if (!payload || !size || size > payload->size) return OMNI_RDMA_INVALID;
+    payload->size = size;
+    return OMNI_RDMA_OK;
 }
 
 extern "C" const void* omni_rdma_payload_data(const omni_rdma_payload* payload, size_t* size) {

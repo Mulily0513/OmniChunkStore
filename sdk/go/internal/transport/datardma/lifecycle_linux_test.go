@@ -275,11 +275,18 @@ func TestLivePreparedPayloadCancellation(t *testing.T) {
 		&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{}); err != nil {
 		t.Fatal(err)
 	}
-	prepared := backend.PreparePayload(make([]byte, 4*1024*1024))
-	if prepared == nil {
-		t.Fatal("could not acquire a Native payload slot")
+	prepared, err := backend.AcquirePayload(4 * 1024 * 1024)
+	if err != nil {
+		t.Fatalf("could not acquire a Native payload slot: %v", err)
 	}
 	defer prepared.Close()
+	data := prepared.Bytes()
+	for index := range data {
+		data[index] = byte(index)
+	}
+	if !prepared.Seal(uint32(len(data))) {
+		t.Fatal("could not seal the allocated Native slot")
+	}
 	if err := peer.Signal(syscall.SIGSTOP); err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +313,7 @@ func TestLivePreparedPayloadCancellation(t *testing.T) {
 		t.Fatal("prepared call blocked on cancellation")
 	}
 	prepared.Close()
-	for index := 0; index < 7; index++ {
+	for index := 0; index < 6; index++ {
 		slot := backend.PreparePayload([]byte{byte(index)})
 		if slot == nil {
 			t.Fatalf("free slot %d unavailable", index)

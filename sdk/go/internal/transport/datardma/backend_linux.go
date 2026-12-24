@@ -38,8 +38,12 @@ type backend struct {
 }
 
 func New(timeout time.Duration) (transport.Backend, error) {
+	return NewWithSlots(timeout, 8)
+}
+
+func NewWithSlots(timeout time.Duration, slots int) (transport.Backend, error) {
 	var client *C.omni_rdma_client
-	if result := C.omni_rdma_create(&client); result != C.OMNI_RDMA_OK {
+	if result := C.omni_rdma_create_with_slots(&client, C.uint(slots)); result != C.OMNI_RDMA_OK {
 		if result == C.OMNI_RDMA_UNAVAILABLE {
 			return nil, ErrUnavailable
 		}
@@ -49,6 +53,20 @@ func New(timeout time.Duration) (transport.Backend, error) {
 		timeout = 30 * time.Second
 	}
 	return &backend{client: client, timeout: timeout, closed: make(chan struct{})}, nil
+}
+
+func (b *backend) PayloadPoolUsage() transport.PayloadPoolUsage {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var snapshot C.omni_rdma_pool_usage
+	if b.closing || C.omni_rdma_get_pool_usage(b.client, &snapshot) != C.OMNI_RDMA_OK {
+		return transport.PayloadPoolUsage{}
+	}
+	return transport.PayloadPoolUsage{
+		Capacity: uint32(snapshot.capacity), Free: uint32(snapshot.free_slots), Peak: uint32(snapshot.peak),
+		Reads: uint32(snapshot.reads), Writes: uint32(snapshot.writes),
+		ReadFailures: uint64(snapshot.read_failures), WriteFailures: uint64(snapshot.write_failures),
+	}
 }
 
 type preparedPayload struct {
@@ -63,19 +81,51 @@ func (b *backend) PreparePayload(data []byte) transport.PreparedPayload {
 	if len(data) == 0 {
 		return nil
 	}
+	payload, err := b.acquirePayload(uint32(len(data)), data)
+	if err != nil {
+		return nil
+	}
+	return payload
+}
+
+func (b *backend) AcquirePayload(size uint32) (transport.WritablePayload, error) {
+	payload, err := b.acquirePayload(size, nil)
+	if err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+func (b *backend) acquirePayload(size uint32, data []byte) (*preparedPayload, error) {
 	b.mu.Lock()
 	if b.closing {
 		b.mu.Unlock()
-		return nil
+		return nil, ErrUnavailable
 	}
 	b.active.Add(1)
 	b.mu.Unlock()
 	defer b.active.Done()
 	var payload *C.omni_rdma_payload
-	if C.omni_rdma_copy_payload(b.client, unsafe.Pointer(&data[0]), C.size_t(len(data)), &payload) != C.OMNI_RDMA_OK {
-		return nil
+	var status C.int
+	if data == nil {
+		status = C.omni_rdma_alloc_payload(b.client, C.size_t(size), &payload)
+	} else {
+		status = C.omni_rdma_copy_payload(b.client, unsafe.Pointer(&data[0]), C.size_t(size), &payload)
 	}
-	return &preparedPayload{backend: b, payload: payload, refs: 1}
+	if status != C.OMNI_RDMA_OK {
+		return nil, ErrUnavailable
+	}
+	return &preparedPayload{backend: b, payload: payload, refs: 1}, nil
+}
+
+func (p *preparedPayload) Bytes() []byte {
+	var size C.size_t
+	C.omni_rdma_payload_data(p.payload, &size)
+	return unsafe.Slice((*byte)(C.omni_rdma_writable_payload(p.payload)), int(size))
+}
+
+func (p *preparedPayload) Seal(size uint32) bool {
+	return C.omni_rdma_shrink_payload(p.payload, C.size_t(size)) == C.OMNI_RDMA_OK
 }
 
 func (p *preparedPayload) release() {

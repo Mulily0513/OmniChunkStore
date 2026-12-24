@@ -75,6 +75,9 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 	}
 	checkImmutableRead(t, ctx, client, refs.Live, payload)
 	checkImmutableReadLeases(t, ctx, cfg, refs.Live, payload)
+	if !restart && os.Getenv("OMNISTORE_E2E_REQUIRE_SPLIT") == "1" {
+		checkImmutableWriteLease(t, ctx, cfg, payload)
+	}
 	if restart {
 		if err := client.DeleteChunk(ctx, refs.Live); err != nil {
 			t.Fatal(err)
@@ -116,7 +119,8 @@ func checkImmutableReadLeases(t *testing.T, ctx context.Context, cfg omnistore.C
 	}
 	var leases []omnistore.ChunkReadLease
 	const leaseSize = 1024*1024 + 19
-	for index := 0; index < 8; index++ {
+	const readLimit = 7
+	for index := 0; index < readLimit; index++ {
 		lease, err := reader.ReadLease(ctx, ref, uint32(index), leaseSize)
 		if err != nil || lease == nil {
 			t.Fatalf("read lease %d: %v", index, err)
@@ -159,14 +163,37 @@ func checkImmutableReadLeases(t *testing.T, ctx context.Context, cfg omnistore.C
 				}
 			}
 		}
-		if leasedBytes != 9*leaseSize {
-			t.Fatalf("native read leased bytes: got %.0f, want %d", leasedBytes, 9*leaseSize)
+		if leasedBytes != (readLimit+1)*leaseSize {
+			t.Fatalf("native read leased bytes: got %.0f, want %d", leasedBytes, (readLimit+1)*leaseSize)
+		}
+		writer := client.(omnistore.NativeWriteLeaseClient)
+		reserved, err := writer.AcquireWriteBuffer(ctx, 1)
+		if err != nil {
+			t.Fatalf("read leases starved the writer: %v", err)
+		}
+		defer reserved.Close()
+		extra, err := writer.AcquireWriteBuffer(ctx, 1)
+		if extra != nil {
+			extra.Close()
+		}
+		if extra != nil || !errors.Is(err, omnistore.ErrUnavailable) {
+			t.Fatalf("write lease limit: %v", err)
 		}
 	}
+	retained, release, err := leases[0].(omnistore.TransferableReadLease).TakeBytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	leases[0].Close()
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
-	for index, lease := range leases {
+	if !bytes.Equal(retained, payload[:leaseSize]) {
+		t.Fatal("transferred read lease corrupted after closing client")
+	}
+	for index, lease := range leases[1:] {
+		index++
 		if err := lease.WithBytes(func(data []byte) error {
 			if !bytes.Equal(data, payload[index:index+leaseSize]) {
 				t.Fatalf("read lease %d: stale or corrupt bytes after closing client", index)
@@ -179,6 +206,65 @@ func checkImmutableReadLeases(t *testing.T, ctx context.Context, cfg omnistore.C
 		if err := lease.WithBytes(func([]byte) error { return nil }); !errors.Is(err, omnistore.ErrInvalidArgument) {
 			t.Fatalf("closed read lease still usable: %v", err)
 		}
+	}
+}
+
+func checkImmutableWriteLease(t *testing.T, ctx context.Context, cfg omnistore.Config, payload []byte) {
+	t.Helper()
+	registry := prometheus.NewRegistry()
+	cfg.MetricsRegisterer = registry
+	cfg.NativePayloadSlots = 3
+	client, err := omnistore.NewNative(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	writer := client.(omnistore.NativeWriteLeaseClient)
+	lease, err := writer.AcquireWriteBuffer(ctx, uint32(len(payload)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	if err := lease.WithWritableBytes(func(data []byte) error { copy(data, payload); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	var registered omnistore.NativeChunkRef
+	ref, err := writer.PutChunkLeaseWithIntent(ctx, 2, lease, uint32(len(payload)-19), func(_ context.Context, attempt omnistore.NativeWriteAttempt) error {
+		registered = attempt.Ref
+		if attempt.OSDIDs[0] == attempt.OSDIDs[1] || attempt.OSDIDs[1] == attempt.OSDIDs[2] || attempt.OSDIDs[0] == attempt.OSDIDs[2] {
+			t.Errorf("duplicate replica in intent: %+v", attempt)
+		}
+		return nil
+	})
+	if err != nil || ref != registered || ref.ChunkID == 0 {
+		t.Fatalf("lease put did not commit registered intent: %+v %+v %v", ref, registered, err)
+	}
+	if err := lease.WithWritableBytes(func([]byte) error { return nil }); !errors.Is(err, omnistore.ErrInvalidArgument) {
+		t.Fatalf("submitted lease still writable: %v", err)
+	}
+	checkImmutableRead(t, ctx, client, ref, payload[:len(payload)-19])
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var copied, leased float64
+	for _, family := range families {
+		if family.GetName() != "omnistore_sdk_payload_path_bytes_total" {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			for _, label := range metric.GetLabel() {
+				switch label.GetValue() {
+				case "native_prepare_copy":
+					copied = metric.GetCounter().GetValue()
+				case "native_write_lease":
+					leased = metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if copied != 0 || leased != float64(len(payload)-19) {
+		t.Fatalf("lease write: copied=%.0f leased=%.0f", copied, leased)
 	}
 }
 

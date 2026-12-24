@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"omnistorage/sdk/go/internal/transport"
 )
 
 // sdkMetrics is deliberately private: the SDK emits bounded, reusable metric
@@ -16,6 +17,7 @@ const (
 	payloadNativeCopy = iota
 	payloadReadInto
 	payloadReadLease
+	payloadWriteLease
 	payloadPathCount
 )
 
@@ -29,6 +31,42 @@ type sdkMetrics struct {
 	bytes               *prometheus.CounterVec
 	requestSize         *prometheus.HistogramVec
 	retries             *prometheus.CounterVec
+}
+
+type nativePoolMetrics struct {
+	pool     transport.PayloadPoolReporter
+	slots    *prometheus.Desc
+	leases   *prometheus.Desc
+	rejected *prometheus.Desc
+}
+
+func newNativePoolMetrics(pool transport.PayloadPoolReporter) *nativePoolMetrics {
+	return &nativePoolMetrics{pool: pool,
+		slots:    prometheus.NewDesc("omnistore_sdk_native_pool_slots", "Registered 4 MiB payload slots by state.", []string{"state"}, nil),
+		leases:   prometheus.NewDesc("omnistore_sdk_native_pool_leases", "Native payload slots held by read or write owners.", []string{"operation"}, nil),
+		rejected: prometheus.NewDesc("omnistore_sdk_native_pool_allocation_failures_total", "Native payload allocation attempts rejected at capacity.", []string{"operation"}, nil),
+	}
+}
+
+func (metrics *nativePoolMetrics) Describe(out chan<- *prometheus.Desc) {
+	out <- metrics.slots
+	out <- metrics.leases
+	out <- metrics.rejected
+}
+
+func (metrics *nativePoolMetrics) Collect(out chan<- prometheus.Metric) {
+	usage := metrics.pool.PayloadPoolUsage()
+	if usage.Capacity == 0 {
+		return
+	}
+	out <- prometheus.MustNewConstMetric(metrics.slots, prometheus.GaugeValue, float64(usage.Capacity), "capacity")
+	out <- prometheus.MustNewConstMetric(metrics.slots, prometheus.GaugeValue, float64(usage.Free), "free")
+	out <- prometheus.MustNewConstMetric(metrics.slots, prometheus.GaugeValue, float64(usage.Capacity-usage.Free), "used")
+	out <- prometheus.MustNewConstMetric(metrics.slots, prometheus.GaugeValue, float64(usage.Peak), "peak")
+	out <- prometheus.MustNewConstMetric(metrics.leases, prometheus.GaugeValue, float64(usage.Reads), "read")
+	out <- prometheus.MustNewConstMetric(metrics.leases, prometheus.GaugeValue, float64(usage.Writes), "write")
+	out <- prometheus.MustNewConstMetric(metrics.rejected, prometheus.CounterValue, float64(usage.ReadFailures), "read")
+	out <- prometheus.MustNewConstMetric(metrics.rejected, prometheus.CounterValue, float64(usage.WriteFailures), "write")
 }
 
 func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
@@ -94,7 +132,7 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 		Namespace: "omnistore", Subsystem: "sdk", Name: "payload_path_bytes_total",
 		Help: "Immutable logical payload bytes copied or leased at the SDK boundary.",
 	}, []string{"stage"})
-	for index, stage := range [payloadPathCount]string{"native_prepare_copy", "go_read_into_copy", "native_read_lease"} {
+	for index, stage := range [payloadPathCount]string{"native_prepare_copy", "go_read_into_copy", "native_read_lease", "native_write_lease"} {
 		m.payloadOps[index] = payloadOps.WithLabelValues(stage)
 		m.payloadBytes[index] = payloadBytes.WithLabelValues(stage)
 	}

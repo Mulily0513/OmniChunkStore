@@ -442,7 +442,7 @@ int main() {
         using namespace msg::rdma;
         auto registered = native_payload_pool::create(pd);
         if (!registered) return 1;
-        auto slot = registered->acquire(native_payload_pool::slot_size);
+        auto slot = registered->acquire(native_payload_pool::slot_size, true);
         if (!slot) return 1;
         const auto* address = slot.get();
         *slot = 0x5a;
@@ -467,14 +467,15 @@ int main() {
         slot.reset();
         std::array<std::shared_ptr<char>, native_payload_pool::slot_count - 1> remaining;
         for (auto& held : remaining) {
-            held = registered->acquire(1);
+            held = registered->acquire(1, false);
             if (!held || held.get() == address) return 1;
         }
         replicas[0].reset();
         replicas[1].reset();
-        if (registered->acquire(1) || *address != 0x5a) return 1;
+        if (registered->acquire(1, true) || *address != 0x5a) return 1;
         replicas[2].reset();
-        auto recycled = registered->acquire(1);
+        if (registered->acquire(1, false)) return 1;
+        auto recycled = registered->acquire(1, true);
         if (!recycled || recycled.get() != address) return 1;
         registered->deregister();
         registered.reset();

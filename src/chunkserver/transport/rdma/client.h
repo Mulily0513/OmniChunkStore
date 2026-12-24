@@ -1002,7 +1002,7 @@ public:
                         const auto* controller = dynamic_cast<const msg::rpc_controller*>(req_it->second->ctrlr);
                         if (controller && controller->accepts_external_response() && _master->_native_payload_pool) {
                             auto& pool = *_master->_native_payload_pool;
-                            if (auto slot = pool.acquire(frame->payload_size))
+                            if (auto slot = pool.acquire(frame->payload_size, false))
                                 data->set_native_read_destination(std::move(slot), pool.local_key());
                         }
                         if (!data->fits_pool_capacity()) {
@@ -1409,7 +1409,8 @@ public:
     // Thread is passed by caller and must be released by caller
     client(std::string name, ::spdk_thread* thread, std::shared_ptr<options> opts,
            int sock_id = SPDK_ENV_SOCKET_ID_ANY,
-           std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {})
+           std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool = {},
+           unsigned native_slots = native_payload_pool::slot_count)
       : _opts{opts}
       , _dev{std::make_shared<device>()}
       , _pd{std::make_unique<protection_domain>(_dev, _opts->ep->device_name)}
@@ -1428,7 +1429,7 @@ public:
         _pd->value(), OMNISTORE_FMT_1("%1%_d", name),
         _opts->data_memory_pool_capacity,
         _opts->data_memory_pool_element_size, 0, _sock_id, std::move(payload_pool), _memory_backend)} {
-        if (!thread) _native_payload_pool = native_payload_pool::create(_pd->value());
+        if (!thread) _native_payload_pool = native_payload_pool::create(_pd->value(), native_slots);
     }
 
     std::shared_ptr<native_payload_pool> native_payloads() const noexcept { return _native_payload_pool; }

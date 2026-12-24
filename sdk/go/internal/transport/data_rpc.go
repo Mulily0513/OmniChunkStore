@@ -30,6 +30,25 @@ type PreparedPayload interface {
 	Close()
 }
 
+type WritablePayload interface {
+	PreparedPayload
+	Bytes() []byte
+	Seal(uint32) bool
+}
+
+type payloadAllocator interface {
+	AcquirePayload(uint32) (WritablePayload, error)
+}
+
+type PayloadPoolUsage struct {
+	Capacity, Free, Peak, Reads, Writes uint32
+	ReadFailures, WriteFailures         uint64
+}
+
+type PayloadPoolReporter interface {
+	PayloadPoolUsage() PayloadPoolUsage
+}
+
 type payloadPreparer interface {
 	PreparePayload(data []byte) PreparedPayload
 }
@@ -92,6 +111,14 @@ func (d *DataRPC) PreparePayload(data []byte) PreparedPayload {
 		return backend.PreparePayload(data)
 	}
 	return nil
+}
+
+func (d *DataRPC) AcquirePayload(size uint32) (WritablePayload, error) {
+	backend, ok := d.rdma.(payloadAllocator)
+	if !ok {
+		return nil, ErrNoEndpoint
+	}
+	return backend.AcquirePayload(size)
 }
 
 func (d *DataRPC) CallProto(ctx context.Context, endpoints []Endpoint, service, method string, request, response proto.Message) error {

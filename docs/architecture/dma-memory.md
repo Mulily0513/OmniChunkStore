@@ -102,7 +102,7 @@ READ SPDK read --> OSD Runtime DMA slot --> CRC32C --> requested payload view
 and owning reference. `from_dma` also retains the typed Runtime DMA lease and
 its offset. Protobuf itself encodes metadata only on the split path. The
 server does not allocate a second large RDMA or SPDK pool. The standalone
-Native client has no SPDK Runtime; it registers eight 4 MiB client slots once
+Native client has no SPDK Runtime; by default it registers eight 4 MiB client slots once
 in its PD, shared by prepared PUTs and contiguous reads. This registration is
 not used by any ChunkServer.
 
@@ -125,8 +125,8 @@ call `Close` even for a short read that returns both a lease and `io.EOF`.
 Treat the slice in `WithBytes` as read-only and do not retain it or close the
 same lease from inside the callback. A delivered lease remains valid after
 closing the client: QP destruction and MR deregistration end network access,
-while storage stays allocated until the last lease closes. At most eight
-outstanding nonempty reads can be borrowed per client; further `ReadLease`
+while storage stays allocated until the last lease closes. At most seven
+outstanding nonempty reads can be borrowed per default client; further `ReadLease`
 calls return `ErrUnavailable`. `ReadAt` can use bounded segmented decoding
 when the registered slots are busy. TCP, old peers and small reads can return
 a Go-backed lease with the same API and byte semantics.
@@ -228,6 +228,38 @@ SPDK teardown. The same rule applies if MR rollback fails during construction.
 
 ## Known copies and validation boundary
 
+### Native lease ownership at the caller boundary
+
+With `NativeWriteLeaseClient`, `AcquireWriteBuffer` returns a writable lease
+over a pre-registered Native slot. Fill it synchronously in `WithWritableBytes`;
+do not retain the slice. `PutChunkLease` or `PutChunkLeaseWithIntent` seals the
+initialized prefix and consumes the lease, including on a failed valid
+submission. The existing allocator, intent registration, CRC32C, retries and
+three durable ACKs are shared with `PutChunk`. Each replica holds a separate
+transport reference to the same slot. A cancelled Go call never forces Native
+operations to drop their in-flight references or re-expose writable memory.
+
+`NativePayloadSlots` controls the single registered region (2–32 4 MiB slots,
+8 by default). One slot is reserved for reads and another for writes; the
+remaining slots are shared. Exhausted write lease acquisition returns
+`ErrUnavailable` rather than waiting on memory or registering a new region.
+The SDK admits up to `NativePayloadSlots - 1` simultaneous read leases. Its
+ordinary APIs retain bounded compatibility paths.
+
+`TransferableReadLease.TakeBytes` moves the read-only memory and release
+responsibility to one new owner, rather than extending the lifetime of a
+`WithBytes` callback slice. The owner must release the returned memory after
+its last reader. Client close drains the QPs and deregisters the MR; application
+leases can keep the backing allocation alive until released. The SDK metrics
+distinguish writes submitted from an existing lease (`native_write_lease`)
+from copied Go slices (`native_prepare_copy`); only OSD transport metrics verify
+that an SDK lease used the negotiated wire fast path.
+
+The SDK also exposes registered capacity, free/used/peak slots, live slot
+owners by operation and native allocation rejections. Each slot is 4 MiB;
+these counts describe Native registered memory, not Go heap or OSD DMA pool
+usage. There is no allocation-wait queue: acquisition returns immediately.
+
 TCP preserves its segmented replies and legacy requests. Legacy RDMA requests
 still materialize the Protobuf field and copy into an aligned DMA slot. Legacy
 RDMA replies still encode into transport storage. If no permitted MR covers a
@@ -303,7 +335,7 @@ not a sustained-load, tail-latency or hardware benchmark.
 | Max observed OSD DMA peak, bytes | 8,396,800 | 4,198,400 |
 | OSD DMA allocation failures | 0 | 0 |
 
-The Native slot region reserves 32 MiB per RDMA client, outside the OSD DMA
+The default Native slot region reserves 32 MiB per RDMA client, outside the OSD DMA
 peak. Parallel software tests may reach a higher peak than this sequential
 run. Raw logs and samples are in `bench-baseline.xaniQK/` and
 `bench-current.MOaOvk/` under the WSL experiment directory
@@ -520,8 +552,48 @@ traffic, recovery from Payload admission rejection on the same connection,
 or physical hardware completion ordering.
 Physical RNIC + NVMe testing is still needed to validate hardware DMA,
 IOMMU/NUMA behavior, and throughput and CPU trends; WSL uses software RDMA
-and files. JuiceFS still uses `ReadAt`. A future integration can borrow large
-physical chunks via `ReadLease`, consume the range synchronously while the
-lease is held, and retain `ReadAt` for paths needing writable or long-lived
-page buffers. Packing, FUSE page management, and kernel zero-copy are out of
-scope here.
+and files. JuiceFS can now transfer a large `ReadLease` into a short-lived
+VFS Page; it retains `ReadAt` for paths needing writable buffers and copies
+into ordinary Pages when admitting data to the long-lived block cache.
+Kernel zero-copy is outside the scope of the Native lease design.
+
+## TCP + SPDK io_uring boundary
+
+TCP reuses the OSD read attachment for large responses and sends it as a
+segment, avoiding an extra user-space frame assembly copy. It still uses
+ordinary kernel sockets; it does not bypass the kernel or make the TCP
+send/receive path zero-copy. Incoming TCP immutable writes decode a Protobuf
+body and copy into the aligned PG DMA buffer. SPDK io_uring submits that
+buffer without another application-side payload staging copy on the aligned
+path, but the bdev uses Linux I/O, not direct SPDK PCIe NVMe access. Neither
+this backend nor the TCP segment optimization warrants an end-to-end
+zero-copy claim.
+
+The three-replica TCP + io_uring run `juicefs-rdma.JWJMgU` passed FUSE,
+Gateway and `TestNativeWriteOnceCluster`. OSD 0 recorded 18,878,618 logical
+bytes at `pg_copy`; `rpc_decode=0` is not proof of copy-free TCP decoding,
+because that counter describes stages in the RDMA payload path. The new SDK
+also passed `TestNativeWriteOnceCluster` against the pre-split RDMA server
+(`juicefs-rdma.bJIvCf`), with the split-only assertions disabled only for that
+compatibility case.
+
+### Small Range Split Threshold
+
+On the three-replica WSL Soft-RoCE/uring cluster, byte-checked SDK range reads
+compared the current 1 MiB threshold with an experimental 4 KiB threshold.
+These are SDK range latencies in microseconds, not application or hardware
+latencies. The baseline was repeated to expose run-to-run tail variation.
+
+| Range | 1 MiB P50/P99 (two runs) | 4 KiB P50/P99 |
+| ---: | ---: | ---: |
+| 4 KiB | 747/992, 760/2701 | 961/2330 |
+| 32 KiB | 772/994, 770/2820 | 1053/2175 |
+| 64 KiB | 776/1121, 800/1345 | 1090/2625 |
+| 128 KiB | 816/1210, 1000/2775 | 1233/2902 |
+| 256 KiB | 1038/1642, 1278/3050 | 1543/3387 |
+| 1 MiB | 1926/2386, 2205/4018 | 2367/4139 |
+| 4 MiB | 6005/7577, 6519/10332 | 6418/8691 |
+
+The smaller split threshold did not improve small-read median latency.
+P99 fluctuated and both variants already use Split for large reads. Keep
+1 MiB rather than adding a runtime policy based on software-RDMA results.

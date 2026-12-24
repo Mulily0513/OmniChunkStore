@@ -20,6 +20,9 @@ type Config struct {
 	// ConnectionsPerOSD bounds concurrent data-plane RPCs to each endpoint.
 	// Zero uses the default (4); valid explicit limits are 1 through 64.
 	ConnectionsPerOSD int
+	// NativePayloadSlots sizes the registered RDMA payload region in 4 MiB
+	// slots. Zero uses eight; valid explicit limits are 2 through 32.
+	NativePayloadSlots int
 	// MetricsRegisterer enables SDK metrics when supplied. The SDK never
 	// creates an HTTP endpoint or registers against the process-global
 	// registry by itself.

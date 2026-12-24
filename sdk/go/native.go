@@ -19,6 +19,7 @@ import (
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
+	"omnistorage/sdk/go/internal/transport/datardma"
 )
 
 type ChunkID uint64
@@ -48,7 +49,20 @@ type ChunkReadLease interface {
 	Close()
 }
 
-const maxReadLeases = 8
+// TransferableReadLease allows another owner to adopt a read-only buffer.
+// TakeBytes consumes the lease; the new owner must call release after all
+// readers stop using the bytes. Close on the original lease becomes a no-op.
+type TransferableReadLease interface {
+	ChunkReadLease
+	TakeBytes() (data []byte, release func(), err error)
+}
+
+func nativePayloadSlots(cfg Config) int {
+	if cfg.NativePayloadSlots == 0 {
+		return 8
+	}
+	return cfg.NativePayloadSlots
+}
 
 type chunkReadLease struct {
 	mu      sync.RWMutex
@@ -85,6 +99,30 @@ func (l *chunkReadLease) Close() {
 	}
 }
 
+func (l *chunkReadLease) TakeBytes() ([]byte, func(), error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return nil, nil, ErrInvalidArgument
+	}
+	data, payload, release := l.data, l.payload, l.release
+	if payload != nil {
+		data = payload.Bytes()
+	}
+	l.data, l.payload, l.release, l.closed = nil, nil, nil, true
+	var once sync.Once
+	return data[:len(data):len(data)], func() {
+		once.Do(func() {
+			if payload != nil {
+				payload.Close()
+			}
+			if release != nil {
+				release()
+			}
+		})
+	}, nil
+}
+
 type NativeWriteAttempt struct {
 	Ref    NativeChunkRef
 	PGID   uint64
@@ -98,16 +136,116 @@ type NativeIntentClient interface {
 	ReclaimChunkAttempt(ctx context.Context, attempt NativeWriteAttempt) error
 }
 
+type NativeWriteLeaseClient interface {
+	NativeIntentClient
+	AcquireWriteBuffer(ctx context.Context, size uint32) (ChunkWriteLease, error)
+	PutChunkLease(ctx context.Context, poolID uint64, lease ChunkWriteLease, length uint32) (NativeChunkRef, error)
+	PutChunkLeaseWithIntent(ctx context.Context, poolID uint64, lease ChunkWriteLease, length uint32, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error)
+}
+
+// ChunkWriteLease owns one writable registered buffer until Close or submission.
+// The writable slice must not escape the callback. Do not close or submit
+// from the callback. A valid submission consumes the lease even on failure.
+type ChunkWriteLease interface {
+	Capacity() uint32
+	WithWritableBytes(func([]byte) error) error
+	Close()
+}
+
+type chunkWriteLease struct {
+	owner   *nativeClient
+	size    uint32
+	mu      sync.Mutex
+	payload transport.WritablePayload
+}
+
+func (lease *chunkWriteLease) Capacity() uint32 { return lease.size }
+
+func (lease *chunkWriteLease) WithWritableBytes(fill func([]byte) error) error {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.payload == nil || fill == nil {
+		return ErrInvalidArgument
+	}
+	return fill(lease.payload.Bytes())
+}
+
+func (lease *chunkWriteLease) Close() {
+	lease.mu.Lock()
+	defer lease.mu.Unlock()
+	if lease.payload != nil {
+		lease.payload.Close()
+		lease.payload = nil
+	}
+}
+
+func (c *nativeClient) AcquireWriteBuffer(ctx context.Context, size uint32) (ChunkWriteLease, error) {
+	if size == 0 || size > MaxChunkSize {
+		return nil, ErrInvalidArgument
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	payload, err := c.base.transport.AcquirePayload(size)
+	if errors.Is(err, transport.ErrNoEndpoint) {
+		return nil, ErrUnsupported
+	}
+	if errors.Is(err, datardma.ErrUnavailable) {
+		return nil, ErrUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	data := payload.Bytes()
+	for index := range data {
+		data[index] = 0
+	}
+	return &chunkWriteLease{owner: c, size: size, payload: payload}, nil
+}
+
+func (c *nativeClient) PutChunkLease(ctx context.Context, poolID uint64, lease ChunkWriteLease, length uint32) (NativeChunkRef, error) {
+	return c.putChunkLease(ctx, poolID, lease, length, nil)
+}
+
+func (c *nativeClient) PutChunkLeaseWithIntent(ctx context.Context, poolID uint64, lease ChunkWriteLease, length uint32, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
+	if register == nil {
+		return NativeChunkRef{}, ErrInvalidArgument
+	}
+	return c.putChunkLease(ctx, poolID, lease, length, register)
+}
+
+func (c *nativeClient) putChunkLease(ctx context.Context, poolID uint64, input ChunkWriteLease, length uint32, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
+	lease, ok := input.(*chunkWriteLease)
+	if !ok || lease == nil || lease.owner != c || length == 0 || length > lease.size || poolID == 0 || poolID > math.MaxInt32 {
+		return NativeChunkRef{}, ErrInvalidArgument
+	}
+	lease.mu.Lock()
+	payload := lease.payload
+	if payload == nil || !payload.Seal(length) {
+		lease.mu.Unlock()
+		return NativeChunkRef{}, ErrInvalidArgument
+	}
+	lease.payload = nil
+	lease.mu.Unlock()
+	defer payload.Close()
+	ref, err := c.putChunk(ctx, poolID, payload.Bytes(), payload, register)
+	if err == nil {
+		c.base.metrics.observePayloadPath(payloadWriteLease, int(length))
+	}
+	return ref, err
+}
+
 type nativeClient struct {
-	base       *client
-	ids        *immutable.ChunkIDAllocator
-	mu         sync.Mutex
-	closed     bool
-	requests   map[*context.CancelFunc]struct{}
-	active     sync.WaitGroup
-	close      sync.Once
-	closeErr   error
-	readLeases int32
+	base          *client
+	ids           *immutable.ChunkIDAllocator
+	mu            sync.Mutex
+	closed        bool
+	requests      map[*context.CancelFunc]struct{}
+	active        sync.WaitGroup
+	close         sync.Once
+	closeErr      error
+	readLeases    int32
+	maxReadLeases int32
 }
 
 func NewNative(cfg Config) (NativeClient, error) {
@@ -119,7 +257,7 @@ func NewNative(cfg Config) (NativeClient, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &nativeClient{base: base, requests: make(map[*context.CancelFunc]struct{}),
+	return &nativeClient{base: base, requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
 		ids: immutable.NewChunkIDAllocator(timeout, func(ctx context.Context) (ids immutable.IDRange, err error) {
 			err = base.observeStage(ctx, "native_put", "id_range_fetch", func(ctx context.Context) error {
 				ids.Start, ids.End, err = base.routing.AllocateChunkIDRange(ctx)
@@ -245,17 +383,17 @@ func (c *nativeClient) callWithPayload(ctx context.Context, target routing.Targe
 }
 
 func (c *nativeClient) PutChunk(ctx context.Context, poolID uint64, data []byte) (NativeChunkRef, error) {
-	return c.putChunk(ctx, poolID, data, nil)
+	return c.putChunk(ctx, poolID, data, nil, nil)
 }
 
 func (c *nativeClient) PutChunkWithIntent(ctx context.Context, poolID uint64, data []byte, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
 	if register == nil {
 		return NativeChunkRef{}, ErrInvalidArgument
 	}
-	return c.putChunk(ctx, poolID, data, register)
+	return c.putChunk(ctx, poolID, data, nil, register)
 }
 
-func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
+func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte, prepared transport.PreparedPayload, register func(context.Context, NativeWriteAttempt) error) (NativeChunkRef, error) {
 	if poolID == 0 || poolID > math.MaxInt32 || len(data) > int(MaxChunkSize) {
 		return NativeChunkRef{}, ErrInvalidArgument
 	}
@@ -272,15 +410,18 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 			}
 		}
 		var prepare sync.Once
-		var payload transport.PreparedPayload
+		payload := prepared
 		defer func() {
-			if payload != nil {
+			if prepared == nil && payload != nil {
 				payload.Close()
 			}
 		}()
 		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve, registerAttempt,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
 				prepare.Do(func() {
+					if prepared != nil {
+						return
+					}
 					payload = c.base.transport.PreparePayload(data)
 					if payload != nil {
 						c.base.metrics.observePayloadPath(payloadNativeCopy, len(data))
@@ -345,7 +486,7 @@ func (c *nativeClient) ReadLease(ctx context.Context, ref NativeChunkRef, offset
 	}
 	for {
 		active := atomic.LoadInt32(&c.readLeases)
-		if active >= maxReadLeases {
+		if active >= c.maxReadLeases {
 			return nil, ErrUnavailable
 		}
 		if atomic.CompareAndSwapInt32(&c.readLeases, active, active+1) {

@@ -12,3 +12,7 @@ import (
 func New(time.Duration) (transport.Backend, error) {
 	return nil, ErrUnavailable
 }
+
+func NewWithSlots(time.Duration, int) (transport.Backend, error) {
+	return nil, ErrUnavailable
+}

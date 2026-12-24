@@ -83,10 +83,13 @@ func newClient(cfg Config) (*client, error) {
 	if cfg.ConnectionsPerOSD < 0 || cfg.ConnectionsPerOSD > 64 {
 		return nil, ErrInvalidArgument
 	}
+	if cfg.NativePayloadSlots != 0 && (cfg.NativePayloadSlots < 2 || cfg.NativePayloadSlots > 32) {
+		return nil, ErrInvalidArgument
+	}
 	var rdma transportretry.Backend
 	if cfg.DataTransport == "auto" || cfg.DataTransport == "rdma" {
 		var err error
-		rdma, err = datardma.New(cfg.RequestTimeout)
+		rdma, err = datardma.NewWithSlots(cfg.RequestTimeout, nativePayloadSlots(cfg))
 		if err != nil && (cfg.DataTransport == "rdma" || !errors.Is(err, datardma.ErrUnavailable)) {
 			return nil, fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
@@ -107,6 +110,12 @@ func newClient(cfg Config) (*client, error) {
 	if err != nil {
 		_ = transport.Close()
 		return nil, err
+	}
+	if pool, ok := rdma.(transportretry.PayloadPoolReporter); ok && cfg.MetricsRegisterer != nil {
+		if err := cfg.MetricsRegisterer.Register(newNativePoolMetrics(pool)); err != nil {
+			_ = transport.Close()
+			return nil, fmt.Errorf("register SDK native pool metrics: %w", err)
+		}
 	}
 	if tcp != nil {
 		tcp.SetStageObserver(func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {

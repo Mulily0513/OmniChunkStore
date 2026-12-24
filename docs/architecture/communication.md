@@ -51,7 +51,8 @@ READ completion. Neither TCP nor the legacy RDMA frame changes, and no change
 is required to Monitor routing, LocalStore or the disk format.
 
 See [DMA memory](dma-memory.md) for copy counts, MR coverage, backpressure,
-`NativeLeaseClient`, and validation boundaries.
+`NativeWriteLeaseClient`, ownership transfer with `TransferableReadLease`,
+and validation boundaries for both RDMA and TCP.
 
 ## Deployment and compatibility
 
