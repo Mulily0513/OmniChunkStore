@@ -4,6 +4,7 @@
 #include "error.h"
 
 #include <algorithm>
+#include <set>
 
 namespace {
 constexpr int pg_remapped = 1 << 4;
@@ -178,22 +179,37 @@ void controlplane::process_pg_map(const msg::GetPgMapResponse& response) {
         state.removed = false;
         const auto& layout = map->second;
         const auto& policy = layout.replication();
-        const bool quorum = policy.version() == 2 && policy.replicas() == 3 && policy.write_acks() == 2;
-        const bool all_replicas = policy.version() == 1 && policy.replicas() >= 1 && policy.replicas() <= 3 &&
-                                  policy.replicas() == policy.write_acks();
-        if (layout.has_replication() && !all_replicas && !quorum) {
+        auto selected = pg::storage_policy::immutable_all;
+        uint32_t width = 3;
+        bool valid = true;
+        if (policy.has_erasure()) {
+            const auto& ec = policy.erasure();
+            selected = pg::ec_policy(ec.data(), ec.parity());
+            valid = policy.version() == 3 && policy.replicas() == 0 && policy.write_acks() == 0 &&
+                    ec.version() == 1 && selected != pg::storage_policy::mutable_raft;
+            width = ec.data() + ec.parity();
+        } else if (layout.has_replication()) {
+            const bool quorum = policy.version() == 2 && policy.replicas() == 3 && policy.write_acks() == 2;
+            const bool all_replicas = policy.version() == 1 && policy.replicas() >= 1 && policy.replicas() <= 3 &&
+                                      policy.replicas() == policy.write_acks();
+            valid = quorum || all_replicas;
+            if (quorum) selected = pg::storage_policy::immutable_quorum;
+            width = policy.replicas();
+        }
+        if (!valid) {
             finish_pool(id, -ENOTSUP);
             continue;
         }
-        const auto replicas = layout.has_replication() ? policy.replicas() : 3;
         for (const auto& info : layout.pi()) {
             const bool immutable = info.mode() == msg::IMMUTABLE;
-            if ((immutable && uint32_t(info.osdid_size()) != replicas) || (!immutable && layout.has_replication())) {
+            if ((!immutable && (info.mode() != msg::MUTABLE || layout.has_replication())) ||
+                (immutable && (uint32_t(info.osdid_size()) != width ||
+                  std::any_of(info.osdid().begin(), info.osdid().end(), [](int id) { return id <= 0; }) ||
+                  std::set<int>(info.osdid().begin(), info.osdid().end()).size() != width))) {
                 state.failed = true;
                 continue;
             }
-            reconcile_pg(id, info, immutable ? (quorum ? pg::storage_policy::immutable_quorum : pg::storage_policy::immutable_all)
-                                             : pg::storage_policy::mutable_raft);
+            reconcile_pg(id, info, immutable ? selected : pg::storage_policy::mutable_raft);
         }
         finish_pool(id, 0);
     }
@@ -206,7 +222,6 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     const bool exists = local != nullptr;
     const bool remapped = (info.state() & pg_remapped) != 0;
     const bool immutable = info.mode() == msg::IMMUTABLE;
-    const bool quorum = policy == pg::storage_policy::immutable_quorum;
     if (immutable && remapped) {
         _pools.at(pool).failed = true;
         return;
@@ -218,7 +233,8 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     }
     if (exists && local->version > info.version()) return;
     if (exists && local->active && local->version == info.version() && local->immutable == immutable &&
-        local->quorum == quorum) return;
+        local->policy == policy && (!immutable || (local->shard == info.coreindex() &&
+        std::equal(local->osds.begin(), local->osds.end(), info.osdid().begin(), info.osdid().end())))) return;
 
     auto current = members(info.osdid(), info.coreindex());
     if (!current) {
@@ -231,7 +247,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     const bool change_membership = remapped && current_member && exists;
     const auto& applied_members = change_membership ? info.newosdid() : info.osdid();
     pg::pg_info_type target{pg, info.version(), true, {applied_members.begin(), applied_members.end()},
-                            info.coreindex(), immutable, quorum};
+                            info.coreindex(), immutable, policy};
     auto done = [this, pool, pg, target = std::move(target)](int rc) mutable {
         post([this, pool, pg, target = std::move(target), rc]() mutable {
             --_pg_operations;

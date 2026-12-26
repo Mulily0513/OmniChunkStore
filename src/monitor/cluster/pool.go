@@ -110,6 +110,15 @@ func validateReplication(mode msg.PoolMode, size int, replication *msg.Replicati
 		}
 		return fmt.Errorf("legacy immutable policy requires three replicas")
 	}
+	if ec := replication.Erasure; ec != nil {
+		validLayout := (ec.Data == 2 && ec.Parity == 1) || ((ec.Data == 4 || ec.Data == 8) && ec.Parity == 2)
+		if replication.Version != 3 || replication.Replicas != 0 || replication.WriteAcks != 0 ||
+			ec.Version != 1 || !validLayout || size != int(ec.Data+ec.Parity) {
+			return fmt.Errorf("unsupported erasure policy: version=%d layout=%d data=%d parity=%d pg_size=%d",
+				replication.Version, ec.Version, ec.Data, ec.Parity, size)
+		}
+		return nil
+	}
 	allReplicas := replication.Version == 1 && size >= 1 && size <= 3 && replication.Replicas == uint32(size) && replication.WriteAcks == replication.Replicas
 	quorum := replication.Version == 2 && size == 3 && replication.Replicas == 3 && replication.WriteAcks == 2
 	if !allReplicas && !quorum {
@@ -342,6 +351,9 @@ func (c *Cluster) ProcessCreatePoolMessage(ctx context.Context, name string, siz
 	}
 	if replication != nil {
 		pool.Replication = &msg.ReplicationPolicy{Version: replication.Version, Replicas: replication.Replicas, WriteAcks: replication.WriteAcks}
+		if ec := replication.Erasure; ec != nil {
+			pool.Replication.Erasure = &msg.ErasurePolicy{Version: ec.Version, Data: ec.Data, Parity: ec.Parity}
+		}
 	}
 	pgs, err := c.CreatePgs(ctx, pool, coreNum)
 	if err != nil {

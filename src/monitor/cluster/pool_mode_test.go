@@ -62,6 +62,28 @@ func TestQuorumPolicyRequiresVersionTwoAndThreeDistinctPlacementSlots(t *testing
 	}
 }
 
+func TestErasurePolicyRequiresVersionedImmutableLayout(t *testing.T) {
+	for _, layout := range []msg.ErasurePolicy{
+		{Version: 1, Data: 2, Parity: 1},
+		{Version: 1, Data: 4, Parity: 2},
+		{Version: 1, Data: 8, Parity: 2},
+	} {
+		size := int(layout.Data + layout.Parity)
+		policy := &msg.ReplicationPolicy{Version: 3, Erasure: &layout}
+		if err := validateReplication(msg.PoolMode_IMMUTABLE, size, policy); err != nil {
+			t.Fatal(err)
+		}
+		if validateReplication(msg.PoolMode_MUTABLE, size, policy) == nil ||
+			validateReplication(msg.PoolMode_IMMUTABLE, size-1, policy) == nil {
+			t.Fatalf("accepted EC layout for wrong pool mode or placement size: %v", policy)
+		}
+		policy.Version = 1
+		if validateReplication(msg.PoolMode_IMMUTABLE, size, policy) == nil {
+			t.Fatalf("accepted EC layout with a replica policy version: %v", policy)
+		}
+	}
+}
+
 func TestPgHealthByPoolMode(t *testing.T) {
 	c := New(nil, nil)
 	c.osds.RwMutex.Lock()
@@ -78,32 +100,35 @@ func TestPgHealthByPoolMode(t *testing.T) {
 
 	members := []int{1, 2, 3}
 	immutable := PGConfig{OsdList: members, PgState: PgActive}
+	erasure := PGConfig{OsdList: members, PgState: PgActive}
 	mutable := PGConfig{OsdList: members, PgState: PgCreating}
 	for _, step := range []struct {
-		id      OSDID
-		up, in  bool
-		imm, rw PGSTATE
+		id          OSDID
+		up, in      bool
+		imm, ec, rw PGSTATE
 	}{
-		{3, false, true, PgUndersize, PgCreating | PgUndersize},
-		{2, false, true, PgUndersize, PgCreating | PgDown},
-		{1, true, false, PgDown, PgCreating | PgDown},
-		{2, true, true, PgUndersize, PgCreating | PgUndersize},
-		{3, true, true, PgUndersize, PgCreating},
-		{1, true, true, PgActive, PgCreating},
+		{3, false, true, PgUndersize, PgUndersize, PgCreating | PgUndersize},
+		{2, false, true, PgUndersize, PgDown, PgCreating | PgDown},
+		{1, true, false, PgDown, PgDown, PgCreating | PgDown},
+		{2, true, true, PgUndersize, PgDown, PgCreating | PgUndersize},
+		{3, true, true, PgUndersize, PgUndersize, PgCreating},
+		{1, true, true, PgActive, PgActive, PgCreating},
 	} {
 		osd := c.osds.Osdinfo[step.id]
 		osd.IsUp, osd.IsIn = step.up, step.in
-		c.reconcilePgHealth(&immutable, 3, true)
-		c.reconcilePgHealth(&mutable, 3, false)
-		if immutable.PgState != step.imm || mutable.PgState != step.rw {
-			t.Fatalf("OSD %d up=%v in=%v: Immutable=%v Mutable=%v, want %v/%v", step.id, step.up, step.in,
-				immutable.PgState, mutable.PgState, step.imm, step.rw)
+		c.reconcilePgHealth(&immutable, 3, true, 1)
+		c.reconcilePgHealth(&erasure, 3, true, 2)
+		c.reconcilePgHealth(&mutable, 3, false, 0)
+		if immutable.PgState != step.imm || erasure.PgState != step.ec || mutable.PgState != step.rw {
+			t.Fatalf("OSD %d up=%v in=%v: replicas=%v EC=%v mutable=%v, want %v/%v/%v", step.id, step.up, step.in,
+				immutable.PgState, erasure.PgState, mutable.PgState, step.imm, step.ec, step.rw)
 		}
-		if c.reconcilePgHealth(&immutable, 3, true) || c.reconcilePgHealth(&mutable, 3, false) {
+		if c.reconcilePgHealth(&immutable, 3, true, 1) || c.reconcilePgHealth(&erasure, 3, true, 2) ||
+			c.reconcilePgHealth(&mutable, 3, false, 0) {
 			t.Fatal("an unchanged health snapshot must not trigger another map update")
 		}
 	}
-	if state := c.pgHealth([]int{1, 1, 2}, 3, true); state != PgUndersize {
+	if state := c.pgHealth([]int{1, 1, 2}, 3, true, 1); state != PgUndersize {
 		t.Fatalf("duplicate replica counted toward write availability: %v", state)
 	}
 }

@@ -95,6 +95,46 @@ func newClusterCommand(opts *cliOptions) *cobra.Command {
 	return cluster
 }
 
+func poolPolicy(mode, erasure string, size, writeAcks int32, sizeSet, acksSet bool) (int32, *msg.ReplicationPolicy, error) {
+	if erasure != "" {
+		if mode != "immutable" || acksSet {
+			return 0, nil, fmt.Errorf("--ec requires --mode=immutable and cannot be combined with --write-acks")
+		}
+		layout := &msg.ErasurePolicy{Version: 1}
+		switch erasure {
+		case "2+1":
+			layout.Data, layout.Parity = 2, 1
+		case "4+2":
+			layout.Data, layout.Parity = 4, 2
+		case "8+2":
+			layout.Data, layout.Parity = 8, 2
+		default:
+			return 0, nil, fmt.Errorf("--ec must be 2+1, 4+2 or 8+2")
+		}
+		width := int32(layout.Data + layout.Parity)
+		if sizeSet && size != width {
+			return 0, nil, fmt.Errorf("--pg-size must be %d for --ec=%s", width, erasure)
+		}
+		return width, &msg.ReplicationPolicy{Version: 3, Erasure: layout}, nil
+	}
+	if !acksSet {
+		writeAcks = size
+	} else if mode != "immutable" || (writeAcks != size && !(size == 3 && writeAcks == 2)) {
+		return 0, nil, fmt.Errorf("--write-acks requires an immutable pool and either all replicas or two of three")
+	}
+	if mode != "immutable" {
+		return size, nil, nil
+	}
+	if size > 3 {
+		return 0, nil, fmt.Errorf("immutable replication supports --pg-size=1, 2 or 3")
+	}
+	version := uint32(1)
+	if writeAcks != size {
+		version = 2
+	}
+	return size, &msg.ReplicationPolicy{Version: version, Replicas: uint32(size), WriteAcks: uint32(writeAcks)}, nil
+}
+
 func newPoolCommand(opts *cliOptions) *cobra.Command {
 	pool := &cobra.Command{Use: "pool", Short: "Manage storage pools"}
 	pool.AddCommand(&cobra.Command{
@@ -114,7 +154,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 		},
 	})
 
-	var name, failureDomain, mode string
+	var name, failureDomain, mode, erasure string
 	var pgCount, pgSize, writeAcks int32
 	create := &cobra.Command{
 		Use:   "create",
@@ -130,15 +170,9 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if pgCount <= 0 || pgSize <= 0 {
 				return fmt.Errorf("--pg-count and --pg-size must be greater than zero")
 			}
-			acks := pgSize
-			if cmd.Flags().Changed("write-acks") {
-				if mode != "immutable" || (writeAcks != pgSize && !(pgSize == 3 && writeAcks == 2)) {
-					return fmt.Errorf("--write-acks requires an immutable pool and either all replicas or two of three")
-				}
-				acks = writeAcks
-			}
-			if mode == "immutable" && pgSize > 3 {
-				return fmt.Errorf("immutable pools support --pg-size=1, 2 or 3")
+			size, policy, err := poolPolicy(mode, erasure, pgSize, writeAcks, cmd.Flags().Changed("pg-size"), cmd.Flags().Changed("write-acks"))
+			if err != nil {
+				return err
 			}
 			client, err := clientFromOptions(opts)
 			if err != nil {
@@ -148,7 +182,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if mode == "immutable" {
 				poolMode = msg.PoolMode_IMMUTABLE
 			}
-			response, err := client.createPool(cmd.Context(), name, pgCount, pgSize, acks, failureDomain, poolMode)
+			response, err := client.createPool(cmd.Context(), name, pgCount, size, failureDomain, poolMode, policy)
 			if err != nil {
 				return err
 			}
@@ -163,6 +197,7 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 	create.Flags().StringVar(&mode, "mode", "mutable", "pool semantics: mutable or immutable")
 	create.Flags().Int32Var(&pgCount, "pg-count", 0, "number of placement groups")
 	create.Flags().Int32Var(&pgSize, "pg-size", 3, "replica count per placement group")
+	create.Flags().StringVar(&erasure, "ec", "", "immutable erasure layout: 2+1, 4+2 or 8+2 (sets --pg-size to K+M)")
 	create.Flags().Int32Var(&writeAcks, "write-acks", 0, "durable acknowledgments for immutable writes (defaults to replica count)")
 	create.Flags().StringVar(&failureDomain, "failure-domain", "osd", "failure domain")
 	pool.AddCommand(create)

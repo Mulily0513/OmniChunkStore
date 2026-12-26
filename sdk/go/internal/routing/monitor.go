@@ -133,15 +133,15 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 	result.PGs = make([]PG, 0, len(pgInfos.GetPi()))
 	policy := pgInfos.GetReplication()
 	var scheme ec.Scheme
-	if erasure := pgInfos.GetErasure(); erasure != nil {
+	if erasure := policy.GetErasure(); erasure != nil {
 		scheme = ec.Scheme{Data: int(erasure.Data), Parity: int(erasure.Parity)}
-		if policy != nil || erasure.Version != ec.LayoutVersion || !scheme.Supported() {
+		if policy.Version != 3 || policy.Replicas != 0 || policy.WriteAcks != 0 || erasure.Version != ec.LayoutVersion || !scheme.Supported() {
 			return ClusterMap{}, fmt.Errorf("pool %d has an unsupported erasure policy", poolKey)
 		}
 	}
 	allReplicas := policy.GetVersion() == 1 && policy.GetReplicas() >= 1 && policy.GetReplicas() <= 3 && policy.GetWriteAcks() == policy.GetReplicas()
 	quorum := policy.GetVersion() == 2 && policy.GetReplicas() == 3 && policy.GetWriteAcks() == 2
-	if policy != nil && !allReplicas && !quorum {
+	if policy != nil && !allReplicas && !quorum && !scheme.Supported() {
 		return ClusterMap{}, fmt.Errorf("pool %d has an unsupported replication policy", poolKey)
 	}
 	for _, info := range pgInfos.GetPi() {
@@ -165,7 +165,7 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 				seen[node] = true
 			}
 		}
-		if policy != nil && (mode != monitorpb.PoolMode_IMMUTABLE || uint32(len(replicas)) != policy.Replicas) {
+		if policy != nil && !scheme.Supported() && (mode != monitorpb.PoolMode_IMMUTABLE || uint32(len(replicas)) != policy.Replicas) {
 			return ClusterMap{}, fmt.Errorf("pool %d PG %d does not match its replication policy", poolKey, info.GetPgid())
 		}
 		result.PGs = append(result.PGs, PG{

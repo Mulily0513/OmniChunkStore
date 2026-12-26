@@ -45,6 +45,10 @@ public:
     void read_repair_source(ChunkID, repair_read_complete);
     bool quorum() const { return _config.format() == quorum_config_format; }
     bool erasure() const { return _config.format() == erasure_config_format; }
+    ::pg::storage_policy storage_policy() const {
+        if (erasure()) return ::pg::ec_policy(_config.erasure().data(), _config.erasure().parity());
+        return quorum() ? ::pg::storage_policy::immutable_quorum : ::pg::storage_policy::immutable_all;
+    }
     bool repairs() const { return quorum() || erasure(); }
     bool repair_step(connect_cache&, uint64_t pool, uint64_t pg_id, completion);
     void repair_peer(std::shared_ptr<google::protobuf::RpcChannel>, uint64_t pool, uint64_t pg_id,

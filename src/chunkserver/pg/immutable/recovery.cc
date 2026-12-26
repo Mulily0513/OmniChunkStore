@@ -53,7 +53,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum,
             std::optional<osd::ec_layout> erasure) {
     osd::immutable_config config;
-    config.set_epoch(1); // v1 never reconfigures an existing replica set.
+    config.set_epoch(::pg::fixed_placement_epoch);
     config.set_format(quorum ? quorum_config_format : (members.size() == 3 ? legacy_config_format : variable_config_format));
     if (erasure) {
         if (quorum) return complete(-EINVAL, {});

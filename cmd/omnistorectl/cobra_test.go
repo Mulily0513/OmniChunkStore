@@ -71,6 +71,45 @@ func TestOSDListJSONFailsOver(t *testing.T) {
 	}
 }
 
+func TestPoolCreateErasurePolicy(t *testing.T) {
+	endpoint := serveMonitor(t, testMonitor{handle: func(request *msg.Request) (*msg.Response, error) {
+		create := request.GetCreatePoolRequest()
+		policy := create.GetReplication()
+		layout := policy.GetErasure()
+		if create.GetMode() != msg.PoolMode_IMMUTABLE || create.GetPgsize() != 6 || policy.GetVersion() != 3 ||
+			policy.GetReplicas() != 0 || policy.GetWriteAcks() != 0 || layout.GetVersion() != 1 ||
+			layout.GetData() != 4 || layout.GetParity() != 2 {
+			return nil, status.Error(codes.InvalidArgument, "invalid EC pool policy")
+		}
+		return &msg.Response{Union: &msg.Response_CreatePoolResponse{
+			CreatePoolResponse: &msg.CreatePoolResponse{Poolid: 1},
+		}}, nil
+	}})
+	for _, test := range []struct {
+		name string
+		args []string
+		ok   bool
+	}{
+		{"inferred width", []string{"--mode=immutable", "--ec=4+2"}, true},
+		{"matching width", []string{"--mode=immutable", "--ec=4+2", "--pg-size=6"}, true},
+		{"mismatched width", []string{"--mode=immutable", "--ec=4+2", "--pg-size=3"}, false},
+		{"replica acknowledgements", []string{"--mode=immutable", "--ec=4+2", "--write-acks=6"}, false},
+		{"mutable", []string{"--mode=mutable", "--ec=4+2"}, false},
+		{"unsupported layout", []string{"--mode=immutable", "--ec=3+1"}, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := newRootCommand()
+			var output bytes.Buffer
+			cmd.SetOut(&output)
+			cmd.SetErr(&output)
+			cmd.SetArgs(append([]string{"--monitor", endpoint, "pool", "create", "--name=ec-test", "--pg-count=1"}, test.args...))
+			if err := cmd.Execute(); (err == nil) != test.ok {
+				t.Fatalf("pool create: expected success=%t, got %v (%s)", test.ok, err, output.String())
+			}
+		})
+	}
+}
+
 func TestClusterFlags(t *testing.T) {
 	for _, test := range []struct {
 		action, flag string

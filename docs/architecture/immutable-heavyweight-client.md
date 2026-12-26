@@ -194,7 +194,7 @@ before testing delete. TCP and Soft-RoCE were tested with file-backed SPDK
 io_uring in WSL. These runs do not establish physical NVMe behavior, corrupt
 COMMITTED repair, or a safe live membership transition.
 
-## EC layout v1 (local fragment protocol, not provisionable)
+## EC layout v1
 
 An Immutable chunk of length L uses one systematic Reed–Solomon stripe.
 For K data slots and M parity slots, fragment length is ceil(L/K) bytes;
@@ -256,6 +256,54 @@ interpret a fragment as an entire chunk or delete it accidentally.
 The SDK must register the complete ordered placement before fanout, and the
 legacy three-slot replication intent is unchanged. EC intents retain the
 layout version and up to ten ordered OSD IDs; a changed slot prevents SDK
-reclaim. EC pool provisioning remains off until Monitor and OSD topology
-reconciliation and orphan ownership checks are implemented and the
-restartable tombstone-fenced EC repair path is exercised on a live cluster.
+reclaim. Placement matching alone does not prove ownership of a failed
+attempt: the caller must fence publication before reclaiming its orphan.
+
+Provision a new Immutable EC pool with:
+
+```sh
+omnistorectl pool create --name ec-pool --mode immutable --pg-count 8 --failure-domain osd --ec 2+1
+```
+
+`--ec` accepts `2+1`, `4+2` or `8+2`, derives `--pg-size=K+M`, and cannot be
+combined with `--write-acks`. Each PG needs K+M distinct eligible failure
+domains. Monitor stores policy version 3 in the existing per-pool policy field
+with a nested EC layout version 1. Previous policy readers reject version 3;
+upgrade the Monitor, OSDs and SDK before provisioning. An existing pool cannot
+be converted in place. The PG map retains slot order, and an OSD only activates
+a recovered EC PG when its persisted layout, placement epoch, shard and ordered
+members match. At least K live slots are needed to read, and all K+M are needed
+for a successful write. This first version does not support member replacement
+or changing slot order on existing EC PGs.
+
+`TestLiveErasureDurability` passed on three OSDs with EC(2,1) over both TCP
+and Soft-RoCE in WSL, using file-backed SPDK io_uring. The test reads back
+each encoded fragment directly, compares full and range reads, kills the OSD
+holding the first data slot, verifies degraded reads and rejects a successful
+write without the missing slot, then restarts that OSD and checks persisted
+fragment bytes and deletion. This is not a physical RDMA or NVMe measurement,
+and restarting an intact disk does not prove repair of a lost fragment.
+
+```mermaid
+sequenceDiagram
+    participant Upper as JuiceFS or native caller
+    participant SDK as Native SDK
+    participant Monitor
+    participant OSD as Ordered OSD slots
+    Upper->>SDK: Put chunk with write intent
+    SDK->>Monitor: Get placement on cache miss
+    Monitor-->>SDK: EC policy and ordered placement
+    SDK->>Upper: Register ChunkID and ordered placement
+    SDK->>OSD: PREPARE each fragment in parallel
+    OSD-->>SDK: All durable PREPARE ACKs
+    SDK->>OSD: COMMIT matching fragment identity and all slot IDs
+    OSD-->>SDK: All durable COMMIT ACKs
+    SDK-->>Upper: Return reference for publication
+    Upper->>SDK: Read byte range
+    SDK->>OSD: STAT and read intersecting data spans
+    alt Missing or corrupt data span
+        SDK->>OSD: Fetch K verified full fragments
+        SDK->>SDK: Reconstruct and check full logical digest
+    end
+    SDK-->>Upper: Return requested bytes
+```

@@ -29,6 +29,26 @@
 #include "pg/mutable_runtime.h"
 #include "error.h"
 
+namespace {
+std::optional<osd::ec_layout> erasure_layout(pg::storage_policy policy) {
+    osd::ec_layout layout;
+    layout.set_version(1);
+    switch (policy) {
+    case pg::storage_policy::ec_2_1: layout.set_data(2); layout.set_parity(1); break;
+    case pg::storage_policy::ec_4_2: layout.set_data(4); layout.set_parity(2); break;
+    case pg::storage_policy::ec_8_2: layout.set_data(8); layout.set_parity(2); break;
+    default: return std::nullopt;
+    }
+    return layout;
+}
+
+bool matches_policy(const immutable::pg& replica, const std::vector<pg::osd_info_t>& peers,
+                    pg::storage_policy policy) {
+    return replica.storage_policy() == policy && replica.matches(peers) &&
+           replica.status(pg::fixed_placement_epoch) == 0;
+}
+}
+
 pg_manager::pg_manager(uint32_t shard, spdk_thread* owner, int node, mutable_runtime& runtime,
                        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
                        std::shared_ptr<connect_cache> connections)
@@ -75,7 +95,8 @@ void pg_manager::collect_recovered(recovery_map& pools) {
         } else if (auto* pg = std::get_if<std::shared_ptr<immutable::pg>>(&entry.pg)) {
             const auto& members = (*pg)->members();
             pools[key.first].push_back({.pg_id = key.second, .active = false,
-                .osds = {members.begin(), members.end()}, .shard = _shard_id, .immutable = true, .quorum = (*pg)->quorum()});
+                .osds = {members.begin(), members.end()}, .shard = _shard_id, .immutable = true,
+                .policy = (*pg)->storage_policy()});
         }
     }
 }
@@ -125,7 +146,7 @@ void pg_manager::create_pg(
         if (it->second.deleting || std::holds_alternative<std::monostate>(it->second.pg)) return cb_fn(arg, -EBUSY);
         auto* existing = std::get_if<std::shared_ptr<immutable::pg>>(&it->second.pg);
         if (immutable != bool(existing)) return cb_fn(arg, -EINVAL);
-        if (existing && ((*existing)->erasure() || !(*existing)->matches(osds) || (*existing)->quorum() != quorum)) {
+        if (existing && !matches_policy(**existing, osds, policy)) {
             (*existing)->freeze();
             return cb_fn(arg, -ENOTSUP);
         }
@@ -149,7 +170,8 @@ void pg_manager::create_pg(
         cb_fn(arg, rc);
     };
     if (immutable) {
-        immutable::create(_node_id, _shard_id, pool_id, pg_id, osds, _payload_pool, std::move(complete), quorum);
+        immutable::create(_node_id, _shard_id, pool_id, pg_id, osds, _payload_pool,
+                          std::move(complete), quorum, erasure_layout(policy));
     } else {
         _mutable.create(_shard_id, pool_id, pg_id, std::move(osds), _events, std::move(complete));
     }
@@ -264,8 +286,7 @@ void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_
 int pg_manager::refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t id,
                                        const std::vector<pg::osd_info_t>& osds, pg::storage_policy policy) {
     if (auto replica = get_immutable_pg(target, pool, id)) {
-        if (policy != pg::storage_policy::mutable_raft && !replica->erasure() && replica->matches(osds) &&
-            replica->quorum() == (policy == pg::storage_policy::immutable_quorum)) {
+        if (matches_policy(*replica, osds, policy)) {
             _registry.at({pool, id}).ready = true;
             enable_repair(*replica);
             return 0;

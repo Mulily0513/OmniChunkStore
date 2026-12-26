@@ -67,7 +67,7 @@ func (c *Cluster) CreatePgs(ctx context.Context, pool *PoolConfig, coreNum uint3
 			if len(entry.OSDs) != pool.PGSize {
 				return nil, ENoEnoughOsd
 			}
-			pg.PgState = c.pgHealth(entry.OSDs, pool.PGSize, true)
+			pg.PgState = c.pgHealth(entry.OSDs, pool.PGSize, true, pool.readQuorum())
 		} else if state := c.CheckPgState(ctx, entry.OSDs, pool.PGSize); state == PgUndersize || state == PgDown {
 			pg.SetPgState(state)
 		}
@@ -256,7 +256,7 @@ func (c *Cluster) CheckPgs(ctx context.Context, osdid int, stateSwitch STATESWIT
 					}
 				}
 			}
-			if c.reconcilePgHealth(&pg, pgSize, immutable) {
+			if c.reconcilePgHealth(&pg, pgSize, immutable, pool.readQuorum()) {
 				if pg.Version == version {
 					pg.Version++
 				}
@@ -370,16 +370,23 @@ func Compare_arry(arr1 []int, arr2 []int) bool {
 }
 
 func (c *Cluster) CheckPgState(ctx context.Context, osdList []int, pgSize int) PGSTATE {
-	state := c.pgHealth(osdList, pgSize, false)
+	state := c.pgHealth(osdList, pgSize, false, 0)
 	if state == PgActive {
 		return 0
 	}
 	return state
 }
 
-func (c *Cluster) reconcilePgHealth(pg *PGConfig, size int, immutable bool) bool {
+func (pool *PoolConfig) readQuorum() int {
+	if ec := pool.Replication.GetErasure(); ec != nil {
+		return int(ec.Data)
+	}
+	return 1
+}
+
+func (c *Cluster) reconcilePgHealth(pg *PGConfig, size int, immutable bool, readQuorum int) bool {
 	before := pg.PgState
-	state := c.pgHealth(pg.OsdList, size, immutable)
+	state := c.pgHealth(pg.OsdList, size, immutable, readQuorum)
 	if !immutable && state == PgActive && (pg.PgInState(PgCreating) || pg.PgInState(PgRemapped)) {
 		pg.PgState &^= PgDown | PgUndersize
 	} else {
@@ -388,7 +395,7 @@ func (c *Cluster) reconcilePgHealth(pg *PGConfig, size int, immutable bool) bool
 	return pg.PgState != before
 }
 
-func (c *Cluster) pgHealth(osdList []int, pgSize int, immutable bool) PGSTATE {
+func (c *Cluster) pgHealth(osdList []int, pgSize int, immutable bool, readQuorum int) PGSTATE {
 	var upNum int
 
 	c.osds.RwMutex.RLock()
@@ -404,7 +411,7 @@ func (c *Cluster) pgHealth(osdList []int, pgSize int, immutable bool) PGSTATE {
 	}
 	c.osds.RwMutex.RUnlock()
 
-	if (immutable && upNum == 0) || (!immutable && upNum <= pgSize/2) {
+	if (immutable && upNum < readQuorum) || (!immutable && upNum <= pgSize/2) {
 		return PgDown
 	}
 	if upNum < pgSize || (immutable && len(osdList) != pgSize) {

@@ -23,6 +23,7 @@ message ReplicationPolicy {
     uint32 version = 1;
     uint32 replicas = 2;
     uint32 write_acks = 3;
+    ErasurePolicy erasure = 4;
 }
 
 message ErasurePolicy {
@@ -131,7 +132,7 @@ message PGInfo {
 message PGInfos {
     repeated PGInfo pi = 1;
     ReplicationPolicy replication = 2;
-    ErasurePolicy erasure = 3;
+    reserved 3;
 }
 
 enum GetPgMapErrorCode

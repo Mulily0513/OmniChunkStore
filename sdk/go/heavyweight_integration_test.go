@@ -13,6 +13,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"omnistorage/sdk/go/internal/ec"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 )
@@ -174,6 +175,120 @@ func TestLiveQuorumClientExitAndRepair(t *testing.T) {
 	}
 	if _, err := public.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stat after quorum delete: %v", err)
+	}
+}
+
+func TestLiveErasureDurability(t *testing.T) {
+	phase := os.Getenv("OMNISTORE_EC_TEST_PHASE")
+	if phase == "" {
+		t.Skip("requires an isolated EC cluster")
+	}
+	poolID, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	refFile := os.Getenv("OMNISTORE_EC_TEST_REF_FILE")
+	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
+	if err != nil || poolID == 0 || refFile == "" || monitor == "" {
+		t.Fatal("requires an isolated monitor, EC pool and reference file")
+	}
+	client, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	payload := make([]byte, 384*1024+13)
+	for index := range payload {
+		payload[index] = byte((index*23 + index/1307) % 251)
+	}
+	sdk := client.(*nativeClient)
+	if phase == "write" || phase == "restart" {
+		for {
+			sdk.base.routing.Invalidate(poolID)
+			targets, readyErr := sdk.place(ctx, NativeChunkRef{PoolID: poolID, ChunkID: ^ChunkID(0)}, "native_read")
+			for _, target := range targets {
+				probe := immutable.NativeRequest(target, ^uint64(0), datapb.NativeChunkRequest_STAT)
+				var reply datapb.NativeChunkReply
+				probeErr := sdk.call(ctx, target, probe, &reply, "native_read", "stat")
+				if reply.GetState() != -int32(syscall.ENOENT) {
+					readyErr = fmt.Errorf("OSD %d: expected NotFound from ready EC PG, got %v", target.OSDID, probeErr)
+					break
+				}
+			}
+			if readyErr == nil && len(targets) >= 3 {
+				break
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("EC PG did not become ready on all targets: %v", readyErr)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	var ref NativeChunkRef
+	if phase == "write" {
+		ref, err = client.PutChunk(ctx, poolID, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(refFile, []byte(strconv.FormatUint(uint64(ref.ChunkID), 10)), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		text, err := os.ReadFile(refFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunkID, err := strconv.ParseUint(string(text), 10, 64)
+		if err != nil || chunkID == 0 {
+			t.Fatalf("invalid persisted reference: %q", text)
+		}
+		ref = NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(chunkID)}
+	}
+	output := make([]byte, len(payload))
+	if n, err := client.ReadAt(ctx, ref, 0, output); err != nil || n != len(payload) || !bytes.Equal(output, payload) {
+		t.Fatalf("%s full read: bytes=%d error=%v", phase, n, err)
+	}
+	const offset, length = 4093, 192 * 1024
+	if n, err := client.ReadAt(ctx, ref, offset, output[:length]); err != nil || n != length || !bytes.Equal(output[:length], payload[offset:offset+length]) {
+		t.Fatalf("%s range read: bytes=%d error=%v", phase, n, err)
+	}
+	if phase == "degraded" {
+		if _, err := client.PutChunk(ctx, poolID, payload); err == nil {
+			t.Fatal("EC write succeeded without every fragment")
+		}
+		return
+	}
+	if phase != "write" && phase != "restart" {
+		t.Fatalf("unknown phase %q", phase)
+	}
+	targets, err := sdk.place(ctx, ref, "native_read")
+	if err != nil || len(targets) == 0 {
+		t.Fatalf("EC placement: targets=%d error=%v", len(targets), err)
+	}
+	layout, err := ec.NewLayout(targets[0].Erasure, len(payload))
+	if err != nil || layout.FragmentCount() != len(targets) {
+		t.Fatalf("invalid EC layout for %d targets: %v", len(targets), err)
+	}
+	fragments, err := layout.Encode(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for slot, target := range targets {
+		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
+		request.Length = uint64(layout.FragmentSize())
+		var reply datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil ||
+			!bytes.Equal(reply.Data, fragments[slot]) || reply.Fragment == nil || reply.Fragment.Slot != uint32(slot) {
+			t.Fatalf("%s slot %d on OSD %d: did not find the acknowledged fragment: %v", phase, slot, target.OSDID, err)
+		}
+	}
+	if phase == "restart" {
+		if err := client.DeleteChunk(ctx, ref); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := client.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("stat after EC deletion: %v", err)
+		}
 	}
 }
 
