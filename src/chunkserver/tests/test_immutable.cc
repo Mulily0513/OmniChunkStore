@@ -301,7 +301,7 @@ struct fixture {
         case 6:
             check(rc == -EIO && live_metadata_fault == metadata_fault::none && pg->status(1) == -EAGAIN,
                   "native second Flush failure must not ACK and must freeze partition", rc);
-            return stop();
+            return start_quorum();
         default:
             std::abort();
         }
@@ -433,6 +433,76 @@ struct fixture {
                 spdk_app_stop(0);
             }, nullptr);
         });
+    }
+
+    void start_quorum() {
+        pg->stop([this](int rc) {
+            check(!rc, "stop all-ACK replica", rc);
+            pg.reset();
+            immutable::create(1, 0, 1, 3, {{.node_id = 1}, {.node_id = 2}, {.node_id = 3}}, payload_pool,
+              [this](int result, std::shared_ptr<immutable::pg> replica) {
+                  check(!result, "create quorum replica", result);
+                  pg = std::move(replica);
+                  expected_data = "durable prepared payload";
+                  native_request.Clear();
+                  native_request.set_target_osd(1);
+                  native_request.set_epoch(1);
+                  native_request.set_pg_id(3);
+                  native_request.set_chunk_id(10);
+                  native_stage = 0;
+                  run_quorum_step();
+              }, true);
+        });
+    }
+
+    void run_quorum_step() {
+        using operation = osd::native_chunk_request;
+        native_request.clear_data();
+        native_request.clear_crc32c_le();
+        native_request.clear_prepared_osds();
+        native_request.clear_length();
+        switch (native_stage) {
+        case 0:
+            set_native_put();
+            break;
+        case 1: case 2: case 10: case 12:
+            set_native_put();
+            native_request.set_operation(operation::PREPARE);
+            if (native_stage == 12) native_request.set_chunk_id(11);
+            break;
+        case 3: case 8:
+            native_request.set_operation(operation::STAT);
+            break;
+        case 4: case 5: case 6: case 7: case 11: case 13:
+            native_request.set_operation(operation::COMMIT);
+            native_request.set_length(expected_data.size() + (native_stage == 5));
+            native_request.set_crc32c_le(encode(expected_data));
+            native_request.add_prepared_osds(2);
+            native_request.add_prepared_osds(native_stage == 4 ? 2 : 3);
+            if (native_stage == 13) {
+                metadata_flush_bdev = bdev.data();
+                live_metadata_fault = metadata_fault::flush;
+            }
+            break;
+        case 9:
+            native_request.set_operation(operation::DELETE);
+            break;
+        default:
+            std::abort();
+        }
+        native_reply.Clear();
+        pg->native(&native_request, &native_reply, google::protobuf::NewCallback(this, &fixture::check_quorum_step), nullptr);
+    }
+
+    void check_quorum_step() {
+        constexpr int expected[] = {-ENOTSUP, 0, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, 0, -ESTALE, -ESTALE, 0, -EIO};
+        check(native_reply.state() == expected[native_stage], "quorum state transition", native_reply.state());
+        if (native_stage == 8) check(native_reply.size() == expected_data.size(), "committed payload becomes visible");
+        if (++native_stage == std::size(expected)) {
+            check(pg->status(1) == -EAGAIN, "failed commit flush freezes replica");
+            return stop();
+        }
+        run_quorum_step();
     }
 };
 

@@ -23,7 +23,7 @@ message immutable_config {
 }
 
 message immutable_record {
-    enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; }
+    enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; PREPARED = 3; COMMITTED = 4; }
     State state = 1;
     reserved 2, 7;
     reserved "sha256", "content_sha256";
@@ -33,6 +33,7 @@ message immutable_record {
     uint32 format = 6;
     bytes crc32c_le = 8;
     fixed64 chunk_id = 9;
+    repeated int32 prepared_osds = 10;
 }
 
 message write_cmd {

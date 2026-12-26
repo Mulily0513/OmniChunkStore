@@ -18,6 +18,13 @@ std::string native_key(ChunkID id) {
     id = htobe64(id);
     return std::string(reinterpret_cast<const char*>(&id), sizeof(id));
 }
+
+bool valid_certificate(const google::protobuf::RepeatedField<int32_t>& prepared,
+                       const google::protobuf::RepeatedField<int32_t>& members) {
+    return prepared.size() == 2 && prepared[0] != prepared[1] &&
+        std::find(members.begin(), members.end(), prepared[0]) != members.end() &&
+        std::find(members.begin(), members.end(), prepared[1]) != members.end();
+}
 }
 
 pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
@@ -52,16 +59,22 @@ bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
     return nodes == std::set<int>(_config.members().begin(), _config.members().end());
 }
 
-int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd::immutable_record* out) {
-    if (!id || value.size() <= sizeof(uint32_t) || value.size() > 4096) return -EILSEQ;
+int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd::immutable_record* out, uint32_t format) {
+    if ((format != native_record_format && format != quorum_record_format) ||
+        !id || value.size() <= sizeof(uint32_t) || value.size() > 4096) return -EILSEQ;
     uint32_t expected;
     std::memcpy(&expected, value.data() + value.size() - sizeof(expected), sizeof(expected));
     value.remove_suffix(sizeof(expected));
     if (checksum::crc32c(value) != le32toh(expected) || !out->ParseFromArray(value.data(), value.size()) ||
-        out->format() != native_record_format || out->epoch() != epoch || out->chunk_id() != id) return -EILSEQ;
+        out->format() != format || out->epoch() != epoch || out->chunk_id() != id) return -EILSEQ;
+    const bool committed = out->state() == osd::immutable_record::COMMITTED;
+    if (committed ? (out->prepared_osds_size() != 2 || out->prepared_osds(0) <= 0 ||
+                     out->prepared_osds(0) >= out->prepared_osds(1)) : out->prepared_osds_size() != 0) return -EILSEQ;
     if (out->state() == osd::immutable_record::DELETED)
         return !out->size() && out->crc32c_le().empty() ? 0 : -EILSEQ;
-    return out->state() == osd::immutable_record::LIVE && out->size() <= checksum::max_size &&
+    const bool valid_state = (format == native_record_format && out->state() == osd::immutable_record::LIVE) ||
+        (format == quorum_record_format && (out->state() == osd::immutable_record::PREPARED || committed));
+    return valid_state && out->size() <= checksum::max_size &&
         out->crc32c_le().size() == checksum::encoded_size(out->size()) ? 0 : -EILSEQ;
 }
 
@@ -69,9 +82,10 @@ int pg::record(const std::string& name, osd::immutable_record* out, ChunkID id) 
     std::string_view value;
     const auto rc = _objects.get_xattr(name, "immutable_record", value);
     if (rc) return rc;
-    const auto result = decode_native_record(value, _config.epoch(), id, out);
+    const auto result = decode_native_record(value, _config.epoch(), id, out, record_format());
     if (result) return result;
-    if (out->state() == osd::immutable_record::LIVE) {
+    if (out->state() == osd::immutable_record::COMMITTED && !valid_certificate(out->prepared_osds(), members())) return -EILSEQ;
+    if (out->state() != osd::immutable_record::DELETED) {
         uint32_t stored_size{};
         if (!_objects.stat_size(name, &stored_size) || stored_size != std::max<uint32_t>(out->size(), 1))
             return -EILSEQ;
@@ -138,17 +152,22 @@ void pg::read_verified(const std::string& name, osd::immutable_record value, che
 void pg::put_native(const std::string& name, const osd::native_chunk_request& request,
                     const msg::rpc_payload* external, completion done) {
     const auto id = request.chunk_id();
+    const bool prepare = request.operation() == osd::native_chunk_request::PREPARE;
+    const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
     osd::immutable_record value;
     const auto rc = record(name, &value, id);
-    if (!rc) return done(value.state() == osd::immutable_record::LIVE ? -EEXIST : -ESTALE);
+    if (!rc) {
+        if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
+        if (!prepare || value.size() != bytes.size() || value.crc32c_le() != request.crc32c_le()) return done(-EEXIST);
+        return done(checksum::verify(bytes, request.crc32c_le()) ? 0 : -EINVAL);
+    }
     if (rc != -ENOENT) return done(rc == -ENODATA ? -EILSEQ : rc);
-    const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
     if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
-    value.set_format(native_record_format);
-    value.set_state(osd::immutable_record::LIVE);
+    value.set_format(record_format());
+    value.set_state(prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
     value.set_size(bytes.size());
     value.set_crc32c_le(request.crc32c_le());
     write_payload(name, bytes,
@@ -156,6 +175,20 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
         if (result) return done(result);
         self->persist(name, value, std::move(done));
       }, external && external->dma_owner ? *external->dma_owner : dma_buffer{});
+}
+
+void pg::commit_native(const std::string& name, const osd::native_chunk_request& request, completion done) {
+    const auto& prepared = request.prepared_osds();
+    if (!valid_certificate(prepared, members())) return done(-EINVAL);
+    osd::immutable_record value;
+    if (const auto rc = record(name, &value, request.chunk_id())) return done(rc);
+    if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
+    if (value.size() != request.length() || value.crc32c_le() != request.crc32c_le()) return done(-EEXIST);
+    if (value.state() == osd::immutable_record::COMMITTED) return done(0);
+    value.set_state(osd::immutable_record::COMMITTED);
+    value.add_prepared_osds(std::min(prepared[0], prepared[1]));
+    value.add_prepared_osds(std::max(prepared[0], prepared[1]));
+    persist(name, value, std::move(done));
 }
 
 void pg::remove(const std::string& name, completion done, ChunkID id) {
@@ -166,7 +199,7 @@ void pg::remove(const std::string& name, completion done, ChunkID id) {
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
-    value.set_format(native_record_format);
+    value.set_format(record_format());
     value.set_state(osd::immutable_record::DELETED);
     auto tombstone = [self = shared_from_this(), name, value, done = std::move(done)](int rc) mutable {
         if (rc) return done(rc);
@@ -194,7 +227,8 @@ int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_reco
     if (const auto rc = status(epoch)) return rc;
     if (_mutations.contains(name)) return -EAGAIN;
     const auto rc = record(name, value, id);
-    if (rc == -ENODATA || (!rc && value->state() == osd::immutable_record::DELETED)) return -ENOENT;
+    if (rc == -ENODATA || (!rc && value->state() != osd::immutable_record::LIVE &&
+                                  value->state() != osd::immutable_record::COMMITTED)) return -ENOENT;
     return rc;
 }
 
@@ -237,13 +271,19 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     const auto id = request->chunk_id();
     const auto op = request->operation();
+    const bool writes_payload = op == operation::PUT || op == operation::PREPARE;
     auto external = msg::rpc_controller::take_request_bytes(controller);
-    if (!id || (external && (op != operation::PUT || !request->data().empty() ||
+    if (!id || (external && (!writes_payload || !request->data().empty() ||
                              external->field_number != operation::kDataFieldNumber)) ||
-        (op != operation::PUT && (!request->data().empty() || !request->crc32c_le().empty())) ||
-        (op != operation::READ && (request->offset() || request->length()))) return finish(-EINVAL);
+        (!writes_payload && !request->data().empty()) ||
+        (!writes_payload && op != operation::COMMIT && !request->crc32c_le().empty()) ||
+        (op != operation::COMMIT && request->prepared_osds_size()) ||
+        (op != operation::READ && request->offset()) ||
+        (op != operation::READ && op != operation::COMMIT && request->length())) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
+    if ((quorum() && op == operation::PUT) || (!quorum() && (op == operation::PREPARE || op == operation::COMMIT)))
+        return finish(-ENOTSUP);
     auto name = native_key(id);
     if (op == operation::READ)
         return read_object(std::move(name), id, request->epoch(), request->offset(), request->length(),
@@ -254,9 +294,10 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         if (!rc) response->set_size(value.size());
         return finish(rc);
     }
-    if (op != operation::PUT && op != operation::DELETE) return finish(-EINVAL);
-    mutate(name, std::move(finish), [this, request, id, op, external = std::move(external)](const auto& key, completion complete) {
-        if (op == operation::PUT) return put_native(key, *request, external.get(), std::move(complete));
+    if (!writes_payload && op != operation::COMMIT && op != operation::DELETE) return finish(-EINVAL);
+    mutate(name, std::move(finish), [this, request, id, op, writes_payload, external = std::move(external)](const auto& key, completion complete) {
+        if (writes_payload) return put_native(key, *request, external.get(), std::move(complete));
+        if (op == operation::COMMIT) return commit_native(key, *request, std::move(complete));
         remove(key, std::move(complete), id);
     });
 }

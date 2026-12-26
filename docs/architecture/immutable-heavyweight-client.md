@@ -129,3 +129,13 @@ publication and write tombstones; expiry alone cannot prove an orphan.
 No early return may borrow the caller's memory: the foreground must drain its
 payload borrowers or transfer independently owned registered buffers. This is
 a protocol outline, not proof of working recovery or a reason to enable W=2.
+
+The local OSD state machine now has the versioned quorum record and explicit
+PREPARE/COMMIT operations. They are exercised on a test-only quorum PG; no
+Monitor can provision one yet. COMMIT checks two distinct configured OSD IDs
+and matches the prepared size/checksum vector. The IDs are assertions from
+the existing trusted SDK/repair boundary, not cryptographic receipts. Old
+all-ACK pools reject the new operations and retain their disk format. A failed
+commit metadata flush freezes the PG rather than returning an ACK. The
+SPDK io_uring fault fixture verifies local visibility, duplicate commits,
+invalid evidence, tombstone fencing and commit flush failure.

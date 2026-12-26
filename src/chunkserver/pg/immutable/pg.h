@@ -15,13 +15,16 @@ namespace msg { struct rpc_payload; }
 namespace immutable {
 inline constexpr uint32_t legacy_config_format = 1;
 inline constexpr uint32_t variable_config_format = 2;
+inline constexpr uint32_t quorum_config_format = 3;
 inline constexpr uint32_t native_record_format = 3;
+inline constexpr uint32_t quorum_record_format = 4;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 using ChunkID = uint64_t;
 
 bool valid_config(const osd::immutable_config&, int node);
-int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*);
+int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*,
+                         uint32_t format = native_record_format);
 
 class pg : public std::enable_shared_from_this<pg> {
 public:
@@ -45,6 +48,9 @@ private:
     void read_verified(const std::string&, osd::immutable_record, checksum::range,
                        std::function<void(int, dma_buffer)>);
     void put_native(const std::string&, const osd::native_chunk_request&, const msg::rpc_payload*, completion);
+    void commit_native(const std::string&, const osd::native_chunk_request&, completion);
+    bool quorum() const { return _config.format() == quorum_config_format; }
+    uint32_t record_format() const { return quorum() ? quorum_record_format : native_record_format; }
     void remove(const std::string&, completion, ChunkID);
     template<class Mutation>
     void mutate(const std::string& name, completion, Mutation&&);
@@ -68,7 +74,7 @@ private:
 using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
-            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete);
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum = false);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
             std::shared_ptr<pg>* result);
