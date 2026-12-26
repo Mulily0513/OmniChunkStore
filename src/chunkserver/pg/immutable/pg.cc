@@ -152,22 +152,33 @@ void pg::read_verified(const std::string& name, osd::immutable_record value, che
 void pg::put_native(const std::string& name, const osd::native_chunk_request& request,
                     const msg::rpc_payload* external, completion done) {
     const auto id = request.chunk_id();
-    const bool prepare = request.operation() == osd::native_chunk_request::PREPARE;
+    using operation = osd::native_chunk_request;
+    const bool repair = request.operation() == operation::REPAIR;
+    const bool prepare = repair || request.operation() == operation::PREPARE;
     const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
+    if (repair && (bytes.size() != request.length() || !valid_certificate(request.prepared_osds(), members())))
+        return done(-EINVAL);
     osd::immutable_record value;
     const auto rc = record(name, &value, id);
     if (!rc) {
         if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
         if (!prepare || value.size() != bytes.size() || value.crc32c_le() != request.crc32c_le()) return done(-EEXIST);
-        return done(checksum::verify(bytes, request.crc32c_le()) ? 0 : -EINVAL);
+        if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
+        if (repair) return commit_native(name, request, std::move(done));
+        return done(0);
     }
-    if (rc != -ENOENT) return done(rc == -ENODATA ? -EILSEQ : rc);
+    if (rc != -ENOENT && !(repair && rc == -ENODATA)) return done(rc == -ENODATA ? -EILSEQ : rc);
     if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
     value.set_format(record_format());
-    value.set_state(prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
+    value.set_state(repair ? osd::immutable_record::COMMITTED :
+                    prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
+    if (repair) {
+        value.add_prepared_osds(std::min(request.prepared_osds(0), request.prepared_osds(1)));
+        value.add_prepared_osds(std::max(request.prepared_osds(0), request.prepared_osds(1)));
+    }
     value.set_size(bytes.size());
     value.set_crc32c_le(request.crc32c_le());
     write_payload(name, bytes,
@@ -271,18 +282,19 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     const auto id = request->chunk_id();
     const auto op = request->operation();
-    const bool writes_payload = op == operation::PUT || op == operation::PREPARE;
+    const bool writes_payload = op == operation::PUT || op == operation::PREPARE || op == operation::REPAIR;
+    const bool supplies_certificate = op == operation::COMMIT || op == operation::REPAIR;
     auto external = msg::rpc_controller::take_request_bytes(controller);
     if (!id || (external && (!writes_payload || !request->data().empty() ||
                              external->field_number != operation::kDataFieldNumber)) ||
         (!writes_payload && !request->data().empty()) ||
         (!writes_payload && op != operation::COMMIT && !request->crc32c_le().empty()) ||
-        (op != operation::COMMIT && request->prepared_osds_size()) ||
+        (!supplies_certificate && request->prepared_osds_size()) ||
         (op != operation::READ && request->offset()) ||
-        (op != operation::READ && op != operation::COMMIT && request->length())) return finish(-EINVAL);
+        (op != operation::READ && !supplies_certificate && request->length())) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
-    if ((quorum() && op == operation::PUT) || (!quorum() && (op == operation::PREPARE || op == operation::COMMIT)))
+    if ((quorum() && op == operation::PUT) || (!quorum() && (op == operation::PREPARE || supplies_certificate)))
         return finish(-ENOTSUP);
     auto name = native_key(id);
     if (op == operation::READ)

@@ -112,7 +112,7 @@ message lookup_leader_reply {
 }
 
 message native_chunk_request {
-    enum Operation { UNSPECIFIED = 0; PUT = 1; READ = 2; STAT = 3; DELETE = 4; PREPARE = 5; COMMIT = 6; }
+    enum Operation { UNSPECIFIED = 0; PUT = 1; READ = 2; STAT = 3; DELETE = 4; PREPARE = 5; COMMIT = 6; REPAIR = 7; }
     uint64 pool_id = 1;
     uint64 pg_id = 2;
     fixed64 chunk_id = 3;

@@ -465,24 +465,36 @@ struct fixture {
         case 0:
             set_native_put();
             break;
-        case 1: case 2: case 10: case 12:
+        case 1: case 2: case 10: case 16: case 19:
             set_native_put();
             native_request.set_operation(operation::PREPARE);
-            if (native_stage == 12) native_request.set_chunk_id(11);
+            if (native_stage == 16) {
+                native_request.set_chunk_id(12);
+                inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
+            }
+            if (native_stage == 19) native_request.set_chunk_id(13);
             break;
-        case 3: case 8:
+        case 3: case 8: case 15: case 18:
             native_request.set_operation(operation::STAT);
             break;
-        case 4: case 5: case 6: case 7: case 11: case 13:
+        case 4: case 5: case 6: case 7: case 11: case 20:
             native_request.set_operation(operation::COMMIT);
             native_request.set_length(expected_data.size() + (native_stage == 5));
             native_request.set_crc32c_le(encode(expected_data));
             native_request.add_prepared_osds(2);
             native_request.add_prepared_osds(native_stage == 4 ? 2 : 3);
-            if (native_stage == 13) {
+            if (native_stage == 20) {
                 metadata_flush_bdev = bdev.data();
                 live_metadata_fault = metadata_fault::flush;
             }
+            break;
+        case 12: case 13: case 14: case 17:
+            set_native_put();
+            native_request.set_operation(operation::REPAIR);
+            if (native_stage == 13 || native_stage == 14) native_request.set_chunk_id(11);
+            native_request.set_length(expected_data.size());
+            native_request.add_prepared_osds(2);
+            native_request.add_prepared_osds(3);
             break;
         case 9:
             native_request.set_operation(operation::DELETE);
@@ -495,9 +507,11 @@ struct fixture {
     }
 
     void check_quorum_step() {
-        constexpr int expected[] = {-ENOTSUP, 0, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, 0, -ESTALE, -ESTALE, 0, -EIO};
+        constexpr int expected[] = {-ENOTSUP, 0, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, 0, -ESTALE, -ESTALE,
+                                    -ESTALE, 0, 0, 0, -EIO, 0, 0, 0, -EIO};
         check(native_reply.state() == expected[native_stage], "quorum state transition", native_reply.state());
-        if (native_stage == 8) check(native_reply.size() == expected_data.size(), "committed payload becomes visible");
+        if (native_stage == 8 || native_stage == 15 || native_stage == 18)
+            check(native_reply.size() == expected_data.size(), "committed payload becomes visible");
         if (++native_stage == std::size(expected)) {
             check(pg->status(1) == -EAGAIN, "failed commit flush freezes replica");
             return stop();
