@@ -49,6 +49,23 @@ struct io_metrics::impl {
         for (size_t idx = 0; idx != stages.size(); ++idx) {
             payload_paths[idx] = {&operations.Add({{"stage", stages[idx]}}), &bytes.Add({{"stage", stages[idx]}})};
         }
+        auto& repairs = prometheus::BuildCounter()
+            .Name("omnistore_chunkserver_immutable_repair_events_total")
+            .Help("Per-peer repair observations and completed attempts; repeated sightings are not unique fragments.")
+            .Register(registry);
+        auto& repaired = prometheus::BuildCounter()
+            .Name("omnistore_chunkserver_immutable_repair_payload_bytes_total")
+            .Help("Payload bytes durably acknowledged by repair destinations.")
+            .Register(registry);
+        constexpr std::array events{"missing", "corrupt", "repaired", "failed"};
+        static_assert(events.size() == static_cast<size_t>(repair_event::count));
+        for (size_t mode = 0; mode != repair_events.size(); ++mode) {
+            const auto* policy = mode == 0 ? "quorum" : "erasure";
+            repair_bytes[mode] = &repaired.Add({{"policy", policy}});
+            for (size_t event = 0; event != events.size(); ++event) {
+                repair_events[mode][event] = &repairs.Add({{"policy", policy}, {"event", events[event]}});
+            }
+        }
     }
 
     prometheus::Family<prometheus::Histogram>* stage_duration;
@@ -61,6 +78,8 @@ struct io_metrics::impl {
     prometheus::Counter* borrowed_bytes;
     std::array<std::pair<prometheus::Counter*, prometheus::Counter*>,
                static_cast<size_t>(payload_stage::count)> payload_paths;
+    std::array<std::array<prometheus::Counter*, static_cast<size_t>(repair_event::count)>, 2> repair_events;
+    std::array<prometheus::Counter*, 2> repair_bytes;
 
     using stage_key = std::tuple<std::string, std::string, bool>;
     using object_stage_key = std::tuple<std::string, std::string, std::string, bool>;
@@ -147,6 +166,16 @@ void observe_immutable_write(uint64_t bytes, bool borrowed) noexcept {
 
 void set_io_metrics(io_metrics* metrics) noexcept {
     global_metrics.store(metrics, std::memory_order_release);
+}
+
+void io_metrics::observe_repair(bool erasure, repair_event event, uint64_t bytes) noexcept {
+    _impl->repair_events[erasure][static_cast<size_t>(event)]->Increment();
+    if (event == repair_event::repaired) _impl->repair_bytes[erasure]->Increment(static_cast<double>(bytes));
+}
+
+void observe_repair(bool erasure, repair_event event, uint64_t bytes) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->observe_repair(erasure, event, bytes);
 }
 
 void observe_stage(const char* operation,

@@ -1,13 +1,24 @@
 #include "pg.h"
 #include "erasure.h"
+#include "runtime/observability/io_metrics.h"
 #include "transport/rpc/connect_cache.h"
 #include "transport/rpc/rpc_controller.h"
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 namespace immutable {
 namespace {
 using request = osd::native_chunk_request;
+using repair_clock = std::chrono::steady_clock;
+using observability::repair_event;
+
+void observe_repair_completed(bool erasure, repair_clock::time_point start, uint64_t bytes, int rc) {
+    if (start == repair_clock::time_point{}) return;
+    observability::observe_repair(erasure, rc ? repair_event::failed : repair_event::repaired, bytes);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(repair_clock::now() - start);
+    observability::observe_stage("immutable_repair", erasure ? "erasure" : "quorum", elapsed.count(), rc);
+}
 
 struct repair_rpc : google::protobuf::Closure {
     using reply_complete = std::function<void(int, repair_rpc&)>;
@@ -47,8 +58,11 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
     uint32_t target{};
     uint32_t cursor{};
     uint32_t count{};
+    repair_clock::time_point started{};
+    uint32_t repair_bytes{};
 
     void finish(int rc) {
+        observe_repair_completed(true, started, repair_bytes, rc);
         owner->_repair_active = false;
         done(rc);
         owner->finish_stop();
@@ -62,6 +76,8 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
         auto self = shared_from_this();
         (new repair_rpc(channels[target], probe, [self](int rc) {
             if (rc != -ENOENT && rc != -EILSEQ) return self->finish(rc);
+            self->started = repair_clock::now();
+            observability::observe_repair(true, rc == -ENOENT ? repair_event::missing : repair_event::corrupt);
             if (!self->active()) return self->finish(-EAGAIN);
             self->owner->read_repair_source(self->probe.chunk_id(),
               [self](int result, osd::immutable_record record, dma_buffer payload) {
@@ -117,6 +133,7 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
         std::array<std::string_view, erasure::max_slots> views{};
         for (uint32_t index = 0; index < count; ++index) views[index] = inputs[index];
         const auto size = anchor.size();
+        repair_bytes = size;
         auto payload = size ? owner->_payload_pool->allocate_range(size) : dma_buffer{};
         if (size && !payload) return finish(-EBUSY);
         const auto output = size ? std::span(payload.data(), size) : std::span<char>{};
@@ -220,8 +237,14 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
     auto* stat = new repair_rpc(channel, probe,
       [self = shared_from_this(), channel, probe, finish = std::move(finish)](int rc) mutable {
           if (rc != -ENOENT) return finish(rc);
+          observability::observe_repair(false, repair_event::missing);
           self->read_repair_source(probe.chunk_id(),
-            [self, channel, probe, finish = std::move(finish)](int result, osd::immutable_record value, dma_buffer payload) mutable {
+            [self, channel, probe, done = std::move(finish), started = repair_clock::now()]
+            (int result, osd::immutable_record value, dma_buffer payload) mutable {
+                auto finish = [done = std::move(done), started, bytes = value.size()](int rc) {
+                    observe_repair_completed(false, started, bytes, rc);
+                    done(rc);
+                };
                 if (result) return finish(result);
                 if (self->_frozen || !self->_committed.contains(probe.chunk_id())) return finish(-EAGAIN);
                 probe.set_operation(request::REPAIR);

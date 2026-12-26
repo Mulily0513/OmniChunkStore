@@ -24,9 +24,19 @@ pg_lifecycle::timing pg_lifecycle::read_timing(const boost::property_tree::ptree
             read("raft_election_timeout_msec")};
 }
 
+uint32_t pg_lifecycle::read_repair_interval_ms(const boost::property_tree::ptree& settings) {
+    constexpr auto key = "immutable_repair_interval_ms";
+    const auto value = settings.count(key) ? settings.get<int>(key) : int(pg::default_repair_interval_ms);
+    if (value < 10 || value > 10000) {
+        throw std::invalid_argument(std::string(key) + " must be in [10,10000] milliseconds");
+    }
+    return static_cast<uint32_t>(value);
+}
+
 pg_lifecycle::pg_lifecycle(int node_id, std::shared_ptr<connect_cache> connections,
                        int heartbeat_msec, int lease_msec, int election_msec,
-                       std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools)
+                       std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools,
+                       uint32_t repair_interval_ms)
   : _mutable(std::make_unique<mutable_runtime>(node_id, connections, heartbeat_msec, lease_msec, election_msec))
   , _shard(core_sharded::get_core_sharded())
   , _shard_cores(core_sharded::get_shard_cores()) {
@@ -34,7 +44,8 @@ pg_lifecycle::pg_lifecycle(int node_id, std::shared_ptr<connect_cache> connectio
     _recovered_pgs.resize(_shard_cores.size());
     for (uint32_t shard = 0; shard < _shard_cores.size(); ++shard) {
         _managers.push_back(std::make_unique<pg_manager>(shard, _shard.thread_for_shard(shard), node_id,
-            *_mutable, shard < payload_pools.size() ? std::move(payload_pools[shard]) : nullptr, connections));
+            *_mutable, shard < payload_pools.size() ? std::move(payload_pools[shard]) : nullptr, connections,
+            repair_interval_ms));
     }
 }
 pg_lifecycle::~pg_lifecycle() = default;

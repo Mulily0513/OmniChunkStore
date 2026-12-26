@@ -236,6 +236,7 @@ private:
     startup_config _config;
     localstore::device_config _device;
     pg_lifecycle::timing _timing;
+    uint32_t _repair_interval_ms{pg::default_repair_interval_ms};
     std::string _bdev_config;
     std::string _bdev_name;
     std::string _uuid;
@@ -322,6 +323,7 @@ bool osd_app::configure(spdk_app_opts& opts) {
         return false;
     }
     _timing = pg_lifecycle::read_timing(_config.settings);
+    _repair_interval_ms = pg_lifecycle::read_repair_interval_ms(_config.settings);
     if (!_device.load(_config.settings, _config.directory, _config.legacy_id,
                       _config.mkfs, _config.force)) return false;
 
@@ -573,7 +575,8 @@ void osd_app::start_assigned_osd(int id) {
 
 void osd_app::start_pg(int id) {
     _startup_io = true;
-    _pg = std::make_shared<pg_lifecycle>(id, _connections, _timing.heartbeat, _timing.lease, _timing.election, _payload_pools);
+    _pg = std::make_shared<pg_lifecycle>(id, _connections, _timing.heartbeat, _timing.lease,
+                                        _timing.election, _payload_pools, _repair_interval_ms);
     _monitor->set_pg_lifecycle(_pg);
     _pg->start(new pg_start_completion([this](int rc) { recover_pg(rc); }), _monitor->events());
 }

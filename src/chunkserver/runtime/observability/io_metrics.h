@@ -20,6 +20,7 @@ constexpr const char* object_size_class(uint64_t bytes) noexcept {
 // Shared metric families for I/O that spans Transport, PG and LocalStore.
 enum class payload_stage { rpc_decode, pg_prepare, pg_read_inline, rdma_encode,
                            rdma_staging, alignment_fallback, protocol_fallback, count };
+enum class repair_event { missing, corrupt, repaired, failed, count };
 
 class io_metrics {
 public:
@@ -35,6 +36,7 @@ public:
 
     void observe_payload(payload_stage stage, uint64_t bytes) noexcept;
     void observe_immutable_write(uint64_t bytes, bool borrowed) noexcept;
+    void observe_repair(bool erasure, repair_event event, uint64_t bytes) noexcept;
 
 private:
     struct impl;
@@ -44,6 +46,7 @@ private:
 void set_io_metrics(io_metrics* metrics) noexcept;
 void observe_payload(payload_stage stage, uint64_t bytes) noexcept;
 void observe_immutable_write(uint64_t bytes, bool borrowed) noexcept;
+void observe_repair(bool erasure, repair_event event, uint64_t bytes = 0) noexcept;
 
 void observe_stage(const char* operation,
                    const char* stage,

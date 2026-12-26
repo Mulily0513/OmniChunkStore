@@ -37,7 +37,8 @@ using pm_complete = std::function<void(void*, int)>;
 class pg_manager {
 public:
     pg_manager(uint32_t shard, spdk_thread* owner, int node, mutable_runtime& runtime,
-               std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, std::shared_ptr<connect_cache>);
+               std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, std::shared_ptr<connect_cache>,
+               uint32_t repair_interval_ms);
     ~pg_manager();
     using recovery_map = std::map<uint64_t, std::vector<pg::pg_info_type>>;
     using stat_complete = std::function<void(int, uint32_t)>;
@@ -110,6 +111,7 @@ private:
     using pg_key = std::pair<uint64_t, uint64_t>;
     std::map<pg_key, registry_entry> _registry;
     std::shared_ptr<connect_cache> _connections;
+    uint32_t _repair_interval_ms;
     utils::simple_poller _repair_poller;
     std::optional<pg_key> _repair_cursor;
     std::shared_ptr<bool> _repair_busy;

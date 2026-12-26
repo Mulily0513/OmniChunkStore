@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "service/controlplane/controlplane.h"
+#include "service/controlplane/pg_lifecycle.h"
 #include "service/dataplane/dataplane.h"
 #include "transport/rpc/server.h"
 
 #include <spdk/event.h>
+#include <boost/property_tree/ptree.hpp>
 
 #include <chrono>
 #include <cstdlib>
@@ -17,6 +19,24 @@ void require(bool valid, const char* reason) {
     if (valid) return;
     std::cerr << reason << '\n';
     std::exit(EXIT_FAILURE);
+}
+
+void test_repair_interval() {
+    boost::property_tree::ptree settings;
+    constexpr auto key = "immutable_repair_interval_ms";
+    require(pg_lifecycle::read_repair_interval_ms(settings) == 100, "changed default repair start budget");
+    for (const auto interval : {10, 250, 10000}) {
+        settings.put(key, interval);
+        require(pg_lifecycle::read_repair_interval_ms(settings) == static_cast<uint32_t>(interval),
+                "valid repair interval rejected");
+    }
+    for (const auto* invalid : {"-1", "0", "9", "10001", "broken"}) {
+        settings.put(key, invalid);
+        bool rejected = false;
+        try { pg_lifecycle::read_repair_interval_ms(settings); }
+        catch (const std::exception&) { rejected = true; }
+        require(rejected, "invalid repair interval could disable or overload repair");
+    }
 }
 
 void test_dataplane_dispatch() {
@@ -320,6 +340,7 @@ struct controlplane_test {
 };
 
 int main() {
+    test_repair_interval();
     test_dataplane_dispatch();
     controlplane_test::run();
 }

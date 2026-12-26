@@ -94,6 +94,13 @@ restart until the next launch applies the new limit. SPDK `log_level` stays
 in local bootstrap because SPDK consumes it before the first Monitor snapshot
 and its non-atomic threshold cannot safely be changed while Reactors are active.
 
+`immutable_repair_interval_ms` is also local OSD startup configuration. It
+sets the minimum interval between new quorum-replica or EC repair probes per
+Shard (default 100 ms, range 10–10000 ms). Each Shard still has at most one
+job in flight; with N Shards the configured start-rate ceiling is roughly
+N × 1000 / interval per second. This is a job start budget, not a byte cap.
+Zero is rejected so an OSD cannot silently disable durable repair.
+
 The JSON definitions are embedded in Go and included in the C++ build for
 typed OSD validation. Runtime provides parsing and generic validation. Monitor
 owns desired persistence and scope resolution, Service handles synchronization,

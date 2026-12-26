@@ -51,9 +51,9 @@ bool matches_policy(const immutable::pg& replica, const std::vector<pg::osd_info
 
 pg_manager::pg_manager(uint32_t shard, spdk_thread* owner, int node, mutable_runtime& runtime,
                        std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-                       std::shared_ptr<connect_cache> connections)
+                       std::shared_ptr<connect_cache> connections, uint32_t repair_interval_ms)
   : _shard_id(shard), _owner(owner), _node_id(node), _mutable(runtime), _payload_pool(std::move(payload_pool)),
-    _connections(std::move(connections)), _repair_poller(owner) {}
+    _connections(std::move(connections)), _repair_interval_ms(repair_interval_ms), _repair_poller(owner) {}
 pg_manager::~pg_manager() = default;
 
 pg_manager::instance* pg_manager::find_pg(routed_shard shard, uint64_t pool, uint64_t id) {
@@ -114,7 +114,7 @@ void pg_manager::enable_repair(const immutable::pg& replica) {
     _repair_busy = std::make_shared<bool>(false);
     _repair_poller.register_poller([](void* arg) {
         return static_cast<pg_manager*>(arg)->poll_repair();
-    }, this, 100000, "immutable_repair");
+    }, this, uint64_t(_repair_interval_ms) * 1000, "immutable_repair");
 }
 
 int pg_manager::poll_repair() {

@@ -63,6 +63,19 @@ metrics:
     type: counter
     labels: [operation, result]
     meaning: ChunkServer requests completed.
+  - name: omnistore_chunkserver_immutable_repair_events_total
+    type: counter
+    labels: [policy, event]
+    meaning: >-
+      Repair sender events by quorum or erasure policy: missing or corrupt
+      peer observations and repaired or failed job outcomes. These are not
+      unique chunks or fragments; a retry or a second source can see the
+      same missing or corrupt destination again. Healthy probes and transport
+      failures before repair starts do not count as repair attempts.
+  - name: omnistore_chunkserver_immutable_repair_payload_bytes_total
+    type: counter
+    labels: [policy]
+    meaning: Payload bytes durably acknowledged by repair destinations.
   - name: omnistore_chunkserver_request_duration_seconds
     type: histogram
     labels: [operation]
@@ -74,6 +87,8 @@ metrics:
       ChunkServer duration for bounded stages such as dispatch, lock, logical-size lookup,
       Raft wait/apply, AppendEntries RPC, follower queue/preparation/log I/O, rolling-blob
       submission/completion, localstore and backend I/O.
+      The immutable_repair operation measures time from discovering an absent
+      or corrupt peer payload to repair completion, split by quorum or erasure.
       Write initial_metadata_sync measures binding a pooled blob's name/size in the
       ordinary write path; metadata_staged measures the in-memory binding for an
       Immutable local Put before the data and local record flushes.

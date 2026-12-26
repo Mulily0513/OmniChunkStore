@@ -17,9 +17,11 @@ public:
         int election{};
     };
     static timing read_timing(const boost::property_tree::ptree&);
+    static uint32_t read_repair_interval_ms(const boost::property_tree::ptree&);
     pg_lifecycle(int node_id, std::shared_ptr<connect_cache> connections,
                int heartbeat_msec = 0, int lease_msec = 0, int election_msec = 0,
-               std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools = {});
+               std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools = {},
+               uint32_t repair_interval_ms = pg::default_repair_interval_ms);
     ~pg_lifecycle();
     void start(utils::context *complete, std::shared_ptr<const pg_event_handlers> events);
 
