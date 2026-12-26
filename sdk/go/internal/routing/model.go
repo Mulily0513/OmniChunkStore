@@ -68,4 +68,5 @@ type PG struct {
 	Replicas           []int32
 	Immutable          bool
 	ImmutableCopies    uint32
+	ImmutableWriteAcks uint32
 }

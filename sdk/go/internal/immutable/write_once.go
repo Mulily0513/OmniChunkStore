@@ -42,26 +42,24 @@ func replicateNative(ctx context.Context, targets []routing.Target, call func(co
 	var failed error
 	for range targets {
 		err := <-done
-		if err == nil {
-			if abandoned != nil {
-				abandoned.MayHaveData = true
-			}
-			continue
+		failed = replicaOutcome(failed, err, abandoned)
+	}
+	return failed
+}
+
+func replicaOutcome(failed, err error, abandoned *AbandonedID) error {
+	if abandoned != nil {
+		if errors.Is(err, transport.ErrUnknownOutcome) ||
+			(!errors.Is(err, transport.ErrConnect) && !errors.Is(err, transport.ErrNoEndpoint) && !errors.Is(err, datardma.ErrNotSent)) {
+			abandoned.MayHaveData = true
 		}
-		if abandoned != nil {
-			if errors.Is(err, transport.ErrUnknownOutcome) ||
-				(!errors.Is(err, transport.ErrConnect) && !errors.Is(err, transport.ErrNoEndpoint) && !errors.Is(err, datardma.ErrNotSent)) {
-				abandoned.MayHaveData = true
-			}
-			if errors.Is(err, status.ErrConflict) || errors.Is(err, status.ErrDeleted) {
-				abandoned.IDConflict = true
-				failed = err
-				continue
-			}
+		if errors.Is(err, status.ErrConflict) || errors.Is(err, status.ErrDeleted) {
+			abandoned.IDConflict = true
+			return err
 		}
-		if failed == nil || (RetryNative(failed) && (!RetryNative(err) || RefreshNativeRoute(err))) {
-			failed = err
-		}
+	}
+	if err != nil && (failed == nil || (RetryNative(failed) && (!RetryNative(err) || RefreshNativeRoute(err)))) {
+		return err
 	}
 	return failed
 }
@@ -127,7 +125,11 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		if err == nil {
 			err = ctx.Err()
 		}
-		if err == nil {
+		if err == nil && len(targets) != 0 && targets[0].ImmutableWriteAcks == 2 && targets[0].ImmutableCopies == 3 {
+			if err = ValidateTargets(targets); err == nil {
+				err = writeQuorum(ctx, targets, id, payload, crc, send, &outcome)
+			}
+		} else if err == nil {
 			err = replicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
 				request := NativeRequest(target, id, datapb.NativeChunkRequest_PUT)
 				request.Data, request.Crc32CLe = payload, crc

@@ -80,6 +80,9 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 		}()
 		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve, registerAttempt,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
+				if request.Operation == datapb.NativeChunkRequest_COMMIT {
+					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "commit")
+				}
 				prepare.Do(func() {
 					if prepared != nil {
 						return

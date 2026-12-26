@@ -169,3 +169,14 @@ poller and drains the active repair before closing its source PG. A local
 SPDK fixture exercised sender and receiver across an in-process RPC channel;
 this is not a multi-OSD TCP or RDMA test. A successful STAT does not verify
 target payload integrity, so this path does not yet scrub corrupt copies.
+
+The SDK write coordinator now supports the quorum path for a 3/2 target
+set. It submits three PREPAREs, selects the first two durable responses,
+cancels the outstanding logical PREPARE, and drains all three Go callers
+before submitting metadata-only COMMITs. The RDMA backend retains its own
+registered payload reference through transport completion. Both selected
+COMMITs must acknowledge durability. Unknown outcomes keep the original
+intent reclaimable and retry only with a fresh, registered ChunkID. The SDK
+race suite tests the two-ACK boundary, the payload drain and the retry with
+new identity. Production placement parsing and pool creation still reject
+3/2 pending live network recovery verification.

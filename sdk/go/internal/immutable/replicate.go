@@ -13,6 +13,10 @@ func ValidateTargets(targets []routing.Target) error {
 		return fmt.Errorf("invalid immutable replica count: %d", len(targets))
 	}
 	configured := targets[0].ImmutableCopies
+	acks := targets[0].ImmutableWriteAcks
+	if acks != 0 && acks != configured && !(configured == 3 && acks == 2) {
+		return fmt.Errorf("invalid immutable write policy: %d/%d", acks, configured)
+	}
 	required := configured
 	if configured == 0 {
 		required = 3
@@ -23,7 +27,7 @@ func ValidateTargets(targets []routing.Target) error {
 	seen := make(map[int32]bool, len(targets))
 	for _, target := range targets {
 		if !target.Immutable || target.PoolID != targets[0].PoolID || target.PGID != targets[0].PGID ||
-			target.ImmutableCopies != configured || target.OSDID <= 0 || seen[target.OSDID] {
+			target.ImmutableCopies != configured || target.ImmutableWriteAcks != acks || target.OSDID <= 0 || seen[target.OSDID] {
 			return fmt.Errorf("invalid immutable placement for pool %d PG %d", targets[0].PoolID, targets[0].PGID)
 		}
 		seen[target.OSDID] = true
