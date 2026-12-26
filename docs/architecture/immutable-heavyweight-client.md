@@ -283,6 +283,13 @@ holding the first data slot, verifies degraded reads and rejects a successful
 write without the missing slot, then restarts that OSD and checks persisted
 fragment bytes and deletion. This is not a physical RDMA or NVMe measurement,
 and restarting an intact disk does not prove repair of a lost fragment.
+The same durability checks passed on six OSDs with EC(4,2) over TCP. An
+additional EC(2,1) TCP run stopped the first data-slot OSD, found the unique
+encoded fragment on its private lab disk and flipped one payload byte without
+touching the metadata. After restart, the SDK verified the independently
+encoded bytes by reading directly from the damaged OSD, not by falling back
+to another slot. This run verifies autonomous CRC-damaged payload repair;
+it does not cover corrupt fragment metadata or permanent member replacement.
 
 ```mermaid
 sequenceDiagram

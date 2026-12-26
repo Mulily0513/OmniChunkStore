@@ -201,7 +201,7 @@ func TestLiveErasureDurability(t *testing.T) {
 		payload[index] = byte((index*23 + index/1307) % 251)
 	}
 	sdk := client.(*nativeClient)
-	if phase == "write" || phase == "restart" {
+	if phase == "write" || phase == "restart" || phase == "repair" {
 		for {
 			sdk.base.routing.Invalidate(poolID)
 			targets, readyErr := sdk.place(ctx, NativeChunkRef{PoolID: poolID, ChunkID: ^ChunkID(0)}, "native_read")
@@ -258,7 +258,7 @@ func TestLiveErasureDurability(t *testing.T) {
 		}
 		return
 	}
-	if phase != "write" && phase != "restart" {
+	if phase != "write" && phase != "restart" && phase != "repair" {
 		t.Fatalf("unknown phase %q", phase)
 	}
 	targets, err := sdk.place(ctx, ref, "native_read")
@@ -276,13 +276,26 @@ func TestLiveErasureDurability(t *testing.T) {
 	for slot, target := range targets {
 		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
 		request.Length = uint64(layout.FragmentSize())
-		var reply datapb.NativeChunkReply
-		if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil ||
-			!bytes.Equal(reply.Data, fragments[slot]) || reply.Fragment == nil || reply.Fragment.Slot != uint32(slot) {
-			t.Fatalf("%s slot %d on OSD %d: did not find the acknowledged fragment: %v", phase, slot, target.OSDID, err)
+		for {
+			var reply datapb.NativeChunkReply
+			err := sdk.call(ctx, target, request, &reply, "native_read", "read")
+			if err == nil {
+				if !bytes.Equal(reply.Data, fragments[slot]) || reply.Fragment == nil || reply.Fragment.Slot != uint32(slot) {
+					t.Fatalf("%s slot %d on OSD %d: incorrect fragment bytes or identity", phase, slot, target.OSDID)
+				}
+				break
+			}
+			if phase != "repair" || slot != 0 {
+				t.Fatalf("%s slot %d on OSD %d: did not find the acknowledged fragment: %v", phase, slot, target.OSDID, err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("OSD %d did not repair the first data fragment: %v", target.OSDID, err)
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 	}
-	if phase == "restart" {
+	if phase != "write" {
 		if err := client.DeleteChunk(ctx, ref); err != nil {
 			t.Fatal(err)
 		}
