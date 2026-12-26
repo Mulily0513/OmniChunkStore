@@ -27,13 +27,22 @@ func (policy *ReadPolicy) FirstReply(ctx context.Context, targets []routing.Targ
 		return 0, err
 	}
 	policy.Rank(targets, tracker, time.Now())
-	var failed error
+	_, retries, err := readSequential(ctx, targets, tracker, length, 0, 0, nil, func(ctx context.Context, target routing.Target) (ReadResult, error) {
+		return nil, call(ctx, target)
+	})
+	return retries, err
+}
+
+func readSequential(ctx context.Context, targets []routing.Target, tracker *health.Tracker, length uint64,
+	seen uint64, sent int, failed error, call func(context.Context, routing.Target) (ReadResult, error)) (ReadResult, int, error) {
 	var skipped routing.Target
 	skippedCount := 0
-	sent := 0
-	for _, target := range targets {
+	for index, target := range targets {
+		if seen&(uint64(1)<<index) != 0 {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
-			return retryCount(sent), err
+			return nil, retryCount(sent), err
 		}
 		request, admitted := tracker.Begin(target.OSDID, health.Read, length, time.Now(), false)
 		if !admitted {
@@ -44,36 +53,36 @@ func (policy *ReadPolicy) FirstReply(ctx context.Context, targets []routing.Targ
 			continue
 		}
 		sent++
-		err := call(ctx, target)
+		reply, err := call(ctx, target)
 		request.Finish(time.Now(), HealthOutcome(ctx, err))
 		if err == nil {
-			return retryCount(sent), nil
+			return reply, retryCount(sent), nil
 		}
 		failed = preferReadError(failed, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return retryCount(sent), err
+		return nil, retryCount(sent), err
 	}
 	if skipped.OSDID != 0 {
 		if request, admitted := tracker.Begin(skipped.OSDID, health.Read, length, time.Now(), true); admitted {
 			sent++
-			err := call(ctx, skipped)
+			reply, err := call(ctx, skipped)
 			request.Finish(time.Now(), HealthOutcome(ctx, err))
 			if err == nil {
-				return retryCount(sent), nil
+				return reply, retryCount(sent), nil
 			}
 			failed = preferReadError(failed, err)
 			skippedCount--
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return retryCount(sent), err
+		return nil, retryCount(sent), err
 	}
 	var wire *status.StatusError
 	if skippedCount != 0 && (failed == nil || (errors.As(failed, &wire) && wire.Status == status.StatusNotFound)) {
 		failed = &status.StatusError{Status: status.StatusRetryLater}
 	}
-	return retryCount(sent), failed
+	return nil, retryCount(sent), failed
 }
 
 func retryCount(sent int) int {

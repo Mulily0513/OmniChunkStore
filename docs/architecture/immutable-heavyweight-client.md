@@ -40,3 +40,29 @@ does not remove any member from the write fan-out or change the 3/3 ACK rule.
 
 Verified in personal WSL: all Go SDK tests and race tests for `internal/health`
 and `internal/immutable`. No cluster or hardware performance claim is made here.
+
+## Backup Read and request budgets (P1)
+
+`Config.BackupRead.Inflight` opts native data reads into a bounded speculative
+race. `Delay` is fixed when nonzero; otherwise it is twice the primary's latency
+EWMA, with a 2 ms minimum. At most one speculative request is launched, and
+`PerOSD` caps speculative requests to each OSD. If admission fails, the request
+uses ordinary sequential failover. An unsuccessful race also continues through
+the untried replicas without resending either participant.
+
+Each participant owns a separate reply. After OSD checksum verification, only
+the winner may copy into `ReadAt` storage or transfer a lease. The coordinator
+cancels the loser without waiting for it on the caller's path; budgets remain
+reserved until late replies are released. RDMA speculative workers wait for
+completion cleanup before releasing their budgets. Native client shutdown
+cancels logical requests, joins speculative workers, then closes the transport.
+With Backup Read disabled there is no speculative receive or extra copy.
+
+`Config.NativeRequestTimeout` is a deadline for the entire logical operation;
+`RequestTimeout` is still the transport setting, and `MaxRetries` remains the
+existing write/delete retry limit. An earlier caller deadline takes precedence.
+
+Verified in personal WSL: Go SDK race suite, TCP socket test for a late losing
+reply and immediate destination reuse, and RDMA-enabled SDK build/unit tests.
+The delayed DMA test uses synthetic leases; a live RDMA slow-peer fault run is
+still required. The feature does not change the Pool durability policy.

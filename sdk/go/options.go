@@ -13,7 +13,12 @@ type Config struct {
 	PoolID         uint64
 	DialTimeout    time.Duration
 	RequestTimeout time.Duration
-	DataTransport  string
+	// NativeRequestTimeout bounds the complete native request, including retries.
+	// Zero retains the transport-only timeout and any caller deadline.
+	NativeRequestTimeout time.Duration
+	// BackupRead optionally enables one speculative native data read per request.
+	BackupRead    BackupReadConfig
+	DataTransport string
 	// MaxRetries is the number of retries after the first attempt. A value of
 	// zero still performs one request.
 	MaxRetries int
@@ -30,4 +35,13 @@ type Config struct {
 	// TracerProvider optionally scopes SDK spans to the caller's provider. If
 	// nil, the current OpenTelemetry global provider is used.
 	TracerProvider trace.TracerProvider
+}
+
+type BackupReadConfig struct {
+	// Inflight limits concurrent speculative read groups. Zero disables backup reads.
+	Inflight int32
+	// PerOSD limits concurrent speculative requests to each OSD. Zero uses one.
+	PerOSD int
+	// Delay is fixed when positive; zero adapts to observed replica latency.
+	Delay time.Duration
 }

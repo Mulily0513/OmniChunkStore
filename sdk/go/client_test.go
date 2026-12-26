@@ -445,6 +445,7 @@ type fakeMonitorServer struct {
 	monitorpb.UnimplementedMonitorServiceServer
 	osdPort      uint32
 	replicaPort  uint32
+	thirdPort    uint32
 	missingFirst bool
 	calls        atomic.Int32
 }
@@ -460,6 +461,14 @@ func (s *fakeMonitorServer) Handle(context.Context, *monitorpb.Request) (*monito
 		osds = append(osds, &monitorpb.OsdDynamicInfo{
 			Osdid: 2, Address: "127.0.0.1", Isin: true, Isup: true,
 			ShardedPorts: map[uint32]*monitorpb.ShardCore{0: {Port: s.replicaPort}},
+		})
+	}
+	if s.thirdPort != 0 {
+		pg.Mode = monitorpb.PoolMode_IMMUTABLE
+		pg.Osdid = append(pg.Osdid, 3)
+		osds = append(osds, &monitorpb.OsdDynamicInfo{
+			Osdid: 3, Address: "127.0.0.1", Isin: true, Isup: true,
+			ShardedPorts: map[uint32]*monitorpb.ShardCore{0: {Port: s.thirdPort}},
 		})
 	}
 	if call := s.calls.Add(1); !s.missingFirst || call > 1 {

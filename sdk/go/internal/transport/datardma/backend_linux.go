@@ -231,7 +231,14 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 	shared, _ := receiver.(transport.SharedPayloadReceiver)
 	sharedReply := shared != nil && shared.SharedPayloadSlot()
 	completed := make(chan callResult)
+	var drained chan struct{}
+	if waiter, ok := receiver.(interface{ DrainCanceledCompletion() bool }); ok && waiter.DrainCanceledCompletion() {
+		drained = make(chan struct{})
+	}
 	go func() {
+		if drained != nil {
+			defer close(drained)
+		}
 		defer finish()
 		deadline, _ := ctx.Deadline()
 		remaining := time.Until(deadline)
@@ -254,6 +261,9 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 	}()
 	select {
 	case <-ctx.Done():
+		if drained != nil {
+			<-drained
+		}
 		return ctx.Err()
 	case result := <-completed:
 		if result.err != nil {

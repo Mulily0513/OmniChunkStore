@@ -36,21 +36,30 @@ type NativeClient interface {
 }
 
 type nativeClient struct {
-	readPolicy    immutable.ReadPolicy
-	health        health.Tracker
-	base          *client
-	ids           *immutable.ChunkIDAllocator
-	mu            sync.Mutex
-	closed        bool
-	requests      map[*context.CancelFunc]struct{}
-	active        sync.WaitGroup
-	close         sync.Once
-	closeErr      error
-	readLeases    int32
-	maxReadLeases int32
+	readPolicy     immutable.ReadPolicy
+	hedges         immutable.HedgeBudget
+	requestTimeout time.Duration
+	health         health.Tracker
+	base           *client
+	ids            *immutable.ChunkIDAllocator
+	mu             sync.Mutex
+	closed         bool
+	requests       map[*context.CancelFunc]struct{}
+	active         sync.WaitGroup
+	close          sync.Once
+	closeErr       error
+	readLeases     int32
+	maxReadLeases  int32
 }
 
 func NewNative(cfg Config) (NativeClient, error) {
+	if cfg.NativeRequestTimeout < 0 || cfg.BackupRead.Inflight < 0 || cfg.BackupRead.Inflight > 128 ||
+		cfg.BackupRead.PerOSD < 0 || cfg.BackupRead.PerOSD > 128 || cfg.BackupRead.Delay < 0 {
+		return nil, ErrInvalidArgument
+	}
+	if cfg.BackupRead.PerOSD == 0 {
+		cfg.BackupRead.PerOSD = 1
+	}
 	base, err := newClient(cfg)
 	if err != nil {
 		return nil, err
@@ -60,6 +69,8 @@ func NewNative(cfg Config) (NativeClient, error) {
 		timeout = 10 * time.Second
 	}
 	return &nativeClient{base: base, readPolicy: immutable.NewReadPolicy(), requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
+		requestTimeout: cfg.NativeRequestTimeout,
+		hedges:         immutable.HedgeBudget{Delay: cfg.BackupRead.Delay, Limit: cfg.BackupRead.Inflight, PerOSD: cfg.BackupRead.PerOSD},
 		ids: immutable.NewChunkIDAllocator(timeout, func(ctx context.Context) (ids immutable.IDRange, err error) {
 			err = base.observeStage(ctx, "native_put", "id_range_fetch", func(ctx context.Context) error {
 				ids.Start, ids.End, err = base.routing.AllocateChunkIDRange(ctx)
@@ -86,6 +97,7 @@ func (c *nativeClient) Close() error {
 		c.mu.Unlock()
 		c.ids.Close()
 		c.active.Wait()
+		c.hedges.Wait()
 		c.closeErr = c.base.Close()
 	})
 	return c.closeErr
@@ -96,7 +108,12 @@ func (c *nativeClient) run(ctx context.Context, operation string, size uint64, r
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	ctx, cancel := context.WithCancel(ctx)
+	var cancel context.CancelFunc
+	if c.requestTimeout > 0 {
+		ctx, cancel = context.WithTimeout(ctx, c.requestTimeout)
+	} else {
+		ctx, cancel = context.WithCancel(ctx)
+	}
 	defer cancel()
 	c.mu.Lock()
 	if c.closed {

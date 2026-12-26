@@ -16,6 +16,7 @@ type nativeReadReplyInto struct {
 	payload         transport.PayloadLease
 	limit           int
 	sharedSlot      bool
+	drainCompletion bool
 	slotUnavailable bool
 	replyTransport  transport.Transport
 }
@@ -24,7 +25,15 @@ func (r *nativeReadReplyInto) SetReplyTransport(kind transport.Transport) { r.re
 
 func (r *nativeReadReplyInto) SharedPayloadSlot() bool { return r.sharedSlot }
 
+func (r *nativeReadReplyInto) DrainCanceledCompletion() bool { return r.drainCompletion }
+
 func (r *nativeReadReplyInto) MarkPayloadSlotUnavailable() { r.slotUnavailable = true }
+
+func (r *nativeReadReplyInto) Close() {
+	if r.payload != nil {
+		r.payload.Close()
+	}
+}
 
 func (r *nativeReadReplyInto) Reset() {
 	r.NativeChunkReply.Reset()
@@ -114,19 +123,20 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 		if err != nil {
 			return err
 		}
-		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, uint64(length), func(ctx context.Context, target routing.Target) error {
+		call := func(ctx context.Context, target routing.Target, reply *nativeReadReplyInto) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
 			request.Offset, request.Length = uint64(offset), uint64(length)
-			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length), sharedSlot: shared}
-			if err := c.call(ctx, target, request, &reply, operation, "read"); err != nil {
-				if reply.payload != nil {
-					reply.payload.Close()
-				}
+			if err := c.call(ctx, target, request, reply, operation, "read"); err != nil {
+				reply.Close()
 				return err
 			}
 			if len(reply.Data) > int(length) {
+				reply.Close()
 				return ErrCorrupt
 			}
+			return nil
+		}
+		consume := func(reply *nativeReadReplyInto) {
 			data := reply.Data
 			if reply.payload != nil {
 				data = reply.payload.Bytes()
@@ -140,10 +150,29 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 			} else if reply.payload != nil {
 				copy(dst, data)
 				c.base.metrics.observePayloadPath(payloadReadInto, len(data))
-				reply.payload.Close()
+				reply.Close()
 			} else if len(data) != 0 && &data[0] != &dst[0] {
 				copy(dst, data)
 			}
+		}
+		if c.hedges.Admit() {
+			var reply immutable.ReadResult
+			reply, *retries, err = immutable.HedgedReply(ctx, &c.readPolicy, targets, &c.health, uint64(length), &c.hedges,
+				func(ctx context.Context, target routing.Target) (immutable.ReadResult, error) {
+					reply := &nativeReadReplyInto{limit: int(length), sharedSlot: shared, drainCompletion: true}
+					return reply, call(ctx, target, reply)
+				})
+			if err == nil {
+				consume(reply.(*nativeReadReplyInto))
+			}
+			return err
+		}
+		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, uint64(length), func(ctx context.Context, target routing.Target) error {
+			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length), sharedSlot: shared}
+			if err := call(ctx, target, &reply); err != nil {
+				return err
+			}
+			consume(&reply)
 			return nil
 		})
 		return err
