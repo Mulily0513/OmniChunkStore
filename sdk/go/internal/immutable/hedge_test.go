@@ -33,7 +33,9 @@ func TestHedgeReturnsWinnerWhileCanceledPrimaryDrains(t *testing.T) {
 	var tracker health.Tracker
 	targets := hedgeTargets(&tracker)
 	policy := NewReadPolicy()
-	budget := HedgeBudget{Delay: time.Millisecond, Limit: 1, PerOSD: 1}
+	launched, won := 0, 0
+	budget := HedgeBudget{Delay: time.Millisecond, Limit: 1, PerOSD: 1,
+		OnLaunch: func() { launched++ }, OnWin: func() { won++ }}
 	if !budget.Admit() {
 		t.Fatal("budget did not admit read")
 	}
@@ -59,6 +61,9 @@ func TestHedgeReturnsWinnerWhileCanceledPrimaryDrains(t *testing.T) {
 	if err != nil || result != winner || retries != 1 {
 		t.Fatalf("result=%v retries=%d err=%v", result, retries, err)
 	}
+	if launched != 1 || won != 1 {
+		t.Fatalf("unexpected backup counts: launched=%d won=%d", launched, won)
+	}
 	if budget.Admit() {
 		t.Error("read budget released before delayed primary completed")
 	}
@@ -81,7 +86,9 @@ func TestHedgeCancellationReleasesBothResults(t *testing.T) {
 	var tracker health.Tracker
 	targets := hedgeTargets(&tracker)
 	policy := NewReadPolicy()
-	budget := HedgeBudget{Delay: time.Millisecond, Limit: 1, PerOSD: 1}
+	launched, won := 0, 0
+	budget := HedgeBudget{Delay: time.Millisecond, Limit: 1, PerOSD: 1,
+		OnLaunch: func() { launched++ }, OnWin: func() { won++ }}
 	if !budget.Admit() {
 		t.Fatal("budget did not admit read")
 	}
@@ -97,6 +104,9 @@ func TestHedgeCancellationReleasesBothResults(t *testing.T) {
 	})
 	if result != nil || retries != 1 || !errors.Is(err, context.Canceled) {
 		t.Errorf("result=%v retries=%d err=%v", result, retries, err)
+	}
+	if launched != 1 || won != 0 {
+		t.Fatalf("unexpected canceled backup counts: launched=%d won=%d", launched, won)
 	}
 	budget.Wait()
 	for _, lease := range leases {

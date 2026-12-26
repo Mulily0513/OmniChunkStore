@@ -68,7 +68,7 @@ func NewNative(cfg Config) (NativeClient, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &nativeClient{base: base, readPolicy: immutable.NewReadPolicy(), requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
+	native := &nativeClient{base: base, readPolicy: immutable.NewReadPolicy(), requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
 		requestTimeout: cfg.NativeRequestTimeout,
 		hedges:         immutable.HedgeBudget{Delay: cfg.BackupRead.Delay, Limit: cfg.BackupRead.Inflight, PerOSD: cfg.BackupRead.PerOSD},
 		ids: immutable.NewChunkIDAllocator(timeout, func(ctx context.Context) (ids immutable.IDRange, err error) {
@@ -84,7 +84,12 @@ func NewNative(cfg Config) (NativeClient, error) {
 			}
 			return ids, err
 		}),
-	}, nil
+	}
+	if base.metrics != nil && cfg.BackupRead.Inflight > 0 {
+		native.hedges.OnLaunch = base.metrics.backupLaunched.Inc
+		native.hedges.OnWin = base.metrics.backupWon.Inc
+	}
+	return native, nil
 }
 
 func (c *nativeClient) Close() error {

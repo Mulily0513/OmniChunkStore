@@ -11,13 +11,15 @@ import (
 )
 
 type HedgeBudget struct {
-	Delay   time.Duration
-	Limit   int32
-	PerOSD  int
-	active  int32
-	workers sync.WaitGroup
-	mu      sync.Mutex
-	perOSD  map[int32]int
+	Delay    time.Duration
+	Limit    int32
+	PerOSD   int
+	OnLaunch func()
+	OnWin    func()
+	active   int32
+	workers  sync.WaitGroup
+	mu       sync.Mutex
+	perOSD   map[int32]int
 }
 
 func (budget *HedgeBudget) Admit() bool {
@@ -62,8 +64,9 @@ type ReadResult interface {
 }
 
 type hedgeResult struct {
-	reply ReadResult
-	err   error
+	reply  ReadResult
+	err    error
+	backup bool
 }
 
 // HedgedReply owns an admitted budget slot. Each successful call transfers an
@@ -110,6 +113,9 @@ func HedgedReply(ctx context.Context, policy *ReadPolicy, targets []routing.Targ
 		budget.workers.Add(1)
 		sent++
 		running++
+		if backup && budget.OnLaunch != nil {
+			budget.OnLaunch()
+		}
 		go func() {
 			defer budget.workers.Done()
 			defer release()
@@ -119,7 +125,7 @@ func HedgedReply(ctx context.Context, policy *ReadPolicy, targets []routing.Targ
 			reply, err := call(race, target)
 			request.Finish(time.Now(), HealthOutcome(race, err))
 			select {
-			case completed <- hedgeResult{reply: reply, err: err}:
+			case completed <- hedgeResult{reply: reply, err: err, backup: backup}:
 			case <-race.Done():
 				if err == nil {
 					reply.Close()
@@ -165,6 +171,9 @@ func HedgedReply(ctx context.Context, policy *ReadPolicy, targets []routing.Targ
 				if err := ctx.Err(); err != nil {
 					result.reply.Close()
 					return nil, retryCount(sent), err
+				}
+				if result.backup && budget.OnWin != nil {
+					budget.OnWin()
 				}
 				return result.reply, retryCount(sent), nil
 			}

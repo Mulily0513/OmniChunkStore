@@ -31,6 +31,8 @@ type sdkMetrics struct {
 	bytes               *prometheus.CounterVec
 	requestSize         *prometheus.HistogramVec
 	retries             *prometheus.CounterVec
+	backupLaunched      prometheus.Counter
+	backupWon           prometheus.Counter
 }
 
 type nativePoolMetrics struct {
@@ -136,7 +138,13 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 		m.payloadOps[index] = payloadOps.WithLabelValues(stage)
 		m.payloadBytes[index] = payloadBytes.WithLabelValues(stage)
 	}
-	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries} {
+	backup := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "omnistore", Subsystem: "sdk", Name: "backup_reads_total",
+		Help: "Speculative reads launched and speculative replies selected as the result.",
+	}, []string{"event"})
+	m.backupLaunched = backup.WithLabelValues("launched")
+	m.backupWon = backup.WithLabelValues("won")
+	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries, backup} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}

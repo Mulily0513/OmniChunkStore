@@ -59,6 +59,13 @@ metrics:
     type: counter
     labels: [operation]
     meaning: Retry attempts performed by the Go SDK.
+  - name: omnistore_sdk_backup_reads_total
+    type: counter
+    labels: [event]
+    meaning: >-
+      Launched speculative reads and selected speculative replies, by launched
+      or won event. The rate of wins divided by the rate of launches measures
+      speculative win rate. A canceled or invalid reply does not count as won.
   - name: omnistore_chunkserver_requests_total
     type: counter
     labels: [operation, result]

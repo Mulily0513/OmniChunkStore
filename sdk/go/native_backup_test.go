@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"google.golang.org/grpc"
 	"omnistorage/sdk/go/internal/health"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -29,8 +30,10 @@ func TestNativeBackupTCPDoesNotWriteDestinationAfterReturn(t *testing.T) {
 	t.Cleanup(server.Stop)
 	monitorpb.RegisterMonitorServiceServer(server, &fakeMonitorServer{osdPort: port(primary), replicaPort: port(backup), thirdPort: port(third)})
 	go server.Serve(monitor)
+	registry := prometheus.NewRegistry()
 	api, err := NewNative(Config{Monitors: []string{monitor.Addr().String()}, DataTransport: "tcp", RequestTimeout: time.Second,
-		BackupRead: BackupReadConfig{Inflight: 1, Delay: 2 * time.Millisecond}})
+		MetricsRegisterer: registry,
+		BackupRead:        BackupReadConfig{Inflight: 1, Delay: 2 * time.Millisecond}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,4 +91,22 @@ func TestNativeBackupTCPDoesNotWriteDestinationAfterReturn(t *testing.T) {
 	if string(destination) != "user" {
 		t.Fatalf("late TCP response overwrote destination: %q", destination)
 	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "omnistore_sdk_backup_reads_total" {
+			continue
+		}
+		counts := map[string]float64{}
+		for _, metric := range family.GetMetric() {
+			counts[metric.GetLabel()[0].GetValue()] = metric.GetCounter().GetValue()
+		}
+		if len(counts) != 2 || counts["launched"] != 1 || counts["won"] != 1 {
+			t.Fatalf("unexpected backup read metrics: %v", counts)
+		}
+		return
+	}
+	t.Fatal("backup read metric missing")
 }
