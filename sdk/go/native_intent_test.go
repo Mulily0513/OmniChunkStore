@@ -38,3 +38,20 @@ func TestNativeWriteAttemptPlacement(t *testing.T) {
 		t.Error("incomplete placement must not be used for recovery")
 	}
 }
+
+func TestNativeWriteAttemptRetainsSmallerReplicaSet(t *testing.T) {
+	for size := 1; size <= 2; size++ {
+		targets := make([]routing.Target, size)
+		for index := range targets {
+			targets[index] = routing.Target{PoolID: 2, PGID: 8, OSDID: int32(index + 11), Immutable: true, ImmutableCopies: uint32(size)}
+		}
+		attempt := writeAttempt(101, targets)
+		if err := attempt.checkPlacement(targets); err != nil {
+			t.Fatalf("original %d-replica placement rejected: %v", size, err)
+		}
+		attempt.OSDIDs[size] = 13
+		if err := attempt.checkPlacement(targets); !errors.Is(err, ErrConflict) {
+			t.Fatalf("accepted stale larger replica set: %v", err)
+		}
+	}
+}

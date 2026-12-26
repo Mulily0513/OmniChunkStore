@@ -89,5 +89,43 @@ control plane tests, protocol regeneration with byte comparison, and a real
 three-OSD TCP/SPDK io_uring cluster. For 1/1, 2/2 and 3/3 the cluster verified
 direct payload readback from every member, stale epoch rejection, SDK read,
 delete and absence. The matching JuiceFS journal and storage package tests
-passed. This run used file-backed devices; no RDMA fault or physical NVMe claim
-is made from it.
+passed. The same public-API checks also passed on a three-OSD Soft-RoCE cluster.
+Both runs used file-backed SPDK io_uring; neither was a physical NVMe test.
+
+## Early acknowledgement protocol gates (design, not enabled)
+
+The old Decision Raft repair queue cannot be reused directly: it discovers
+work from the old object decision state, while the native Write Once path has
+only local LIVE/DELETED state. W=2 needs both a durable commit decision and a
+discovery mechanism. Keeping a list of missing targets only in the SDK cannot
+provide either guarantee after the SDK exits.
+
+The candidate is an OSD-local prepare/commit protocol for a new pool policy
+version. Under the existing trusted SDK and unique-ID assumptions:
+
+1. PREPARE durably stores payload, checksums and identity but remains invisible
+   to ordinary reads. It is bound to `(pool, PG, epoch, ChunkID, content)`.
+2. After two distinct durable PREPARE acknowledgements, the SDK delivers their
+   commit evidence to those two nodes. COMMIT verifies the configured members
+   and the local prepared identity and durably transitions to COMMITTED. A
+   successful Put requires durable COMMIT acknowledgements from both nodes.
+3. A valid COMMITTED source owns the repair obligation. After restart an OSD
+   must enumerate committed records and discover missing members, independently
+   of an in-memory SDK queue. The same content can be re-prepared and committed
+   on missing members. Scan, transfer and retry budgets must all be bounded.
+4. DELETE still requires all configured members. Each installs a durable local
+   tombstone through the same per-chunk mutation fence used by commit and
+   repair. Successful deletion therefore fences every repair destination; an
+   interrupted delete remains non-atomic and must be retried to completion.
+5. The placement epoch and membership must be stable until retirement and
+   transfer of commit evidence and tombstones have their own verified barrier.
+   Remapping cannot silently substitute a node in existing commit evidence.
+
+This adds a durability round trip but avoids placing every Chunk on the Monitor
+hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
+response can leave a committed but unpublished orphan. JuiceFS remains the
+authority for whether to publish or reclaim such an ID. GC must fence future
+publication and write tombstones; expiry alone cannot prove an orphan.
+No early return may borrow the caller's memory: the foreground must drain its
+payload borrowers or transfer independently owned registered buffers. This is
+a protocol outline, not proof of working recovery or a reason to enable W=2.
