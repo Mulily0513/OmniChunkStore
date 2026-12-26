@@ -139,3 +139,12 @@ all-ACK pools reject the new operations and retain their disk format. A failed
 commit metadata flush freezes the PG rather than returning an ACK. The
 SPDK io_uring fault fixture verifies local visibility, duplicate commits,
 invalid evidence, tombstone fencing and commit flush failure.
+
+The receiving OSD also accepts REPAIR on a quorum PG. It validates the
+epoch, target, evidence and payload checksum, then durably installs a
+missing copy or promotes a matching PREPARED copy. A staged payload with no
+record can be overwritten; a tombstone or conflicting identity cannot.
+The SPDK io_uring fixture covers retry, staged-write recovery and the delete
+fence. This is receiver coverage only: it does not verify discovery,
+autonomous sending or repair of a corrupted COMMITTED copy. W=2 remains
+disabled until server-side recovery is in place and tested end to end.
