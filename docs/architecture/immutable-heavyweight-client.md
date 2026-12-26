@@ -228,6 +228,15 @@ the payload. The replication repair sender is not used for EC fragments.
 Individual CRC vectors validate local bytes, not cross-fragment identity.
 Reconstruction must use verified fragments with matching identity,
 placement, and commit evidence.
+
+The SDK EC coordinator issues concurrent PREPAREs, drains all completions
+before COMMIT, and requires every durable COMMIT ACK. It resolves length
+with a metadata-only stat and fetches only intersecting data spans on a
+healthy read. If a span fails, it collects K matching full fragments,
+reconstructs the data, and checks the logical SHA-256 before returning
+the requested range. Observing a committed fragment without enough
+matching shards is not a global NotFound. These paths are tested against
+the fragment RPC contract but are not yet reachable through public routing.
 The SDK must register the complete ordered placement before fanout, and the
 legacy three-slot replication intent is insufficient for 4+2 or 8+2. EC pool
 provisioning remains off until SDK orchestration, reclaim, and restartable
