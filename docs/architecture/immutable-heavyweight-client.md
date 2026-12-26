@@ -293,6 +293,19 @@ encoded bytes by reading directly from the damaged OSD, not by falling back
 to another slot. This run verifies autonomous CRC-damaged payload repair;
 it does not cover corrupt fragment metadata or permanent member replacement.
 
+The same injected CRC failure was rerun with a 250 ms repair interval on
+`22943ec4`. The successful repair exposed one corrupt observation, one
+durable repair of 196,615 bytes and one successful recovery-duration sample.
+
+The current JuiceFS adapter (`95f97588`, built with the local SDK from
+`d5fa7d76`) passed real FUSE and S3 Gateway checks on separate Immutable
+3/3 and EC(2,1) pools over TCP and SPDK io_uring in WSL. Each run used
+three OSDs and eight PGs. FUSE verifies write, fsync, rename, unmount,
+remount and byte comparison; Gateway verifies upload, restart, list,
+full and cross-chunk range reads and deletion. Each path used separate
+Redis databases. These are functional checks, not benchmark measurements
+or evidence for the current Soft-RoCE + SPDK NVMe configuration.
+
 ```mermaid
 sequenceDiagram
     participant Upper as JuiceFS or native caller
