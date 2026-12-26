@@ -219,6 +219,29 @@ func TestWriteOnceStopsWhenRegistrationFails(t *testing.T) {
 	}
 }
 
+func TestWriteOnceCancellationStopsBeforeReplicaFanout(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	allocated := 0
+	id, retries, err := WriteOnce(ctx, 2, []byte("payload"), 4,
+		func(context.Context) (uint64, error) { allocated++; return 42, nil },
+		func(_ context.Context, id uint64) ([]routing.Target, error) {
+			cancel()
+			return nativeTargets(id), nil
+		}, nil,
+		func(context.Context, routing.Target, *datapb.NativeChunkRequest) error {
+			t.Error("sent a replica request after the logical operation was canceled")
+			return nil
+		}, func(checksum func()) { checksum() }, func(event AbandonedID) {
+			if event.ChunkID != 42 || event.MayHaveData {
+				t.Errorf("canceled before send: %+v", event)
+			}
+		})
+	if id != 0 || retries != 0 || allocated != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("id=%d retries=%d allocated=%d err=%v", id, retries, allocated, err)
+	}
+}
+
 func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 	payload := []byte("payload")
 	reject := errors.New("new ID already exists")

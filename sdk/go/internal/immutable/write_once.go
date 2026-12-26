@@ -93,6 +93,9 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 	if len(payload) > maxChunkSize {
 		return 0, 0, fmt.Errorf("immutable payload exceeds %d bytes", maxChunkSize)
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, 0, ctx.Err()
+	}
 	var crc []byte
 	observeChecksum(func() { crc = checksums(payload) })
 	var id uint64
@@ -109,6 +112,9 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		}
 		outcome := AbandonedID{PoolID: poolID, ChunkID: id}
 		targets, err := place(ctx, id)
+		if err == nil {
+			err = ctx.Err()
+		}
 		if err == nil && register != nil {
 			err = ValidateTargets(targets)
 			if err == nil {
@@ -116,8 +122,10 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 					registrationFailed = true
 					return fmt.Errorf("register native write attempt %d: %w", id, err)
 				}
-				err = ctx.Err()
 			}
+		}
+		if err == nil {
+			err = ctx.Err()
 		}
 		if err == nil {
 			err = replicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
