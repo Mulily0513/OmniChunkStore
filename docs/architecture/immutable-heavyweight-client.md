@@ -210,11 +210,12 @@ The v1 parity rows use the systematic Cauchy matrix over GF(2^8) with the
 The SDK uses the MIT-licensed klauspost/reedsolomon v1.9.11 already pinned
 in the JuiceFS dependency graph. It bounds the encoder to one goroutine,
 borrows complete data spans while encoding, and allocates only parity and
-padding storage. Fixed parity vectors make the layout testable against a
-future OSD encoder, independent of library defaults. ISA-L is a candidate
-for OSD repair because SPDK already fetches its source; the installed SPDK
-dependency tree used here does not expose ISA-L headers or a standalone
-library, so cross-language parity has not been validated.
+padding storage. The OSD uses BSD-licensed ISA-L from the Linux build
+environment, independently of optional SPDK acceleration. Fixed Go wire
+vectors verify reconstruction of both data and parity for every tolerated
+loss pattern in all three layouts. Before a reconstructed fragment can be
+sent, the decoder also checks the SHA-256 of the logical chunk and rejects
+nonzero tail padding.
 
 The local EC PG persists the ordered placement in config format 4 and the
 fragment state in record format 5. Each fragment identifies its slot,
@@ -223,7 +224,10 @@ chunk. PREPARE validates the identity, fragment length and CRC before
 durable staging. COMMIT requires the same fragment metadata and evidence
 listing every configured OSD exactly once. Only committed fragments are
 visible to reads and stat; DELETE persists a tombstone before releasing
-the payload. The replication repair sender is not used for EC fragments.
+the payload. The EC repair receiver uses the same durable write path. It
+rejects tombstones, conflicting identities and invalid evidence, and
+rewrites a matching payload before acknowledging repair of an existing
+fragment. The replication repair sender is not used for EC fragments.
 
 Individual CRC vectors validate local bytes, not cross-fragment identity.
 Reconstruction must use verified fragments with matching identity,

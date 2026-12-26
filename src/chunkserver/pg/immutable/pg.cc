@@ -1,4 +1,5 @@
 #include "pg.h"
+#include "erasure.h"
 #include "localstore/storage_manager.h"
 #include "pg/blob_types.h"
 #include "runtime/utils.h"
@@ -87,7 +88,7 @@ bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
 bool pg::accepts_fragment(const osd::ec_fragment& fragment, uint64_t size) const {
     const auto& layout = _config.erasure();
     return erasure() && fragment.layout_version() == layout.version() && fragment.slot() == _fragment_slot &&
-        fragment.original_size() <= checksum::max_size && fragment.content_id().size() == 32 &&
+        fragment.original_size() <= checksum::max_size && fragment.content_id().size() == erasure::content_id_size &&
         size == (fragment.original_size() + layout.data() - 1) / layout.data();
 }
 
@@ -220,10 +221,9 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
         if (!prepare || value.size() != bytes.size() || value.crc32c_le() != request.crc32c_le() ||
             (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
         if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
-        if (repair) return commit_native(name, request, std::move(done));
-        return done(0);
-    }
-    if (rc != -ENOENT && !(repair && rc == -ENODATA)) return done(rc == -ENODATA ? -EILSEQ : rc);
+        if (!repair) return done(0);
+        if (!erasure()) return commit_native(name, request, std::move(done));
+    } else if (rc != -ENOENT && !(repair && rc == -ENODATA)) return done(rc == -ENODATA ? -EILSEQ : rc);
     if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
     value.Clear();
     value.set_epoch(_config.epoch());
@@ -232,8 +232,8 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
     value.set_state(repair ? osd::immutable_record::COMMITTED :
                     prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
     if (repair) {
-        value.add_prepared_osds(std::min(request.prepared_osds(0), request.prepared_osds(1)));
-        value.add_prepared_osds(std::max(request.prepared_osds(0), request.prepared_osds(1)));
+        *value.mutable_prepared_osds() = request.prepared_osds();
+        std::sort(value.mutable_prepared_osds()->begin(), value.mutable_prepared_osds()->end());
     }
     value.set_size(bytes.size());
     value.set_crc32c_le(request.crc32c_le());
@@ -364,7 +364,7 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     const auto op = request->operation();
     const bool writes_payload = op == operation::PUT || op == operation::PREPARE || op == operation::REPAIR;
     const bool supplies_certificate = op == operation::COMMIT || op == operation::REPAIR;
-    const bool fragment_write = erasure() && (op == operation::PREPARE || op == operation::COMMIT);
+    const bool fragment_write = erasure() && (writes_payload || op == operation::COMMIT) && op != operation::PUT;
     auto external = msg::rpc_controller::take_request_bytes(controller);
     if (!id || fragment_write != request->has_fragment() ||
         (external && (!writes_payload || !request->data().empty() ||
@@ -379,7 +379,7 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE;
     if (request->ec_access_version() != (erasure() && access ? _config.erasure().version() : 0))
         return finish(-ENOTSUP);
-    if (((quorum() || erasure()) && op == operation::PUT) || (erasure() && op == operation::REPAIR) ||
+    if (((quorum() || erasure()) && op == operation::PUT) ||
         (!quorum() && !erasure() && (op == operation::PREPARE || supplies_certificate)))
         return finish(-ENOTSUP);
     if (fragment_write && !accepts_fragment(request->fragment(), op == operation::COMMIT ? request->length() :

@@ -2,6 +2,7 @@
 #include "pg/types.h"
 #include "pg/blob_types.h"
 #include "pg.h"
+#include "erasure.h"
 #include "localstore/storage_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "runtime/utils.h"
@@ -15,7 +16,7 @@ bool valid_config(const osd::immutable_config& config, int node) {
     if (config.format() == erasure_config_format) {
         const auto& layout = config.erasure();
         const auto data = layout.data(), parity = layout.parity();
-        if (layout.version() != 1 || !((data == 2 && parity == 1) || ((data == 4 || data == 8) && parity == 2)) ||
+        if (layout.version() != 1 || !erasure::supported(data, parity) ||
             static_cast<uint32_t>(count) != data + parity) return false;
     } else if (config.has_erasure() || count < 1 || count > 3 ||
         (config.format() != format && !(count == 3 && config.format() == quorum_config_format))) return false;

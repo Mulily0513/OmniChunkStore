@@ -23,6 +23,7 @@ RUN apt-get update \
         libabsl-dev \
         libaio-dev \
         liburing-dev \
+        libisal-dev \
         libboost1.74-dev \
         libgrpc++-dev \
         libibverbs-dev \

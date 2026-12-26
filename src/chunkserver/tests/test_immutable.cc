@@ -1,5 +1,6 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "pg/immutable/pg.h"
+#include "pg/immutable/erasure.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_types.h"
@@ -7,6 +8,8 @@
 #include "transport/rpc/rpc_controller.h"
 #include <spdk/bdev.h>
 #include <spdk/event.h>
+#include <array>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <endian.h>
@@ -176,6 +179,54 @@ void checksum_tests() {
     value.set_format(immutable::native_record_format);
     value.set_size(block_size);
     check(immutable::decode_native_record(native(value), UINT64_MAX, UINT64_MAX, &decoded) == -EILSEQ, "malformed native CRC array");
+}
+
+void erasure_reconstruction_tests() {
+    const std::array<uint32_t, 3> layouts{2, 4, 8};
+    const std::array<std::string_view, 3> parity_vectors{"\x8f\x01", "\x3d\x29\x7d\xe9", "\x83\x6c\xd1\x9e"};
+    for (size_t layout = 0; layout < layouts.size(); ++layout) {
+        const auto data = layouts[layout];
+        const auto parity = parity_vectors[layout].size() / 2;
+        const auto total = data + parity;
+        std::array<std::array<char, 2>, immutable::erasure::max_slots> fragments{};
+        for (uint32_t slot = 0; slot < data; ++slot)
+            fragments[slot] = {char(2 * slot + 1), slot + 1 == data ? char(0) : char(2 * slot + 2)};
+        for (uint32_t slot = 0; slot < parity; ++slot)
+            std::copy_n(parity_vectors[layout].data() + 2 * slot, 2, fragments[data + slot].begin());
+        for (uint32_t mask = 1; mask < (1U << total); ++mask) {
+            if (static_cast<size_t>(std::popcount(mask)) > parity) continue;
+            std::array<uint32_t, 8> slots{};
+            std::array<std::string_view, 8> source{};
+            uint32_t used = 0;
+            for (uint32_t slot = 0; slot < total && used < data; ++slot) {
+                if (mask & (1U << slot)) continue;
+                slots[used] = slot;
+                source[used++] = {fragments[slot].data(), fragments[slot].size()};
+            }
+            for (uint32_t missing = 0; missing < total; ++missing) {
+                if (!(mask & (1U << missing))) continue;
+                std::array<char, 2> reconstructed{};
+                auto rc = immutable::erasure::reconstruct(data, parity, std::span(slots).first(data),
+                    std::span(source).first(data), missing, reconstructed);
+                check(!rc && reconstructed == fragments[missing], "ISA-L reconstructs the Go v1 data and parity vectors", rc);
+            }
+        }
+    }
+    std::array<char, 2> output{};
+    const std::array<uint32_t, 2> duplicate{0, 0};
+    const std::array<std::string_view, 2> bytes{"ab", "cd"};
+    check(immutable::erasure::reconstruct(2, 1, duplicate, bytes, 2, output) == -EINVAL,
+          "decoder rejects duplicate source slots");
+    const std::array<uint32_t, 2> survivors{1, 2};
+    const std::array<std::string_view, 2> verified{std::string_view("\x03\x00", 2), "\x8f\x01"};
+    const std::string_view identity = "\x03\x90\x58\xc6\xf2\xc0\xcb\x49\x2c\x53\x3b\x0a\x4d\x14\xef\x77"
+                                     "\xcc\x0f\x78\xab\xcc\xce\xd5\x28\x7d\x84\xa1\xa2\x01\x1c\xfb\x81";
+    check(immutable::erasure::reconstruct_verified(2, 1, survivors, verified, 0, output, 3, identity) == 0 &&
+          output == std::array<char, 2>{1, 2}, "verified reconstruction checks the entire logical chunk");
+    auto mismatched = verified;
+    mismatched[1] = "\x8e\x01";
+    check(immutable::erasure::reconstruct_verified(2, 1, survivors, mismatched, 0, output, 3, identity) == -EILSEQ,
+          "verified reconstruction rejects inconsistent sources");
 }
 
 struct fixture {
@@ -497,7 +548,7 @@ struct fixture {
         native_request.set_target_osd(1);
         native_request.set_epoch(native_stage == 0 ? 2 : 1);
         native_request.set_pg_id(5 + layout_index);
-        native_request.set_chunk_id(native_stage <= 2 || native_stage == 12 ? 20 : 21);
+        native_request.set_chunk_id(native_stage <= 2 || native_stage == 12 ? 20 : native_stage >= 15 ? 22 : 21);
         switch (native_stage) {
         case 0: case 1: case 2: case 3: case 10:
             native_request.set_operation(operation::PREPARE);
@@ -510,11 +561,18 @@ struct fixture {
             for (uint32_t node = 1; node <= data + parity; ++node)
                 native_request.add_prepared_osds(native_stage == 5 && node == 1 ? 2 : node);
             break;
+        case 14: case 15: case 16: case 17: case 18:
+            native_request.set_operation(operation::REPAIR);
+            native_request.set_length(3);
+            native_request.set_data(native_stage == 15 ? "bad" : "abc");
+            for (uint32_t node = 1; node <= data + parity; ++node) native_request.add_prepared_osds(node);
+            if (native_stage == 16 || native_stage == 18) inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
+            break;
         case 4: case 11: case 12: case 13:
             native_request.set_operation(operation::STAT);
             if (native_stage != 13) native_request.set_ec_access_version(1);
             break;
-        case 8:
+        case 8: case 19:
             native_request.set_operation(operation::READ);
             native_request.set_ec_access_version(1);
             native_request.set_offset(1);
@@ -527,7 +585,8 @@ struct fixture {
         default:
             std::abort();
         }
-        if (native_request.operation() == operation::PREPARE || native_request.operation() == operation::COMMIT) {
+        if (native_request.operation() == operation::PREPARE || native_request.operation() == operation::COMMIT ||
+            native_request.operation() == operation::REPAIR) {
             native_request.set_crc32c_le(encode("abc"));
             auto* fragment = native_request.mutable_fragment();
             fragment->set_layout_version(1);
@@ -540,9 +599,10 @@ struct fixture {
     }
 
     void check_erasure_step(size_t layout_index) {
-        constexpr int expected[] = {-EAGAIN, -EINVAL, -EIO, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, -ESTALE, -ENOENT, -ENOENT, -ENOTSUP};
+        constexpr int expected[] = {-EAGAIN, -EINVAL, -EIO, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, -ESTALE, -ENOENT,
+                                    -ENOENT, -ENOTSUP, -ESTALE, -EINVAL, -EIO, 0, -EIO, 0};
         check(native_reply.state() == expected[native_stage], "EC fragment state transition", native_reply.state());
-        if (native_stage == 8) {
+        if (native_stage == 8 || native_stage == 19) {
             const auto [data, parity] = erasure_layouts[layout_index];
             check(native_reply.data() == "bc" && native_reply.size() == 3 && native_reply.has_fragment() &&
                   native_reply.fragment().slot() == data + parity - 1 &&
@@ -775,6 +835,7 @@ void start_fault_test(void* arg) {
 
 int main(int argc, char** argv) {
     checksum_tests();
+    erasure_reconstruction_tests();
     osd::immutable_config config;
     config.set_epoch(1);
     config.add_members(1);

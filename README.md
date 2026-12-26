@@ -120,6 +120,8 @@ Pool 由两个独立维度组成：Chunk 是否允许覆盖更新，以及数据
 
 ## 快速开始
 
+直接在 Linux 构建 OSD 时需安装 ISA-L 和 OpenSSL 开发包（Ubuntu：`libisal-dev`、`libssl-dev`）。项目构建镜像已包含它们。
+
 在仓库根目录执行：
 
 ```bash
