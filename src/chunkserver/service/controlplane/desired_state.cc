@@ -178,8 +178,10 @@ void controlplane::process_pg_map(const msg::GetPgMapResponse& response) {
         state.removed = false;
         const auto& layout = map->second;
         const auto& policy = layout.replication();
-        if (layout.has_replication() && (policy.version() != 1 || policy.replicas() < 1 || policy.replicas() > 3 ||
-                                         policy.replicas() != policy.write_acks())) {
+        const bool quorum = policy.version() == 2 && policy.replicas() == 3 && policy.write_acks() == 2;
+        const bool all_replicas = policy.version() == 1 && policy.replicas() >= 1 && policy.replicas() <= 3 &&
+                                  policy.replicas() == policy.write_acks();
+        if (layout.has_replication() && !all_replicas && !quorum) {
             finish_pool(id, -ENOTSUP);
             continue;
         }
@@ -190,19 +192,21 @@ void controlplane::process_pg_map(const msg::GetPgMapResponse& response) {
                 state.failed = true;
                 continue;
             }
-            reconcile_pg(id, info);
+            reconcile_pg(id, info, immutable ? (quorum ? pg::storage_policy::immutable_quorum : pg::storage_policy::immutable_all)
+                                             : pg::storage_policy::mutable_raft);
         }
         finish_pool(id, 0);
     }
 }
 
-void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
+void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_policy policy) {
     const uint64_t pg = info.pgid();
     const auto found = _observed_pgs.find({pool, pg});
     const auto* local = found != _observed_pgs.end() && found->second.local ? &*found->second.local : nullptr;
     const bool exists = local != nullptr;
     const bool remapped = (info.state() & pg_remapped) != 0;
     const bool immutable = info.mode() == msg::IMMUTABLE;
+    const bool quorum = policy == pg::storage_policy::immutable_quorum;
     if (immutable && remapped) {
         _pools.at(pool).failed = true;
         return;
@@ -213,7 +217,8 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
         return;
     }
     if (exists && local->version > info.version()) return;
-    if (exists && local->active && local->version == info.version()) return;
+    if (exists && local->active && local->version == info.version() && local->immutable == immutable &&
+        local->quorum == quorum) return;
 
     auto current = members(info.osdid(), info.coreindex());
     if (!current) {
@@ -226,7 +231,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
     const bool change_membership = remapped && current_member && exists;
     const auto& applied_members = change_membership ? info.newosdid() : info.osdid();
     pg::pg_info_type target{pg, info.version(), true, {applied_members.begin(), applied_members.end()},
-                            info.coreindex(), immutable};
+                            info.coreindex(), immutable, quorum};
     auto done = [this, pool, pg, target = std::move(target)](int rc) mutable {
         post([this, pool, pg, target = std::move(target), rc]() mutable {
             --_pg_operations;
@@ -238,12 +243,12 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
         });
     };
     if (!exists) {
-        start_pg_creation(pool, pg, info.coreindex(), std::move(*current), immutable, std::move(done));
+        start_pg_creation(pool, pg, info.coreindex(), std::move(*current), policy, std::move(done));
         return;
     }
-    if (immutable) {
+    if (immutable || local->immutable) {
         _pm->refresh_pg_peer_endpoints(pool, pg, info.coreindex(), std::move(*current),
-          [done = std::move(done)](void*, int rc) mutable { done(rc); }, nullptr);
+          [done = std::move(done)](void*, int rc) mutable { done(rc); }, nullptr, policy);
         return;
     }
 
@@ -279,7 +284,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info) {
 }
 
 void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
-                                      std::vector<pg::osd_info_t> peers, bool immutable, callback done) {
+                                      std::vector<pg::osd_info_t> peers, pg::storage_policy policy, callback done) {
     const auto key = std::pair{pool, pg};
     if (!_creating.insert(key).second) return done(-EBUSY);
     _pm->create_partition(pool, pg, shard, std::move(peers),
@@ -288,7 +293,7 @@ void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
             _creating.erase(key);
             done(rc);
         });
-      }, nullptr, immutable);
+      }, nullptr, policy);
 }
 
 void controlplane::initialize_management(const msg::InitializeOSDRequest& request, msg::OSDControlAck& reply,

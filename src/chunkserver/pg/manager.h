@@ -77,10 +77,11 @@ private:
     std::shared_ptr<immutable::pg> get_immutable_pg(routed_shard shard_id, uint64_t pool_id, uint64_t pg_id);
     void load_pg(uint64_t pool, uint64_t pg, uint64_t generation, recovered_pg_partition, pm_complete, void*);
     void create_pg(uint64_t pool, uint64_t pg, std::vector<pg::osd_info_t>, uint64_t generation,
-                   pm_complete, void*, bool immutable);
+                   pm_complete, void*, pg::storage_policy);
     void delete_pg(uint64_t pool, uint64_t pg, uint64_t generation, pm_complete, void*, bool& irreversible);
     void active_pg(uint64_t pool, uint64_t pg, routed_shard target, pm_complete, void*);
-    int refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t pg, const std::vector<pg::osd_info_t>&);
+    int refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t pg, const std::vector<pg::osd_info_t>&,
+                               pg::storage_policy);
     void change_membership(routed_shard target, uint64_t pool, uint64_t pg,
                            const std::vector<pg::osd_info_t>&, utils::context*);
     void collect_recovered(recovery_map&);

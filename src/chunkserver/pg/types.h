@@ -30,6 +30,7 @@ enum class osd_state {
 };
 
 namespace pg {
+enum class storage_policy { mutable_raft, immutable_all, immutable_quorum };
 struct object_list_entry {
     std::string object_name;
     uint32_t size{0};
@@ -59,5 +60,6 @@ struct pg_info_type {
     std::vector<int> osds{};
     uint32_t shard{};
     bool immutable{};
+    bool quorum{};
 };
 }

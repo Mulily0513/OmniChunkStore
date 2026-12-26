@@ -160,7 +160,7 @@ void pg_lifecycle::finish_creation(pg_key key, bool existing, int rc) {
 
 int pg_lifecycle::create_partition(uint64_t pool, uint64_t pg, uint32_t shard,
                                    std::vector<pg::osd_info_t>&& osds, pm_complete&& done,
-                                   void* arg, bool immutable) {
+                                   void* arg, pg::storage_policy policy) {
     if (const auto rc = check_active(); rc) return done(arg, rc), rc;
     if (shard >= _managers.size()) return done(arg, -EINVAL), -EINVAL;
     const pg_key key{pool, pg};
@@ -180,8 +180,8 @@ int pg_lifecycle::create_partition(uint64_t pool, uint64_t pg, uint32_t shard,
         });
     };
     const auto rc = _shard.invoke_on(shard,
-      [this, pool, pg, target, osds = std::move(osds), finish, immutable]() mutable {
-        local(target).create_pg(pool, pg, std::move(osds), target.generation, finish, nullptr, immutable);
+      [this, pool, pg, target, osds = std::move(osds), finish, policy]() mutable {
+        local(target).create_pg(pool, pg, std::move(osds), target.generation, finish, nullptr, policy);
       });
     if (rc) finish(nullptr, rc);
     return rc;
@@ -258,14 +258,15 @@ int pg_lifecycle::active_partition(uint64_t pool, uint64_t pg, pm_complete&& don
 }
 
 int pg_lifecycle::refresh_pg_peer_endpoints(uint64_t pool, uint64_t pg, uint32_t shard,
-                                            std::vector<pg::osd_info_t> osds, pm_complete&& done, void* arg) {
+                                            std::vector<pg::osd_info_t> osds, pm_complete&& done, void* arg,
+                                            pg::storage_policy policy) {
     if (const auto rc = check_active(); rc) return done(arg, rc), rc;
     if (shard >= _managers.size()) return done(arg, -EINVAL), -EINVAL;
     const auto target = find({pool, pg});
     if (!target || target->shard != shard) return done(arg, err::PG_NOT_FOUND), err::PG_NOT_FOUND;
     const auto finish = track(std::move(done), arg);
-    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, osds = std::move(osds), finish] {
-        finish(nullptr, local(target).refresh_peer_endpoints(target, pool, pg, osds));
+    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, osds = std::move(osds), finish, policy] {
+        finish(nullptr, local(target).refresh_peer_endpoints(target, pool, pg, osds, policy));
     });
     if (rc) finish(nullptr, rc);
     return rc;

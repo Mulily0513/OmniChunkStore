@@ -26,7 +26,7 @@ public:
     void stop(utils::complete_fun fun, void *arg);
 
     int create_partition(uint64_t pool_id, uint64_t pg_id, uint32_t core_index, std::vector<pg::osd_info_t>&& osds,
-                         pm_complete&& cb_fn, void *arg, bool immutable = false);
+                         pm_complete&& cb_fn, void *arg, pg::storage_policy policy);
     int delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     void recover(pg_recovery& recovery, utils::complete_fun done);
     int active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
@@ -36,7 +36,8 @@ public:
       uint32_t shard_id,
       std::vector<pg::osd_info_t> osds,
       pm_complete&& cb_fn,
-      void *arg);
+      void *arg,
+      pg::storage_policy policy = pg::storage_policy::mutable_raft);
 
 
     pg_manager& local(uint32_t shard) { return *_managers.at(shard); }

@@ -78,8 +78,17 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	}
 	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 3, WriteAcks: 2}
 	if _, err := DecodeGetClusterMapResponse(response, 7); err == nil {
-		t.Fatal("accepted W < N before commit and repair are available")
+		t.Fatal("accepted W < N using the all-ACK policy version")
 	}
+	replica := pgInfo.GetPi()[0]
+	savedReplicas := replica.Osdid
+	replica.Osdid = []int32{1, 2, 3}
+	pgInfo.Replication.Version = 2
+	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
+	if err != nil || clusterMap.PGs[0].ImmutableCopies != 3 || clusterMap.PGs[0].ImmutableWriteAcks != 2 {
+		t.Fatalf("quorum policy not preserved: %+v, %v", clusterMap, err)
+	}
+	replica.Osdid = savedReplicas
 	pgInfo.Replication = nil
 	wireShard := response.GetGetClusterMapResponse().GetGomResponse().GetOsds()[0].GetShardedPorts()[2]
 	rdma := &monitorpb.ShardEndpoint{

@@ -47,8 +47,18 @@ func TestVersionedImmutableRequiresEveryReplica(t *testing.T) {
 		}
 		policy.WriteAcks--
 		if err := validateReplication(msg.PoolMode_IMMUTABLE, int(size), policy); err == nil {
-			t.Fatalf("accepted %d/%d without repair", policy.WriteAcks, size)
+			t.Fatalf("accepted %d/%d using the all-ACK policy version", policy.WriteAcks, size)
 		}
+	}
+}
+
+func TestQuorumPolicyRequiresVersionTwoAndThreeDistinctPlacementSlots(t *testing.T) {
+	policy := &msg.ReplicationPolicy{Version: 2, Replicas: 3, WriteAcks: 2}
+	if err := validateReplication(msg.PoolMode_IMMUTABLE, 3, policy); err != nil {
+		t.Fatal(err)
+	}
+	if validateReplication(msg.PoolMode_IMMUTABLE, 2, policy) == nil || validateReplication(msg.PoolMode_MUTABLE, 3, policy) == nil {
+		t.Fatal("accepted quorum policy in an incompatible pool")
 	}
 }
 

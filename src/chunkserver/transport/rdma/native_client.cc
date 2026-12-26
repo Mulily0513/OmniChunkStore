@@ -227,9 +227,11 @@ static int call_with_payload(omni_rdma_client* client, const char* address, uint
         task->output.reset(output_type->New());
         if (!task->input->ParseFromArray(input, static_cast<int>(input_size))) return OMNI_RDMA_INVALID;
         if (payload) {
-            auto* put = dynamic_cast<osd::native_chunk_request*>(task->input.get());
-            if (!put || put->operation() != osd::native_chunk_request::PUT || payload->pool != client->payloads ||
-                !task->controller.attach_request_bytes(*put, put->kDataFieldNumber, payload->bytes, payload->size))
+            using chunk_request = osd::native_chunk_request;
+            const auto* write = dynamic_cast<const chunk_request*>(task->input.get());
+            if (!write || (write->operation() != chunk_request::PUT && write->operation() != chunk_request::PREPARE) ||
+                payload->pool != client->payloads ||
+                !task->controller.attach_request_bytes(*write, chunk_request::kDataFieldNumber, payload->bytes, payload->size))
                 return OMNI_RDMA_INVALID;
         }
         if (reply_payload) {

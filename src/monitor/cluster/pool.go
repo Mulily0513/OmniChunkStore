@@ -110,7 +110,9 @@ func validateReplication(mode msg.PoolMode, size int, replication *msg.Replicati
 		}
 		return fmt.Errorf("legacy immutable policy requires three replicas")
 	}
-	if replication.Version != 1 || size < 1 || size > 3 || replication.Replicas != uint32(size) || replication.WriteAcks != replication.Replicas {
+	allReplicas := replication.Version == 1 && size >= 1 && size <= 3 && replication.Replicas == uint32(size) && replication.WriteAcks == replication.Replicas
+	quorum := replication.Version == 2 && size == 3 && replication.Replicas == 3 && replication.WriteAcks == 2
+	if !allReplicas && !quorum {
 		return fmt.Errorf("unsupported immutable replication policy: version=%d replicas=%d write_acks=%d pg_size=%d",
 			replication.Version, replication.Replicas, replication.WriteAcks, size)
 	}

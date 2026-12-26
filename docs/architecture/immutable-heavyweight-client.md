@@ -74,7 +74,8 @@ once per pool map. The CLI accepts `--pg-size 1`, `2` or `3` for Immutable.
 Missing policies mean legacy 3/3 only. Placement requires distinct OSDs in the
 configured failure domains. Both SDK and OSD control plane check advertised
 membership size before using it; a missing or failed endpoint never lowers W.
-Unknown policies and W<N are rejected. Membership remains fixed.
+Version 1 rejects W<N; only the explicit version-2 3/2 policy below allows
+early acknowledgement. Membership remains fixed.
 
 The OSD persists only the local PG member set plus its existing epoch, using
 config format 2 for one- and two-member PGs. Three-member PGs and all Chunk
@@ -92,7 +93,7 @@ delete and absence. The matching JuiceFS journal and storage package tests
 passed. The same public-API checks also passed on a three-OSD Soft-RoCE cluster.
 Both runs used file-backed SPDK io_uring; neither was a physical NVMe test.
 
-## Early acknowledgement protocol gates (design, not enabled)
+## Versioned quorum replication (P1)
 
 The old Decision Raft repair queue cannot be reused directly: it discovers
 work from the old object decision state, while the native Write Once path has
@@ -127,12 +128,10 @@ response can leave a committed but unpublished orphan. JuiceFS remains the
 authority for whether to publish or reclaim such an ID. GC must fence future
 publication and write tombstones; expiry alone cannot prove an orphan.
 No early return may borrow the caller's memory: the foreground must drain its
-payload borrowers or transfer independently owned registered buffers. This is
-a protocol outline, not proof of working recovery or a reason to enable W=2.
+payload borrowers or transfer independently owned registered buffers.
 
 The local OSD state machine now has the versioned quorum record and explicit
-PREPARE/COMMIT operations. They are exercised on a test-only quorum PG; no
-Monitor can provision one yet. COMMIT checks two distinct configured OSD IDs
+PREPARE/COMMIT operations. COMMIT checks two distinct configured OSD IDs
 and matches the prepared size/checksum vector. The IDs are assertions from
 the existing trusted SDK/repair boundary, not cryptographic receipts. Old
 all-ACK pools reject the new operations and retain their disk format. A failed
@@ -145,9 +144,8 @@ epoch, target, evidence and payload checksum, then durably installs a
 missing copy or promotes a matching PREPARED copy. A staged payload with no
 record can be overwritten; a tombstone or conflicting identity cannot.
 The SPDK io_uring fixture covers retry, staged-write recovery and the delete
-fence. This is receiver coverage only: it does not verify discovery,
-autonomous sending or repair of a corrupted COMMITTED copy. W=2 remains
-disabled until server-side recovery is in place and tested end to end.
+fence. This receiver fixture does not verify discovery, autonomous sending
+or repair of a corrupted COMMITTED copy.
 
 Quorum PGs derive a local repair-source index from COMMITTED records and
 update it after durable metadata completion. The index is not persistent:
@@ -178,5 +176,20 @@ registered payload reference through transport completion. Both selected
 COMMITs must acknowledge durability. Unknown outcomes keep the original
 intent reclaimable and retry only with a fresh, registered ChunkID. The SDK
 race suite tests the two-ACK boundary, the payload drain and the retry with
-new identity. Production placement parsing and pool creation still reject
-3/2 pending live network recovery verification.
+new identity.
+
+Use `omnistorectl pool create --mode immutable --pg-size 3 --write-acks 2`
+with the usual name, PG count and failure domain to request policy version 2.
+Omitting `--write-acks` keeps all-ACK semantics. This is a new-pool policy,
+not an online conversion. The old SDK and OSD control plane reject v2 rather
+than silently sending v1 PUTs. A restarted quorum PG waits for a matching
+placement before serving data or repairing; an incompatible local disk
+policy is rejected. Deploy compatible components before provisioning v2.
+
+The three-OSD live scenario uses the public SDK to write with one OSD down,
+then SIGKILLs the writer without closing the SDK. It checks a read after
+stopping one of the two acknowledged replicas, restarts that replica and the
+originally absent OSD, and reads the original bytes directly from all three
+before testing delete. TCP and Soft-RoCE were tested with file-backed SPDK
+io_uring in WSL. These runs do not establish physical NVMe behavior, corrupt
+COMMITTED repair, or a safe live membership transition.

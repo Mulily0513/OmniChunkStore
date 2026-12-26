@@ -114,9 +114,9 @@ private:
     void finish_pool(int pool, int rc);
     void process_pg_map(const msg::GetPgMapResponse&);
     bool process_osd_map(const msg::GetOsdMapResponse&);
-    void reconcile_pg(int pool, const msg::PGInfo&);
+    void reconcile_pg(int pool, const msg::PGInfo&, pg::storage_policy);
     void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
-                           std::vector<pg::osd_info_t> peers, bool immutable, callback done);
+                           std::vector<pg::osd_info_t> peers, pg::storage_policy, callback done);
     void remove_pg(int pool, uint64_t pg);
     std::optional<std::vector<pg::osd_info_t>> members(
       const google::protobuf::RepeatedField<int32_t>&, uint32_t shard) const;

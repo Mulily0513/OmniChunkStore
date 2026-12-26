@@ -87,6 +87,96 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	t.Fatal("request size metrics not registered")
 }
 
+func TestLiveQuorumClientExitAndRepair(t *testing.T) {
+	phase := os.Getenv("OMNISTORE_QUORUM_TEST_PHASE")
+	if phase == "" {
+		t.Skip("requires an isolated three-replica quorum cluster")
+	}
+	poolID, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	refFile := os.Getenv("OMNISTORE_QUORUM_TEST_REF_FILE")
+	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
+	if err != nil || poolID == 0 || refFile == "" || monitor == "" {
+		t.Fatal("requires an isolated monitor, quorum pool and reference file")
+	}
+	public, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+	defer cancel()
+	payload := bytes.Repeat([]byte("quorum payload\x00"), 8192)
+	sdk := public.(*nativeClient)
+	if phase == "write" {
+		ref, err := sdk.PutChunkWithIntent(ctx, poolID, payload, func(_ context.Context, attempt NativeWriteAttempt) error {
+			return os.WriteFile(refFile+".intent", []byte(strconv.FormatUint(uint64(attempt.Ref.ChunkID), 10)), 0600)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for index := range payload {
+			payload[index] = 0
+		}
+		if err := os.WriteFile(refFile, []byte(strconv.FormatUint(uint64(ref.ChunkID), 10)), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("durable quorum returned for chunk %d; killing the writer without closing the SDK", ref.ChunkID)
+		t.Fatal(syscall.Kill(os.Getpid(), syscall.SIGKILL))
+	}
+	text, err := os.ReadFile(refFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunkID, err := strconv.ParseUint(string(text), 10, 64)
+	if err != nil || chunkID == 0 {
+		t.Fatalf("invalid persisted reference: %q", text)
+	}
+	ref := NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(chunkID)}
+	if phase == "read" {
+		buffer := make([]byte, len(payload))
+		if count, err := public.ReadAt(ctx, ref, 0, buffer); err != nil || count != len(payload) || !bytes.Equal(buffer, payload) {
+			t.Fatalf("read after writer exit and OSD loss: count=%d, err=%v", count, err)
+		}
+		return
+	}
+	if phase != "repair" {
+		t.Fatalf("unknown phase %q", phase)
+	}
+	for {
+		sdk.base.routing.Invalidate(poolID)
+		targets, err := sdk.place(ctx, ref, "native_read")
+		if err == nil && len(targets) == 3 && targets[0].ImmutableWriteAcks == 2 {
+			for _, target := range targets {
+				request := immutable.NativeRequest(target, chunkID, datapb.NativeChunkRequest_READ)
+				request.Length = uint64(len(payload))
+				var reply datapb.NativeChunkReply
+				err = sdk.call(ctx, target, request, &reply, "native_read", "read")
+				if err != nil {
+					err = fmt.Errorf("OSD %d: %w", target.OSDID, err)
+					break
+				}
+				if !bytes.Equal(reply.Data, payload) {
+					t.Fatalf("OSD %d returned incorrect repaired content", target.OSDID)
+				}
+			}
+			if err == nil {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("three replicas did not converge: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := public.DeleteChunk(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := public.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("stat after quorum delete: %v", err)
+	}
+}
+
 func TestLiveMutableCachedLeaderFailover(t *testing.T) {
 	if os.Getenv("OMNISTORE_MUTABLE_TEST_KILL_LEADER") != "1" {
 		t.Skip("requires an isolated three-replica Mutable cluster")

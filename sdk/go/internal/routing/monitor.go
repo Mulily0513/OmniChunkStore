@@ -131,7 +131,9 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 	}
 	result.PGs = make([]PG, 0, len(pgInfos.GetPi()))
 	policy := pgInfos.GetReplication()
-	if policy != nil && (policy.Version != 1 || policy.Replicas < 1 || policy.Replicas > 3 || policy.WriteAcks != policy.Replicas) {
+	allReplicas := policy.GetVersion() == 1 && policy.GetReplicas() >= 1 && policy.GetReplicas() <= 3 && policy.GetWriteAcks() == policy.GetReplicas()
+	quorum := policy.GetVersion() == 2 && policy.GetReplicas() == 3 && policy.GetWriteAcks() == 2
+	if policy != nil && !allReplicas && !quorum {
 		return ClusterMap{}, fmt.Errorf("pool %d has an unsupported replication policy", poolKey)
 	}
 	for _, info := range pgInfos.GetPi() {
@@ -149,6 +151,7 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 		result.PGs = append(result.PGs, PG{
 			Immutable:          mode == monitorpb.PoolMode_IMMUTABLE,
 			ImmutableCopies:    policy.GetReplicas(),
+			ImmutableWriteAcks: policy.GetWriteAcks(),
 			PoolID:             poolKey,
 			ID:                 info.GetPgid(),
 			State:              uint32(info.GetState()),
