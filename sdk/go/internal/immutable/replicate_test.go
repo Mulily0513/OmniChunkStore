@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
+	"omnistorage/sdk/go/internal/health"
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
@@ -33,7 +35,14 @@ func TestFirstReplyDistinguishesAbsenceFromReplicaFailure(t *testing.T) {
 		{"backup succeeds", [3]error{missing, nil, transport.ErrNoEndpoint}, nil, 1},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			count, err := FirstReply(context.Background(), targets, func(_ context.Context, target routing.Target) error {
+			var tracker health.Tracker
+			for _, target := range targets {
+				start := time.Now()
+				request, _ := tracker.Begin(target.OSDID, health.Read, 0, start, false)
+				request.Finish(start.Add(time.Duration(target.OSDID)*time.Millisecond), health.Success)
+			}
+			policy := NewReadPolicy()
+			count, err := policy.FirstReply(context.Background(), append([]routing.Target(nil), targets...), &tracker, 0, func(_ context.Context, target routing.Target) error {
 				return test.errs[target.OSDID-1]
 			})
 			if count != test.tries || !errors.Is(err, test.want) {

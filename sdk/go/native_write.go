@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"omnistorage/sdk/go/internal/health"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
@@ -87,7 +88,9 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 						c.base.metrics.observePayloadPath(payloadNativeCopy, len(data))
 					}
 				})
+				sample, _ := c.health.Begin(target.OSDID, health.Write, uint64(len(data)), time.Now(), true)
 				err := c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put", payload)
+				sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
 				if errors.Is(err, ErrConflict) {
 					c.base.metrics.observeStageDuration(operation, "allocated_id_conflict", 0, err)
 					return fmt.Errorf("allocated ChunkID %d already exists on OSD %d: %w", request.ChunkId, target.OSDID, err)

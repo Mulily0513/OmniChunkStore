@@ -114,7 +114,7 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 		if err != nil {
 			return err
 		}
-		*retries, err = immutable.FirstReply(ctx, targets, func(ctx context.Context, target routing.Target) error {
+		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, uint64(length), func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
 			request.Offset, request.Length = uint64(offset), uint64(length)
 			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length), sharedSlot: shared}
@@ -165,7 +165,7 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 		if err != nil {
 			return err
 		}
-		*retries, err = immutable.FirstReply(ctx, targets, func(ctx context.Context, target routing.Target) error {
+		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, 0, func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_STAT)
 			var reply datapb.NativeChunkReply
 			if err := c.call(ctx, target, request, &reply, operation, "stat"); err != nil {

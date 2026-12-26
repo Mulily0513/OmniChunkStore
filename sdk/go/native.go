@@ -8,6 +8,7 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"math"
+	"omnistorage/sdk/go/internal/health"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
@@ -35,6 +36,8 @@ type NativeClient interface {
 }
 
 type nativeClient struct {
+	readPolicy    immutable.ReadPolicy
+	health        health.Tracker
 	base          *client
 	ids           *immutable.ChunkIDAllocator
 	mu            sync.Mutex
@@ -56,7 +59,7 @@ func NewNative(cfg Config) (NativeClient, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	return &nativeClient{base: base, requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
+	return &nativeClient{base: base, readPolicy: immutable.NewReadPolicy(), requests: make(map[*context.CancelFunc]struct{}), maxReadLeases: int32(nativePayloadSlots(cfg) - 1),
 		ids: immutable.NewChunkIDAllocator(timeout, func(ctx context.Context) (ids immutable.IDRange, err error) {
 			err = base.observeStage(ctx, "native_put", "id_range_fetch", func(ctx context.Context) error {
 				ids.Start, ids.End, err = base.routing.AllocateChunkIDRange(ctx)

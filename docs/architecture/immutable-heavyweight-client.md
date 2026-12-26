@@ -24,3 +24,19 @@
 7. Verify faults, Mutable and JuiceFS compatibility, DMA ownership, metrics and performance; document hardware limitations separately from simulations.
 
 The gates are ordered dependencies, not a claim that later features are available.
+
+## SDK read scheduling (P0)
+
+Each native client tracks OSD access quality independently. Read and Stat choose
+from the request's own placement snapshot. Normal reads choose one replica;
+retry attempts use other legal replicas. A caller deadline, cancellation,
+business result, or corruption does not count as an OSD transport failure.
+A cooled replica can receive one demand-driven recovery probe; latency samples
+expire so a previously slow healthy replica can be sampled again. If all usable
+replicas are skipped, a read can try one fallback, limited to one concurrent
+fallback per isolated OSD. Skipped replicas cannot prove global absence.
+Inactive health entries expire without a periodic background worker. Health
+does not remove any member from the write fan-out or change the 3/3 ACK rule.
+
+Verified in personal WSL: all Go SDK tests and race tests for `internal/health`
+and `internal/immutable`. No cluster or hardware performance claim is made here.
