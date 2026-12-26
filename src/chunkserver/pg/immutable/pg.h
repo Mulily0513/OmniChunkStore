@@ -45,14 +45,18 @@ public:
     void read_repair_source(ChunkID, repair_read_complete);
     bool quorum() const { return _config.format() == quorum_config_format; }
     bool erasure() const { return _config.format() == erasure_config_format; }
+    bool repairs() const { return quorum() || erasure(); }
     bool repair_step(connect_cache&, uint64_t pool, uint64_t pg_id, completion);
     void repair_peer(std::shared_ptr<google::protobuf::RpcChannel>, uint64_t pool, uint64_t pg_id,
                      ChunkID id, int peer, completion);
+    using repair_channels = std::vector<std::shared_ptr<google::protobuf::RpcChannel>>;
+    void repair_ec_peer(repair_channels, uint64_t pool, uint64_t pg_id, ChunkID id, uint32_t slot, completion);
     void native(const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*,
                 google::protobuf::RpcController*);
     void stop(completion);
 
 private:
+    struct ec_repair;
     int record(const std::string&, osd::immutable_record*, ChunkID) const;
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*, ChunkID) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
@@ -70,7 +74,7 @@ private:
     template<class Mutation>
     void mutate(const std::string& name, completion, Mutation&&);
     void read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offset, uint64_t length,
-                     osd::native_chunk_reply*, google::protobuf::Closure*, google::protobuf::RpcController*);
+                     osd::native_chunk_reply*, google::protobuf::Closure*, google::protobuf::RpcController*, bool verify_only = false);
     void finish_stop();
 
     int _node;

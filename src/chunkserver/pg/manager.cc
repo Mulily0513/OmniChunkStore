@@ -89,7 +89,7 @@ void pg_manager::observe_freeze(immutable::pg& pg, uint64_t pool, uint64_t id) {
 }
 
 void pg_manager::enable_repair(const immutable::pg& replica) {
-    if (!replica.quorum() || !_connections || _repair_busy) return;
+    if (!replica.repairs() || !_connections || _repair_busy) return;
     _repair_busy = std::make_shared<bool>(false);
     _repair_poller.register_poller([](void* arg) {
         return static_cast<pg_manager*>(arg)->poll_repair();
@@ -104,7 +104,7 @@ int pg_manager::poll_repair() {
         _repair_cursor = key;
         if (!entry.ready || entry.deleting) continue;
         const auto* replica = std::get_if<std::shared_ptr<immutable::pg>>(&entry.pg);
-        if (!replica || !(*replica)->quorum()) continue;
+        if (!replica || !(*replica)->repairs()) continue;
         *_repair_busy = true;
         if ((*replica)->repair_step(*_connections, key.first, key.second,
                                      [busy = _repair_busy](int) { *busy = false; })) return SPDK_POLLER_BUSY;
@@ -125,7 +125,7 @@ void pg_manager::create_pg(
         if (it->second.deleting || std::holds_alternative<std::monostate>(it->second.pg)) return cb_fn(arg, -EBUSY);
         auto* existing = std::get_if<std::shared_ptr<immutable::pg>>(&it->second.pg);
         if (immutable != bool(existing)) return cb_fn(arg, -EINVAL);
-        if (existing && (!(*existing)->matches(osds) || (*existing)->quorum() != quorum)) {
+        if (existing && ((*existing)->erasure() || !(*existing)->matches(osds) || (*existing)->quorum() != quorum)) {
             (*existing)->freeze();
             return cb_fn(arg, -ENOTSUP);
         }
@@ -217,7 +217,7 @@ void pg_manager::load_pg(uint64_t pool_id, uint64_t pg_id, uint64_t incarnation,
                                     _payload_pool, &instance);
         if (rc) return cb_fn(arg, rc);
         observe_freeze(*instance, pool_id, pg_id);
-        const bool ready = !instance->quorum();
+        const bool ready = !instance->repairs();
         _registry.emplace(pg_key{pool_id, pg_id},
           registry_entry{std::move(instance), false, incarnation, ready});
         return cb_fn(arg, 0);
@@ -264,7 +264,7 @@ void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_
 int pg_manager::refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t id,
                                        const std::vector<pg::osd_info_t>& osds, pg::storage_policy policy) {
     if (auto replica = get_immutable_pg(target, pool, id)) {
-        if (policy != pg::storage_policy::mutable_raft && replica->matches(osds) &&
+        if (policy != pg::storage_policy::mutable_raft && !replica->erasure() && replica->matches(osds) &&
             replica->quorum() == (policy == pg::storage_policy::immutable_quorum)) {
             _registry.at({pool, id}).ready = true;
             enable_repair(*replica);

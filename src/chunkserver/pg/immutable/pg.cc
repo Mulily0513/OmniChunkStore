@@ -47,7 +47,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     _objects.load(std::move(objects));
     if (erasure())
         _fragment_slot = std::find(members().begin(), members().end(), _node) - members().begin();
-    if (quorum()) {
+    if (repairs()) {
         _objects.visit_names([this](const std::string& key) {
             if (key.size() != sizeof(ChunkID)) return 0;
             ChunkID id;
@@ -151,7 +151,7 @@ void pg::persist(const std::string& name, const osd::immutable_record& record, c
     _objects.persist_xattr(name, "immutable_record", encoded,
       [self = shared_from_this(), id = record.chunk_id(), state = record.state(), done = std::move(done)](int rc) {
           if (rc) self->freeze();
-          else if (self->quorum()) {
+          else if (self->repairs()) {
               if (state == osd::immutable_record::COMMITTED) self->_committed.insert(id);
               else if (state == osd::immutable_record::DELETED) self->_committed.erase(id);
           }
@@ -302,7 +302,7 @@ int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_reco
 }
 
 void pg::read_repair_source(ChunkID id, repair_read_complete done) {
-    if (!quorum()) return done(-ENOTSUP, {}, {});
+    if (!repairs()) return done(-ENOTSUP, {}, {});
     auto name = native_key(id);
     osd::immutable_record value;
     if (const auto rc = live_record(name, _config.epoch(), &value, id)) return done(rc, {}, {});
@@ -320,10 +320,13 @@ void pg::read_repair_source(ChunkID id, repair_read_complete done) {
 }
 
 void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offset, uint64_t length,
-                     osd::native_chunk_reply* response, google::protobuf::Closure* done, google::protobuf::RpcController* controller) {
+                     osd::native_chunk_reply* response, google::protobuf::Closure* done, google::protobuf::RpcController* controller,
+                     bool verify_only) {
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     osd::immutable_record value;
-    if (const auto rc = live_record(name, epoch, &value, id)) return finish(rc);
+    if (const auto rc = live_record(name, epoch, &value, id))
+        return finish(verify_only && rc == -ENOENT && value.state() == osd::immutable_record::DELETED ? -ESTALE : rc);
+    if (verify_only) length = value.size();
     auto range = checksum::cover(value.size(), offset, length);
     if (erasure()) {
         *response->mutable_fragment() = value.fragment();
@@ -332,7 +335,7 @@ void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offs
     if (!range.length) return finish(0);
     ++_readers[name];
     read_verified(name, std::move(value), range,
-      [self = shared_from_this(), name, response, finish, range, controller](int rc, dma_buffer payload) {
+      [self = shared_from_this(), name, response, finish, range, controller, verify_only](int rc, dma_buffer payload) {
           auto complete = [self, finish](int result) {
               finish(result);
               self->finish_stop();
@@ -340,7 +343,8 @@ void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offs
           auto& readers = self->_readers;
           auto reader = readers.find(name);
           if (--reader->second == 0) readers.erase(reader);
-          if (!rc) {
+          if (!rc && verify_only && self->_frozen) rc = -EAGAIN;
+          if (!rc && !verify_only) {
               auto* transport = dynamic_cast<msg::rpc_controller*>(controller);
               if (transport && range.length >= 1024 * 1024) {
                   auto attached = msg::rpc_payload::from_dma(osd::native_chunk_reply::kDataFieldNumber,
@@ -376,18 +380,19 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         (op != operation::READ && !supplies_certificate && request->length())) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
-    const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE;
+    const bool verify_only = op == operation::VERIFY_FRAGMENT;
+    const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE || verify_only;
     if (request->ec_access_version() != (erasure() && access ? _config.erasure().version() : 0))
         return finish(-ENOTSUP);
-    if (((quorum() || erasure()) && op == operation::PUT) ||
+    if (((quorum() || erasure()) && op == operation::PUT) || (verify_only && !erasure()) ||
         (!quorum() && !erasure() && (op == operation::PREPARE || supplies_certificate)))
         return finish(-ENOTSUP);
     if (fragment_write && !accepts_fragment(request->fragment(), op == operation::COMMIT ? request->length() :
         external ? external->size : request->data().size())) return finish(-EINVAL);
     auto name = native_key(id);
-    if (op == operation::READ)
+    if (op == operation::READ || verify_only)
         return read_object(std::move(name), id, request->epoch(), request->offset(), request->length(),
-                           response, done, controller);
+                           response, done, controller, verify_only);
     if (op == operation::STAT) {
         osd::immutable_record value;
         const auto rc = live_record(name, request->epoch(), &value, id);

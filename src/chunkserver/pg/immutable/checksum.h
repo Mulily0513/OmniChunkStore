@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace immutable::checksum {
@@ -39,6 +40,21 @@ inline bool verify(std::string_view data, std::string_view entries) {
         entries.remove_prefix(entry_size);
     }
     return true;
+}
+
+inline std::string encode(std::string_view data) {
+    std::string result;
+    result.reserve(encoded_size(data.size()));
+    while (!data.empty()) {
+        const auto count = std::min<size_t>(data.size(), block_size);
+        auto crc = crc32c(data.substr(0, count));
+        for (uint32_t index = 0; index < entry_size; ++index) {
+            result.push_back(static_cast<char>(crc & 0xff));
+            crc >>= 8;
+        }
+        data.remove_prefix(count);
+    }
+    return result;
 }
 
 struct range {

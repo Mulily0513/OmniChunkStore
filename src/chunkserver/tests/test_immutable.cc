@@ -45,6 +45,7 @@ char* metadata_flush_bdev = nullptr;
 char* expected_dma_write = nullptr;
 size_t expected_dma_write_bytes = 0;
 bool capture_dma_read{};
+bool corrupt_next_payload_read{};
 const char* observed_dma_read{};
 
 struct metadata_sync_context {
@@ -56,6 +57,14 @@ struct metadata_sync_context {
 extern "C" void __wrap_spdk_blob_io_read(spdk_blob* blob, spdk_io_channel* channel, void* data,
                                          uint64_t offset, uint64_t blocks, spdk_blob_op_complete done, void* arg) {
     if (std::exchange(capture_dma_read, false)) observed_dma_read = static_cast<const char*>(data);
+    if (std::exchange(corrupt_next_payload_read, false)) {
+        struct read_fault { char* data; spdk_blob_op_complete done; void* arg; };
+        return __real_spdk_blob_io_read(blob, channel, data, offset, blocks, [](void* opaque, int rc) {
+            const std::unique_ptr<read_fault> fault(static_cast<read_fault*>(opaque));
+            if (!rc) fault->data[0] ^= 1;
+            fault->done(fault->arg, rc);
+        }, new read_fault{static_cast<char*>(data), done, arg});
+    }
     __real_spdk_blob_io_read(blob, channel, data, offset, blocks, done, arg);
 }
 
@@ -92,7 +101,8 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
 
 namespace {
 struct repair_channel : google::protobuf::RpcChannel {
-    explicit repair_channel(std::shared_ptr<immutable::pg> receiver) : receiver(std::move(receiver)) {}
+    explicit repair_channel(std::shared_ptr<immutable::pg> receiver, uint64_t group = 3, int node = 2)
+      : receiver(std::move(receiver)), group(group), node(node) {}
 
     void CallMethod(const google::protobuf::MethodDescriptor* method, google::protobuf::RpcController* controller,
                     const google::protobuf::Message* request, google::protobuf::Message* reply,
@@ -101,18 +111,25 @@ struct repair_channel : google::protobuf::RpcChannel {
         const auto* input = dynamic_cast<const operation*>(request);
         auto* output = dynamic_cast<osd::native_chunk_reply*>(reply);
         check(input && output && method->name() == "process_native_chunk", "repair uses native RPC");
-        check(input->pool_id() == 1 && input->pg_id() == 3 && input->target_osd() == 2 && input->epoch() == 1,
+        check(input->pool_id() == 1 && input->pg_id() == group && input->target_osd() == node && input->epoch() == 1,
               "repair preserves placement identity");
-        if (input->operation() == operation::STAT) ++probes;
+        if (input->operation() == operation::STAT || input->operation() == operation::VERIFY_FRAGMENT) ++probes;
         else if (input->operation() == operation::REPAIR) ++writes;
-        else if (input->operation() != operation::READ) std::abort();
+        else if (input->operation() == operation::READ) ++reads;
+        else std::abort();
         receiver->native(input, output, done, controller);
     }
 
     std::shared_ptr<immutable::pg> receiver;
+    uint64_t group;
+    int node;
     unsigned probes{};
     unsigned writes{};
+    unsigned reads{};
 };
+
+constexpr std::string_view sample_identity = "\x03\x90\x58\xc6\xf2\xc0\xcb\x49\x2c\x53\x3b\x0a\x4d\x14\xef\x77"
+                                             "\xcc\x0f\x78\xab\xcc\xce\xd5\x28\x7d\x84\xa1\xa2\x01\x1c\xfb\x81";
 
 std::string encode(std::string_view data) {
     std::string entries;
@@ -219,13 +236,11 @@ void erasure_reconstruction_tests() {
           "decoder rejects duplicate source slots");
     const std::array<uint32_t, 2> survivors{1, 2};
     const std::array<std::string_view, 2> verified{std::string_view("\x03\x00", 2), "\x8f\x01"};
-    const std::string_view identity = "\x03\x90\x58\xc6\xf2\xc0\xcb\x49\x2c\x53\x3b\x0a\x4d\x14\xef\x77"
-                                     "\xcc\x0f\x78\xab\xcc\xce\xd5\x28\x7d\x84\xa1\xa2\x01\x1c\xfb\x81";
-    check(immutable::erasure::reconstruct_verified(2, 1, survivors, verified, 0, output, 3, identity) == 0 &&
+    check(immutable::erasure::reconstruct_verified(2, 1, survivors, verified, 0, output, 3, sample_identity) == 0 &&
           output == std::array<char, 2>{1, 2}, "verified reconstruction checks the entire logical chunk");
     auto mismatched = verified;
     mismatched[1] = "\x8e\x01";
-    check(immutable::erasure::reconstruct_verified(2, 1, survivors, mismatched, 0, output, 3, identity) == -EILSEQ,
+    check(immutable::erasure::reconstruct_verified(2, 1, survivors, mismatched, 0, output, 3, sample_identity) == -EILSEQ,
           "verified reconstruction rejects inconsistent sources");
 }
 
@@ -242,6 +257,7 @@ struct fixture {
     size_t native_stage{};
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     spdk_bdev_io_stat before{}, after{};
+    std::shared_ptr<repair_channel> ec_target, ec_source;
 
     void inject(spdk_bdev_io_type operation, uint32_t type) {
         const vbdev_error_inject_opts opts{.io_type = operation, .error_type = type,
@@ -609,10 +625,93 @@ struct fixture {
                   native_reply.fragment().original_size() == 2 * data + 1 &&
                   native_reply.fragment().content_id() == std::string(32, 'a'), "committed EC fragment range and identity");
         }
-        check(!pg->next_repair_candidate(0), "EC fragments are not replicated by the quorum repair sender");
+        const auto candidate = pg->next_repair_candidate(0);
+        check(native_stage < 7 || (native_stage >= 9 && native_stage < 17) ? !candidate :
+              candidate == (native_stage < 9 ? 21 : 22), "EC repair index includes only committed fragments");
         if (++native_stage != std::size(expected)) return run_erasure_step(layout_index);
+        if (layout_index == 0) return start_ec_repair();
         if (++layout_index != std::size(erasure_layouts)) return start_erasure(layout_index);
         start_quorum();
+    }
+
+    void start_ec_repair() {
+        osd::ec_layout layout;
+        layout.set_version(1);
+        layout.set_data(2);
+        layout.set_parity(1);
+        const std::vector<::pg::osd_info_t> members{{.node_id = 3}, {.node_id = 2}, {.node_id = 1}};
+        immutable::create(2, 0, 1, 8, members, payload_pool,
+          [this, layout, members](int rc, std::shared_ptr<immutable::pg> source) {
+              check(!rc, "create EC repair source", rc);
+              ec_source = std::make_shared<repair_channel>(std::move(source), 5, 2);
+              immutable::create(3, 0, 1, 9, members, payload_pool,
+                [this](int result, std::shared_ptr<immutable::pg> target) {
+                    check(!result, "create EC repair target", result);
+                    ec_target = std::make_shared<repair_channel>(std::move(target), 5, 3);
+                    native_stage = 0;
+                    ec_repair_step();
+                }, false, layout);
+          }, false, layout);
+    }
+
+    void ec_repair_step() {
+        using operation = osd::native_chunk_request;
+        if (native_stage == 2 || native_stage == 4 || native_stage == 5 || native_stage == 7) {
+            if (native_stage == 5) corrupt_next_payload_read = true;
+            pg->repair_ec_peer({ec_target, ec_source, {}}, 1, 5, 23, 0, [this](int rc) {
+                check(rc == (native_stage == 7 ? -ESTALE : 0), "EC repair completion", rc);
+                check(!corrupt_next_payload_read && ec_source->reads == (native_stage < 5 ? 1 : 2) && ec_target->writes == ec_source->reads,
+                      "EC repair fetches and writes only for missing or corrupt targets");
+                if (native_stage++ < 7) return ec_repair_step();
+                ec_source->receiver->stop([this](int result) {
+                    check(!result, "close EC peer source", result);
+                    ec_target->receiver->stop([this](int status) {
+                        check(!status, "close EC peer target", status);
+                        ec_source.reset();
+                        ec_target.reset();
+                        start_erasure(1);
+                    });
+                });
+            });
+            return;
+        }
+        native_reply.Clear();
+        native_request.Clear();
+        native_request.set_pg_id(5);
+        native_request.set_pool_id(1);
+        native_request.set_chunk_id(23);
+        native_request.set_epoch(1);
+        auto selected = ec_target->receiver;
+        native_request.set_target_osd(3);
+        if (native_stage < 2) {
+            const bool local = native_stage == 0;
+            selected = local ? pg : ec_source->receiver;
+            native_request.set_target_osd(local ? 1 : 2);
+            native_request.set_operation(operation::REPAIR);
+            native_request.set_length(2);
+            native_request.set_data(local ? "\x8f\x01" : "\x03\x00", 2);
+            native_request.set_crc32c_le(encode(native_request.data()));
+            for (int node = 1; node <= 3; ++node) native_request.add_prepared_osds(node);
+            auto* identity = native_request.mutable_fragment();
+            identity->set_layout_version(1);
+            identity->set_slot(local ? 2 : 1);
+            identity->set_original_size(3);
+            identity->set_content_id(sample_identity.data(), sample_identity.size());
+        } else {
+            native_request.set_ec_access_version(1);
+            native_request.set_operation(native_stage == 3 ? operation::READ : operation::DELETE);
+            if (native_stage == 3) native_request.set_length(2);
+        }
+        selected->native(&native_request, &native_reply, google::protobuf::NewCallback(this, &fixture::check_ec_repair_step), nullptr);
+    }
+
+    void check_ec_repair_step() {
+        check(!native_reply.state(), "EC repair fixture stage", native_reply.state());
+        if (native_stage == 3)
+            check(native_reply.data() == "\x01\x02" && native_reply.fragment().slot() == 0,
+                  "peer returns exact bytes for the reconstructed slot");
+        ++native_stage;
+        ec_repair_step();
     }
 
     void start_quorum() {
@@ -763,6 +862,7 @@ void start_restore_test(fixture& test) {
     struct recovery_state {
         std::vector<localstore::object_blob_index> objects{1};
         spdk_blob* config{};
+        spdk_blob* ec_config{};
         std::string uuid;
     };
     auto state = std::make_shared<recovery_state>();
@@ -772,6 +872,7 @@ void start_restore_test(fixture& test) {
         const auto attrs = log_xattr::parse_xattr(blob);
         if (!attrs || shard != 0) return -EILSEQ;
         if (attrs->pg == "1.3") state->config = blob;
+        if (attrs->pg == "1.5") state->ec_config = blob;
         return 0;
     }});
     blobstore_load(test.bdev, [&test, state](void*, int rc) {
@@ -789,11 +890,29 @@ void start_restore_test(fixture& test) {
             check(!result, "restore quorum replica", result);
             check(test.pg->next_repair_candidate(0) == 11 && test.pg->next_repair_candidate(11) == 12,
                   "rebuild repair index from committed records, excluding tombstone");
-            test.pg->read_repair_source(12, [&test](int rc, osd::immutable_record value, immutable::dma_buffer payload) {
+            test.pg->read_repair_source(12, [&test, state](int rc, osd::immutable_record value, immutable::dma_buffer payload) {
                 check(!rc && payload && std::string_view(payload.data(), value.size()) == "durable prepared payload",
                       "read durable repair source after process restart", rc);
                 payload = {};
-                test.stop();
+                test.pg->stop([&test, state](int result) {
+                    check(!result, "close restored quorum replica", result);
+                    check(state->ec_config != nullptr, "recover EC config blob");
+                    auto ec_objects = state->objects[0].extract("1.5.native");
+                    check(!ec_objects.empty(), "recover EC object blobs");
+                    const auto restored = immutable::restore(1, 0, 1, 5, state->ec_config, std::move(ec_objects.mapped()),
+                                                            test.payload_pool, &test.pg);
+                    check(!restored && test.pg->erasure(), "restore EC replica", restored);
+                    check(test.pg->next_repair_candidate(0) == 22 && test.pg->next_repair_candidate(22) == 23 &&
+                          !test.pg->next_repair_candidate(23), "restore EC commit index without tombstones or staged data");
+                    test.pg->read_repair_source(23, [&test](int result, osd::immutable_record record, immutable::dma_buffer fragment) {
+                        check(!result && fragment && record.fragment().slot() == 2 &&
+                              record.fragment().content_id() == sample_identity &&
+                              std::string_view(fragment.data(), record.size()) == "\x8f\x01",
+                              "recover exact EC repair source after process restart", result);
+                        fragment = {};
+                        test.stop();
+                    });
+                });
             });
         });
         check(!invoked, "schedule quorum restore on owner shard", invoked);

@@ -229,6 +229,16 @@ rejects tombstones, conflicting identities and invalid evidence, and
 rewrites a matching payload before acknowledging repair of an existing
 fragment. The replication repair sender is not used for EC fragments.
 
+EC repair reuses the Shard's bounded background poller and scans committed
+records, rebuilding the scan index from disk on restart. The sender asks the
+target to verify the fragment without returning its payload. A healthy
+target needs no transfer, and a tombstone stops the attempt. For a missing
+or CRC-damaged target, the sender gathers K committed fragments in the same
+layout and with the same logical identity, validates the reconstruction and
+persists the target slot through the repair receiver. The job holds at most
+one peer request at a time, keeps at most a logical chunk of source bytes
+plus one decoder scratch fragment, and sends from a bounded DMA pool.
+
 Individual CRC vectors validate local bytes, not cross-fragment identity.
 Reconstruction must use verified fragments with matching identity,
 placement, and commit evidence.
@@ -247,5 +257,5 @@ The SDK must register the complete ordered placement before fanout, and the
 legacy three-slot replication intent is unchanged. EC intents retain the
 layout version and up to ten ordered OSD IDs; a changed slot prevents SDK
 reclaim. EC pool provisioning remains off until Monitor and OSD topology
-reconciliation, orphan ownership checks, and restartable tombstone-fenced
-EC repair are implemented and tested.
+reconciliation and orphan ownership checks are implemented and the
+restartable tombstone-fenced EC repair path is exercised on a live cluster.
