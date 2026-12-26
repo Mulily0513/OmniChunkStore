@@ -12,6 +12,7 @@
 #include <string_view>
 
 namespace msg { struct rpc_payload; }
+class connect_cache;
 
 namespace immutable {
 inline constexpr uint32_t legacy_config_format = 1;
@@ -40,6 +41,10 @@ public:
     std::optional<ChunkID> next_repair_candidate(ChunkID after) const;
     using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;
     void read_repair_source(ChunkID, repair_read_complete);
+    bool quorum() const { return _config.format() == quorum_config_format; }
+    bool repair_step(connect_cache&, uint64_t pool, uint64_t pg_id, completion);
+    void repair_peer(std::shared_ptr<google::protobuf::RpcChannel>, uint64_t pool, uint64_t pg_id,
+                     ChunkID id, int peer, completion);
     void native(const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*,
                 google::protobuf::RpcController*);
     void stop(completion);
@@ -53,7 +58,6 @@ private:
                        std::function<void(int, dma_buffer)>);
     void put_native(const std::string&, const osd::native_chunk_request&, const msg::rpc_payload*, completion);
     void commit_native(const std::string&, const osd::native_chunk_request&, completion);
-    bool quorum() const { return _config.format() == quorum_config_format; }
     uint32_t record_format() const { return quorum() ? quorum_record_format : native_record_format; }
     void remove(const std::string&, completion, ChunkID);
     template<class Mutation>
@@ -69,6 +73,10 @@ private:
     object_store _objects;
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     std::set<ChunkID> _committed;
+    ChunkID _repair_after{};
+    ChunkID _repair_candidate{};
+    int _repair_member{};
+    bool _repair_active{};
     std::set<std::string> _mutations;
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};

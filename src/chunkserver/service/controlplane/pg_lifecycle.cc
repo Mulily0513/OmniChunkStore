@@ -27,14 +27,14 @@ pg_lifecycle::timing pg_lifecycle::read_timing(const boost::property_tree::ptree
 pg_lifecycle::pg_lifecycle(int node_id, std::shared_ptr<connect_cache> connections,
                        int heartbeat_msec, int lease_msec, int election_msec,
                        std::vector<std::shared_ptr<runtime::memory::dma_buffer_pool>> payload_pools)
-  : _mutable(std::make_unique<mutable_runtime>(node_id, std::move(connections), heartbeat_msec, lease_msec, election_msec))
+  : _mutable(std::make_unique<mutable_runtime>(node_id, connections, heartbeat_msec, lease_msec, election_msec))
   , _shard(core_sharded::get_core_sharded())
   , _shard_cores(core_sharded::get_shard_cores()) {
     _managers.reserve(_shard_cores.size());
     _recovered_pgs.resize(_shard_cores.size());
     for (uint32_t shard = 0; shard < _shard_cores.size(); ++shard) {
         _managers.push_back(std::make_unique<pg_manager>(shard, _shard.thread_for_shard(shard), node_id,
-            *_mutable, shard < payload_pools.size() ? std::move(payload_pools[shard]) : nullptr));
+            *_mutable, shard < payload_pools.size() ? std::move(payload_pools[shard]) : nullptr, connections));
     }
 }
 pg_lifecycle::~pg_lifecycle() = default;
@@ -143,6 +143,7 @@ void pg_lifecycle::stop_shards() {
     };
     for (uint32_t shard = 0; shard < count; ++shard) {
         const auto rc = _shard.invoke_on(shard, [this, shard, finish] {
+            local(shard)._repair_poller.unregister_poller();
             _mutable->stop(shard, [this, shard, finish](void*, int rc) {
                 if (rc) return finish(nullptr, rc);
                 local(shard).stop_instances(finish, nullptr);

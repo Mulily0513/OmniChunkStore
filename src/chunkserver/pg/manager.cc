@@ -30,8 +30,10 @@
 #include "error.h"
 
 pg_manager::pg_manager(uint32_t shard, spdk_thread* owner, int node, mutable_runtime& runtime,
-                       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool)
-  : _shard_id(shard), _owner(owner), _node_id(node), _mutable(runtime), _payload_pool(std::move(payload_pool)) {}
+                       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
+                       std::shared_ptr<connect_cache> connections)
+  : _shard_id(shard), _owner(owner), _node_id(node), _mutable(runtime), _payload_pool(std::move(payload_pool)),
+    _connections(std::move(connections)), _repair_poller(owner) {}
 pg_manager::~pg_manager() = default;
 
 pg_manager::instance* pg_manager::find_pg(routed_shard shard, uint64_t pool, uint64_t id) {
@@ -86,6 +88,32 @@ void pg_manager::observe_freeze(immutable::pg& pg, uint64_t pool, uint64_t id) {
     }
 }
 
+void pg_manager::enable_repair(const immutable::pg& replica) {
+    if (!replica.quorum() || !_connections || _repair_busy) return;
+    _repair_busy = std::make_shared<bool>(false);
+    _repair_poller.register_poller([](void* arg) {
+        return static_cast<pg_manager*>(arg)->poll_repair();
+    }, this, 100000, "immutable_repair");
+}
+
+int pg_manager::poll_repair() {
+    if (*_repair_busy) return SPDK_POLLER_IDLE;
+    auto item = _repair_cursor ? _registry.upper_bound(*_repair_cursor) : _registry.begin();
+    for (unsigned inspected = 0; inspected < 16 && item != _registry.end(); ++inspected, ++item) {
+        const auto& [key, entry] = *item;
+        _repair_cursor = key;
+        if (!entry.ready || entry.deleting) continue;
+        const auto* replica = std::get_if<std::shared_ptr<immutable::pg>>(&entry.pg);
+        if (!replica || !(*replica)->quorum()) continue;
+        *_repair_busy = true;
+        if ((*replica)->repair_step(*_connections, key.first, key.second,
+                                     [busy = _repair_busy](int) { *busy = false; })) return SPDK_POLLER_BUSY;
+        *_repair_busy = false;
+    }
+    if (item == _registry.end()) _repair_cursor.reset();
+    return SPDK_POLLER_IDLE;
+}
+
 void pg_manager::create_pg(
         uint64_t pool_id, uint64_t pg_id, std::vector<pg::osd_info_t> osds,
         uint64_t incarnation, pm_complete cb_fn, void* arg, bool immutable) {
@@ -106,8 +134,10 @@ void pg_manager::create_pg(
     auto complete = [this, name, cb_fn = std::move(cb_fn), arg](int rc, auto created) {
         auto& registry = _registry;
         if (created) {
-            if constexpr (std::is_same_v<decltype(created), std::shared_ptr<immutable::pg>>)
+            if constexpr (std::is_same_v<decltype(created), std::shared_ptr<immutable::pg>>) {
                 observe_freeze(*created, name.first, name.second);
+                if (!rc) enable_repair(*created);
+            }
             auto& entry = registry.at(name);
             entry.pg = std::move(created);
             entry.ready = rc == 0;
@@ -185,6 +215,7 @@ void pg_manager::load_pg(uint64_t pool_id, uint64_t pg_id, uint64_t incarnation,
                                     _payload_pool, &instance);
         if (rc) return cb_fn(arg, rc);
         observe_freeze(*instance, pool_id, pg_id);
+        enable_repair(*instance);
         _registry.emplace(pg_key{pool_id, pg_id},
           registry_entry{std::move(instance), false, incarnation, true});
         return cb_fn(arg, 0);

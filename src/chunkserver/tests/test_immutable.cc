@@ -88,6 +88,29 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
 }
 
 namespace {
+struct repair_channel : google::protobuf::RpcChannel {
+    explicit repair_channel(std::shared_ptr<immutable::pg> receiver) : receiver(std::move(receiver)) {}
+
+    void CallMethod(const google::protobuf::MethodDescriptor* method, google::protobuf::RpcController* controller,
+                    const google::protobuf::Message* request, google::protobuf::Message* reply,
+                    google::protobuf::Closure* done) override {
+        using operation = osd::native_chunk_request;
+        const auto* input = dynamic_cast<const operation*>(request);
+        auto* output = dynamic_cast<osd::native_chunk_reply*>(reply);
+        check(input && output && method->name() == "process_native_chunk", "repair uses native RPC");
+        check(input->pool_id() == 1 && input->pg_id() == 3 && input->target_osd() == 2 && input->epoch() == 1,
+              "repair preserves placement identity");
+        if (input->operation() == operation::STAT) ++probes;
+        else if (input->operation() == operation::REPAIR) ++writes;
+        else if (input->operation() != operation::READ) std::abort();
+        receiver->native(input, output, done, controller);
+    }
+
+    std::shared_ptr<immutable::pg> receiver;
+    unsigned probes{};
+    unsigned writes{};
+};
+
 std::string encode(std::string_view data) {
     std::string entries;
     while (!data.empty()) {
@@ -508,6 +531,35 @@ struct fixture {
         pg->native(&native_request, &native_reply, google::protobuf::NewCallback(this, &fixture::check_quorum_step), nullptr);
     }
 
+    void verify_repair_sender() {
+        immutable::create(2, 0, 1, 4, {{.node_id = 1}, {.node_id = 2}, {.node_id = 3}}, payload_pool,
+          [this](int result, std::shared_ptr<immutable::pg> target) {
+              check(!result, "create repair target", result);
+              auto channel = std::make_shared<repair_channel>(std::move(target));
+              pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
+                  check(!rc && channel->probes == 1 && channel->writes == 1, "repair sender fills missing replica", rc);
+                  pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
+                      check(!rc && channel->probes == 2 && channel->writes == 1, "existing copy needs no data transfer", rc);
+                      native_request.set_operation(osd::native_chunk_request::READ);
+                      native_request.set_target_osd(2);
+                      native_request.set_length(expected_data.size());
+                      native_reply.Clear();
+                      channel->receiver->native(&native_request, &native_reply,
+                        google::protobuf::NewCallback(this, &fixture::check_repaired_payload, channel), nullptr);
+                  });
+              });
+          }, true);
+    }
+
+    void check_repaired_payload(std::shared_ptr<repair_channel> channel) {
+        check(!native_reply.state() && native_reply.data() == expected_data, "recipient reads repaired payload", native_reply.state());
+        channel->receiver->stop([this](int rc) {
+            check(!rc, "close repair target", rc);
+            native_request.set_target_osd(1);
+            run_quorum_step();
+        });
+    }
+
     void check_quorum_step() {
         constexpr int expected[] = {-ENOTSUP, 0, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, 0, -ESTALE, -ESTALE,
                                     -ESTALE, 0, 0, 0, -EIO, 0, 0, 0, -EIO};
@@ -539,7 +591,7 @@ struct fixture {
                       std::string_view(payload.data(), value.size()) == expected_data,
                       "repair source returns verified bytes, identity and evidence", rc);
                 payload = {};
-                run_quorum_step();
+                verify_repair_sender();
             });
         }
         run_quorum_step();

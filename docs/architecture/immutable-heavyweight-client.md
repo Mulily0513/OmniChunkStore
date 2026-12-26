@@ -158,3 +158,14 @@ committed chunk and is not maintained for all-ACK pools. Source reads verify
 the full payload and transfer ownership of the DMA lease; they exclude
 PREPARED records and tombstones. A two-process SPDK io_uring fixture with
 the same disk checks index reconstruction and verified reads after reopening.
+
+The owner Shard schedules repair without a worker thread. A Shard has at
+most one repair in flight and starts at most one every 100 ms. Its round-robin
+PG cursor accounts for at most 16 registry entries per tick. The sender
+reuses the OSD Map's connection cache, probes the peer with STAT, and sends
+REPAIR with a verified, owned DMA payload only for an absent result. The
+receiver serializes REPAIR against tombstone mutations. Shutdown stops the
+poller and drains the active repair before closing its source PG. A local
+SPDK fixture exercised sender and receiver across an in-process RPC channel;
+this is not a multi-OSD TCP or RDMA test. A successful STAT does not verify
+target payload integrity, so this path does not yet scrub corrupt copies.

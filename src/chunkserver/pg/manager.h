@@ -16,6 +16,7 @@
 #include <variant>
 #include "transport/generated/raft_msg.pb.h"
 #include "runtime/utils.h"
+#include "runtime/simple_poller.h"
 #include <functional>
 #include <optional>
 #include <map>
@@ -30,12 +31,13 @@ class pg_lifecycle;
 class mutable_pg;
 class mutable_runtime;
 class raft_server_t;
+class connect_cache;
 namespace immutable { class pg; }
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager {
 public:
     pg_manager(uint32_t shard, spdk_thread* owner, int node, mutable_runtime& runtime,
-               std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
+               std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, std::shared_ptr<connect_cache>);
     ~pg_manager();
     using recovery_map = std::map<uint64_t, std::vector<pg::pg_info_type>>;
     using stat_complete = std::function<void(int, uint32_t)>;
@@ -83,6 +85,8 @@ private:
                            const std::vector<pg::osd_info_t>&, utils::context*);
     void collect_recovered(recovery_map&);
     void observe_freeze(immutable::pg&, uint64_t pool, uint64_t id);
+    void enable_repair(const immutable::pg&);
+    int poll_repair();
     void stop_instances(utils::complete_fun, void*);
     bool on_owner() const;
     using instance = std::variant<std::monostate, std::shared_ptr<mutable_pg>, std::shared_ptr<immutable::pg>>;
@@ -104,5 +108,9 @@ private:
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     using pg_key = std::pair<uint64_t, uint64_t>;
     std::map<pg_key, registry_entry> _registry;
+    std::shared_ptr<connect_cache> _connections;
+    utils::simple_poller _repair_poller;
+    std::optional<pg_key> _repair_cursor;
+    std::shared_ptr<bool> _repair_busy;
     std::shared_ptr<const pg_event_handlers> _events;
 };
