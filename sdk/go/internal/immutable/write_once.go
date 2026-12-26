@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 
+	"omnistorage/sdk/go/internal/ec"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/status"
@@ -23,8 +24,12 @@ type AbandonedID struct {
 }
 
 func NativeRequest(target routing.Target, chunkID uint64, op datapb.NativeChunkRequest_Operation) *datapb.NativeChunkRequest {
-	return &datapb.NativeChunkRequest{PoolId: target.PoolID, PgId: target.PGID,
+	request := &datapb.NativeChunkRequest{PoolId: target.PoolID, PgId: target.PGID,
 		ChunkId: chunkID, Epoch: Epoch, TargetOsd: target.OSDID, Operation: op}
+	if target.Erasure.Supported() && (op == datapb.NativeChunkRequest_READ || op == datapb.NativeChunkRequest_STAT || op == datapb.NativeChunkRequest_DELETE) {
+		request.EcAccessVersion = ec.LayoutVersion
+	}
+	return request
 }
 
 func ReplicateNative(ctx context.Context, targets []routing.Target, call func(context.Context, routing.Target) error) error {
@@ -95,7 +100,12 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		return 0, 0, ctx.Err()
 	}
 	var crc []byte
-	observeChecksum(func() { crc = checksums(payload) })
+	checksum := func() []byte {
+		if crc == nil {
+			observeChecksum(func() { crc = checksums(payload) })
+		}
+		return crc
+	}
 	var id uint64
 	made := 0
 	registrationFailed := false
@@ -113,9 +123,9 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		if err == nil {
 			err = ctx.Err()
 		}
-		if err == nil && register != nil {
+		if err == nil {
 			err = ValidateTargets(targets)
-			if err == nil {
+			if err == nil && register != nil {
 				if err := register(ctx, id, targets); err != nil {
 					registrationFailed = true
 					return fmt.Errorf("register native write attempt %d: %w", id, err)
@@ -125,14 +135,15 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 		if err == nil {
 			err = ctx.Err()
 		}
-		if err == nil && len(targets) != 0 && targets[0].ImmutableWriteAcks == 2 && targets[0].ImmutableCopies == 3 {
-			if err = ValidateTargets(targets); err == nil {
-				err = writeQuorum(ctx, targets, id, payload, crc, send, &outcome)
-			}
+		if err == nil && targets[0].Erasure.Supported() {
+			err = WriteErasure(ctx, targets[0].Erasure, targets, id, payload, send, &outcome)
+		} else if err == nil && targets[0].ImmutableWriteAcks == 2 && targets[0].ImmutableCopies == 3 {
+			err = writeQuorum(ctx, targets, id, payload, checksum(), send, &outcome)
 		} else if err == nil {
+			replicaCRC := checksum()
 			err = replicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
 				request := NativeRequest(target, id, datapb.NativeChunkRequest_PUT)
-				request.Data, request.Crc32CLe = payload, crc
+				request.Data, request.Crc32CLe = payload, replicaCRC
 				return send(ctx, target, request)
 			}, &outcome)
 		}

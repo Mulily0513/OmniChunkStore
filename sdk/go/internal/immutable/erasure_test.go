@@ -16,7 +16,7 @@ import (
 func erasureTargets(scheme ec.Scheme) []routing.Target {
 	targets := make([]routing.Target, scheme.Data+scheme.Parity)
 	for slot := range targets {
-		targets[slot] = routing.Target{PoolID: 1, PGID: 9, OSDID: int32(100 - slot), Immutable: true}
+		targets[slot] = routing.Target{PoolID: 1, PGID: 9, OSDID: int32(100 - slot), Immutable: true, Erasure: scheme}
 	}
 	return targets
 }
@@ -138,5 +138,26 @@ func TestErasureFailureRequiresAllDurableACKs(t *testing.T) {
 	targets[1].OSDID = targets[0].OSDID
 	if ValidateErasureTargets(scheme, targets) == nil {
 		t.Fatal("accepted duplicate EC target")
+	}
+}
+
+func TestWriteOnceRegistersErasureBeforeSending(t *testing.T) {
+	targets := erasureTargets(ec.Scheme{Data: 2, Parity: 1})
+	registered := false
+	id, retries, err := WriteOnce(context.Background(), 1, []byte("EC payload"), 1,
+		func(context.Context) (uint64, error) { return 52, nil },
+		func(context.Context, uint64) ([]routing.Target, error) { return targets, nil },
+		func(_ context.Context, id uint64, ordered []routing.Target) error {
+			registered = id == 52 && ordered[0].OSDID == targets[0].OSDID
+			return nil
+		}, func(_ context.Context, _ routing.Target, request *datapb.NativeChunkRequest) error {
+			if !registered || request.Fragment == nil || request.Operation == datapb.NativeChunkRequest_PUT {
+				t.Error("sent a fragment before registration or used the replication RPC")
+			}
+			return nil
+		}, func(func()) { t.Error("unexpected replicated payload CRC pass") },
+		func(outcome AbandonedID) { t.Errorf("unexpected abandoned ID: %+v", outcome) })
+	if err != nil || id != 52 || retries != 0 {
+		t.Fatalf("write-once EC result: %d, %d, %v", id, retries, err)
 	}
 }

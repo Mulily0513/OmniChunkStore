@@ -510,16 +510,19 @@ struct fixture {
             for (uint32_t node = 1; node <= data + parity; ++node)
                 native_request.add_prepared_osds(native_stage == 5 && node == 1 ? 2 : node);
             break;
-        case 4: case 11: case 12:
+        case 4: case 11: case 12: case 13:
             native_request.set_operation(operation::STAT);
+            if (native_stage != 13) native_request.set_ec_access_version(1);
             break;
         case 8:
             native_request.set_operation(operation::READ);
+            native_request.set_ec_access_version(1);
             native_request.set_offset(1);
             native_request.set_length(2);
             break;
         case 9:
             native_request.set_operation(operation::DELETE);
+            native_request.set_ec_access_version(1);
             break;
         default:
             std::abort();
@@ -537,7 +540,7 @@ struct fixture {
     }
 
     void check_erasure_step(size_t layout_index) {
-        constexpr int expected[] = {-EAGAIN, -EINVAL, -EIO, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, -ESTALE, -ENOENT, -ENOENT};
+        constexpr int expected[] = {-EAGAIN, -EINVAL, -EIO, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, -ESTALE, -ENOENT, -ENOENT, -ENOTSUP};
         check(native_reply.state() == expected[native_stage], "EC fragment state transition", native_reply.state());
         if (native_stage == 8) {
             const auto [data, parity] = erasure_layouts[layout_index];

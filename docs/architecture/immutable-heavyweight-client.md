@@ -235,9 +235,13 @@ with a metadata-only stat and fetches only intersecting data spans on a
 healthy read. If a span fails, it collects K matching full fragments,
 reconstructs the data, and checks the logical SHA-256 before returning
 the requested range. Observing a committed fragment without enough
-matching shards is not a global NotFound. These paths are tested against
-the fragment RPC contract but are not yet reachable through public routing.
+matching shards is not a global NotFound. Native SDK operations dispatch
+by the versioned policy in the PG map. The OSD requires the EC access
+version for reads, stat, and deletes so that a replication client cannot
+interpret a fragment as an entire chunk or delete it accidentally.
 The SDK must register the complete ordered placement before fanout, and the
-legacy three-slot replication intent is insufficient for 4+2 or 8+2. EC pool
-provisioning remains off until SDK orchestration, reclaim, and restartable
-tombstone-fenced EC repair are implemented and tested.
+legacy three-slot replication intent is unchanged. EC intents retain the
+layout version and up to ten ordered OSD IDs; a changed slot prevents SDK
+reclaim. EC pool provisioning remains off until Monitor and OSD topology
+reconciliation, orphan ownership checks, and restartable tombstone-fenced
+EC repair are implemented and tested.

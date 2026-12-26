@@ -123,6 +123,20 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 		if err != nil {
 			return err
 		}
+		if len(targets) != 0 && targets[0].Erasure.Supported() {
+			data, err := immutable.ReadErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), uint64(offset), int(length),
+				c.callFragment(operation))
+			if err != nil {
+				return err
+			}
+			size = uint64(len(data))
+			if dst == nil {
+				lease = &chunkReadLease{data: data}
+			} else {
+				copy(dst, data)
+			}
+			return nil
+		}
 		call := func(ctx context.Context, target routing.Target, reply *nativeReadReplyInto) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
 			request.Offset, request.Length = uint64(offset), uint64(length)
@@ -194,6 +208,10 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 		if err != nil {
 			return err
 		}
+		if len(targets) != 0 && targets[0].Erasure.Supported() {
+			result.Size, err = immutable.StatErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), c.callFragment(operation))
+			return err
+		}
 		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, 0, func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_STAT)
 			var reply datapb.NativeChunkReply
@@ -209,4 +227,16 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 		return err
 	})
 	return result, err
+}
+
+func (c *nativeClient) callFragment(operation string) immutable.FragmentCall {
+	return func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) (*datapb.NativeChunkReply, error) {
+		wire := "read"
+		if request.Operation == datapb.NativeChunkRequest_STAT {
+			wire = "stat"
+		}
+		var reply datapb.NativeChunkReply
+		err := c.call(ctx, target, request, &reply, operation, wire)
+		return &reply, err
+	}
 }

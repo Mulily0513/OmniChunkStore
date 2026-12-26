@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 
+	"omnistorage/sdk/go/internal/ec"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/internal/status"
 )
@@ -131,6 +132,13 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 	}
 	result.PGs = make([]PG, 0, len(pgInfos.GetPi()))
 	policy := pgInfos.GetReplication()
+	var scheme ec.Scheme
+	if erasure := pgInfos.GetErasure(); erasure != nil {
+		scheme = ec.Scheme{Data: int(erasure.Data), Parity: int(erasure.Parity)}
+		if policy != nil || erasure.Version != ec.LayoutVersion || !scheme.Supported() {
+			return ClusterMap{}, fmt.Errorf("pool %d has an unsupported erasure policy", poolKey)
+		}
+	}
 	allReplicas := policy.GetVersion() == 1 && policy.GetReplicas() >= 1 && policy.GetReplicas() <= 3 && policy.GetWriteAcks() == policy.GetReplicas()
 	quorum := policy.GetVersion() == 2 && policy.GetReplicas() == 3 && policy.GetWriteAcks() == 2
 	if policy != nil && !allReplicas && !quorum {
@@ -145,6 +153,18 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 			return ClusterMap{}, fmt.Errorf("pool %d PG %d has unsupported mode %d", poolKey, info.GetPgid(), mode)
 		}
 		replicas := append([]int32(nil), info.GetOsdid()...)
+		if scheme.Supported() {
+			if mode != monitorpb.PoolMode_IMMUTABLE || len(replicas) != scheme.Data+scheme.Parity {
+				return ClusterMap{}, fmt.Errorf("pool %d PG %d does not match its erasure policy", poolKey, info.GetPgid())
+			}
+			seen := make(map[int32]bool, len(replicas))
+			for _, node := range replicas {
+				if node <= 0 || seen[node] {
+					return ClusterMap{}, fmt.Errorf("pool %d PG %d has invalid erasure placement", poolKey, info.GetPgid())
+				}
+				seen[node] = true
+			}
+		}
 		if policy != nil && (mode != monitorpb.PoolMode_IMMUTABLE || uint32(len(replicas)) != policy.Replicas) {
 			return ClusterMap{}, fmt.Errorf("pool %d PG %d does not match its replication policy", poolKey, info.GetPgid())
 		}
@@ -152,6 +172,7 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 			Immutable:          mode == monitorpb.PoolMode_IMMUTABLE,
 			ImmutableCopies:    policy.GetReplicas(),
 			ImmutableWriteAcks: policy.GetWriteAcks(),
+			Erasure:            scheme,
 			PoolID:             poolKey,
 			ID:                 info.GetPgid(),
 			State:              uint32(info.GetState()),

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"omnistorage/sdk/go/internal/ec"
 	"omnistorage/sdk/go/internal/health"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -19,7 +20,13 @@ type NativeWriteAttempt struct {
 	PGID  uint64
 	Epoch uint64
 	// OSDIDs records the original replica set followed by zero padding.
-	OSDIDs [3]int32
+	OSDIDs  [3]int32
+	Erasure NativeErasureAttempt
+}
+
+type NativeErasureAttempt struct {
+	Version, Data, Parity uint32
+	OSDIDs                [10]int32
 }
 
 type NativeIntentClient interface {
@@ -83,6 +90,14 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 				if request.Operation == datapb.NativeChunkRequest_COMMIT {
 					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "commit")
 				}
+				if request.Fragment != nil {
+					fragment := c.base.transport.PreparePayload(request.Data)
+					if fragment != nil {
+						defer fragment.Close()
+						c.base.metrics.observePayloadPath(payloadNativeCopy, len(request.Data))
+					}
+					return c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put", fragment)
+				}
 				prepare.Do(func() {
 					if prepared != nil {
 						return
@@ -131,6 +146,14 @@ func writeAttempt(id ChunkID, targets []routing.Target) NativeWriteAttempt {
 		Ref:  NativeChunkRef{PoolID: targets[0].PoolID, ChunkID: id},
 		PGID: targets[0].PGID, Epoch: immutable.Epoch,
 	}
+	if scheme := targets[0].Erasure; scheme.Supported() {
+		attempt.Erasure.Version = ec.LayoutVersion
+		attempt.Erasure.Data, attempt.Erasure.Parity = uint32(scheme.Data), uint32(scheme.Parity)
+		for slot, target := range targets {
+			attempt.Erasure.OSDIDs[slot] = target.OSDID
+		}
+		return attempt
+	}
 	for idx, target := range targets {
 		attempt.OSDIDs[idx] = target.OSDID
 	}
@@ -143,6 +166,15 @@ func (attempt NativeWriteAttempt) checkPlacement(targets []routing.Target) error
 	}
 	if attempt.Ref.PoolID != targets[0].PoolID || attempt.PGID != targets[0].PGID || attempt.Epoch != immutable.Epoch {
 		return fmt.Errorf("write attempt %d placement has changed: %w", attempt.Ref.ChunkID, ErrConflict)
+	}
+	if targets[0].Erasure.Supported() {
+		if expected := writeAttempt(attempt.Ref.ChunkID, targets); attempt != expected {
+			return fmt.Errorf("write attempt %d EC slots have changed: %w", attempt.Ref.ChunkID, ErrConflict)
+		}
+		return nil
+	}
+	if attempt.Erasure != (NativeErasureAttempt{}) {
+		return fmt.Errorf("write attempt %d no longer has EC placement: %w", attempt.Ref.ChunkID, ErrConflict)
 	}
 	for _, unused := range attempt.OSDIDs[len(targets):] {
 		if unused != 0 {

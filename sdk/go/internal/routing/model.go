@@ -1,6 +1,9 @@
 package routing
 
-import "omnistorage/sdk/go/internal/transport"
+import (
+	"omnistorage/sdk/go/internal/ec"
+	"omnistorage/sdk/go/internal/transport"
+)
 
 // ClusterMap is the transport-neutral placement view built from the Monitor's
 // Protobuf response. It contains no wire encoding; requests and responses use
@@ -69,4 +72,5 @@ type PG struct {
 	Immutable          bool
 	ImmutableCopies    uint32
 	ImmutableWriteAcks uint32
+	Erasure            ec.Scheme
 }

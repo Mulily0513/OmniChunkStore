@@ -133,6 +133,7 @@ message native_chunk_request {
     string traceparent = 11;
     repeated int32 prepared_osds = 12;
     ec_fragment fragment = 13;
+    uint32 ec_access_version = 14;
 }
 
 message native_chunk_reply {

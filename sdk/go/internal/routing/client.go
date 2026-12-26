@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"omnistorage/sdk/go/internal/ec"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
 	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
@@ -25,6 +26,7 @@ type Target struct {
 	Immutable          bool
 	ImmutableCopies    uint32
 	ImmutableWriteAcks uint32
+	Erasure            ec.Scheme
 }
 
 type Placement struct {
@@ -126,7 +128,7 @@ func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target 
 	targets := make([]Target, 0, len(pg.Replicas))
 	for _, osdID := range pg.Replicas {
 		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true,
-			ImmutableCopies: pg.ImmutableCopies, ImmutableWriteAcks: pg.ImmutableWriteAcks}
+			ImmutableCopies: pg.ImmutableCopies, ImmutableWriteAcks: pg.ImmutableWriteAcks, Erasure: pg.Erasure}
 		if osd, ok := cluster.OSDs[osdID]; ok && osd.Up && osd.In {
 			if shard, ok := osd.Shards[pg.ShardID]; ok {
 				target.Endpoints = shard.endpoints(osd.Address)

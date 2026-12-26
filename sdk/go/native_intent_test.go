@@ -4,9 +4,29 @@ import (
 	"errors"
 	"testing"
 
+	"omnistorage/sdk/go/internal/ec"
 	"omnistorage/sdk/go/internal/immutable"
 	"omnistorage/sdk/go/internal/routing"
 )
+
+func TestNativeECWriteAttemptFencesEveryOrderedSlot(t *testing.T) {
+	targets := make([]routing.Target, 10)
+	for slot := range targets {
+		targets[slot] = routing.Target{PoolID: 2, PGID: 8, OSDID: int32(100 - slot), Immutable: true,
+			Erasure: ec.Scheme{Data: 8, Parity: 2}}
+	}
+	attempt := writeAttempt(101, targets)
+	if attempt.OSDIDs != ([3]int32{}) || attempt.Erasure.Version != ec.LayoutVersion || attempt.Erasure.OSDIDs[9] != 91 {
+		t.Fatalf("unexpected EC intent: %+v", attempt)
+	}
+	if err := attempt.checkPlacement(targets); err != nil {
+		t.Fatal(err)
+	}
+	targets[8], targets[9] = targets[9], targets[8]
+	if err := attempt.checkPlacement(targets); !errors.Is(err, ErrConflict) {
+		t.Fatalf("reordered parity slots must forbid reclamation: %v", err)
+	}
+}
 
 func TestNativeWriteAttemptPlacement(t *testing.T) {
 	targets := []routing.Target{

@@ -25,6 +25,12 @@ message ReplicationPolicy {
     uint32 write_acks = 3;
 }
 
+message ErasurePolicy {
+    uint32 version = 1;
+    uint32 data = 2;
+    uint32 parity = 3;
+}
+
 message CreatePoolRequest{
     string name = 1;
     int32 pgsize = 2;
@@ -125,6 +131,7 @@ message PGInfo {
 message PGInfos {
     repeated PGInfo pi = 1;
     ReplicationPolicy replication = 2;
+    ErasurePolicy erasure = 3;
 }
 
 enum GetPgMapErrorCode

@@ -21,7 +21,7 @@ func ValidateErasureTargets(scheme ec.Scheme, targets []routing.Target) error {
 	var seen [10]int32
 	for slot, target := range targets {
 		if !target.Immutable || target.PoolID != targets[0].PoolID || target.PGID != targets[0].PGID ||
-			target.ImmutableCopies != 0 || target.ImmutableWriteAcks != 0 || target.OSDID <= 0 {
+			target.Erasure != scheme || target.ImmutableCopies != 0 || target.ImmutableWriteAcks != 0 || target.OSDID <= 0 {
 			return fmt.Errorf("invalid EC target at slot %d", slot)
 		}
 		for _, prior := range seen[:slot] {

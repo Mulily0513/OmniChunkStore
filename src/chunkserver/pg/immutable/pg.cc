@@ -376,6 +376,9 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         (op != operation::READ && !supplies_certificate && request->length())) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
+    const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE;
+    if (request->ec_access_version() != (erasure() && access ? _config.erasure().version() : 0))
+        return finish(-ENOTSUP);
     if (((quorum() || erasure()) && op == operation::PUT) || (erasure() && op == operation::REPAIR) ||
         (!quorum() && !erasure() && (op == operation::PREPARE || supplies_certificate)))
         return finish(-ENOTSUP);
