@@ -19,6 +19,12 @@ enum PoolMode {
     IMMUTABLE = 1;
 }
 
+message ReplicationPolicy {
+    uint32 version = 1;
+    uint32 replicas = 2;
+    uint32 write_acks = 3;
+}
+
 message CreatePoolRequest{
     string name = 1;
     int32 pgsize = 2;
@@ -27,6 +33,7 @@ message CreatePoolRequest{
     string root = 5;
     PoolMode mode = 6;
     reserved 7;
+    ReplicationPolicy replication = 8;
 }
 
 
@@ -56,6 +63,7 @@ message poolinfo{
     string failuredomain = 5;
     string root = 6;
     PoolMode mode = 7;
+    ReplicationPolicy replication = 8;
 }
 
 message ListPoolsResponse{
@@ -116,6 +124,7 @@ message PGInfo {
 
 message PGInfos {
     repeated PGInfo pi = 1;
+    ReplicationPolicy replication = 2;
 }
 
 enum GetPgMapErrorCode

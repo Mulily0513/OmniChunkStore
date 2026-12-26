@@ -130,8 +130,8 @@ func newPoolCommand(opts *cliOptions) *cobra.Command {
 			if pgCount <= 0 || pgSize <= 0 {
 				return fmt.Errorf("--pg-count and --pg-size must be greater than zero")
 			}
-			if mode == "immutable" && pgSize != 3 {
-				return fmt.Errorf("immutable pools require --pg-size=3")
+			if mode == "immutable" && pgSize > 3 {
+				return fmt.Errorf("immutable pools support --pg-size=1, 2 or 3 and require all replicas to acknowledge writes")
 			}
 			client, err := clientFromOptions(opts)
 			if err != nil {

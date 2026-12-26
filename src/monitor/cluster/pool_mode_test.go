@@ -25,16 +25,29 @@ func TestPoolModePersistence(t *testing.T) {
 func TestRejectUnknownPoolMode(t *testing.T) {
 	c := New(nil, nil)
 	// Must reject before any mutation or access to the metadata client.
-	if _, err := c.ProcessCreatePoolMessage(context.Background(), "invalid", 3, 2, "osd", "", msg.PoolMode(99)); err == nil {
+	if _, err := c.ProcessCreatePoolMessage(context.Background(), "invalid", 3, 2, "osd", "", msg.PoolMode(99), nil); err == nil {
 		t.Fatal("unknown pool mode accepted")
 	}
 }
 
-func TestImmutableRequiresThreeReplicas(t *testing.T) {
+func TestLegacyImmutableRequiresThreeReplicas(t *testing.T) {
 	c := New(nil, nil)
 	for _, size := range []int{1, 2, 4} {
-		if poolID, err := c.ProcessCreatePoolMessage(context.Background(), "invalid", size, 2, "osd", "", msg.PoolMode_IMMUTABLE); err == nil || poolID != -1 {
+		if poolID, err := c.ProcessCreatePoolMessage(context.Background(), "invalid", size, 2, "osd", "", msg.PoolMode_IMMUTABLE, nil); err == nil || poolID != -1 {
 			t.Fatalf("accepted %d replicas: pool=%d, err=%v", size, poolID, err)
+		}
+	}
+}
+
+func TestVersionedImmutableRequiresEveryReplica(t *testing.T) {
+	for size := uint32(1); size <= 3; size++ {
+		policy := &msg.ReplicationPolicy{Version: 1, Replicas: size, WriteAcks: size}
+		if err := validateReplication(msg.PoolMode_IMMUTABLE, int(size), policy); err != nil {
+			t.Fatal(err)
+		}
+		policy.WriteAcks--
+		if err := validateReplication(msg.PoolMode_IMMUTABLE, int(size), policy); err == nil {
+			t.Fatalf("accepted %d/%d without repair", policy.WriteAcks, size)
 		}
 	}
 }

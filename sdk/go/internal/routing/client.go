@@ -18,11 +18,12 @@ import (
 
 // Target is the resolved Protobuf data endpoint for one PG request.
 type Target struct {
-	PoolID    uint64
-	PGID      uint64
-	OSDID     int32
-	Endpoints []Endpoint
-	Immutable bool
+	PoolID          uint64
+	PGID            uint64
+	OSDID           int32
+	Endpoints       []Endpoint
+	Immutable       bool
+	ImmutableCopies uint32
 }
 
 type Placement struct {
@@ -123,7 +124,7 @@ func (c *Client) Place(ctx context.Context, poolID uint64, objectID string) (Pla
 func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target {
 	targets := make([]Target, 0, len(pg.Replicas))
 	for _, osdID := range pg.Replicas {
-		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true}
+		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true, ImmutableCopies: pg.ImmutableCopies}
 		if osd, ok := cluster.OSDs[osdID]; ok && osd.Up && osd.In {
 			if shard, ok := osd.Shards[pg.ShardID]; ok {
 				target.Endpoints = shard.endpoints(osd.Address)

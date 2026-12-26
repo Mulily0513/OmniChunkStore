@@ -70,6 +70,17 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 	if err != nil || len(clusterMap.PGs) != 1 || !clusterMap.PGs[0].Immutable {
 		t.Fatalf("immutable mode not preserved: %+v, %v", clusterMap, err)
 	}
+	pgInfo := response.GetGetClusterMapResponse().GetGpmResponse().GetPgs()[7]
+	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 1, WriteAcks: 1}
+	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
+	if err != nil || clusterMap.PGs[0].ImmutableCopies != 1 {
+		t.Fatalf("explicit one-copy policy not preserved: %+v, %v", clusterMap, err)
+	}
+	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 3, WriteAcks: 2}
+	if _, err := DecodeGetClusterMapResponse(response, 7); err == nil {
+		t.Fatal("accepted W < N before commit and repair are available")
+	}
+	pgInfo.Replication = nil
 	wireShard := response.GetGetClusterMapResponse().GetGomResponse().GetOsds()[0].GetShardedPorts()[2]
 	rdma := &monitorpb.ShardEndpoint{
 		Transport: monitorpb.EndpointTransport_ENDPOINT_TRANSPORT_RDMA,

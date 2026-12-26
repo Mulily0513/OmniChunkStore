@@ -20,7 +20,7 @@ import (
 func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
 	if monitor == "" {
-		t.Skip("requires an isolated three-replica Immutable cluster")
+		t.Skip("requires an isolated Immutable cluster")
 	}
 	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
 	if err != nil || pool == 0 {
@@ -45,7 +45,18 @@ func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if configured := os.Getenv("OMNISTORE_IMMUTABLE_TEST_REPLICAS"); configured != "" {
+		if expected, err := strconv.Atoi(configured); err != nil || len(targets) != expected {
+			t.Fatalf("placement has %d replicas, wanted %s", len(targets), configured)
+		}
+	}
 	for _, target := range targets {
+		read := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
+		read.Length = uint64(len(payload))
+		var contents datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, read, &contents, "native_read", "read"); err != nil || !bytes.Equal(contents.Data, payload) {
+			t.Fatalf("OSD %d: did not find the acknowledged payload: %v", target.OSDID, err)
+		}
 		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_DELETE)
 		request.Epoch = 0
 		reply := &datapb.NativeChunkReply{}

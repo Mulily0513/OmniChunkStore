@@ -1,6 +1,10 @@
 # Immutable Pool
 
-Create an Immutable Pool with exactly three replicas. The model cannot be changed after creation.
+Create an Immutable Pool with `--pg-size 1`, `2` or `3`. Every configured
+replica must durably acknowledge writes and deletes. The pool mode and replica
+count cannot be changed after creation. Existing Immutable pools stay at 3/3.
+Use one replica only for data that can tolerate unavailability on OSD failure
+and permanent loss if that replica is lost, such as a rebuildable cache.
 
 ```sh
 omnistorectl --monitor <monitor>:3333 pool create \

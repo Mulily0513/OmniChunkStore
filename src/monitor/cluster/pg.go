@@ -407,7 +407,7 @@ func (c *Cluster) pgHealth(osdList []int, pgSize int, immutable bool) PGSTATE {
 	if (immutable && upNum == 0) || (!immutable && upNum <= pgSize/2) {
 		return PgDown
 	}
-	if upNum < pgSize || (immutable && (pgSize != 3 || len(osdList) != pgSize)) {
+	if upNum < pgSize || (immutable && len(osdList) != pgSize) {
 		return PgUndersize
 	}
 	return PgActive

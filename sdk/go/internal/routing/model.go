@@ -67,4 +67,5 @@ type PG struct {
 	ShardID            uint32
 	Replicas           []int32
 	Immutable          bool
+	ImmutableCopies    uint32
 }

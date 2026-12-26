@@ -15,9 +15,10 @@ import (
 )
 
 type NativeWriteAttempt struct {
-	Ref    NativeChunkRef
-	PGID   uint64
-	Epoch  uint64
+	Ref   NativeChunkRef
+	PGID  uint64
+	Epoch uint64
+	// OSDIDs records the original replica set followed by zero padding.
 	OSDIDs [3]int32
 }
 
@@ -140,8 +141,17 @@ func (attempt NativeWriteAttempt) checkPlacement(targets []routing.Target) error
 	if attempt.Ref.PoolID != targets[0].PoolID || attempt.PGID != targets[0].PGID || attempt.Epoch != immutable.Epoch {
 		return fmt.Errorf("write attempt %d placement has changed: %w", attempt.Ref.ChunkID, ErrConflict)
 	}
+	for _, unused := range attempt.OSDIDs[len(targets):] {
+		if unused != 0 {
+			return fmt.Errorf("write attempt %d replica count has changed: %w", attempt.Ref.ChunkID, ErrConflict)
+		}
+	}
 	for _, target := range targets {
-		if target.OSDID != attempt.OSDIDs[0] && target.OSDID != attempt.OSDIDs[1] && target.OSDID != attempt.OSDIDs[2] {
+		present := false
+		for _, original := range attempt.OSDIDs[:len(targets)] {
+			present = present || original == target.OSDID
+		}
+		if !present {
 			return fmt.Errorf("write attempt %d replica set has changed: %w", attempt.Ref.ChunkID, ErrConflict)
 		}
 	}

@@ -57,7 +57,7 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 
 		cperr := msg.CreatePoolErrorCode_createPoolOk
 
-		pid, err := state.ProcessCreatePoolMessage(ctx, pn, int(ps), int(pc), fd, root, payload.CreatePoolRequest.GetMode())
+		pid, err := state.ProcessCreatePoolMessage(ctx, pn, int(ps), int(pc), fd, root, payload.CreatePoolRequest.GetMode(), payload.CreatePoolRequest.GetReplication())
 		if err != nil {
 			if err == cluster.EPoolAlreadyExists {
 				cperr = msg.CreatePoolErrorCode_poolNameExists
@@ -65,7 +65,7 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 				cperr = msg.CreatePoolErrorCode_failureDomainNeedNotSatisfied
 			} else if err == cluster.ENoEnoughOsd {
 				cperr = msg.CreatePoolErrorCode_noEnoughOsd
-			} else if err == cluster.EInternalError {
+			} else {
 				cperr = msg.CreatePoolErrorCode_internalError
 			}
 		}

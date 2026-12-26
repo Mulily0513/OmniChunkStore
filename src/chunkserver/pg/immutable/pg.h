@@ -13,9 +13,9 @@
 namespace msg { struct rpc_payload; }
 
 namespace immutable {
-inline constexpr uint32_t disk_format = 1;
+inline constexpr uint32_t legacy_config_format = 1;
+inline constexpr uint32_t variable_config_format = 2;
 inline constexpr uint32_t native_record_format = 3;
-inline constexpr int replica_count = 3;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 using ChunkID = uint64_t;

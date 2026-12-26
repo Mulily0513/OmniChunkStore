@@ -19,6 +19,28 @@ func TestRejectDuplicateReplica(t *testing.T) {
 	}
 }
 
+func TestVersionedReplicationRequiresEveryConfiguredReplica(t *testing.T) {
+	for size := 1; size <= 3; size++ {
+		targets := make([]routing.Target, size)
+		for index := range targets {
+			targets[index] = routing.Target{OSDID: int32(index + 1), Immutable: true, ImmutableCopies: uint32(size)}
+		}
+		failing := errors.New("last replica failed")
+		err := ReplicateNative(context.Background(), targets, func(_ context.Context, target routing.Target) error {
+			if target.OSDID == int32(size) {
+				return failing
+			}
+			return nil
+		})
+		if !errors.Is(err, failing) {
+			t.Fatalf("placement=%+v: %v", targets, err)
+		}
+		if err := ValidateTargets(targets[:size-1]); err == nil {
+			t.Fatalf("accepted missing member from %d-replica policy", size)
+		}
+	}
+}
+
 func TestFirstReplyDistinguishesAbsenceFromReplicaFailure(t *testing.T) {
 	targets := []routing.Target{{OSDID: 1, Immutable: true}, {OSDID: 2, Immutable: true}, {OSDID: 3, Immutable: true}}
 	missing := &status.StatusError{Status: status.StatusNotFound}

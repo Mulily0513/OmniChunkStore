@@ -87,13 +87,34 @@ func (domain FailureDomain) IsValid() bool {
 type PoolConfig struct {
 	Mode          msg.PoolMode `json:"mode,omitempty"`
 	RwMutex       sync.RWMutex
-	Poolid        int           `json:"poolid,omitempty"`
-	Name          string        `json:"name,omitempty"`
-	PGSize        int           `json:"pg_size,omitempty"`
-	PGCount       int           `json:"pg_count,omitempty"`
-	FailureDomain string        `json:"failure_domain,omitempty"`
-	Root          string        `json:"root,omitempty"`
-	PoolPgMap     PoolPGsConfig `json:"poolpgmap,omitempty"`
+	Poolid        int                    `json:"poolid,omitempty"`
+	Name          string                 `json:"name,omitempty"`
+	PGSize        int                    `json:"pg_size,omitempty"`
+	PGCount       int                    `json:"pg_count,omitempty"`
+	FailureDomain string                 `json:"failure_domain,omitempty"`
+	Root          string                 `json:"root,omitempty"`
+	PoolPgMap     PoolPGsConfig          `json:"poolpgmap,omitempty"`
+	Replication   *msg.ReplicationPolicy `json:"replication,omitempty"`
+}
+
+func validateReplication(mode msg.PoolMode, size int, replication *msg.ReplicationPolicy) error {
+	if mode == msg.PoolMode_MUTABLE && replication == nil {
+		return nil
+	}
+	if mode != msg.PoolMode_IMMUTABLE {
+		return fmt.Errorf("replication policy requires an immutable pool")
+	}
+	if replication == nil {
+		if size == 3 {
+			return nil
+		}
+		return fmt.Errorf("legacy immutable policy requires three replicas")
+	}
+	if replication.Version != 1 || size < 1 || size > 3 || replication.Replicas != uint32(size) || replication.WriteAcks != replication.Replicas {
+		return fmt.Errorf("unsupported immutable replication policy: version=%d replicas=%d write_acks=%d pg_size=%d",
+			replication.Version, replication.Replicas, replication.WriteAcks, size)
+	}
+	return nil
 }
 
 type PoolsInfo struct {
@@ -264,6 +285,9 @@ func (c *Cluster) LoadPoolConfig(ctx context.Context) (err error) {
 			observability.Error(ctx, jerr, string(kv.Key), string(kv.Value))
 			return jerr
 		}
+		if err := validateReplication(poolConfig.Mode, poolConfig.PGSize, poolConfig.Replication); err != nil {
+			return fmt.Errorf("pool %d: %w", poolID, err)
+		}
 
 		c.pools.RwMutex.Lock()
 		c.pools.pools[PoolID(poolID)] = &poolConfig
@@ -288,12 +312,12 @@ func (c *Cluster) LoadPoolConfig(ctx context.Context) (err error) {
 	return nil
 }
 
-func (c *Cluster) ProcessCreatePoolMessage(ctx context.Context, name string, size int, pc int, fd string, root string, mode msg.PoolMode) (int32, error) {
+func (c *Cluster) ProcessCreatePoolMessage(ctx context.Context, name string, size int, pc int, fd string, root string, mode msg.PoolMode, replication *msg.ReplicationPolicy) (int32, error) {
 	if mode != msg.PoolMode_MUTABLE && mode != msg.PoolMode_IMMUTABLE {
 		return -1, EInternalError
 	}
-	if mode == msg.PoolMode_IMMUTABLE && size != 3 {
-		return -1, fmt.Errorf("immutable pools require exactly three replicas")
+	if err := validateReplication(mode, size, replication); err != nil {
+		return -1, err
 	}
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
@@ -313,6 +337,9 @@ func (c *Cluster) ProcessCreatePoolMessage(ctx context.Context, name string, siz
 	pool := &PoolConfig{
 		Mode: mode, Poolid: int(pid), Name: name, PGSize: size, PGCount: pc,
 		FailureDomain: fd, Root: root,
+	}
+	if replication != nil {
+		pool.Replication = &msg.ReplicationPolicy{Version: replication.Version, Replicas: replication.Replicas, WriteAcks: replication.WriteAcks}
 	}
 	pgs, err := c.CreatePgs(ctx, pool, coreNum)
 	if err != nil {
@@ -364,7 +391,8 @@ func (c *Cluster) getPgOsdOutNum(ctx context.Context, osdList []int, pgSize int)
 func clonePool(pool *PoolConfig) *PoolConfig {
 	next := &PoolConfig{
 		Mode: pool.Mode, Poolid: pool.Poolid, Name: pool.Name,
-		PGSize: pool.PGSize, PGCount: pool.PGCount, FailureDomain: pool.FailureDomain, Root: pool.Root,
+		Replication: pool.Replication,
+		PGSize:      pool.PGSize, PGCount: pool.PGCount, FailureDomain: pool.FailureDomain, Root: pool.Root,
 		PoolPgMap: PoolPGsConfig{Version: pool.PoolPgMap.Version, PgMap: make(map[string]PGConfig, len(pool.PoolPgMap.PgMap))},
 	}
 	for id, pg := range pool.PoolPgMap.PgMap {
@@ -580,6 +608,7 @@ func (c *Cluster) ProcessListPoolsMessage(ctx context.Context) ([]*msg.Poolinfo,
 		pi.Pgsize = int32(pool.PGSize)
 		pi.Poolid = int32(pool.Poolid)
 		pi.Mode = pool.Mode
+		pi.Replication = pool.Replication
 		pis = append(pis, pi)
 		pool.RwMutex.RUnlock()
 	}
@@ -633,7 +662,8 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 		if addAll || (discoverNewPools && !known) {
 			observability.Info(ctx, "add all")
 			pginfos := &msg.PGInfos{
-				Pi: make([]*msg.PGInfo, 0),
+				Pi:          make([]*msg.PGInfo, 0),
+				Replication: ppc.Replication,
 			}
 			gpmr.Pools[int32(pid)] = ppc.Name
 			for pgid, pc := range ppc.PoolPgMap.PgMap {
@@ -686,7 +716,8 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 			}
 
 			pginfos := &msg.PGInfos{
-				Pi: make([]*msg.PGInfo, 0),
+				Pi:          make([]*msg.PGInfo, 0),
+				Replication: ppc.Replication,
 			}
 			gpmr.Pools[int32(pid)] = ppc.Name
 			for pgid, pc := range ppc.PoolPgMap.PgMap {

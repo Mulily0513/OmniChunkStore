@@ -176,7 +176,22 @@ void controlplane::process_pg_map(const msg::GetPgMapResponse& response) {
         state.pending = 1; // Keeps synchronous callbacks from finishing a partially dispatched batch.
         state.failed = false;
         state.removed = false;
-        for (const auto& info : map->second.pi()) reconcile_pg(id, info);
+        const auto& layout = map->second;
+        const auto& policy = layout.replication();
+        if (layout.has_replication() && (policy.version() != 1 || policy.replicas() < 1 || policy.replicas() > 3 ||
+                                         policy.replicas() != policy.write_acks())) {
+            finish_pool(id, -ENOTSUP);
+            continue;
+        }
+        const auto replicas = layout.has_replication() ? policy.replicas() : 3;
+        for (const auto& info : layout.pi()) {
+            const bool immutable = info.mode() == msg::IMMUTABLE;
+            if ((immutable && uint32_t(info.osdid_size()) != replicas) || (!immutable && layout.has_replication())) {
+                state.failed = true;
+                continue;
+            }
+            reconcile_pg(id, info);
+        }
         finish_pool(id, 0);
     }
 }

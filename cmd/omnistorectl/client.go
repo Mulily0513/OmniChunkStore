@@ -245,6 +245,10 @@ func (c *monitorClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error
 }
 
 func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode) (*msg.CreatePoolResponse, error) {
+	var replication *msg.ReplicationPolicy
+	if mode == msg.PoolMode_IMMUTABLE {
+		replication = &msg.ReplicationPolicy{Version: 1, Replicas: uint32(pgSize), WriteAcks: uint32(pgSize)}
+	}
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_CreatePoolRequest{
 			CreatePoolRequest: &msg.CreatePoolRequest{
@@ -254,6 +258,7 @@ func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pg
 				Pgsize:        pgSize,
 				Failuredomain: failureDomain,
 				Root:          "defaultroot",
+				Replication:   replication,
 			},
 		},
 	})

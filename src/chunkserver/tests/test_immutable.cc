@@ -476,10 +476,16 @@ int main(int argc, char** argv) {
     config.add_members(2);
     config.add_members(3);
     if (immutable::valid_config(config, 1)) return 1;
-    config.set_format(immutable::disk_format);
+    config.set_format(immutable::legacy_config_format);
     if (!immutable::valid_config(config, 1) || immutable::valid_config(config, 4)) return 1;
     config.set_members(2, 1);
     if (immutable::valid_config(config, 1)) return 1;
+    config.mutable_members()->RemoveLast();
+    if (immutable::valid_config(config, 1)) return 1;
+    config.set_format(immutable::variable_config_format);
+    if (!immutable::valid_config(config, 1) || !immutable::valid_config(config, 2) || immutable::valid_config(config, 3)) return 1;
+    config.mutable_members()->RemoveLast();
+    if (!immutable::valid_config(config, 1) || immutable::valid_config(config, 2)) return 1;
     if (argc == 1) return 0;
     spdk_app_opts opts{};
     spdk_app_opts_init(&opts, sizeof(opts));

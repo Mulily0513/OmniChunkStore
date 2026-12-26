@@ -46,7 +46,7 @@ int pg::status(uint64_t epoch) const {
 }
 
 bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
-    if (members.size() != replica_count) return false;
+    if (members.size() != static_cast<size_t>(_config.members_size())) return false;
     std::set<int> nodes;
     for (const auto& member : members) nodes.insert(member.node_id);
     return nodes == std::set<int>(_config.members().begin(), _config.members().end());

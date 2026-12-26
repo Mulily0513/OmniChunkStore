@@ -27,7 +27,7 @@ type NativeChunkRef struct {
 
 // NativeClient operates on allocator-owned Write Once chunks, not legacy string keys.
 type NativeClient interface {
-	// PutChunk borrows data until it returns, and returns a reference only after three durable ACKs.
+	// PutChunk borrows data until it returns, and returns a reference only after every configured replica durably acknowledges it.
 	PutChunk(ctx context.Context, poolID uint64, data []byte) (NativeChunkRef, error)
 	ReadAt(ctx context.Context, ref NativeChunkRef, offset uint32, dst []byte) (int, error)
 	StatChunk(ctx context.Context, ref NativeChunkRef) (ChunkInfo, error)

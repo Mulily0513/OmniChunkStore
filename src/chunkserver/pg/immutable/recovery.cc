@@ -9,7 +9,9 @@
 
 namespace immutable {
 bool valid_config(const osd::immutable_config& config, int node) {
-    if (config.format() != disk_format || !config.epoch() || config.members_size() != replica_count) return false;
+    const auto count = config.members_size();
+    const auto format = count == 3 ? legacy_config_format : variable_config_format;
+    if (count < 1 || count > 3 || config.format() != format || !config.epoch()) return false;
     std::set<int> seen;
     for (int member : config.members())
         if (member <= 0 || !seen.insert(member).second) return false;
@@ -43,7 +45,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.
-    config.set_format(disk_format);
+    config.set_format(members.size() == 3 ? legacy_config_format : variable_config_format);
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }

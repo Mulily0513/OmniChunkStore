@@ -9,13 +9,21 @@ import (
 const Epoch = 1
 
 func ValidateTargets(targets []routing.Target) error {
-	if len(targets) != 3 {
-		return fmt.Errorf("immutable placement requires exactly three replicas")
+	if len(targets) == 0 || len(targets) > 3 {
+		return fmt.Errorf("invalid immutable replica count: %d", len(targets))
+	}
+	configured := targets[0].ImmutableCopies
+	required := configured
+	if configured == 0 {
+		required = 3
+	}
+	if uint32(len(targets)) != required {
+		return fmt.Errorf("immutable placement requires %d replicas, found %d", required, len(targets))
 	}
 	seen := make(map[int32]bool, len(targets))
 	for _, target := range targets {
 		if !target.Immutable || target.PoolID != targets[0].PoolID || target.PGID != targets[0].PGID ||
-			target.OSDID <= 0 || seen[target.OSDID] {
+			target.ImmutableCopies != configured || target.OSDID <= 0 || seen[target.OSDID] {
 			return fmt.Errorf("invalid immutable placement for pool %d PG %d", targets[0].PoolID, targets[0].PGID)
 		}
 		seen[target.OSDID] = true

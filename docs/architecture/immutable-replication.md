@@ -5,7 +5,7 @@
 ```text
 JuiceFS         → NewNative SDK  → Native RPC → Immutable PG → <pool>.<pg>.native ObjectStore (V3)
                        │                          │
-                       ├─ 3/3 direct replication ─┘
+                       ├─ N/N direct replication ─┘
                        └─ range cache → Monitor leader → etcd high water mark
 ```
 
@@ -20,9 +20,9 @@ callback after valid placement is resolved and before any replica PUT. It calls
 it once per fresh attempt ID, including retry IDs. The callback must return
 success only after durable registration. If registration fails or its outcome is
 unknown, that call stops without submitting the attempt or allocating another ID.
-The returned reference still requires three durable acknowledgements.
+The returned reference still requires every configured replica to acknowledge durably.
 
-`ReclaimChunkAttempt` compares the recorded pool, PG, epoch and three OSDs with
+`ReclaimChunkAttempt` compares the recorded pool, PG, epoch and exact OSD set with
 the placement used for DELETE. A mismatch fails without sending DELETE. The
 application must first fence publication in its authoritative metadata and must
 not reclaim an adopted or conflicted ID. The SDK guard is not a journal, an
@@ -38,8 +38,8 @@ of its cached ranges when it exits, so it never needs local disk state.
 Range cache empty → Monitor → CAS(high water, election revision) → durable inclusive range
 Current crosses 80% → one async fetch → spare → promote when current is exhausted
 
-Put → CRC32C once → allocate ID → hash big-endian ID to PG → parallel PUT to three OSDs
-  3 durable ACKs → return the reference
+Put → CRC32C once → allocate ID → hash big-endian ID to PG → parallel PUT to all N OSDs
+  N durable ACKs → return the reference
   retryable failure / unknown ACK → drain replica calls → abandon ID → refresh placement
                                     → back off → allocate a different ID
   conflict / invalid request / corrupt metadata / unsupported protocol → fail, return no reference

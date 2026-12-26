@@ -66,3 +66,28 @@ Verified in personal WSL: Go SDK race suite, TCP socket test for a late losing
 reply and immediate destination reuse, and RDMA-enabled SDK build/unit tests.
 The delayed DMA test uses synthetic leases; a live RDMA slow-peer fault run is
 still required. The feature does not change the Pool durability policy.
+
+## Versioned all-ACK replication (P1)
+
+The Monitor stores an immutable pool policy `(version=1, N, W=N)` and sends it
+once per pool map. The CLI accepts `--pg-size 1`, `2` or `3` for Immutable.
+Missing policies mean legacy 3/3 only. Placement requires distinct OSDs in the
+configured failure domains. Both SDK and OSD control plane check advertised
+membership size before using it; a missing or failed endpoint never lowers W.
+Unknown policies and W<N are rejected. Membership remains fixed.
+
+The OSD persists only the local PG member set plus its existing epoch, using
+config format 2 for one- and two-member PGs. Three-member PGs and all Chunk
+records retain their existing format. Deploy updated Monitor, OSDs and clients
+before creating smaller pools; older components cannot serve the new policies.
+Intent records retain the public three-slot array and use trailing zeros for
+smaller sets. Reclaim checks the exact original set; JuiceFS packing journals
+need the matching validation update before using smaller pools.
+
+Verified in personal WSL: CLI and Monitor tests, SDK race tests, C++ config and
+control plane tests, protocol regeneration with byte comparison, and a real
+three-OSD TCP/SPDK io_uring cluster. For 1/1, 2/2 and 3/3 the cluster verified
+direct payload readback from every member, stale epoch rejection, SDK read,
+delete and absence. The matching JuiceFS journal and storage package tests
+passed. This run used file-backed devices; no RDMA fault or physical NVMe claim
+is made from it.
