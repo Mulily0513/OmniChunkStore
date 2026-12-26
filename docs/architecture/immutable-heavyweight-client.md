@@ -193,3 +193,34 @@ originally absent OSD, and reads the original bytes directly from all three
 before testing delete. TCP and Soft-RoCE were tested with file-backed SPDK
 io_uring in WSL. These runs do not establish physical NVMe behavior, corrupt
 COMMITTED repair, or a safe live membership transition.
+
+## EC layout v1 (codec verified, not provisionable)
+
+An Immutable chunk of length L uses one systematic Reed–Solomon stripe.
+For K data slots and M parity slots, fragment length is ceil(L/K) bytes;
+the logical stripe width is K times that length. The data slots contain
+consecutive slices of the original chunk, with zeroes only beyond L. An
+empty chunk has zero-byte fragments. The original length excludes all
+padding; the LocalStore may separately pad its physical writes. The supported
+v1 layouts are 2+1, 4+2 and 8+2, with a 4 MiB logical chunk limit. A healthy
+byte range maps directly to the intersecting data slots only.
+
+The v1 parity rows use the systematic Cauchy matrix over GF(2^8) with the
+0x11d reduction polynomial and parity coefficient inverse(row XOR column).
+The SDK uses the MIT-licensed klauspost/reedsolomon v1.9.11 already pinned
+in the JuiceFS dependency graph. It bounds the encoder to one goroutine,
+borrows complete data spans while encoding, and allocates only parity and
+padding storage. Fixed parity vectors make the layout testable against a
+future OSD encoder, independent of library defaults. ISA-L is a candidate
+for OSD repair because SPDK already fetches its source; the installed SPDK
+dependency tree used here does not expose ISA-L headers or a standalone
+library, so cross-language parity has not been validated.
+
+The on-wire and on-disk EC paths must fence the ordered slot, ChunkID, epoch,
+layout version and original length before combining fragments. Individual
+CRC vectors validate bytes; they are not a substitute for matching chunk
+identity and commit evidence. Only verified fragments go to reconstruction.
+The SDK must register the complete ordered placement before fanout, and the
+legacy three-slot replication intent is insufficient for 4+2 or 8+2. EC pool
+provisioning remains off until fragment storage, commit/reclaim, and
+restartable tombstone-fenced repair are implemented and tested.
