@@ -148,3 +148,13 @@ The SPDK io_uring fixture covers retry, staged-write recovery and the delete
 fence. This is receiver coverage only: it does not verify discovery,
 autonomous sending or repair of a corrupted COMMITTED copy. W=2 remains
 disabled until server-side recovery is in place and tested end to end.
+
+Quorum PGs derive a local repair-source index from COMMITTED records and
+update it after durable metadata completion. The index is not persistent:
+recovery rebuilds it from the same xattrs that authorize local reads. The
+sender can advance an exclusive ChunkID cursor without rescanning the hash
+table for each candidate. The index costs one ordered entry per locally
+committed chunk and is not maintained for all-ACK pools. Source reads verify
+the full payload and transfer ownership of the DMA lease; they exclude
+PREPARED records and tombstones. A two-process SPDK io_uring fixture with
+the same disk checks index reconstruction and verified reads after reopening.

@@ -7,6 +7,7 @@
 #include "transport/generated/internal_osd.pb.h"
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string_view>
 
@@ -36,6 +37,9 @@ public:
     void on_freeze(std::function<void()> handler);
     const auto& members() const { return _config.members(); }
     bool matches(const std::vector<::pg::osd_info_t>& members) const;
+    std::optional<ChunkID> next_repair_candidate(ChunkID after) const;
+    using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;
+    void read_repair_source(ChunkID, repair_read_complete);
     void native(const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*,
                 google::protobuf::RpcController*);
     void stop(completion);
@@ -64,6 +68,7 @@ private:
     osd::immutable_config _config;
     object_store _objects;
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
+    std::set<ChunkID> _committed;
     std::set<std::string> _mutations;
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};

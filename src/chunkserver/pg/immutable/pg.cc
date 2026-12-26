@@ -36,6 +36,18 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     const auto name = std::to_string(pool) + "." + std::to_string(id);
     _objects.set_pg(name + ::pg::native_object_namespace_suffix);
     _objects.load(std::move(objects));
+    if (quorum()) {
+        _objects.visit_names([this](const std::string& key) {
+            if (key.size() != sizeof(ChunkID)) return 0;
+            ChunkID id;
+            std::memcpy(&id, key.data(), sizeof(id));
+            id = be64toh(id);
+            osd::immutable_record value;
+            if (!record(key, &value, id) && value.state() == osd::immutable_record::COMMITTED)
+                _committed.insert(id);
+            return 0;
+        });
+    }
 }
 
 void pg::freeze() {
@@ -57,6 +69,13 @@ bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
     std::set<int> nodes;
     for (const auto& member : members) nodes.insert(member.node_id);
     return nodes == std::set<int>(_config.members().begin(), _config.members().end());
+}
+
+std::optional<ChunkID> pg::next_repair_candidate(ChunkID after) const {
+    if (_frozen) return std::nullopt;
+    const auto candidate = _committed.upper_bound(after);
+    if (candidate == _committed.end()) return std::nullopt;
+    return *candidate;
 }
 
 int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd::immutable_record* out, uint32_t format) {
@@ -98,8 +117,12 @@ void pg::persist(const std::string& name, const osd::immutable_record& record, c
     const auto crc = htole32(checksum::crc32c(encoded));
     encoded.append(reinterpret_cast<const char*>(&crc), sizeof(crc));
     _objects.persist_xattr(name, "immutable_record", encoded,
-      [self = shared_from_this(), done = std::move(done)](int rc) {
+      [self = shared_from_this(), id = record.chunk_id(), state = record.state(), done = std::move(done)](int rc) {
           if (rc) self->freeze();
+          else if (self->quorum()) {
+              if (state == osd::immutable_record::COMMITTED) self->_committed.insert(id);
+              else if (state == osd::immutable_record::DELETED) self->_committed.erase(id);
+          }
           done(rc);
       });
 }
@@ -241,6 +264,24 @@ int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_reco
     if (rc == -ENODATA || (!rc && value->state() != osd::immutable_record::LIVE &&
                                   value->state() != osd::immutable_record::COMMITTED)) return -ENOENT;
     return rc;
+}
+
+void pg::read_repair_source(ChunkID id, repair_read_complete done) {
+    if (!quorum()) return done(-ENOTSUP, {}, {});
+    auto name = native_key(id);
+    osd::immutable_record value;
+    if (const auto rc = live_record(name, _config.epoch(), &value, id)) return done(rc, {}, {});
+    const auto range = checksum::cover(value.size(), 0, value.size());
+    ++_readers[name];
+    auto finish = [self = shared_from_this(), name, value, done = std::move(done)](int rc, dma_buffer payload) mutable {
+        auto reader = self->_readers.find(name);
+        if (--reader->second == 0) self->_readers.erase(reader);
+        if (!rc && self->_frozen) rc = -EAGAIN;
+        if (rc) done(rc, {}, {});
+        else done(0, std::move(value), std::move(payload));
+        self->finish_stop();
+    };
+    read_verified(name, std::move(value), range, std::move(finish));
 }
 
 void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offset, uint64_t length,

@@ -1,6 +1,8 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "pg/immutable/pg.h"
 #include "localstore/core/blob_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
+#include "pg/blob_types.h"
 #include "runtime/core_sharded.h"
 #include "transport/rpc/rpc_controller.h"
 #include <spdk/bdev.h>
@@ -512,17 +514,89 @@ struct fixture {
         check(native_reply.state() == expected[native_stage], "quorum state transition", native_reply.state());
         if (native_stage == 8 || native_stage == 15 || native_stage == 18)
             check(native_reply.size() == expected_data.size(), "committed payload becomes visible");
+        if (native_stage <= 5 || (native_stage >= 9 && native_stage <= 12))
+            check(!pg->next_repair_candidate(0), "prepare and tombstone are not repair sources");
+        if (native_stage == 3 || native_stage == 9) {
+            pg->read_repair_source(10, [](int rc, osd::immutable_record, immutable::dma_buffer payload) {
+                check(rc == -ENOENT && !payload, "prepared data and tombstones cannot be sent as repairs", rc);
+            });
+        }
+        if (native_stage == 6 || native_stage == 7)
+            check(pg->next_repair_candidate(0) == 10 && !pg->next_repair_candidate(10),
+                  "only durable commit is discovered without duplicates");
+        if (native_stage >= 17 && native_stage <= 19)
+            check(pg->next_repair_candidate(0) == 11 && pg->next_repair_candidate(11) == 12 &&
+                  !pg->next_repair_candidate(12), "cursor visits committed repairs in order");
         if (++native_stage == std::size(expected)) {
             check(pg->status(1) == -EAGAIN, "failed commit flush freezes replica");
+            check(!pg->next_repair_candidate(0), "frozen replica cannot source repairs");
             return stop();
+        }
+        if (native_stage == 19) {
+            return pg->read_repair_source(12, [this](int rc, osd::immutable_record value, immutable::dma_buffer payload) {
+                check(!rc && payload && value.chunk_id() == 12 && value.prepared_osds_size() == 2 &&
+                      value.crc32c_le() == encode(expected_data) &&
+                      std::string_view(payload.data(), value.size()) == expected_data,
+                      "repair source returns verified bytes, identity and evidence", rc);
+                payload = {};
+                run_quorum_step();
+            });
         }
         run_quorum_step();
     }
 };
 
+void start_restore_test(fixture& test) {
+    check(core_sharded::get_core_sharded().count() == 1, "restore fixture uses one disk partition");
+    const auto* device = spdk_bdev_get_by_name(test.bdev.c_str());
+    check(device != nullptr, "find restore fixture device");
+    const auto capacity = spdk_bdev_get_num_blocks(device) * spdk_bdev_get_block_size(device);
+    check(capacity % object_store::cluster_size == 0, "restore fixture device is cluster aligned");
+    g_bs_space = {{0, capacity}};
+    struct recovery_state {
+        std::vector<localstore::object_blob_index> objects{1};
+        spdk_blob* config{};
+        std::string uuid;
+    };
+    auto state = std::make_shared<recovery_state>();
+    blob_scan_handlers handlers;
+    localstore::register_object_blob_recovery(handlers, state->objects);
+    handlers.emplace(blob_type::immutable_pg, blob_scan_handler{true, [state](uint32_t shard, spdk_blob* blob) {
+        const auto attrs = log_xattr::parse_xattr(blob);
+        if (!attrs || shard != 0) return -EILSEQ;
+        if (attrs->pg == "1.3") state->config = blob;
+        return 0;
+    }});
+    blobstore_load(test.bdev, [&test, state](void*, int rc) {
+        check(!rc, "reopen blobstore", rc);
+        const auto invoked = core_sharded::get_core_sharded().invoke_on(0, [&test, state] {
+            using pool_type = runtime::memory::dma_buffer_pool;
+            test.payload_pool = std::make_shared<pool_type>(pool_type::config{
+                .block_size = object_store::blob_size, .block_count = 2, .name = "immutable-restore"});
+            check(test.payload_pool->init(), "initialize restore DMA pool");
+            check(state->config != nullptr, "recover quorum config blob");
+            auto objects = state->objects[0].extract("1.3.native");
+            check(!objects.empty(), "recover quorum object blobs");
+            const auto result = immutable::restore(1, 0, 1, 3, state->config, std::move(objects.mapped()),
+                                                   test.payload_pool, &test.pg);
+            check(!result, "restore quorum replica", result);
+            check(test.pg->next_repair_candidate(0) == 11 && test.pg->next_repair_candidate(11) == 12,
+                  "rebuild repair index from committed records, excluding tombstone");
+            test.pg->read_repair_source(12, [&test](int rc, osd::immutable_record value, immutable::dma_buffer payload) {
+                check(!rc && payload && std::string_view(payload.data(), value.size()) == "durable prepared payload",
+                      "read durable repair source after process restart", rc);
+                payload = {};
+                test.stop();
+            });
+        });
+        check(!invoked, "schedule quorum restore on owner shard", invoked);
+    }, nullptr, &state->uuid, std::move(handlers));
+}
+
 void start_fault_test(void* arg) {
     auto& test = *static_cast<fixture*>(arg);
     core_sharded::construct(core_sharded::system::begin(), core_sharded::system::capacity(), "immutable-test");
+    if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE")) return start_restore_test(test);
     blobstore_init(test.bdev, "immutable-repair-test", true, [&test](void*, int rc) {
         check(!rc, "initialize blobstore", rc);
         core_sharded::get_core_sharded().invoke_on(0, [&test] {
