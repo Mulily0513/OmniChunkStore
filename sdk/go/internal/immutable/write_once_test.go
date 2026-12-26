@@ -121,7 +121,7 @@ func TestAbandonedIDClassifiesAllReplicaOutcomes(t *testing.T) {
 						t.Error("placement failure must not submit data")
 					}
 					return test.replicas[target.OSDID-1]
-				}, func(checksum func()) { checksum() }, func(event AbandonedID) { events = append(events, event) })
+				}, func(checksum func()) { checksum() }, func(event AbandonedID) { events = append(events, event) }, nil)
 			if id != 0 || !errors.Is(err, test.want) || len(events) != 1 {
 				t.Fatalf("id=%d err=%v events=%+v", id, err, events)
 			}
@@ -178,7 +178,7 @@ func TestWriteOnceReplicaFailures(t *testing.T) {
 					if outcome.PoolID != 2 || outcome.ChunkID != 1 || !outcome.MayHaveData || outcome.IDConflict {
 						t.Errorf("unexpected abandoned write: %+v", outcome)
 					}
-				})
+				}, nil)
 			wantID := uint64(1)
 			if failures > 0 {
 				wantID++
@@ -213,7 +213,7 @@ func TestWriteOnceStopsWhenRegistrationFails(t *testing.T) {
 		func(context.Context, routing.Target, *datapb.NativeChunkRequest) error {
 			t.Error("replica PUT attempted after journal rejection")
 			return nil
-		}, func(checksum func()) { checksum() }, func(AbandonedID) { t.Error("reported an unsent write as abandoned") })
+		}, func(checksum func()) { checksum() }, func(AbandonedID) { t.Error("reported an unsent write as abandoned") }, nil)
 	if id != 0 || retries != 0 || allocations != 1 || !errors.Is(err, want) {
 		t.Fatalf("id=%d retries=%d allocations=%d err=%v", id, retries, allocations, err)
 	}
@@ -236,7 +236,7 @@ func TestWriteOnceCancellationStopsBeforeReplicaFanout(t *testing.T) {
 			if event.ChunkID != 42 || event.MayHaveData {
 				t.Errorf("canceled before send: %+v", event)
 			}
-		})
+		}, nil)
 	if id != 0 || retries != 0 || allocated != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("id=%d retries=%d allocated=%d err=%v", id, retries, allocated, err)
 	}
@@ -264,7 +264,7 @@ func TestWriteOnceWaitsForBorrowedBuffersAndReportsNoFailedID(t *testing.T) {
 					return context.DeadlineExceeded
 				}
 				return reject
-			}, func(checksum func()) { checksum() }, func(AbandonedID) {})
+			}, func(checksum func()) { checksum() }, func(AbandonedID) {}, nil)
 		if id != 0 || retries != 0 || !errors.Is(err, reject) {
 			t.Errorf("id=%d retries=%d err=%v", id, retries, err)
 		}

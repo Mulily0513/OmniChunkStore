@@ -11,7 +11,7 @@
 | Monitor | Owns authoritative Pool, PG and OSD topology plus persistent ChunkID ranges. The current Immutable membership is fixed; health state is not a write quorum. |
 | Immutable PG | Validates identity, local membership, epoch, and checksums; flushes data before the LIVE record and persists DELETED before releasing data clusters. A tombstone blocks late writes. |
 | LocalStore | Owns blob and metadata durability. Local restart recovers object indexes; it is not a distributed repair protocol. |
-| JuiceFS | Registers write attempts in metadata before send and publishes successful refs through its own COW metadata. GC reclaims abandoned attempts only with matching replica placement. Page leases are transferred to cache owners when supported. |
+| JuiceFS | Registers write attempts in metadata before send and publishes successful refs through its own COW metadata. GC retains abandoned attempts without durable ownership proof. Page leases are transferred to cache owners when supported. |
 
 ## Implementation gates
 
@@ -259,6 +259,13 @@ layout version and up to ten ordered OSD IDs; a changed slot prevents SDK
 reclaim. Placement matching alone does not prove ownership of a failed
 attempt: the caller must fence publication before reclaiming its orphan.
 
+With SDK metrics registered, `omnistore_sdk_stage_duration_seconds` reports
+`ec_encode` for each codec invocation on the write path and `ec_decode` only
+when a read reaches reconstruction. These measurements exclude network I/O and
+the logical SHA-256 pass. Fragment RPCs contribute to the SDK's local OSD health
+tracker, including outstanding payload bytes. The tracker does not skip EC
+slots or reduce the number of required ACKs.
+
 Provision a new Immutable EC pool with:
 
 ```sh
@@ -305,6 +312,12 @@ remount and byte comparison; Gateway verifies upload, restart, list,
 full and cross-chunk range reads and deletion. Each path used separate
 Redis databases. These are functional checks, not benchmark measurements
 or evidence for the current Soft-RoCE + SPDK NVMe configuration.
+
+`TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
+with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
+the client read the previously acknowledged bytes, appended data through the
+replacement Leader and compared the combined result. This does not replace
+the full Mutable regression suite.
 
 ```mermaid
 sequenceDiagram

@@ -120,7 +120,7 @@ func TestQuorumUnknownCommitRetriesWithNewRegisteredID(t *testing.T) {
 				return &transport.UnknownOutcomeError{Cause: errors.New("lost COMMIT ACK")}
 			}
 			return nil
-		}, func(checksum func()) { checksum() }, func(value AbandonedID) { abandoned = append(abandoned, value) })
+		}, func(checksum func()) { checksum() }, func(value AbandonedID) { abandoned = append(abandoned, value) }, nil)
 	if id != 2 || retries != 1 || err != nil || commits != 4 || len(registered) != 2 || registered[0] != 1 || registered[1] != 2 ||
 		len(abandoned) != 1 || abandoned[0].ChunkID != 1 || !abandoned[0].MayHaveData {
 		t.Fatalf("id=%d retries=%d err=%v commits=%d registered=%v abandoned=%+v", id, retries, err, commits, registered, abandoned)

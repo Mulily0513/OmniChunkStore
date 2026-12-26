@@ -87,16 +87,11 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 		}()
 		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve, registerAttempt,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
+				if request.Fragment != nil {
+					return c.writeFragment(ctx, target, request, operation)
+				}
 				if request.Operation == datapb.NativeChunkRequest_COMMIT {
 					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "commit")
-				}
-				if request.Fragment != nil {
-					fragment := c.base.transport.PreparePayload(request.Data)
-					if fragment != nil {
-						defer fragment.Close()
-						c.base.metrics.observePayloadPath(payloadNativeCopy, len(request.Data))
-					}
-					return c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put", fragment)
 				}
 				prepare.Do(func() {
 					if prepared != nil {
@@ -131,7 +126,7 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 				if immutable.RefreshNativeRoute(outcome.Err) {
 					c.base.routing.Invalidate(outcome.PoolID)
 				}
-			})
+			}, c.base.metrics.codingObserver(operation, "ec_encode"))
 		*retries = count
 		if err == nil {
 			result = NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(id)}
@@ -139,6 +134,23 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 		return err
 	})
 	return result, err
+}
+
+func (c *nativeClient) writeFragment(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest, operation string) error {
+	wire := "commit"
+	var payload transport.PreparedPayload
+	if request.Operation == datapb.NativeChunkRequest_PREPARE {
+		wire = "put"
+		payload = c.base.transport.PreparePayload(request.Data)
+		if payload != nil {
+			defer payload.Close()
+			c.base.metrics.observePayloadPath(payloadNativeCopy, len(request.Data))
+		}
+	}
+	sample, _ := c.health.Begin(target.OSDID, health.Write, uint64(len(request.Data)), time.Now(), true)
+	err := c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, wire, payload)
+	sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
+	return err
 }
 
 func writeAttempt(id ChunkID, targets []routing.Target) NativeWriteAttempt {

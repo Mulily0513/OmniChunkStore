@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"time"
 
 	"omnistorage/sdk/go/internal/ec"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -13,6 +14,8 @@ import (
 )
 
 type FragmentCall func(context.Context, routing.Target, *datapb.NativeChunkRequest) (*datapb.NativeChunkReply, error)
+
+type CodingObserver func(time.Duration, error)
 
 func ValidateErasureTargets(scheme ec.Scheme, targets []routing.Target) error {
 	if !scheme.Supported() || len(targets) != scheme.Data+scheme.Parity {
@@ -35,7 +38,7 @@ func ValidateErasureTargets(scheme ec.Scheme, targets []routing.Target) error {
 }
 
 func WriteErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Target, id uint64, payload []byte,
-	send NativeCall, abandoned *AbandonedID) error {
+	send NativeCall, abandoned *AbandonedID, observe CodingObserver) error {
 	if err := ValidateErasureTargets(scheme, targets); err != nil {
 		return err
 	}
@@ -43,7 +46,14 @@ func WriteErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Targe
 	if err != nil {
 		return err
 	}
+	var started time.Time
+	if observe != nil {
+		started = time.Now()
+	}
 	fragments, err := layout.Encode(payload)
+	if observe != nil {
+		observe(time.Since(started), err)
+	}
 	if err != nil {
 		return err
 	}
@@ -124,7 +134,7 @@ func StatErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Target
 	return uint32(layout.OriginalSize()), err
 }
 
-func ReadErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Target, id, offset uint64, length int, call FragmentCall) ([]byte, error) {
+func ReadErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Target, id, offset uint64, length int, call FragmentCall, observe CodingObserver) ([]byte, error) {
 	if err := ValidateErasureTargets(scheme, targets); err != nil {
 		return nil, err
 	}
@@ -196,7 +206,15 @@ func ReadErasure(ctx context.Context, scheme ec.Scheme, targets []routing.Target
 		// A committed fragment was observed. A missing shard is not a missing chunk.
 		return nil, preferReadError(&status.StatusError{Status: status.StatusRetryLater}, failed)
 	}
-	if err := layout.Reconstruct(fragments, true); err != nil {
+	var started time.Time
+	if observe != nil {
+		started = time.Now()
+	}
+	err = layout.Reconstruct(fragments, true)
+	if observe != nil {
+		observe(time.Since(started), err)
+	}
+	if err != nil {
 		return nil, err
 	}
 	hash := sha256.New()

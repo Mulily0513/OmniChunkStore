@@ -3,11 +3,13 @@ package omnistore
 import (
 	"context"
 	"io"
+	"omnistorage/sdk/go/internal/health"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/transport"
 	"sync/atomic"
+	"time"
 )
 
 type nativeReadReplyInto struct {
@@ -125,7 +127,7 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 		}
 		if len(targets) != 0 && targets[0].Erasure.Supported() {
 			data, err := immutable.ReadErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), uint64(offset), int(length),
-				c.callFragment(operation))
+				c.callFragment(operation), c.base.metrics.codingObserver(operation, "ec_decode"))
 			if err != nil {
 				return err
 			}
@@ -236,7 +238,9 @@ func (c *nativeClient) callFragment(operation string) immutable.FragmentCall {
 			wire = "stat"
 		}
 		var reply datapb.NativeChunkReply
+		sample, _ := c.health.Begin(target.OSDID, health.Read, request.Length, time.Now(), true)
 		err := c.call(ctx, target, request, &reply, operation, wire)
+		sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
 		return &reply, err
 	}
 }

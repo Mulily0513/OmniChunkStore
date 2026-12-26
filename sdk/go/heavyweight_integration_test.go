@@ -189,7 +189,9 @@ func TestLiveErasureDurability(t *testing.T) {
 	if err != nil || poolID == 0 || refFile == "" || monitor == "" {
 		t.Fatal("requires an isolated monitor, EC pool and reference file")
 	}
-	client, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 2})
+	registry := prometheus.NewRegistry()
+	client, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 2,
+		MetricsRegisterer: registry})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,6 +253,27 @@ func TestLiveErasureDurability(t *testing.T) {
 	const offset, length = 4093, 192 * 1024
 	if n, err := client.ReadAt(ctx, ref, offset, output[:length]); err != nil || n != length || !bytes.Equal(output[:length], payload[offset:offset+length]) {
 		t.Fatalf("%s range read: bytes=%d error=%v", phase, n, err)
+	}
+	stages := map[string]uint64{}
+	metrics, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range metrics {
+		if family.GetName() != "omnistore_sdk_stage_duration_seconds" {
+			continue
+		}
+		for _, sample := range family.GetMetric() {
+			for _, label := range sample.GetLabel() {
+				if label.GetName() == "stage" {
+					stages[label.GetValue()] += sample.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+	}
+	if (phase == "write" && (stages["ec_encode"] != 1 || stages["ec_decode"] != 0)) ||
+		(phase == "degraded" && stages["ec_decode"] == 0) {
+		t.Fatalf("%s EC coding samples: %v", phase, stages)
 	}
 	if phase == "degraded" {
 		if _, err := client.PutChunk(ctx, poolID, payload); err == nil {

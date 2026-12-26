@@ -92,7 +92,7 @@ func RefreshNativeRoute(err error) bool {
 func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int, next func(context.Context) (uint64, error),
 	place func(context.Context, uint64) ([]routing.Target, error),
 	register func(context.Context, uint64, []routing.Target) error, send NativeCall,
-	observeChecksum func(func()), abandoned func(AbandonedID)) (uint64, int, error) {
+	observeChecksum func(func()), abandoned func(AbandonedID), observeEncode CodingObserver) (uint64, int, error) {
 	if len(payload) > maxChunkSize {
 		return 0, 0, fmt.Errorf("immutable payload exceeds %d bytes", maxChunkSize)
 	}
@@ -136,7 +136,7 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 			err = ctx.Err()
 		}
 		if err == nil && targets[0].Erasure.Supported() {
-			err = WriteErasure(ctx, targets[0].Erasure, targets, id, payload, send, &outcome)
+			err = WriteErasure(ctx, targets[0].Erasure, targets, id, payload, send, &outcome, observeEncode)
 		} else if err == nil && targets[0].ImmutableWriteAcks == 2 && targets[0].ImmutableCopies == 3 {
 			err = writeQuorum(ctx, targets, id, payload, checksum(), send, &outcome)
 		} else if err == nil {

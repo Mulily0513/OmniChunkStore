@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"omnistorage/sdk/go/internal/ec"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
@@ -29,6 +30,19 @@ func TestErasureWirePhasesAndRangeRecovery(t *testing.T) {
 		prepared := make(map[int32]*datapb.NativeChunkRequest)
 		committed := make(map[int32]bool)
 		ctx := context.Background()
+		var encoded, decoded int
+		observeEncode := func(_ time.Duration, err error) {
+			if err != nil || len(prepared) != 0 {
+				t.Fatal("encode must complete successfully before prepare")
+			}
+			encoded++
+		}
+		observeDecode := func(_ time.Duration, err error) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			decoded++
+		}
 		err := WriteErasure(ctx, scheme, targets, 42, payload,
 			func(_ context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
 				mutex.Lock()
@@ -60,8 +74,8 @@ func TestErasureWirePhasesAndRangeRecovery(t *testing.T) {
 					t.Error("unexpected EC operation")
 				}
 				return nil
-			}, nil)
-		if err != nil || len(committed) != len(targets) {
+			}, nil, observeEncode)
+		if err != nil || len(committed) != len(targets) || encoded != 1 {
 			t.Fatalf("EC %v: committed %d fragments, %v", scheme, len(committed), err)
 		}
 		var failedSlots, wrongIdentity int
@@ -85,22 +99,22 @@ func TestErasureWirePhasesAndRangeRecovery(t *testing.T) {
 		wrongIdentity = -1
 		fragmentSize := int((len(payload) + scheme.Data - 1) / scheme.Data)
 		start := fragmentSize - 3
-		result, err := ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call)
-		if err != nil || !bytes.Equal(result, payload[start:start+9]) || len(dataSlots) != 2 || dataSlots[0] != 0 || dataSlots[1] != 1 {
+		result, err := ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call, observeDecode)
+		if err != nil || !bytes.Equal(result, payload[start:start+9]) || len(dataSlots) != 2 || dataSlots[0] != 0 || dataSlots[1] != 1 || decoded != 0 {
 			t.Fatalf("EC %v: healthy read %q visited %v: %v", scheme, result, dataSlots, err)
 		}
 		failedSlots = scheme.Parity
-		result, err = ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call)
-		if err != nil || !bytes.Equal(result, payload[start:start+9]) {
+		result, err = ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call, observeDecode)
+		if err != nil || !bytes.Equal(result, payload[start:start+9]) || decoded != 1 {
 			t.Fatalf("EC %v: degraded read %q: %v", scheme, result, err)
 		}
 		wrongIdentity = len(targets) - 1
-		if _, err := ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call); !errors.Is(err, status.ErrCorrupt) {
+		if _, err := ReadErasure(ctx, scheme, targets, 42, uint64(start), 9, call, nil); !errors.Is(err, status.ErrCorrupt) {
 			t.Fatalf("EC %v: accepted wrong identity: %v", scheme, err)
 		}
 		wrongIdentity, failedSlots = -1, scheme.Parity+1
 		var wire *status.StatusError
-		if _, err := ReadErasure(ctx, scheme, targets, 42, 0, 9, call); !errors.As(err, &wire) || wire.Status != status.StatusRetryLater {
+		if _, err := ReadErasure(ctx, scheme, targets, 42, 0, 9, call, nil); !errors.As(err, &wire) || wire.Status != status.StatusRetryLater {
 			t.Fatalf("EC %v: partial presence must not become NotFound: %v", scheme, err)
 		}
 	}
@@ -126,7 +140,7 @@ func TestErasureFailureRequiresAllDurableACKs(t *testing.T) {
 					return context.DeadlineExceeded
 				}
 				return nil
-			}, &abandoned)
+			}, &abandoned, nil)
 		wantCommits := 0
 		if failure == datapb.NativeChunkRequest_COMMIT {
 			wantCommits = len(targets)
@@ -156,7 +170,7 @@ func TestWriteOnceRegistersErasureBeforeSending(t *testing.T) {
 			}
 			return nil
 		}, func(func()) { t.Error("unexpected replicated payload CRC pass") },
-		func(outcome AbandonedID) { t.Errorf("unexpected abandoned ID: %+v", outcome) })
+		func(outcome AbandonedID) { t.Errorf("unexpected abandoned ID: %+v", outcome) }, nil)
 	if err != nil || id != 52 || retries != 0 {
 		t.Fatalf("write-once EC result: %d, %d, %v", id, retries, err)
 	}

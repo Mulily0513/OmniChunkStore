@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"omnistorage/sdk/go/internal/immutable"
 	"omnistorage/sdk/go/internal/transport"
 )
 
@@ -201,6 +202,15 @@ func (m *sdkMetrics) observeStageDuration(operation, stage string, elapsed time.
 		result = "error"
 	}
 	m.stageDuration.WithLabelValues(operation, stage, result).Observe(elapsed.Seconds())
+}
+
+func (m *sdkMetrics) codingObserver(operation, stage string) immutable.CodingObserver {
+	if m == nil {
+		return nil
+	}
+	return func(elapsed time.Duration, err error) {
+		m.observeStageDuration(operation, stage, elapsed, err)
+	}
 }
 
 func (m *sdkMetrics) observe(operation string, started time.Time, requestBytes, responseBytes uint64, retries int, err error) {
