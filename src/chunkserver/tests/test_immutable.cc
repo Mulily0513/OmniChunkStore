@@ -326,7 +326,7 @@ struct fixture {
         case 6:
             check(rc == -EIO && live_metadata_fault == metadata_fault::none && pg->status(1) == -EAGAIN,
                   "native second Flush failure must not ACK and must freeze partition", rc);
-            return start_quorum();
+            return start_erasure(0);
         default:
             std::abort();
         }
@@ -458,6 +458,98 @@ struct fixture {
                 spdk_app_stop(0);
             }, nullptr);
         });
+    }
+
+    static constexpr std::pair<uint32_t, uint32_t> erasure_layouts[] = {{2, 1}, {4, 2}, {8, 2}};
+
+    void start_erasure(size_t layout_index) {
+        pg->stop([this, layout_index](int rc) {
+            check(!rc, "stop replica before testing EC layout", rc);
+            pg.reset();
+            const auto [data, parity] = erasure_layouts[layout_index];
+            osd::ec_layout layout;
+            layout.set_version(1);
+            layout.set_data(data);
+            layout.set_parity(parity);
+            std::vector<::pg::osd_info_t> members;
+            for (uint32_t index = 0; index < data + parity; ++index)
+                members.push_back({.node_id = static_cast<int>(index + 1)});
+            std::swap(members.front(), members.back());
+            immutable::create(1, 0, 1, 5 + layout_index, members, payload_pool,
+              [this, layout_index, members](int result, std::shared_ptr<immutable::pg> replica) {
+                  check(!result, "create EC replica", result);
+                  pg = std::move(replica);
+                  check(pg->matches(members), "EC accepts the configured slot order");
+                  auto reordered = members;
+                  std::swap(reordered.front(), reordered.back());
+                  check(!pg->matches(reordered), "EC rejects reordered slots");
+                  native_stage = 0;
+                  run_erasure_step(layout_index);
+              }, false, layout);
+        });
+    }
+
+    void run_erasure_step(size_t layout_index) {
+        using operation = osd::native_chunk_request;
+        const auto [data, parity] = erasure_layouts[layout_index];
+        native_request.Clear();
+        native_reply.Clear();
+        native_request.set_target_osd(1);
+        native_request.set_epoch(native_stage == 0 ? 2 : 1);
+        native_request.set_pg_id(5 + layout_index);
+        native_request.set_chunk_id(native_stage <= 2 || native_stage == 12 ? 20 : 21);
+        switch (native_stage) {
+        case 0: case 1: case 2: case 3: case 10:
+            native_request.set_operation(operation::PREPARE);
+            native_request.set_data("abc");
+            if (native_stage == 2) inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
+            break;
+        case 5: case 6: case 7:
+            native_request.set_operation(operation::COMMIT);
+            native_request.set_length(3);
+            for (uint32_t node = 1; node <= data + parity; ++node)
+                native_request.add_prepared_osds(native_stage == 5 && node == 1 ? 2 : node);
+            break;
+        case 4: case 11: case 12:
+            native_request.set_operation(operation::STAT);
+            break;
+        case 8:
+            native_request.set_operation(operation::READ);
+            native_request.set_offset(1);
+            native_request.set_length(2);
+            break;
+        case 9:
+            native_request.set_operation(operation::DELETE);
+            break;
+        default:
+            std::abort();
+        }
+        if (native_request.operation() == operation::PREPARE || native_request.operation() == operation::COMMIT) {
+            native_request.set_crc32c_le(encode("abc"));
+            auto* fragment = native_request.mutable_fragment();
+            fragment->set_layout_version(1);
+            fragment->set_slot(native_stage == 1 ? 0 : data + parity - 1);
+            fragment->set_original_size(2 * data + 1);
+            fragment->set_content_id(std::string(32, native_stage == 6 ? 'b' : 'a'));
+        }
+        pg->native(&native_request, &native_reply,
+          google::protobuf::NewCallback(this, &fixture::check_erasure_step, layout_index), nullptr);
+    }
+
+    void check_erasure_step(size_t layout_index) {
+        constexpr int expected[] = {-EAGAIN, -EINVAL, -EIO, 0, -ENOENT, -EINVAL, -EEXIST, 0, 0, 0, -ESTALE, -ENOENT, -ENOENT};
+        check(native_reply.state() == expected[native_stage], "EC fragment state transition", native_reply.state());
+        if (native_stage == 8) {
+            const auto [data, parity] = erasure_layouts[layout_index];
+            check(native_reply.data() == "bc" && native_reply.size() == 3 && native_reply.has_fragment() &&
+                  native_reply.fragment().slot() == data + parity - 1 &&
+                  native_reply.fragment().original_size() == 2 * data + 1 &&
+                  native_reply.fragment().content_id() == std::string(32, 'a'), "committed EC fragment range and identity");
+        }
+        check(!pg->next_repair_candidate(0), "EC fragments are not replicated by the quorum repair sender");
+        if (++native_stage != std::size(expected)) return run_erasure_step(layout_index);
+        if (++layout_index != std::size(erasure_layouts)) return start_erasure(layout_index);
+        start_quorum();
     }
 
     void start_quorum() {

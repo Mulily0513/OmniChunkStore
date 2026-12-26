@@ -18,8 +18,10 @@ namespace immutable {
 inline constexpr uint32_t legacy_config_format = 1;
 inline constexpr uint32_t variable_config_format = 2;
 inline constexpr uint32_t quorum_config_format = 3;
+inline constexpr uint32_t erasure_config_format = 4;
 inline constexpr uint32_t native_record_format = 3;
 inline constexpr uint32_t quorum_record_format = 4;
+inline constexpr uint32_t erasure_record_format = 5;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 using ChunkID = uint64_t;
@@ -42,6 +44,7 @@ public:
     using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;
     void read_repair_source(ChunkID, repair_read_complete);
     bool quorum() const { return _config.format() == quorum_config_format; }
+    bool erasure() const { return _config.format() == erasure_config_format; }
     bool repair_step(connect_cache&, uint64_t pool, uint64_t pg_id, completion);
     void repair_peer(std::shared_ptr<google::protobuf::RpcChannel>, uint64_t pool, uint64_t pg_id,
                      ChunkID id, int peer, completion);
@@ -58,7 +61,11 @@ private:
                        std::function<void(int, dma_buffer)>);
     void put_native(const std::string&, const osd::native_chunk_request&, const msg::rpc_payload*, completion);
     void commit_native(const std::string&, const osd::native_chunk_request&, completion);
-    uint32_t record_format() const { return quorum() ? quorum_record_format : native_record_format; }
+    uint32_t record_format() const {
+        return erasure() ? erasure_record_format : quorum() ? quorum_record_format : native_record_format;
+    }
+    bool accepts_fragment(const osd::ec_fragment&, uint64_t size) const;
+    size_t certificate_size() const { return erasure() ? members().size() : 2; }
     void remove(const std::string&, completion, ChunkID);
     template<class Mutation>
     void mutate(const std::string& name, completion, Mutation&&);
@@ -70,6 +77,7 @@ private:
     uint32_t _shard;
     spdk_blob* _config_blob;
     osd::immutable_config _config;
+    uint32_t _fragment_slot{};
     object_store _objects;
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     std::set<ChunkID> _committed;
@@ -87,7 +95,8 @@ private:
 using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
-            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum = false);
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum = false,
+            std::optional<osd::ec_layout> erasure = {});
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
             std::shared_ptr<pg>* result);

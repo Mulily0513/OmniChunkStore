@@ -15,11 +15,18 @@ package osd;
 
 import "chunkserver.proto";
 
+message ec_layout {
+    uint32 version = 1;
+    uint32 data = 2;
+    uint32 parity = 3;
+}
+
 message immutable_config {
     repeated int32 members = 1;
     uint64 epoch = 2;
     reserved 3 to 5;
     uint32 format = 6;
+    ec_layout erasure = 7;
 }
 
 message immutable_record {
@@ -34,6 +41,7 @@ message immutable_record {
     bytes crc32c_le = 8;
     fixed64 chunk_id = 9;
     repeated int32 prepared_osds = 10;
+    ec_fragment fragment = 11;
 }
 
 message write_cmd {

@@ -111,6 +111,13 @@ message lookup_leader_reply {
     leader_hint leader = 2;
 }
 
+message ec_fragment {
+    uint32 layout_version = 1;
+    uint32 slot = 2;
+    uint32 original_size = 3;
+    bytes content_id = 4;
+}
+
 message native_chunk_request {
     enum Operation { UNSPECIFIED = 0; PUT = 1; READ = 2; STAT = 3; DELETE = 4; PREPARE = 5; COMMIT = 6; REPAIR = 7; }
     uint64 pool_id = 1;
@@ -125,12 +132,14 @@ message native_chunk_request {
     uint64 length = 10;
     string traceparent = 11;
     repeated int32 prepared_osds = 12;
+    ec_fragment fragment = 13;
 }
 
 message native_chunk_reply {
     int32 state = 1;
     bytes data = 2;
     uint32 size = 3;
+    ec_fragment fragment = 4;
 }
 
 service rpc_service_osd {

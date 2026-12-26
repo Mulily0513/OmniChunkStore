@@ -11,7 +11,13 @@ namespace immutable {
 bool valid_config(const osd::immutable_config& config, int node) {
     const auto count = config.members_size();
     const auto format = count == 3 ? legacy_config_format : variable_config_format;
-    if (count < 1 || count > 3 || !config.epoch() ||
+    if (!config.epoch()) return false;
+    if (config.format() == erasure_config_format) {
+        const auto& layout = config.erasure();
+        const auto data = layout.data(), parity = layout.parity();
+        if (layout.version() != 1 || !((data == 2 && parity == 1) || ((data == 4 || data == 8) && parity == 2)) ||
+            static_cast<uint32_t>(count) != data + parity) return false;
+    } else if (config.has_erasure() || count < 1 || count > 3 ||
         (config.format() != format && !(count == 3 && config.format() == quorum_config_format))) return false;
     std::set<int> seen;
     for (int member : config.members())
@@ -43,10 +49,16 @@ struct create_context {
 
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
-            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum) {
+            std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum,
+            std::optional<osd::ec_layout> erasure) {
     osd::immutable_config config;
     config.set_epoch(1); // v1 never reconfigures an existing replica set.
     config.set_format(quorum ? quorum_config_format : (members.size() == 3 ? legacy_config_format : variable_config_format));
+    if (erasure) {
+        if (quorum) return complete(-EINVAL, {});
+        config.set_format(erasure_config_format);
+        *config.mutable_erasure() = std::move(*erasure);
+    }
     for (const auto& member : members) config.add_members(member.node_id);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }

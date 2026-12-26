@@ -194,7 +194,7 @@ before testing delete. TCP and Soft-RoCE were tested with file-backed SPDK
 io_uring in WSL. These runs do not establish physical NVMe behavior, corrupt
 COMMITTED repair, or a safe live membership transition.
 
-## EC layout v1 (codec verified, not provisionable)
+## EC layout v1 (local fragment protocol, not provisionable)
 
 An Immutable chunk of length L uses one systematic Reed–Solomon stripe.
 For K data slots and M parity slots, fragment length is ceil(L/K) bytes;
@@ -216,11 +216,19 @@ for OSD repair because SPDK already fetches its source; the installed SPDK
 dependency tree used here does not expose ISA-L headers or a standalone
 library, so cross-language parity has not been validated.
 
-The on-wire and on-disk EC paths must fence the ordered slot, ChunkID, epoch,
-layout version and original length before combining fragments. Individual
-CRC vectors validate bytes; they are not a substitute for matching chunk
-identity and commit evidence. Only verified fragments go to reconstruction.
+The local EC PG persists the ordered placement in config format 4 and the
+fragment state in record format 5. Each fragment identifies its slot,
+layout version, logical length, and the 32-byte SHA-256 of the logical
+chunk. PREPARE validates the identity, fragment length and CRC before
+durable staging. COMMIT requires the same fragment metadata and evidence
+listing every configured OSD exactly once. Only committed fragments are
+visible to reads and stat; DELETE persists a tombstone before releasing
+the payload. The replication repair sender is not used for EC fragments.
+
+Individual CRC vectors validate local bytes, not cross-fragment identity.
+Reconstruction must use verified fragments with matching identity,
+placement, and commit evidence.
 The SDK must register the complete ordered placement before fanout, and the
 legacy three-slot replication intent is insufficient for 4+2 or 8+2. EC pool
-provisioning remains off until fragment storage, commit/reclaim, and
-restartable tombstone-fenced repair are implemented and tested.
+provisioning remains off until SDK orchestration, reclaim, and restartable
+tombstone-fenced EC repair are implemented and tested.
