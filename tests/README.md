@@ -100,6 +100,12 @@ make performance
 
 两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB，并由 SDK 为两者分配互不复用的物理 ChunkID，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
 
+富客户端升级的 WSL 复验使用 SDK `d4d7cb49` 和 JuiceFS `bd3b4a6b`。
+`make integration SUITE=juicefs JUICEFS_BACKEND=rdma-nvme` 使用预构建 payload 正常退出，
+来宾控制台同时出现 FUSE、Gateway 和全局通过标记。该 payload 复用了 `e9c05b28`
+的 ChunkServer、Monitor、CLI 二进制，两次提交间这三个组件的生产源码未变。
+来宾日志与构建版本保存在 WSL 实验目录 `jfs-verified-launcher.Wc5kqn`；不是 GitHub Actions 结果。
+
 固定的 JuiceFS 版本使用数值 ChunkID 和 BlockMap v2；本地可用 `JUICEFS_COMMIT` 指定其他兼容提交。
 
 本地 Docker 集成、扩展测试、故障恢复和性能测试仍可手动执行：

@@ -44,6 +44,16 @@ legacy records, but owned records use new format numbers; downgrading an OSD
 after owned writes is not supported. Fences are retained on disk until safe
 retirement is defined; they do not keep payload extents allocated after ACK.
 
+The JuiceFS `gc --delete` CLI was verified in WSL with real TiKV metadata
+and a separate three-OSD TCP/SPDK io_uring pool. A fixture registered two
+owned attempts, adopted one, published a file and then was SIGKILLed. Before
+GC both attempts' bytes and the journal entry were readable. After GC the
+abandoned ChunkID returned NotFound, the journal entry was gone, and the
+adopted chunk was unchanged. `juicefs sync` independently read back the
+published file and matched all 4096 bytes. Evidence and the fixture are in
+`jfs-owned-gc.s98ESW` (SDK `d4d7cb49`, JuiceFS `bd3b4a6b`). This is a 3/3
+integration test, not a test of concurrent GC workers or EC GC end to end.
+
 `test_immutable` covers a late owned PUT, repeated reclaim, a foreign owner's
 same-ID payload and an injected payload I/O failure before the final record.
 `TestLiveReclaimWriteAttempt` passed against three OSDs with 3/3, 3/2 and EC(2,1)
