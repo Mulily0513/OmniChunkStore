@@ -254,8 +254,8 @@ or that the target is safe to publish.
 
 The local target receiver installs one ChunkID at a time on its owner shard.
 It reruns the merge over the sealed source evidence, checks the predecessor
-epoch and layout, and requires the corresponding attempt fences to be staged
-before applying the merged decision. It flushes data before the checksummed
+epoch and layout, and reads the relevant attempt fences from the local staging
+namespace before applying the merged decision. It flushes data before the checksummed
 installation record, which carries the unchanged source witness and CRCs of
 the target bytes. EC installs the fragment for the target's ordered slot
 only after verifying the source logical digest. Tombstones and attempt
@@ -265,6 +265,21 @@ installation can retry and synchronize it. After restart a bounded replay
 can verify local bytes and re-acknowledge the same installation. None of
 these per-Chunk acknowledgements prove source scan completeness or activate
 the PG; the cross-OSD transfer and activation barrier are still required.
+
+The target transfer state machine uses two metadata-only sweeps of every
+sealed source. The first installs all reclaim keys before the second can
+fetch a payload. A recovered reclaim key without its value is exported
+conservatively as a fence, matching the native rejection of that attempt.
+The second sweep point-reads each discovered ChunkID from every source, so
+an absent record is not inferred from cursor order or from a timeout. The
+target reconciles no more than one chunk's replica/fragment set at a time.
+Replays may reinstall a key seen on multiple sources, but never require a
+PG-wide set of seen IDs. An ambiguous source or target step stops the
+transfer; recovery starts both sweeps again with fresh cursors. Completion
+requires reaching the end of the second sweep on every source after all
+installations have acknowledged. This is a local transfer coordinator;
+network adapters, management fencing and a durable activation barrier are
+not yet wired.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

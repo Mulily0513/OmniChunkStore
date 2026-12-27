@@ -2,6 +2,7 @@
 #include "pg/immutable/pg.h"
 #include "pg/immutable/erasure.h"
 #include "pg/immutable/migration.h"
+#include "pg/immutable/transfer.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_types.h"
@@ -669,7 +670,7 @@ struct fixture {
         record.set_size(bytes.size());
         record.set_crc32c_le(encode(bytes));
         const std::array records{immutable::migration::source_record{1, &record, bytes}};
-        staged->install_staged_chunk(source, id, records, {}, std::move(done));
+        staged->install_staged_chunk(source, id, records, std::move(done));
     }
 
     void install_staging(std::shared_ptr<immutable::pg> staged, unsigned step) {
@@ -738,11 +739,11 @@ struct fixture {
             const auto parity = fragment(state::PREPARED, 2, "\x8f\x01");
             using entry = immutable::migration::source_record;
             std::array records{entry{3, &data, "\x01\x02"}, entry{1, nullptr, {}}, entry{2, &corrupt, "\x8f\x02"}};
-            staged->install_staged_chunk(source, 23, records, {}, [](int rc) {
+            staged->install_staged_chunk(source, 23, records, [](int rc) {
                 check(rc == -EILSEQ, "EC install rejects checksum-valid data with wrong logical digest", rc);
             });
             records[2] = {2, &parity, "\x8f\x01"};
-            staged->install_staged_chunk(source, 23, records, {}, [this, replicated, staged](int rc) {
+            staged->install_staged_chunk(source, 23, records, [this, replicated, staged](int rc) {
                 check(!rc, "persist reconstructed target EC slot", rc);
                 if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
                 staged->stop([this, replicated, staged](int rc) {
@@ -764,17 +765,71 @@ struct fixture {
                 check(!rc && !data && witness.epoch() == 1 && witness.state() == osd::immutable_record::DELETED,
                       "recover staged tombstone without payload", rc);
             });
-            install_sample(staged, 3, "late reclaimed attempt", std::string(16, 'r'), [](int rc) {
-                check(rc == -ESTALE, "recovered staged fence prevents resurrection", rc);
+            install_sample(staged, 3, "late reclaimed attempt", std::string(16, 'r'), [staged](int rc) {
+                check(!rc, "recovered staged fence discards matching attempt", rc);
+                staged->read_staged_chunk(3, [](int rc, osd::immutable_record, immutable::dma_buffer data) {
+                    check(rc == -ENOENT && !data, "recovered staged fence prevents resurrection", rc);
+                });
             });
             data = {};
-            install_sample(staged, 1, "drained before sealing", {}, [this, staged](int rc) {
-                check(!rc, "replay target payload after abrupt exit", rc);
+            start_transfer_replay(staged, true);
+        });
+    }
+
+    using migration_transfer = immutable::migration::transfer;
+
+    void start_transfer_replay(std::shared_ptr<immutable::pg> staged, bool interrupt) {
+        osd::immutable_config config;
+        config.set_epoch(1);
+        config.set_format(immutable::variable_config_format | immutable::sealed_config_bit);
+        config.add_members(1);
+        auto cursor = std::make_shared<std::shared_ptr<immutable::pg::export_scan>>();
+        auto sweeps = std::make_shared<unsigned>(0);
+        migration_transfer::source source{
+            .key = [replica = pg, cursor, sweeps](migration_transfer::sweep pass, uint64_t offset,
+                                                 migration_transfer::source::key_complete done) {
+                if (!offset) {
+                    check((*sweeps)++ == static_cast<unsigned>(pass), "start a fresh cursor for each sweep");
+                    if (auto rc = replica->begin_export(1, *cursor)) return done(rc, {});
+                }
+                std::optional<immutable::pg::export_key> entry;
+                const auto rc = replica->next_export_key(*cursor, entry);
+                done(rc, std::move(entry));
+            },
+            .read = [replica = pg, sweeps, interrupt](immutable::ChunkID id, migration_transfer::source::read_complete done) {
+                check(*sweeps == 2, "point reads start only after the fence sweep finishes");
+                if (interrupt) return done(-ETIMEDOUT, {});
+                replica->read_export_chunk(1, id, [done = std::move(done)](int rc, std::optional<immutable::pg::export_entry> entry) {
+                    if (rc || !entry) return done(rc, {});
+                    std::string bytes;
+                    if (entry->payload) bytes.assign(entry->payload.data(), entry->record.size());
+                    done(0, migration_transfer::piece{std::move(entry->record), std::move(bytes)});
+                });
+            },
+        };
+        auto replay = std::make_shared<migration_transfer>(std::move(config),
+            std::vector<migration_transfer::source>{std::move(source)}, staged);
+        pump_transfer(std::move(staged), std::move(replay), interrupt, 0);
+    }
+
+    void pump_transfer(std::shared_ptr<immutable::pg> staged, std::shared_ptr<migration_transfer> replay,
+                       bool interrupt, unsigned steps) {
+        check(steps < 20, "fixture replay consumes bounded steps");
+        replay->step([this, staged, replay, interrupt, steps](int rc, bool complete) {
+            if (rc) {
+                check(interrupt && rc == -ETIMEDOUT && !complete, "lost source reply cannot attest transfer completion", rc);
+                replay->step([](int rc, bool complete) {
+                    check(rc == -ETIMEDOUT && !complete, "failed replay cannot continue a possibly advanced cursor", rc);
+                });
+                return start_transfer_replay(staged, false);
+            }
+            if (complete) {
+                check(!interrupt, "only complete replay attests both sweeps");
                 staged->stop([this, staged](int rc) {
                     check(!rc, "close restored target", rc);
                     verify_sealed_export();
                 });
-            });
+            } else pump_transfer(staged, replay, interrupt, steps + 1);
         });
     }
 

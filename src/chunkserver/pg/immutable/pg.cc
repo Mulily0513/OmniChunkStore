@@ -15,12 +15,12 @@ namespace immutable {
 static_assert(object_store::blob_size == checksum::max_size);
 static_assert(checksum::block_size % object_store::unit_size == 0);
 
-namespace {
-std::string native_key(ChunkID id) {
+std::string pg::native_key(ChunkID id) {
     id = htobe64(id);
     return std::string(reinterpret_cast<const char*>(&id), sizeof(id));
 }
 
+namespace {
 constexpr uint32_t owned_record_format_offset = 3;
 
 std::string attempt_key(const std::string& name, std::string_view owner) {
@@ -407,24 +407,35 @@ void pg::persist_staged_xattr(const std::string& name, const char* key, std::str
     });
 }
 
-void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
-                              std::span<const migration::source_record> records,
-                              std::span<const std::string_view> attempts, completion done) {
-    if (!staging() || _frozen) return done(-EAGAIN);
+int pg::staging_status(const osd::immutable_config& source) const {
+    if (!staging() || _frozen) return -EAGAIN;
     if (source.epoch() != _config.epoch() - 1 || !(source.format() & sealed_config_bit) ||
         (source.format() & ~sealed_config_bit) != (_config.format() & ~staging_config_bit) ||
         source.members_size() != _config.members_size() ||
         (erasure() && (source.erasure().data() != _config.erasure().data() ||
-                       source.erasure().parity() != _config.erasure().parity()))) return done(-ESTALE);
+                       source.erasure().parity() != _config.erasure().parity()))) return -ESTALE;
+    return 0;
+}
+
+void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
+                              std::span<const migration::source_record> records, completion done) {
+    if (const auto rc = staging_status(source)) return done(rc);
     const auto key = native_key(id);
     if (!_mutations.empty() || (_staging_unflushed && *_staging_unflushed != key)) return done(-EBUSY);
+    std::array<std::string_view, erasure::max_slots> attempts;
+    if (records.size() > attempts.size()) return done(-EINVAL);
+    size_t fenced{};
+    for (const auto& item : records) {
+        if (!item.record || item.record->attempt_id().empty()) continue;
+        const auto& attempt = item.record->attempt_id();
+        if (attempt.size() != attempt_id_size) return done(-EILSEQ);
+        const auto rc = reclaim_fence(attempt_key(key, attempt));
+        if (!rc) attempts[fenced++] = attempt;
+        else if (rc != -ENOENT) return done(rc == -ENODATA ? -EAGAIN : rc);
+    }
     migration::merged_chunk chunk;
-    if (const auto rc = migration::merge(source, id, records, attempts, chunk)) return done(rc);
+    if (const auto rc = migration::merge(source, id, records, std::span(attempts).first(fenced), chunk)) return done(rc);
     mutate(key, std::move(done), [&](const auto& name, completion finish) {
-        for (auto attempt : attempts) {
-            const auto rc = reclaim_fence(attempt_key(name, attempt));
-            if (rc) return finish(rc == -ENOENT || rc == -ENODATA ? -EAGAIN : rc);
-        }
         using action = migration::merged_chunk::action;
         osd::immutable_record existing;
         std::string_view stored_crc;
@@ -433,10 +444,6 @@ void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
         if (chunk.result == action::discard) return finish(!state || _staging_unflushed ? -EEXIST : 0);
         const bool deleted = chunk.result == action::tombstone;
         if (!state && existing.state() == osd::immutable_record::DELETED && !deleted) return finish(-ESTALE);
-        if (!deleted && !chunk.witness->attempt_id().empty()) {
-            const auto rc = reclaim_fence(attempt_key(name, chunk.witness->attempt_id()));
-            if (rc != -ENOENT) return finish(rc == 0 || rc == -ENODATA ? -ESTALE : rc);
-        }
 
         auto bytes = chunk.replicated_payload;
         dma_buffer payload;

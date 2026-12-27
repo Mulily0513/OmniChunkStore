@@ -30,7 +30,7 @@ inline constexpr uint32_t erasure_record_format = 5;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 using ChunkID = uint64_t;
-namespace migration { struct source_record; }
+namespace migration { struct source_record; class transfer; }
 inline constexpr size_t attempt_id_size = 16;
 inline constexpr size_t reclaim_key_size = sizeof(ChunkID) + attempt_id_size;
 
@@ -47,11 +47,13 @@ public:
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     int status(uint64_t epoch) const;
     void seal(uint64_t epoch, completion done);
-    struct export_entry {
+    struct export_key {
         enum class kind { no_record, record, reclaim };
         kind type{};
         ChunkID id{};
         std::string reclaimed_attempt;
+    };
+    struct export_entry : export_key {
         osd::immutable_record record;
         dma_buffer payload;
     };
@@ -64,10 +66,11 @@ public:
     };
     using export_complete = std::function<void(int, std::optional<export_entry>)>;
     int begin_export(uint64_t epoch, std::shared_ptr<export_scan>& scan);
+    int next_export_key(const std::shared_ptr<export_scan>&, std::optional<export_key>&);
     void next_export(std::shared_ptr<export_scan> scan, export_complete done);
+    void read_export_chunk(uint64_t epoch, ChunkID, export_complete);
     void install_staged_chunk(const osd::immutable_config& source, ChunkID,
-                              std::span<const migration::source_record>,
-                              std::span<const std::string_view> reclaimed_attempts, completion);
+                              std::span<const migration::source_record>, completion);
     void install_staged_reclaim(ChunkID, std::string_view attempt, completion);
     void read_staged_chunk(ChunkID, std::function<void(int, osd::immutable_record, dma_buffer)>);
     void freeze();
@@ -94,9 +97,15 @@ public:
     void stop(completion);
 
 private:
+    friend class migration::transfer;
     struct ec_repair;
+    static std::string native_key(ChunkID);
+    int export_status(uint64_t epoch) const;
+    int inspect_export_key(const std::string&, export_entry&) const;
+    void read_export_entry(const std::string&, export_entry, export_complete);
     int record(const std::string&, osd::immutable_record*, ChunkID) const;
     int staged_record(const std::string&, ChunkID, osd::immutable_record&, std::string_view& crc) const;
+    int staging_status(const osd::immutable_config& source) const;
     void persist_staged_xattr(const std::string&, const char*, std::string_view, completion);
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*, ChunkID) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
