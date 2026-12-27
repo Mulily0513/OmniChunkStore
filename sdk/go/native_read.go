@@ -113,6 +113,27 @@ func (c *nativeClient) readLease(ctx context.Context, ref NativeChunkRef, offset
 	return lease, err
 }
 
+func (c *nativeClient) readWithPlacement(ctx context.Context, ref NativeChunkRef, operation string, retries *int,
+	read func(context.Context, []routing.Target, *int) error) error {
+	attempts := 0
+	return transport.DoWithPolicy(ctx, c.base.attempts, immutable.RetryNative, func(ctx context.Context) error {
+		if attempts != 0 {
+			*retries += 1
+		}
+		attempts++
+		targets, err := c.place(ctx, ref, operation)
+		if err == nil {
+			var failovers int
+			err = read(ctx, targets, &failovers)
+			*retries += failovers
+		}
+		if immutable.RefreshNativeRoute(err) {
+			c.base.routing.Invalidate(ref.PoolID)
+		}
+		return err
+	})
+}
+
 func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset, length uint32, dst []byte, shared bool) (*chunkReadLease, int, error) {
 	if length == 0 {
 		return nil, 0, nil
@@ -120,11 +141,8 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 	const operation = "native_read"
 	var size uint64
 	var lease *chunkReadLease
-	err := c.run(ctx, operation, uint64(length), &size, func(ctx context.Context, retries *int) error {
-		targets, err := c.place(ctx, ref, operation)
-		if err != nil {
-			return err
-		}
+	hedgeUsed := false
+	read := func(ctx context.Context, targets []routing.Target, retries *int) error {
 		if len(targets) != 0 && targets[0].Erasure.Supported() {
 			data, err := immutable.ReadErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), uint64(offset), int(length),
 				c.callFragment(operation), c.base.metrics.codingObserver(operation, "ec_decode"))
@@ -171,19 +189,20 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 				copy(dst, data)
 			}
 		}
-		if c.hedges.Admit() {
-			var reply immutable.ReadResult
-			reply, *retries, err = immutable.HedgedReply(ctx, &c.readPolicy, targets, &c.health, uint64(length), &c.hedges,
+		if !hedgeUsed && c.hedges.Admit() {
+			hedgeUsed = true
+			reply, failovers, err := immutable.HedgedReply(ctx, &c.readPolicy, targets, &c.health, uint64(length), &c.hedges,
 				func(ctx context.Context, target routing.Target) (immutable.ReadResult, error) {
 					reply := &nativeReadReplyInto{limit: int(length), sharedSlot: shared, drainCompletion: true}
 					return reply, call(ctx, target, reply)
 				})
+			*retries = failovers
 			if err == nil {
 				consume(reply.(*nativeReadReplyInto))
 			}
 			return err
 		}
-		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, uint64(length), func(ctx context.Context, target routing.Target) error {
+		failovers, err := c.readPolicy.FirstReply(ctx, targets, &c.health, uint64(length), func(ctx context.Context, target routing.Target) error {
 			reply := nativeReadReplyInto{destination: dst[:len(dst):len(dst)], limit: int(length), sharedSlot: shared}
 			if err := call(ctx, target, &reply); err != nil {
 				return err
@@ -191,7 +210,11 @@ func (c *nativeClient) readChunk(ctx context.Context, ref NativeChunkRef, offset
 			consume(&reply)
 			return nil
 		})
+		*retries = failovers
 		return err
+	}
+	err := c.run(ctx, operation, uint64(length), &size, func(ctx context.Context, retries *int) error {
+		return c.readWithPlacement(ctx, ref, operation, retries, read)
 	})
 	if err == nil && size < uint64(length) {
 		err = io.EOF
@@ -205,16 +228,15 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 		return result, ErrInvalidArgument
 	}
 	const operation = "native_stat"
-	err := c.run(ctx, operation, 0, nil, func(ctx context.Context, retries *int) error {
-		targets, err := c.place(ctx, ref, operation)
-		if err != nil {
-			return err
-		}
+	read := func(ctx context.Context, targets []routing.Target, retries *int) error {
 		if len(targets) != 0 && targets[0].Erasure.Supported() {
-			result.Size, err = immutable.StatErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), c.callFragment(operation))
+			size, err := immutable.StatErasure(ctx, targets[0].Erasure, targets, uint64(ref.ChunkID), c.callFragment(operation))
+			if err == nil {
+				result.Size = size
+			}
 			return err
 		}
-		*retries, err = c.readPolicy.FirstReply(ctx, targets, &c.health, 0, func(ctx context.Context, target routing.Target) error {
+		failovers, err := c.readPolicy.FirstReply(ctx, targets, &c.health, 0, func(ctx context.Context, target routing.Target) error {
 			request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_STAT)
 			var reply datapb.NativeChunkReply
 			if err := c.call(ctx, target, request, &reply, operation, "stat"); err != nil {
@@ -226,7 +248,11 @@ func (c *nativeClient) StatChunk(ctx context.Context, ref NativeChunkRef) (Chunk
 			result.Size = reply.Size_
 			return nil
 		})
+		*retries = failovers
 		return err
+	}
+	err := c.run(ctx, operation, 0, nil, func(ctx context.Context, retries *int) error {
+		return c.readWithPlacement(ctx, ref, operation, retries, read)
 	})
 	return result, err
 }

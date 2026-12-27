@@ -2,6 +2,7 @@ package omnistore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"sync"
@@ -13,7 +14,50 @@ import (
 	"omnistorage/sdk/go/internal/health"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	monitorpb "omnistorage/sdk/go/internal/protocol/monitorpb"
+	"omnistorage/sdk/go/internal/routing"
 )
+
+func TestNativeReadRefreshesRouteButDoesNotRetryNotFound(t *testing.T) {
+	monitor, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { monitor.Close() })
+	state := &fakeMonitorServer{osdPort: 30001, replicaPort: 30002, thirdPort: 30003}
+	server := grpc.NewServer()
+	t.Cleanup(server.Stop)
+	monitorpb.RegisterMonitorServiceServer(server, state)
+	go server.Serve(monitor)
+	api, err := NewNative(Config{Monitors: []string{monitor.Addr().String()}, DataTransport: "tcp", MaxRetries: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var attempts, retries int
+	err = api.(*nativeClient).readWithPlacement(ctx, NativeChunkRef{PoolID: 1, ChunkID: 11}, "native_stat", &retries,
+		func(_ context.Context, targets []routing.Target, failovers *int) error {
+			attempts++
+			if len(targets) != 3 {
+				t.Fatalf("got %d targets, want 3", len(targets))
+			}
+			*failovers = 2
+			if attempts == 1 {
+				return dataStateError("stat", -144)
+			}
+			return dataStateError("stat", -2)
+		})
+	if !errors.Is(mapWireError(err), ErrNotFound) {
+		t.Fatalf("stat after stale placement: %v", err)
+	}
+	if calls := state.calls.Load(); calls != 2 {
+		t.Fatalf("Monitor returned %d placement snapshots, want 2", calls)
+	}
+	if attempts != 2 || retries != 5 {
+		t.Fatalf("attempts=%d retries=%d, want 2 attempts and 5 retries", attempts, retries)
+	}
+}
 
 func TestNativeBackupTCPDoesNotWriteDestinationAfterReturn(t *testing.T) {
 	listen := func() net.Listener {

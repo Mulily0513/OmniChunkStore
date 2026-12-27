@@ -97,7 +97,7 @@ type OSDTreeNode struct {
 }
 
 // GetOSDTree return  osd, level and osd tree. It won't update data from etcd.
-// If a bucket contains no up child, it won't be returned.
+// Configured roots are retained even if no descendant OSD is eligible.
 func (c *Cluster) GetOSDTree(ctx context.Context, onlyUp bool, onlyIn bool) (treeMap *map[Level]*map[string]*BucketTreeNode,
 	osdNodeMap *map[string]OSDTreeNode, err error) {
 	c.osds.RwMutex.RLock()
@@ -130,9 +130,9 @@ func (c *Cluster) GetOSDTree(ctx context.Context, onlyUp bool, onlyIn bool) (tre
 	allTreeMap[Level("host")] = &hostTreeMap
 	allTreeMap[Level("osd")] = &osdTreeMap
 
+	racksTreeMap := make(map[string]*BucketTreeNode)
 	// Iterate /config/topology/hosts/, Host -> Rack.
 	if c.hosts != nil {
-		racksTreeMap := make(map[string]*BucketTreeNode)
 		for _, hostConfig := range *c.hosts {
 			if hostConfig.Level != "host" {
 				continue
@@ -152,31 +152,26 @@ func (c *Cluster) GetOSDTree(ctx context.Context, onlyUp bool, onlyIn bool) (tre
 		if len(racksTreeMap) > 0 {
 			allTreeMap[Level("rack")] = &racksTreeMap
 		}
-
-		// Iterate /config/topology/racks/, Rack -> Root.
-		if c.racks != nil {
-			rootsTreeMap := make(map[string]*BucketTreeNode)
-			for _, rackConfig := range *c.racks {
-				if rackConfig.Level != "rack" {
-					continue
-				}
-				// Only add roots which contains racks.
-				if rackTreeNode, ok := racksTreeMap[rackConfig.Name]; ok {
-					if _, ok := rootsTreeMap[rackConfig.ParentName]; !ok {
-						rootsTreeMap[rackConfig.ParentName] = &BucketTreeNode{
-							BucketName: rackConfig.ParentName,
-							Level:      "root",
-							ChildNode:  make(map[string]*BucketTreeNode),
-						}
-					}
-					rootsTreeMap[rackConfig.ParentName].ChildNode[rackConfig.Name] = rackTreeNode
+	}
+	if c.racks != nil {
+		rootsTreeMap := make(map[string]*BucketTreeNode)
+		for _, rackConfig := range *c.racks {
+			if rackConfig.Level != "rack" {
+				continue
+			}
+			if rootsTreeMap[rackConfig.ParentName] == nil {
+				rootsTreeMap[rackConfig.ParentName] = &BucketTreeNode{
+					BucketName: rackConfig.ParentName,
+					Level:      "root",
+					ChildNode:  make(map[string]*BucketTreeNode),
 				}
 			}
-			if len(rootsTreeMap) > 0 {
-				allTreeMap[Level("root")] = &rootsTreeMap
+			if rackTreeNode, ok := racksTreeMap[rackConfig.Name]; ok {
+				rootsTreeMap[rackConfig.ParentName].ChildNode[rackConfig.Name] = rackTreeNode
 			}
-
-			// Not quite necessary to parse /config/topology/root/ here. Just leave it for the future.
+		}
+		if len(rootsTreeMap) > 0 {
+			allTreeMap[Level("root")] = &rootsTreeMap
 		}
 	}
 
@@ -311,17 +306,20 @@ func flattenTree(ctx context.Context, treeMap *map[Level]*map[string]*BucketTree
 
 	tree := (*treeMap)[Level(domainLevel)]
 	if poolRoot != "" {
+		var selected map[string]*BucketTreeNode
 		for _, level := range []Level{"host", "rack", "root"} {
 			buckets := (*treeMap)[level]
 			if buckets == nil {
 				continue
 			}
 			if root := (*buckets)[poolRoot]; root != nil {
-				selected := make(map[string]*BucketTreeNode)
+				selected = make(map[string]*BucketTreeNode)
 				poolRootTraversal(ctx, root, &selected, domainLevel)
-				tree = &selected
 				break
 			}
+		}
+		if selected != nil || poolRoot != "defaultroot" {
+			tree = &selected
 		}
 	}
 

@@ -77,8 +77,11 @@ cancels logical requests, joins speculative workers, then closes the transport.
 With Backup Read disabled there is no speculative receive or extra copy.
 
 `Config.NativeRequestTimeout` is a deadline for the entire logical operation;
-`RequestTimeout` is still the transport setting, and `MaxRetries` remains the
-existing write/delete retry limit. An earlier caller deadline takes precedence.
+`RequestTimeout` is still the transport setting. Native reads and Stat use the
+same bounded `MaxRetries` budget as writes and deletes for transient failures.
+Route misses invalidate cached placement; a definitive NotFound ends the read.
+Only the first speculative attempt can launch a backup. An earlier caller
+deadline takes precedence.
 
 Verified in personal WSL: Go SDK race suite, TCP socket test for a late losing
 reply and immediate destination reuse, and RDMA-enabled SDK build/unit tests.
@@ -209,7 +212,10 @@ seal neither transfers records nor advances the placement epoch.
 
 The Monitor stores an immutable transition candidate in the same fenced
 etcd transaction as the PG configuration. It validates target width,
-shard availability and failure domains before staging. The source is the
+shard availability and failure domains before staging. Initial placement and
+migration use the same topology scope: `defaultroot` means the whole cluster
+when no bucket by that name is configured. A configured root never falls back
+to other OSDs when all its descendants are unavailable. The source is the
 unchanged active layout, and each seal acknowledgement must match its
 epoch, shard, ordered members and reporting OSD. Progress is monotonic and
 survives Monitor leader replacement. Seal evidence by itself cannot publish

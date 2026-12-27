@@ -170,18 +170,12 @@ func (c *Cluster) checkImmutableTransitionTopology(ctx context.Context, pool *Po
 	if err != nil {
 		return err
 	}
-	if pool.Root != "" {
-		found := false
-		for _, level := range []Level{"host", "rack", "root"} {
-			buckets := (*tree)[level]
-			found = found || buckets != nil && (*buckets)[pool.Root] != nil
-		}
-		if !found {
-			return EFailureDomainNeedNotSatisfied
-		}
+	domains := flattenTree(ctx, tree, nodes, pool.FailureDomain, pool.Root)
+	if len(domains) < len(pg.ImmutableTransition.Targets) {
+		return EFailureDomainNeedNotSatisfied
 	}
 	eligible := 0
-	for _, domain := range flattenTree(ctx, tree, nodes, pool.FailureDomain, pool.Root) {
+	for _, domain := range domains {
 		occupied := false
 		for _, node := range domain.members {
 			if !listContain(pg.ImmutableTransition.Targets, int(node.id)) || pg.CoreIndex >= node.shards {

@@ -214,7 +214,7 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	fenced := client.WithFence("/test/transition-leader", revision)
 	state := New(fenced, nil)
 	sources := []int{3, 1, 2}
-	initial := &PoolConfig{Poolid: 2, Name: "immutable", PGSize: 3, PGCount: 1, FailureDomain: "host", Mode: msg.PoolMode_IMMUTABLE,
+	initial := &PoolConfig{Poolid: 2, Name: "immutable", PGSize: 3, PGCount: 1, FailureDomain: "host", Root: "defaultroot", Mode: msg.PoolMode_IMMUTABLE,
 		PoolPgMap: PoolPGsConfig{Version: 1, PgMap: map[string]PGConfig{"0": {Version: 1, PgState: PgActive, OsdList: sources}}},
 	}
 	if err := state.commitPool(ctx, initial); err != nil {
