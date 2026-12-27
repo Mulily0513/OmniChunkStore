@@ -5,9 +5,11 @@ package sdk_e2e
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"math/rand"
+	"net"
 	"os"
 	"sort"
 	"strconv"
@@ -93,6 +95,62 @@ func perfOSDCPU(t *testing.T) time.Duration {
 	return time.Duration(ticks) * time.Second / time.Duration(frequency)
 }
 
+type perfBdevBytes struct {
+	Read  uint64 `json:"bytes_read"`
+	Write uint64 `json:"bytes_written"`
+}
+
+func perfBdevSnapshot(t *testing.T, sockets []string) []perfBdevBytes {
+	t.Helper()
+	if len(sockets) == 0 {
+		return nil
+	}
+	result := make([]perfBdevBytes, len(sockets))
+	for index, socket := range sockets {
+		value, err := perfBdevStat(socket)
+		if err != nil {
+			t.Fatalf("SPDK iostat on %s: %v", socket, err)
+		}
+		result[index] = value
+	}
+	return result
+}
+
+func perfBdevStat(socket string) (perfBdevBytes, error) {
+	conn, err := net.DialTimeout("unix", socket, time.Second)
+	if err != nil {
+		return perfBdevBytes{}, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return perfBdevBytes{}, err
+	}
+	if _, err := fmt.Fprintln(conn, `{"jsonrpc":"2.0","id":1,"method":"bdev_get_iostat"}`); err != nil {
+		return perfBdevBytes{}, err
+	}
+	var reply struct {
+		ID     int             `json:"id"`
+		Error  json.RawMessage `json:"error"`
+		Result struct {
+			Bdevs []struct {
+				Read  *uint64 `json:"bytes_read"`
+				Write *uint64 `json:"bytes_written"`
+			} `json:"bdevs"`
+		} `json:"result"`
+	}
+	if err := json.NewDecoder(conn).Decode(&reply); err != nil {
+		return perfBdevBytes{}, err
+	}
+	if reply.ID != 1 || len(reply.Error) != 0 || len(reply.Result.Bdevs) != 1 {
+		return perfBdevBytes{}, fmt.Errorf("expected one bdev on an isolated OSD: id=%d bdevs=%d RPC error=%s", reply.ID, len(reply.Result.Bdevs), reply.Error)
+	}
+	stats := reply.Result.Bdevs[0]
+	if stats.Read == nil || stats.Write == nil {
+		return perfBdevBytes{}, fmt.Errorf("missing byte counters in SPDK result")
+	}
+	return perfBdevBytes{Read: *stats.Read, Write: *stats.Write}, nil
+}
+
 func TestImmutablePerformanceMatrix(t *testing.T) {
 	if os.Getenv("OMNISTORE_IMMUTABLE_PERF") != "1" {
 		t.Skip("requires a dedicated immutable benchmark pool")
@@ -138,6 +196,17 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20,
 		BackupRead: omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
 	var registry *prometheus.Registry
+	var bdevSockets []string
+	if raw := os.Getenv("OMNISTORE_IMMUTABLE_PERF_SPDK_SOCKETS"); raw != "" {
+		seen := make(map[string]bool)
+		for _, socket := range strings.Split(raw, ",") {
+			if socket == "" || seen[socket] {
+				t.Fatalf("invalid or duplicate SPDK socket: %q", socket)
+			}
+			seen[socket] = true
+			bdevSockets = append(bdevSockets, socket)
+		}
+	}
 	if os.Getenv("OMNISTORE_IMMUTABLE_PERF_TCP_WIRE") == "1" {
 		if cfg.DataTransport != "tcp" || hedgeBudget != 0 {
 			t.Fatal("TCP_WIRE requires explicit TCP and disabled Backup Read (no outstanding speculative replies at measurement boundaries)")
@@ -193,13 +262,18 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 					run := func(limit time.Duration, report bool) {
 						var samples []time.Duration
 						var elapsed, cleanup, sdkCPU, osdCPU time.Duration
+						var bdevTotal perfBdevBytes
+						var sockets []string
+						if report {
+							sockets = bdevSockets
+						}
 						for count := 0; count < operations && (count == 0 || limit == 0 || elapsed < limit); {
 							size := batchSize
 							if remaining := operations - count; remaining < size {
 								size = remaining
 							}
 							batch, active, removed, sdkUsed, osdUsed := runPerfBatch(t, ctx, client, pool, payload, targets, workload,
-								random, count, size, workers)
+								random, count, size, workers, sockets, &bdevTotal)
 							if report {
 								samples = append(samples, batch...)
 							}
@@ -209,6 +283,12 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 						}
 						if report {
 							reportPerf(t, workload, samples, elapsed, cleanup, sdkCPU, osdCPU)
+							if len(sockets) > 0 {
+								logicalBytes := uint64(len(samples)) * uint64(workload.size)
+								t.Logf("spdk_bdev_read_bytes=%d spdk_bdev_write_bytes=%d logical_bytes=%d spdk_read_amp=%.5f spdk_write_amp=%.5f",
+									bdevTotal.Read, bdevTotal.Write, logicalBytes,
+									float64(bdevTotal.Read)/float64(logicalBytes), float64(bdevTotal.Write)/float64(logicalBytes))
+							}
 						}
 					}
 					if warmup > 0 {
@@ -266,7 +346,7 @@ func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) 
 }
 
 func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
-	random *rand.Rand, base, size, workers int) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
+	random *rand.Rand, base, size, workers int, bdevSockets []string, bdevTotal *perfBdevBytes) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
 	t.Helper()
 	references := make([]omnistore.NativeChunkRef, size)
 	offsets := make([]uint32, size)
@@ -320,6 +400,7 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 		}(worker)
 	}
 	ready.Wait()
+	bdevStart := perfBdevSnapshot(t, bdevSockets)
 	osdStart := perfOSDCPU(t)
 	cpuStart := perfCPU(t)
 	started := time.Now()
@@ -328,6 +409,14 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 	elapsed := time.Since(started)
 	cpu := perfCPU(t) - cpuStart
 	osdCPU := perfOSDCPU(t) - osdStart
+	for index, after := range perfBdevSnapshot(t, bdevSockets) {
+		before := bdevStart[index]
+		if after.Read < before.Read || after.Write < before.Write {
+			t.Fatalf("SPDK counters reset on %s: before=%+v after=%+v", bdevSockets[index], before, after)
+		}
+		bdevTotal.Read += after.Read - before.Read
+		bdevTotal.Write += after.Write - before.Write
+	}
 	var cleanup time.Duration
 	if workload.write {
 		started := time.Now()
