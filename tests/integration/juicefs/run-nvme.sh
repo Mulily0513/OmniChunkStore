@@ -64,12 +64,14 @@ write_files:
     content: |
       #!/usr/bin/env bash
       set -euo pipefail
+      ulimit -c 0
+      exec >/dev/console 2>&1
       trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
       mkdir /mnt/payload /lab
       mount -o ro /dev/disk/by-label/JUICEFS_LAB /mnt/payload
       cp -a /mnt/payload/. /lab/
       bash /lab/guest.sh
-      echo JUICEFS_RDMA_NVME_E2E_PASS >/dev/console
+      echo JUICEFS_RDMA_NVME_E2E_PASS
 runcmd:
   - [/usr/local/bin/run-juicefs-lab]
 CLOUD
@@ -80,8 +82,8 @@ cloud-localds seed.img user-data meta-data
   -drive file=guest.qcow2,if=virtio,format=qcow2 \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
   -drive file=lab.iso,if=virtio,format=raw,readonly=on \
-  -nic user,model=e1000 "${disks[@]}" | tee guest-console.log
+  -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log
 tr -d '\r' < guest-console.log > guest-results.log
-grep -F '[juicefs] FUSE passed' guest-results.log
-grep -F '[juicefs] Gateway passed' guest-results.log
+grep -xF '[juicefs] FUSE passed' guest-results.log
+grep -xF '[juicefs] Gateway passed' guest-results.log
 grep -xF JUICEFS_RDMA_NVME_E2E_PASS guest-results.log

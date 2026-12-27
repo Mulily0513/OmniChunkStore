@@ -56,7 +56,7 @@ jobs:
           free -mh
           ls -l /dev/kvm
           sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
           make -C OmniChunkStore integration SUITE=juicefs JUICEFS_BACKEND=rdma-nvme \
             JUICEFS_NVME_WORK_DIR="$RUNNER_TEMP/juicefs-nvme"
 
