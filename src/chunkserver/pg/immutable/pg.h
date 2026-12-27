@@ -64,10 +64,11 @@ private:
     int record(const std::string&, osd::immutable_record*, ChunkID) const;
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*, ChunkID) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
-    void write_payload(const std::string&, std::string_view, completion, dma_buffer = {});
+    void write_payload(const std::string&, std::string_view, completion, dma_buffer = {}, std::string_view = {});
     void read_verified(const std::string&, osd::immutable_record, checksum::range,
                        std::function<void(int, dma_buffer)>);
-    void put_native(const std::string&, const osd::native_chunk_request&, const msg::rpc_payload*, completion);
+    void put_native(const std::string&, const osd::native_chunk_request&, osd::native_chunk_request::Operation,
+                    const msg::rpc_payload*, completion);
     void commit_native(const std::string&, const osd::native_chunk_request&, completion);
     uint32_t record_format() const {
         return erasure() ? erasure_record_format : quorum() ? quorum_record_format : native_record_format;
@@ -75,6 +76,8 @@ private:
     bool accepts_fragment(const osd::ec_fragment&, uint64_t size) const;
     size_t certificate_size() const { return erasure() ? members().size() : 2; }
     void remove(const std::string&, completion, ChunkID);
+    int reclaim_fence(const std::string&) const;
+    void reclaim(const std::string&, const osd::native_chunk_request&, completion);
     template<class Mutation>
     void mutate(const std::string& name, completion, Mutation&&);
     void read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offset, uint64_t length,

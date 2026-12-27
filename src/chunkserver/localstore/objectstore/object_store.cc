@@ -144,6 +144,7 @@ struct object_delete_ctx {
   omnistore_blob blob;
   object_store::container* hashtable;
   uint64_t submit_tick{0};
+  int delete_error{};
 };
 
 static void observe_delete_backend(const object_delete_ctx* ctx, int result) {
@@ -170,7 +171,7 @@ void object_store::write(std::string object_name,
 }
 
 void object_store::write_staged(std::string object_name, char* buf, uint64_t len,
-                                object_rw_complete cb_fn, void* arg) {
+                                object_rw_complete cb_fn, void* arg, std::string_view staging_id) {
   if (len == 0 || len > blob_size) { cb_fn(arg, -EINVAL); return; }
   auto it = table.find(object_name);
   omnistore_blob blob;
@@ -186,13 +187,13 @@ void object_store::write_staged(std::string object_name, char* buf, uint64_t len
     observability::observe_stage("write", "blob_pool_hit", 0, 0);
   } else {
     // Preserve the fully allocated create/open path when the pool is empty.
-    create_blob(std::move(object_name), 0, buf, len, std::move(cb_fn), arg, false, true);
+    create_blob(std::move(object_name), 0, buf, len, std::move(cb_fn), arg, false, true, staging_id);
     return;
   }
 
   const auto started = spdk_get_ticks();
   object_xattr xattr{.shard_id = shard_id, .pg = pg, .obj_name = object_name,
-                     .logical_size = static_cast<uint32_t>(len)};
+                     .logical_size = static_cast<uint32_t>(len), .staging_id = std::string(staging_id)};
   int rc = xattr.blob_set_xattr(blob.blob);
   observability::observe_stage("write", "metadata_staged", elapsed_us_since(started), rc);
   if (rc) {
@@ -637,8 +638,13 @@ void object_store::delete_complete(void *arg, int objerrno) {
   if (objerrno) {
     SPDK_ERRLOG("object_name:%s delete failed:%s\n",
         ctx->object_name.c_str(), spdk_strerror(objerrno));
-    ctx->cb_fn(ctx->arg, objerrno);
-    delete ctx;
+    ctx->delete_error = objerrno;
+    spdk_bs_open_blob(ctx->bs, ctx->blob.blobid, [](void* arg, spdk_blob* blob, int rc) {
+      std::unique_ptr<object_delete_ctx> ctx(static_cast<object_delete_ctx*>(arg));
+      auto it = ctx->hashtable->find(ctx->object_name);
+      if (!rc && it != ctx->hashtable->end()) it->second.origin.blob = blob;
+      ctx->cb_fn(ctx->arg, rc ? rc : ctx->delete_error);
+    }, ctx);
     return;
   }
 
@@ -690,7 +696,7 @@ void object_store::readwrite(std::string object_name,
 
 void object_store::create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
-                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write)
+                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write, std::string_view staging_id)
 {
   struct blob_create_ctx *ctx = new blob_create_ctx();
   ctx->is_read = is_read;
@@ -704,7 +710,7 @@ void object_store::create_blob(std::string object_name,
   ctx->arg = arg;
   uint32_t shard_id = core_sharded::get_core_sharded().this_shard_id();
   ctx->shard_id = shard_id;
-  ctx->xattr = object_xattr{.shard_id = shard_id, .pg = pg, .obj_name = object_name};
+  ctx->xattr = object_xattr{.shard_id = shard_id, .pg = pg, .obj_name = object_name, .staging_id = std::string(staging_id)};
   if (!is_read) {
       const auto end_offset = std::min<uint64_t>(offset + len, object_store::blob_size);
       ctx->xattr.logical_size = static_cast<uint32_t>(end_offset);
@@ -738,7 +744,7 @@ void object_store::create_blob(std::string object_name,
       opts.num_clusters = object_store::blob_cluster;
       opts.thin_provision = false;
       opts.use_extent_table = false;
-      opts.xattrs.count = object_xattr::xattr_count;
+      opts.xattrs.count = ctx->xattr.attribute_count();
       opts.xattrs.names = (char**)object_xattr::xattr_names;
       opts.xattrs.ctx = &(ctx->xattr);
       opts.xattrs.get_value = object_xattr::get_xattr_value; // 异步操作，create结束后自动 set xattr
@@ -1185,6 +1191,11 @@ void object_store::stop(object_rw_complete cb_fn, void* arg) {
   }
   struct blob_stop_ctx* ctx = new blob_stop_ctx();
 
+  for (auto it = table.begin(); it != table.end();) {
+    if (!it->second.origin.blob && !it->second.recover.blob) table.erase(it++);
+    else ++it;
+  }
+
   if (table.empty()) {
     cb_fn(arg, 0);
     delete ctx;
@@ -1276,6 +1287,7 @@ void object_store::destroy(object_rw_complete cb_fn, void* arg) {
 int object_store::get_xattr(const std::string& name, const char* key, std::string_view& out) const {
     const auto it = table.find(name);
     if (it == table.end()) return -ENOENT;
+    if (!it->second.origin.blob) return -EIO;
     const void* value = nullptr;
     size_t length = 0;
     if (spdk_blob_get_xattr_value(it->second.origin.blob, key, &value, &length)) return -ENODATA;

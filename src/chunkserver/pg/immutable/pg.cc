@@ -20,6 +20,13 @@ std::string native_key(ChunkID id) {
     return std::string(reinterpret_cast<const char*>(&id), sizeof(id));
 }
 
+constexpr size_t attempt_id_size = 16;
+constexpr uint32_t owned_record_format_offset = 3;
+
+std::string attempt_key(const std::string& name, const std::string& owner) {
+    return name + owner;
+}
+
 bool valid_certificate(const google::protobuf::RepeatedField<int32_t>& prepared,
                        const google::protobuf::RepeatedField<int32_t>& members, size_t count) {
     if (static_cast<size_t>(prepared.size()) != count) return false;
@@ -54,7 +61,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
             std::memcpy(&id, key.data(), sizeof(id));
             id = be64toh(id);
             osd::immutable_record value;
-            if (!record(key, &value, id) && value.state() == osd::immutable_record::COMMITTED)
+            if (!live_record(key, _config.epoch(), &value, id) && value.state() == osd::immutable_record::COMMITTED)
                 _committed.insert(id);
             return 0;
         });
@@ -106,7 +113,9 @@ int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd
     std::memcpy(&expected, value.data() + value.size() - sizeof(expected), sizeof(expected));
     value.remove_suffix(sizeof(expected));
     if (checksum::crc32c(value) != le32toh(expected) || !out->ParseFromArray(value.data(), value.size()) ||
-        out->format() != format || out->epoch() != epoch || out->chunk_id() != id) return -EILSEQ;
+        out->format() != (out->attempt_id().empty() ? format : format + owned_record_format_offset) ||
+        out->epoch() != epoch || out->chunk_id() != id ||
+        (!out->attempt_id().empty() && out->attempt_id().size() != attempt_id_size)) return -EILSEQ;
     const bool committed = out->state() == osd::immutable_record::COMMITTED;
     const bool deleted = out->state() == osd::immutable_record::DELETED;
     const bool erasure = format == erasure_record_format;
@@ -159,7 +168,7 @@ void pg::persist(const std::string& name, const osd::immutable_record& record, c
       });
 }
 
-void pg::write_payload(const std::string& name, std::string_view data, completion done, dma_buffer payload) {
+void pg::write_payload(const std::string& name, std::string_view data, completion done, dma_buffer payload, std::string_view owner) {
     const auto logical_size = std::max<size_t>(1, data.size());
     const auto io_size = utils::align_up<size_t>(logical_size, object_store::unit_size);
     const bool borrowed = payload && payload.data() == data.data() && io_size <= payload.capacity() &&
@@ -183,7 +192,7 @@ void pg::write_payload(const std::string& name, std::string_view data, completio
           payload = {};
           if (rc) return done(rc);
           storage_flush(self->_shard, std::move(done));
-      }, nullptr);
+      }, nullptr, owner);
 }
 
 void pg::read_verified(const std::string& name, osd::immutable_record value, checksum::range range,
@@ -205,11 +214,11 @@ void pg::read_verified(const std::string& name, osd::immutable_record value, che
 }
 
 void pg::put_native(const std::string& name, const osd::native_chunk_request& request,
-                    const msg::rpc_payload* external, completion done) {
+                    osd::native_chunk_request::Operation op, const msg::rpc_payload* external, completion done) {
     const auto id = request.chunk_id();
     using operation = osd::native_chunk_request;
-    const bool repair = request.operation() == operation::REPAIR;
-    const bool prepare = repair || request.operation() == operation::PREPARE;
+    const bool repair = op == operation::REPAIR;
+    const bool prepare = repair || op == operation::PREPARE;
     const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
     if (repair && (bytes.size() != request.length() ||
         !valid_certificate(request.prepared_osds(), members(), certificate_size())))
@@ -218,17 +227,24 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
     const auto rc = record(name, &value, id);
     if (!rc) {
         if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
-        if (!prepare || value.size() != bytes.size() || value.crc32c_le() != request.crc32c_le() ||
+        if ((!prepare && request.attempt_id().empty()) || value.attempt_id() != request.attempt_id() ||
+            value.size() != bytes.size() || value.crc32c_le() != request.crc32c_le() ||
             (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
         if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
         if (!repair) return done(0);
         if (!erasure()) return commit_native(name, request, std::move(done));
-    } else if (rc != -ENOENT && !(repair && rc == -ENODATA)) return done(rc == -ENODATA ? -EILSEQ : rc);
+    } else if (rc == -ENODATA) {
+        std::string_view owner;
+        const auto ownership = _objects.get_xattr(name, "staging_id", owner);
+        if (ownership != 0 && ownership != -ENODATA) return done(ownership);
+        if (owner != request.attempt_id()) return done(-EEXIST);
+        if (owner.empty() && !repair) return done(-EILSEQ);
+    } else if (rc != -ENOENT) return done(rc);
     if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
     value.Clear();
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
-    value.set_format(record_format());
+    value.set_format(record_format() + (request.attempt_id().empty() ? 0 : owned_record_format_offset));
     value.set_state(repair ? osd::immutable_record::COMMITTED :
                     prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
     if (repair) {
@@ -237,12 +253,13 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
     }
     value.set_size(bytes.size());
     value.set_crc32c_le(request.crc32c_le());
+    value.set_attempt_id(request.attempt_id());
     if (erasure()) *value.mutable_fragment() = request.fragment();
     write_payload(name, bytes,
       [self = shared_from_this(), name, value = std::move(value), done = std::move(done)](int result) mutable {
         if (result) return done(result);
         self->persist(name, value, std::move(done));
-      }, external && external->dma_owner ? *external->dma_owner : dma_buffer{});
+      }, external && external->dma_owner ? *external->dma_owner : dma_buffer{}, request.attempt_id());
 }
 
 void pg::commit_native(const std::string& name, const osd::native_chunk_request& request, completion done) {
@@ -251,13 +268,62 @@ void pg::commit_native(const std::string& name, const osd::native_chunk_request&
     osd::immutable_record value;
     if (const auto rc = record(name, &value, request.chunk_id())) return done(rc);
     if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
-    if (value.size() != request.length() || value.crc32c_le() != request.crc32c_le() ||
+    if (value.attempt_id() != request.attempt_id() || value.size() != request.length() || value.crc32c_le() != request.crc32c_le() ||
         (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
     if (value.state() == osd::immutable_record::COMMITTED) return done(0);
     value.set_state(osd::immutable_record::COMMITTED);
     *value.mutable_prepared_osds() = prepared;
     std::sort(value.mutable_prepared_osds()->begin(), value.mutable_prepared_osds()->end());
     persist(name, value, std::move(done));
+}
+
+int pg::reclaim_fence(const std::string& key) const {
+    std::string_view value;
+    const auto rc = _objects.get_xattr(key, "immutable_reclaimed", value);
+    if (rc) return rc;
+    return value == "1" ? 0 : -EILSEQ;
+}
+
+void pg::reclaim(const std::string& name, const osd::native_chunk_request& request, completion done) {
+    const auto id = request.chunk_id();
+    const auto key = attempt_key(name, request.attempt_id());
+    osd::immutable_record value;
+    const auto rc = record(name, &value, id);
+    bool owned = !rc && value.attempt_id() == request.attempt_id();
+    if (rc == -ENODATA) {
+        std::string_view owner;
+        const auto ownership = _objects.get_xattr(name, "staging_id", owner);
+        if (ownership || owner.size() != attempt_id_size) return done(ownership == -ENODATA || !ownership ? -EILSEQ : ownership);
+        owned = owner == request.attempt_id();
+    } else if (rc && rc != -ENOENT) return done(rc);
+    auto reclaimed = [self = shared_from_this(), name, id,
+        owned,
+        done = std::move(done)](int result) mutable {
+        if (result) { self->freeze(); return done(result); }
+        if (owned) return self->_objects.delete_object(name,
+            [self, id, done = std::move(done)](void*, int result) mutable {
+                if (result) { self->freeze(); return done(result); }
+                storage_flush(self->_shard, [self, id, done = std::move(done)](int result) mutable {
+                    if (result) self->freeze();
+                    else self->_committed.erase(id);
+                    done(result);
+                });
+            }, nullptr);
+        done(0);
+    };
+    const auto fenced = reclaim_fence(key);
+    if (!fenced) return _objects.release_payload(key, std::move(reclaimed));
+    if (fenced != -ENOENT && fenced != -ENODATA) return reclaimed(fenced);
+    auto persist_fence = [self = shared_from_this(), key, reclaimed = std::move(reclaimed)](int result) mutable {
+        if (result) return reclaimed(result);
+        self->_objects.persist_xattr(key, "immutable_reclaimed", "1",
+            [self, key, reclaimed = std::move(reclaimed)](int result) mutable {
+                if (result) return reclaimed(result);
+                self->_objects.release_payload(key, std::move(reclaimed));
+            });
+    };
+    if (fenced == -ENOENT) return write_payload(key, {}, std::move(persist_fence));
+    persist_fence(0);
 }
 
 void pg::remove(const std::string& name, completion done, ChunkID id) {
@@ -296,6 +362,10 @@ int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_reco
     if (const auto rc = status(epoch)) return rc;
     if (_mutations.contains(name)) return -EAGAIN;
     const auto rc = record(name, value, id);
+    if (!rc && !value->attempt_id().empty()) {
+        const auto fenced = reclaim_fence(attempt_key(name, value->attempt_id()));
+        if (fenced != -ENOENT) return fenced == 0 || fenced == -ENODATA ? -ENOENT : fenced;
+    }
     if (rc == -ENODATA || (!rc && value->state() != osd::immutable_record::LIVE &&
                                   value->state() != osd::immutable_record::COMMITTED)) return -ENOENT;
     return rc;
@@ -331,6 +401,7 @@ void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offs
     if (erasure()) {
         *response->mutable_fragment() = value.fragment();
         response->set_size(value.size());
+        response->set_attempt_id(value.attempt_id());
     }
     if (!range.length) return finish(0);
     ++_readers[name];
@@ -365,12 +436,22 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     using operation = osd::native_chunk_request;
     auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
     const auto id = request->chunk_id();
-    const auto op = request->operation();
+    auto op = request->operation();
+    bool owned = true;
+    switch (op) {
+    case operation::OWNED_PUT: op = operation::PUT; break;
+    case operation::OWNED_PREPARE: op = operation::PREPARE; break;
+    case operation::OWNED_COMMIT: op = operation::COMMIT; break;
+    case operation::OWNED_REPAIR: op = operation::REPAIR; break;
+    case operation::RECLAIM: break;
+    default: owned = false; break;
+    }
     const bool writes_payload = op == operation::PUT || op == operation::PREPARE || op == operation::REPAIR;
     const bool supplies_certificate = op == operation::COMMIT || op == operation::REPAIR;
     const bool fragment_write = erasure() && (writes_payload || op == operation::COMMIT) && op != operation::PUT;
     auto external = msg::rpc_controller::take_request_bytes(controller);
-    if (!id || fragment_write != request->has_fragment() ||
+    if (!id || (owned ? request->attempt_id().size() != attempt_id_size : !request->attempt_id().empty()) ||
+        fragment_write != request->has_fragment() ||
         (external && (!writes_payload || !request->data().empty() ||
                              external->field_number != operation::kDataFieldNumber)) ||
         (!writes_payload && !request->data().empty()) ||
@@ -381,7 +462,7 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     if (const auto rc = status(request->epoch())) return finish(rc);
     if (request->target_osd() != _node) return finish(-EAGAIN);
     const bool verify_only = op == operation::VERIFY_FRAGMENT;
-    const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE || verify_only;
+    const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE || op == operation::RECLAIM || verify_only;
     if (request->ec_access_version() != (erasure() && access ? _config.erasure().version() : 0))
         return finish(-ENOTSUP);
     if (((quorum() || erasure()) && op == operation::PUT) || (verify_only && !erasure()) ||
@@ -402,9 +483,14 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         }
         return finish(rc);
     }
-    if (!writes_payload && op != operation::COMMIT && op != operation::DELETE) return finish(-EINVAL);
+    if (!writes_payload && op != operation::COMMIT && op != operation::DELETE && op != operation::RECLAIM) return finish(-EINVAL);
     mutate(name, std::move(finish), [this, request, id, op, writes_payload, external = std::move(external)](const auto& key, completion complete) {
-        if (writes_payload) return put_native(key, *request, external.get(), std::move(complete));
+        if (op == operation::RECLAIM) return reclaim(key, *request, std::move(complete));
+        if (!request->attempt_id().empty()) {
+            const auto rc = reclaim_fence(attempt_key(key, request->attempt_id()));
+            if (rc != -ENOENT) return complete(rc == 0 || rc == -ENODATA ? -ESTALE : rc);
+        }
+        if (writes_payload) return put_native(key, *request, op, external.get(), std::move(complete));
         if (op == operation::COMMIT) return commit_native(key, *request, std::move(complete));
         remove(key, std::move(complete), id);
     });

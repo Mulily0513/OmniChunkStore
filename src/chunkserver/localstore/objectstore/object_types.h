@@ -32,13 +32,16 @@ inline std::optional<std::string> read_object_xattr(spdk_blob* blob, const char*
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
 struct object_xattr {
-    constexpr static char *xattr_names[] = {"type", "shard", "pg", "name", "size"};
+    constexpr static char *xattr_names[] = {"type", "shard", "pg", "name", "size", "staging_id"};
     constexpr static size_t xattr_count = SPDK_COUNTOF(xattr_names);
     constexpr static blob_type type = blob_type::object;
     uint32_t shard_id;
     std::string pg;
     std::string obj_name;
     uint32_t logical_size{0};
+    std::string staging_id{};
+
+    size_t attribute_count() const { return xattr_count - staging_id.empty(); }
 
     static std::optional<object_xattr> parse_xattr(spdk_blob* blob) {
         auto shard = read_blob_shard(blob);
@@ -82,6 +85,10 @@ struct object_xattr {
             *value = &(ctx->logical_size);
             *value_len = sizeof(ctx->logical_size);
             return;
+        } else if (!strcmp("staging_id", name)) {
+            *value = ctx->staging_id.data();
+            *value_len = ctx->staging_id.size();
+            return;
         }
         *value = NULL;
         *value_len = 0;
@@ -90,12 +97,16 @@ struct object_xattr {
     int blob_set_xattr(struct spdk_blob *blob) {
         // Change a pooled blob's type last. On allocation failure it remains
         // a free blob, never an object with missing name/placement metadata.
-        for (size_t i = 1; i < xattr_count; ++i) {
+        for (size_t i = 1; i < attribute_count(); ++i) {
             const void* value = nullptr;
             size_t length = 0;
             get_xattr_value(this, xattr_names[i], &value, &length);
             int rc = spdk_blob_set_xattr(blob, xattr_names[i], value, length);
             if (rc) return rc;
+        }
+        if (staging_id.empty()) {
+            const auto rc = spdk_blob_remove_xattr(blob, "staging_id");
+            if (rc && rc != -ENOENT) return rc;
         }
         return spdk_blob_set_xattr(blob, "type", &type, sizeof(type));
     }

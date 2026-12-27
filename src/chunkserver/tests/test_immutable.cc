@@ -255,6 +255,7 @@ struct fixture {
     size_t range_index{};
     size_t counted_read{};
     size_t native_stage{};
+    size_t reclaim_stage{};
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     spdk_bdev_io_stat before{}, after{};
     std::shared_ptr<repair_channel> ec_target, ec_source;
@@ -492,9 +493,61 @@ struct fixture {
 
     void check_absent_native_stale() {
         check(native_reply.state() == -ESTALE, "absent ID tombstone rejects late first PUT", native_reply.state());
-        native_request.set_chunk_id(2);
-        inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
-        native_next();
+        owned_reclaim_step();
+    }
+
+    void owned_reclaim_step() {
+        using operation = osd::native_chunk_request;
+        using step = std::tuple<operation::Operation, char, int>;
+        static constexpr step cases[] = {
+            {operation::RECLAIM, 'a', 0},
+            {operation::OWNED_PUT, 'a', -ESTALE},
+            {operation::OWNED_PUT, 'b', 0},
+            {operation::OWNED_PUT, 'b', 0},
+            {operation::OWNED_PUT, 'c', -EEXIST},
+            {operation::RECLAIM, 'a', 0},
+            {operation::READ, 0, 0},
+            {operation::RECLAIM, 'b', 0},
+            {operation::RECLAIM, 'b', 0},
+            {operation::STAT, 0, -ENOENT},
+            {operation::OWNED_PUT, 'b', -ESTALE},
+            {operation::OWNED_PUT, 'c', 0},
+            {operation::READ, 0, 0},
+            {operation::OWNED_PUT, 'd', -EIO},
+            {operation::OWNED_PUT, 'e', -EEXIST},
+            {operation::RECLAIM, 'e', 0},
+            {operation::RECLAIM, 'd', 0},
+            {operation::OWNED_PUT, 'd', -ESTALE},
+            {operation::OWNED_PUT, 'f', 0},
+        };
+        if (reclaim_stage == std::size(cases)) {
+            set_native_put();
+            native_request.clear_attempt_id();
+            native_request.set_chunk_id(2);
+            inject(SPDK_BDEV_IO_TYPE_FLUSH, 1);
+            return native_next();
+        }
+        const auto [op, owner, expected] = cases[reclaim_stage++];
+        native_request.set_chunk_id(reclaim_stage <= 13 ? 101 : 102);
+        native_request.set_operation(op);
+        native_request.set_attempt_id(owner ? std::string(16, owner) : std::string{});
+        native_request.clear_data();
+        native_request.clear_crc32c_le();
+        native_request.clear_length();
+        if (op == operation::OWNED_PUT) {
+            native_request.set_data(std::string(5, owner));
+            native_request.set_crc32c_le(encode(native_request.data()));
+            if (expected == -EIO) inject(SPDK_BDEV_IO_TYPE_WRITE, 1);
+        } else if (op == operation::READ) native_request.set_length(5);
+        native_reply.Clear();
+        pg->native(&native_request, &native_reply, google::protobuf::NewCallback(+[](fixture* self, int result) {
+            check(self->native_reply.state() == result, "owned write and conditional reclaim", self->native_reply.state());
+            if (self->native_request.operation() == operation::READ) {
+                const auto owner = self->reclaim_stage == 7 ? 'b' : 'c';
+                check(self->native_reply.data() == std::string(5, owner), "reclaim preserves foreign payload");
+            }
+            self->owned_reclaim_step();
+        }, this, expected), nullptr);
     }
 
     void test_native_metadata(metadata_fault fault, uint64_t partition) {

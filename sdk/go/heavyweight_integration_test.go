@@ -389,6 +389,81 @@ func TestLiveMutableCachedLeaderFailover(t *testing.T) {
 	}
 }
 
+func TestLiveReclaimWriteAttempt(t *testing.T) {
+	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
+	if monitor == "" || os.Getenv("OMNISTORE_RECLAIM_TEST") != "1" {
+		t.Skip("requires an isolated write attempt test pool")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if err != nil || pool == 0 {
+		t.Fatal("requires a dedicated pool ID")
+	}
+	public, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	client := public.(NativeIntentClient)
+	sdk := public.(*nativeClient)
+	probeID := ^ChunkID(0)
+	for {
+		sdk.base.routing.Invalidate(pool)
+		targets, readyErr := sdk.place(ctx, NativeChunkRef{PoolID: pool, ChunkID: probeID}, "native_stat")
+		for _, target := range targets {
+			probe := immutable.NativeRequest(target, uint64(probeID), datapb.NativeChunkRequest_STAT)
+			var reply datapb.NativeChunkReply
+			if err := sdk.call(ctx, target, probe, &reply, "native_stat", "stat"); reply.GetState() != -int32(syscall.ENOENT) {
+				readyErr = fmt.Errorf("OSD %d: expected NotFound from a ready PG, got %v", target.OSDID, err)
+				break
+			}
+		}
+		if readyErr == nil && len(targets) == 3 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("placement did not become ready on all three OSDs: %v", readyErr)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	var recorded NativeWriteAttempt
+	payload := bytes.Repeat([]byte("owned attempt"), 1025)
+	ref, err := client.PutChunkWithIntent(ctx, pool, payload, func(_ context.Context, attempt NativeWriteAttempt) error {
+		if attempt.AttemptID == ([16]byte{}) {
+			return errors.New("registered attempt has no identity")
+		}
+		recorded = attempt
+		return nil
+	})
+	if err != nil || ref != recorded.Ref {
+		t.Fatalf("write or journal mismatch: ref=%v, err=%v", ref, err)
+	}
+	legacy := recorded
+	legacy.AttemptID = [16]byte{}
+	if err := client.ReclaimChunkAttempt(ctx, legacy); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("unowned journal entry: %v", err)
+	}
+	foreign := recorded
+	foreign.AttemptID[0] ^= 0xff
+	if err := client.ReclaimChunkAttempt(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, len(payload))
+	if n, err := client.ReadAt(ctx, ref, 0, buffer); err != nil || n != len(payload) || !bytes.Equal(buffer, payload) {
+		t.Fatalf("foreign reclaim affected the data: bytes=%d, err=%v", n, err)
+	}
+	for retry := 0; retry < 2; retry++ {
+		if err := client.ReclaimChunkAttempt(ctx, recorded); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := client.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("owned data remained visible after reclaim: %v", err)
+	}
+}
+
 func testLiveMutablePool(t *testing.T, ctx context.Context, client Client, ref ChunkRef) {
 	t.Helper()
 	payload := []byte("mutable raft write")

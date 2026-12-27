@@ -76,7 +76,7 @@ public:
   // Stage payload bytes without syncing the object's xattrs. The caller owns
   // per-object exclusion and the subsequent data and metadata flushes.
   void write_staged(std::string object_name, char* buf, uint64_t len,
-                    object_rw_complete cb_fn, void* arg);
+                    object_rw_complete cb_fn, void* arg, std::string_view staging_id = {});
 
   void delete_object(std::string object_name,
                      object_rw_complete cb_fn, void* arg);
@@ -151,7 +151,8 @@ private:
                      object_rw_complete cb_fn, void* arg, bool is_read);
   void create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
-                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write = false);
+                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write = false,
+                     std::string_view staging_id = {});
 
   static void blob_readwrite(object_store* mgr,
                        struct spdk_blob *blob, struct spdk_io_channel * channel,

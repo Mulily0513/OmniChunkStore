@@ -2,6 +2,7 @@ package omnistore
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"math"
@@ -20,8 +21,9 @@ type NativeWriteAttempt struct {
 	PGID  uint64
 	Epoch uint64
 	// OSDIDs records the original replica set followed by zero padding.
-	OSDIDs  [3]int32
-	Erasure NativeErasureAttempt
+	OSDIDs    [3]int32
+	Erasure   NativeErasureAttempt
+	AttemptID [16]byte
 }
 
 type NativeErasureAttempt struct {
@@ -73,9 +75,15 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 			return c.place(ctx, NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(id)}, operation)
 		}
 		var registerAttempt func(context.Context, uint64, []routing.Target) error
+		var attemptID []byte
 		if register != nil {
 			registerAttempt = func(ctx context.Context, id uint64, targets []routing.Target) error {
-				return register(ctx, writeAttempt(ChunkID(id), targets))
+				attempt := writeAttempt(ChunkID(id), targets)
+				if _, err := rand.Read(attempt.AttemptID[:]); err != nil {
+					return err
+				}
+				attemptID = attempt.AttemptID[:]
+				return register(ctx, attempt)
 			}
 		}
 		var prepare sync.Once
@@ -87,10 +95,22 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 		}()
 		id, count, err := immutable.WriteOnce(ctx, poolID, data, c.base.attempts, c.ids.Next, resolve, registerAttempt,
 			func(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest) error {
+				commit := request.Operation == datapb.NativeChunkRequest_COMMIT
+				if register != nil {
+					request.AttemptId = attemptID
+					switch request.Operation {
+					case datapb.NativeChunkRequest_PUT:
+						request.Operation = datapb.NativeChunkRequest_OWNED_PUT
+					case datapb.NativeChunkRequest_PREPARE:
+						request.Operation = datapb.NativeChunkRequest_OWNED_PREPARE
+					case datapb.NativeChunkRequest_COMMIT:
+						request.Operation = datapb.NativeChunkRequest_OWNED_COMMIT
+					}
+				}
 				if request.Fragment != nil {
 					return c.writeFragment(ctx, target, request, operation)
 				}
-				if request.Operation == datapb.NativeChunkRequest_COMMIT {
+				if commit {
 					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "commit")
 				}
 				prepare.Do(func() {
@@ -139,7 +159,7 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 func (c *nativeClient) writeFragment(ctx context.Context, target routing.Target, request *datapb.NativeChunkRequest, operation string) error {
 	wire := "commit"
 	var payload transport.PreparedPayload
-	if request.Operation == datapb.NativeChunkRequest_PREPARE {
+	if request.Operation == datapb.NativeChunkRequest_PREPARE || request.Operation == datapb.NativeChunkRequest_OWNED_PREPARE {
 		wire = "put"
 		payload = c.base.transport.PreparePayload(request.Data)
 		if payload != nil {
@@ -180,7 +200,7 @@ func (attempt NativeWriteAttempt) checkPlacement(targets []routing.Target) error
 		return fmt.Errorf("write attempt %d placement has changed: %w", attempt.Ref.ChunkID, ErrConflict)
 	}
 	if targets[0].Erasure.Supported() {
-		if expected := writeAttempt(attempt.Ref.ChunkID, targets); attempt != expected {
+		if expected := writeAttempt(attempt.Ref.ChunkID, targets); attempt.Erasure != expected.Erasure || attempt.OSDIDs != expected.OSDIDs {
 			return fmt.Errorf("write attempt %d EC slots have changed: %w", attempt.Ref.ChunkID, ErrConflict)
 		}
 		return nil
@@ -210,28 +230,34 @@ func (c *nativeClient) DeleteChunk(ctx context.Context, ref NativeChunkRef) erro
 }
 
 func (c *nativeClient) ReclaimChunkAttempt(ctx context.Context, attempt NativeWriteAttempt) error {
-	if attempt.Epoch != immutable.Epoch {
+	if attempt.Epoch != immutable.Epoch || attempt.AttemptID == ([16]byte{}) {
 		return ErrInvalidArgument
 	}
-	return c.deleteChunk(ctx, attempt.Ref, attempt.checkPlacement)
+	return c.deleteChunk(ctx, attempt.Ref, &attempt)
 }
 
-func (c *nativeClient) deleteChunk(ctx context.Context, ref NativeChunkRef, check func([]routing.Target) error) error {
+func (c *nativeClient) deleteChunk(ctx context.Context, ref NativeChunkRef, attempt *NativeWriteAttempt) error {
 	if !validNativeRef(ref) {
 		return ErrInvalidArgument
 	}
-	const operation = "native_delete"
+	operation, op := "native_delete", datapb.NativeChunkRequest_DELETE
+	if attempt != nil {
+		operation, op = "native_reclaim", datapb.NativeChunkRequest_RECLAIM
+	}
 	return c.run(ctx, operation, 0, nil, func(ctx context.Context, retries *int) error {
 		made := 0
 		err := transport.DoWithPolicy(ctx, c.base.attempts, immutable.RetryNative, func(ctx context.Context) error {
 			made++
 			targets, err := c.place(ctx, ref, operation)
-			if err == nil && check != nil {
-				err = check(targets)
+			if err == nil && attempt != nil {
+				err = attempt.checkPlacement(targets)
 			}
 			if err == nil {
 				err = immutable.ReplicateNative(ctx, targets, func(ctx context.Context, target routing.Target) error {
-					request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_DELETE)
+					request := immutable.NativeRequest(target, uint64(ref.ChunkID), op)
+					if attempt != nil {
+						request.AttemptId = attempt.AttemptID[:]
+					}
 					return c.call(ctx, target, request, &datapb.NativeChunkReply{}, operation, "delete")
 				})
 			}

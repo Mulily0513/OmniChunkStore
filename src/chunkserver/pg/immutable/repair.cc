@@ -111,6 +111,7 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
                       const auto payload_size = bytes ? bytes->size : call.output.data().size();
                       if (remote.slot() == slot && remote.layout_version() == local.layout_version() &&
                           remote.original_size() == local.original_size() && remote.content_id() == local.content_id() &&
+                          call.output.attempt_id() == self->anchor.attempt_id() &&
                           call.output.size() == self->anchor.size() && payload_size == self->anchor.size() &&
                           (!bytes || (bytes->field_number == osd::native_chunk_reply::kDataFieldNumber && call.output.data().empty()))) {
                           self->slots[self->count] = slot;
@@ -142,6 +143,10 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
         if (rc) return finish(rc);
         auto request = probe;
         request.set_operation(osd::native_chunk_request::REPAIR);
+        if (!anchor.attempt_id().empty()) {
+            request.set_operation(osd::native_chunk_request::OWNED_REPAIR);
+            request.set_attempt_id(anchor.attempt_id());
+        }
         request.clear_ec_access_version();
         request.set_length(size);
         request.set_crc32c_le(size ? checksum::encode(std::string_view(payload.data(), size)) : std::string{});
@@ -248,6 +253,10 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
                 if (result) return finish(result);
                 if (self->_frozen || !self->_committed.contains(probe.chunk_id())) return finish(-EAGAIN);
                 probe.set_operation(request::REPAIR);
+                if (!value.attempt_id().empty()) {
+                    probe.set_operation(request::OWNED_REPAIR);
+                    probe.set_attempt_id(value.attempt_id());
+                }
                 probe.set_length(value.size());
                 probe.set_crc32c_le(std::move(*value.mutable_crc32c_le()));
                 probe.mutable_prepared_osds()->Swap(value.mutable_prepared_osds());

@@ -42,6 +42,7 @@ message immutable_record {
     fixed64 chunk_id = 9;
     repeated int32 prepared_osds = 10;
     ec_fragment fragment = 11;
+    bytes attempt_id = 12;
 }
 
 message write_cmd {

@@ -11,7 +11,7 @@
 | Monitor | Owns authoritative Pool, PG and OSD topology plus persistent ChunkID ranges. The current Immutable membership is fixed; health state is not a write quorum. |
 | Immutable PG | Validates identity, local membership, epoch, and checksums; flushes data before the LIVE record and persists DELETED before releasing data clusters. A tombstone blocks late writes. |
 | LocalStore | Owns blob and metadata durability. Local restart recovers object indexes; it is not a distributed repair protocol. |
-| JuiceFS | Registers write attempts in metadata before send and publishes successful refs through its own COW metadata. GC retains abandoned attempts without durable ownership proof. Page leases are transferred to cache owners when supported. |
+| JuiceFS | Registers write identity and placement before send and publishes successful refs through its own COW metadata. GC fences publication before conditionally reclaiming attempts; entries without durable ownership proof are retained. Page leases are transferred to cache owners when supported. |
 
 ## Implementation gates
 
@@ -256,8 +256,9 @@ interpret a fragment as an entire chunk or delete it accidentally.
 The SDK must register the complete ordered placement before fanout, and the
 legacy three-slot replication intent is unchanged. EC intents retain the
 layout version and up to ten ordered OSD IDs; a changed slot prevents SDK
-reclaim. Placement matching alone does not prove ownership of a failed
-attempt: the caller must fence publication before reclaiming its orphan.
+reclaim. A durable attempt identity is required in addition to matching
+placement. See [Immutable replication](immutable-replication.md) for the
+conditional reclaim protocol and caller-side publication fence.
 
 With SDK metrics registered, `omnistore_sdk_stage_duration_seconds` reports
 `ec_encode` for each codec invocation on the write path and `ec_decode` only

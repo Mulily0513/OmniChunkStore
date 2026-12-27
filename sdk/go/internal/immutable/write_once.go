@@ -26,7 +26,8 @@ type AbandonedID struct {
 func NativeRequest(target routing.Target, chunkID uint64, op datapb.NativeChunkRequest_Operation) *datapb.NativeChunkRequest {
 	request := &datapb.NativeChunkRequest{PoolId: target.PoolID, PgId: target.PGID,
 		ChunkId: chunkID, Epoch: Epoch, TargetOsd: target.OSDID, Operation: op}
-	if target.Erasure.Supported() && (op == datapb.NativeChunkRequest_READ || op == datapb.NativeChunkRequest_STAT || op == datapb.NativeChunkRequest_DELETE) {
+	if target.Erasure.Supported() && (op == datapb.NativeChunkRequest_READ || op == datapb.NativeChunkRequest_STAT ||
+		op == datapb.NativeChunkRequest_DELETE || op == datapb.NativeChunkRequest_RECLAIM) {
 		request.EcAccessVersion = ec.LayoutVersion
 	}
 	return request

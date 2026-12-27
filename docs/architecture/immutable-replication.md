@@ -20,13 +20,37 @@ callback after valid placement is resolved and before any replica PUT. It calls
 it once per fresh attempt ID, including retry IDs. The callback must return
 success only after durable registration. If registration fails or its outcome is
 unknown, that call stops without submitting the attempt or allocating another ID.
-The returned reference still requires every configured replica to acknowledge durably.
+The returned reference still requires the configured durable write protocol.
 
-`ReclaimChunkAttempt` compares the recorded pool, PG, epoch and exact OSD set with
-the placement used for DELETE. A mismatch fails without sending DELETE. The
-application must first fence publication in its authoritative metadata and must
-not reclaim an adopted or conflicted ID. The SDK guard is not a journal, an
-authorization check, or a replacement for that transaction.
+Each registered attempt carries a random 128-bit identity before fanout.
+`ReclaimChunkAttempt` rejects records without it and compares the journaled
+pool, PG, epoch and exact placement before sending RECLAIM to all members.
+For EC, placement comparison also preserves exact slot order. The application
+must first fence publication in its authoritative metadata and must not reclaim
+an adopted attempt. The attempt identity is not an authentication credential.
+
+Under the per-Chunk mutation fence, each OSD persists a marker specific to
+the Chunk ID and attempt identity, then releases matching payload. A missing
+or foreign payload does not cause a Chunk-wide tombstone: only the named
+attempt is fenced. The staged blob carries the identity even if the final
+record has not been persisted. Legacy staged blobs without proof are not
+deleted. Owned PUT/PREPARE/COMMIT/REPAIR check the marker, including after OSD
+restart. Ordinary Delete for published references keeps its Chunk-wide
+tombstone semantics. Recovery drops a journal entry only after all slots ACK.
+
+Upgrade all OSDs before using the owned write path. Its dedicated opcodes
+cannot silently become legacy writes on an older OSD. New OSDs still read
+legacy records, but owned records use new format numbers; downgrading an OSD
+after owned writes is not supported. Fences are retained on disk until safe
+retirement is defined; they do not keep payload extents allocated after ACK.
+
+`test_immutable` covers a late owned PUT, repeated reclaim, a foreign owner's
+same-ID payload and an injected payload I/O failure before the final record.
+`TestLiveReclaimWriteAttempt` passed against three OSDs with 3/3, 3/2 and EC(2,1)
+over TCP and file-backed SPDK io_uring in WSL. The live test rejects an unowned
+journal entry, reads the data after a foreign reclaim, and verifies NotFound
+after two reclaims of the correct attempt. It does not restart the OSDs or
+inject faults during a reclaim.
 
 A linearizable etcd read supplies the current watermark's value and revision;
 the 65,536-ID reservation commits only if both that revision and the Monitor
