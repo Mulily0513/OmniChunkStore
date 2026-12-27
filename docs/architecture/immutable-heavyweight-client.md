@@ -372,6 +372,14 @@ map before restart. A separate 3/3 run moved `[1,2,3]` to `[1,2,4]` and back
 to `[1,2,3]` at epochs 1, 2 and 3. The same SDK checked the bytes, tombstone
 and new writes and deletes after each publication and after all OSDs restarted.
 
+The same planned replacement and corruption check passed for EC(4,2) with
+seven test OSDs and EC(8,2) with eleven on WSL TCP + SPDK `io_uring`. The
+new OSD first rejected a corrupted fragment, then returned the original
+encoded bytes with the original slot index after repair and after all OSDs
+and the Monitor restarted. Direct RPCs checked the replacement OSD rather
+than relying on SDK fallback. This verifies payload corruption and planned
+replacement, not recovery from permanent loss before source retirement.
+
 Heartbeat timestamps are volatile. A Monitor restart preserves a down OSD's
 persisted in/out membership and starts one normal auto-out grace interval
 for it. That grace does not mark the OSD up; fresh heartbeats are required.
@@ -712,6 +720,7 @@ excludes batch cleanup but includes the active workload's write latency.
 | Replication(3,3) | 4534.5 | 848.6 | 50.89 | 58.20 | 3.00587 |
 | Replication(3,2) | 4501.8 | 881.2 | 57.51 | 68.17 | 2.94770 |
 | EC(4,2) | 1731.6 | 1254.2 | 44.27 | 54.05 | 1.51760 |
+| EC(8,2) | 1384.0 | 1216.9 | 49.79 | 61.21 | 1.27932 |
 
 An initial 8 GiB device hit a BlobStore allocation error during the write
 case. The passing runs above used 32 GiB sparse devices so the test could
