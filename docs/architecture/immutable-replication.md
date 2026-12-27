@@ -56,6 +56,19 @@ each slot returns NotFound and rejects replayed owned mutations. This exercises
 crash after acknowledgement, not power loss or a crash between fence
 persistence and payload release.
 
+An independent 3/3 TCP + SPDK io_uring test killed OSD 1 at the successful
+fence-persistence callback, before calling payload release, using a debugger
+attached only to the isolated OSD. The original request did not report success.
+After restarting the same disk, the durable fence hid the abandoned data from
+READ and rejected its replayed owned PUT before any cleanup retry. Retrying
+reclaim succeeded; all three OSDs then rejected replays. Run
+`TestLiveReclaimWriteAttempt` with `OMNISTORE_RECLAIM_TEST_INTERRUPTED=start`
+while the fault injector is armed, then with `resume` and
+`OMNISTORE_RECLAIM_TEST_CRASHED_OSD` using the same journal and disks. The WSL
+runner and debugger trace are in the sibling cache directory
+`.cache/heavy-client-v2.8AvhiK/reclaim-mid-crash.4HDTlN/`. This is process
+failure after a successful flush, not a power-loss test.
+
 A linearizable etcd read supplies the current watermark's value and revision;
 the 65,536-ID reservation commits only if both that revision and the Monitor
 election fence still match. No range is returned on an uncertain commit; a

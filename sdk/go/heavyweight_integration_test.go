@@ -435,13 +435,23 @@ func TestLiveReclaimWriteAttempt(t *testing.T) {
 	var recorded NativeWriteAttempt
 	payload := bytes.Repeat([]byte("owned attempt"), 1025)
 	journalPath := os.Getenv("OMNISTORE_RECLAIM_TEST_JOURNAL")
-	if os.Getenv("OMNISTORE_RECLAIM_TEST_RESTARTED") == "1" {
+	interrupted := os.Getenv("OMNISTORE_RECLAIM_TEST_INTERRUPTED")
+	if interrupted != "" && interrupted != "start" && interrupted != "resume" {
+		t.Fatal("interruption phase must be start or resume")
+	}
+	if interrupted == "resume" || os.Getenv("OMNISTORE_RECLAIM_TEST_RESTARTED") == "1" {
 		data, err := os.ReadFile(journalPath)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := json.Unmarshal(data, &recorded); err != nil || recorded.Ref.PoolID != pool {
 			t.Fatalf("unexpected recovered journal: pool=%d, err=%v", recorded.Ref.PoolID, err)
+		}
+		if interrupted == "resume" {
+			verifyInterruptedReclaim(t, ctx, sdk, recorded, payload)
+			if err := client.ReclaimChunkAttempt(ctx, recorded); err != nil {
+				t.Fatalf("resume interrupted reclaim: %v", err)
+			}
 		}
 		verifyLiveReclaimFence(t, ctx, sdk, recorded, payload)
 		return
@@ -462,6 +472,17 @@ func TestLiveReclaimWriteAttempt(t *testing.T) {
 	})
 	if err != nil || ref != recorded.Ref {
 		t.Fatalf("write or journal mismatch: ref=%v, err=%v", ref, err)
+	}
+	if interrupted == "start" {
+		if journalPath == "" {
+			t.Fatal("interruption requires an attempt journal")
+		}
+		if err := client.ReclaimChunkAttempt(ctx, recorded); err == nil {
+			t.Fatal("reclaim was acknowledged despite the injected crash")
+		} else {
+			t.Logf("reclaim was not acknowledged: %v", err)
+		}
+		return
 	}
 	legacy := recorded
 	legacy.AttemptID = [16]byte{}
@@ -485,6 +506,48 @@ func TestLiveReclaimWriteAttempt(t *testing.T) {
 	if _, err := client.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("owned data remained visible after reclaim: %v", err)
 	}
+}
+
+func verifyInterruptedReclaim(t *testing.T, ctx context.Context, sdk *nativeClient, attempt NativeWriteAttempt, payload []byte) {
+	t.Helper()
+	osd, err := strconv.ParseInt(os.Getenv("OMNISTORE_RECLAIM_TEST_CRASHED_OSD"), 10, 32)
+	if err != nil || osd <= 0 {
+		t.Fatal("set the OSD whose reclaim was interrupted")
+	}
+	targets, err := sdk.place(ctx, attempt.Ref, "native_stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attempt.checkPlacement(targets); err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range targets {
+		if target.OSDID != int32(osd) {
+			continue
+		}
+		if target.Erasure.Supported() || target.ImmutableCopies != 3 || target.ImmutableWriteAcks != 3 {
+			t.Fatal("the interrupted reclaim probe uses a 3/3 pool")
+		}
+		chunk := uint64(attempt.Ref.ChunkID)
+		read := immutable.NativeRequest(target, chunk, datapb.NativeChunkRequest_READ)
+		read.Length = uint64(len(payload))
+		var reply datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, read, &reply, "native_read", "read"); reply.GetState() != -int32(syscall.ENOENT) || len(reply.Data) != 0 {
+			t.Fatalf("persisted fence did not hide the interrupted attempt: state=%d, bytes=%d, err=%v", reply.GetState(), len(reply.Data), err)
+		}
+		write := immutable.NativeRequest(target, chunk, datapb.NativeChunkRequest_OWNED_PUT)
+		write.AttemptId = attempt.AttemptID[:]
+		write.Data = payload
+		write.Crc32CLe = make([]byte, 4)
+		binary.LittleEndian.PutUint32(write.Crc32CLe, crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli)))
+		reply.Reset()
+		if err := sdk.call(ctx, target, write, &reply, "native_put", "put"); !errors.Is(err, ErrDeleted) {
+			t.Fatalf("interrupted reclaim fence did not survive restart: %v", err)
+		}
+		t.Logf("OSD %d: durable reclaim fence survived the crash before deleting the payload", osd)
+		return
+	}
+	t.Fatalf("interrupted OSD %d not in placement", osd)
 }
 
 func verifyLiveReclaimFence(t *testing.T, ctx context.Context, sdk *nativeClient, attempt NativeWriteAttempt, payload []byte) {
