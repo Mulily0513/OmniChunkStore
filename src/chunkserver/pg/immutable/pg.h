@@ -30,6 +30,7 @@ inline constexpr size_t attempt_id_size = 16;
 inline constexpr size_t reclaim_key_size = sizeof(ChunkID) + attempt_id_size;
 
 bool valid_config(const osd::immutable_config&, int node);
+int validate_native_record(const osd::immutable_record&, uint64_t epoch, ChunkID id, uint32_t format);
 int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*,
                          uint32_t format = native_record_format);
 

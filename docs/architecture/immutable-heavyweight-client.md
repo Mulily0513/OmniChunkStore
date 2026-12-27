@@ -231,6 +231,18 @@ start a new scan and replay into an idempotent receiver; it must not reuse a
 cursor or assume the same hash-table order. This is a local source primitive,
 not a remote transfer or a proof that a target has installed the data.
 
+The merge step works on one ChunkID after complete scans have established
+which source slots lack a record. It validates the source epoch, ordered
+members, certificate and bytes. A tombstone wins across sources; a reclaim
+fence suppresses only the matching attempt and must also be carried to the
+new layout. Prepared records alone cannot become committed. A compatible
+prepared EC fragment may help reconstruct a committed chunk, but the result
+must match the original logical digest before it can be installed. The
+merged result borrows the verified source evidence; it does not mint a
+target-epoch certificate or count an installation acknowledgement. The
+receiver still has to persist the result and prove completion before the
+new layout can become visible.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the

@@ -1,6 +1,7 @@
 // Copyright (c) 2026 OmniChunkStore contributors. Licensed under Mulan PSL v2.
 #include "pg/immutable/pg.h"
 #include "pg/immutable/erasure.h"
+#include "pg/immutable/migration.h"
 #include "localstore/core/blob_manager.h"
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_types.h"
@@ -1258,9 +1259,101 @@ void start_fault_test(void* arg) {
 }
 }
 
+static void migration_merge_tests() {
+    using namespace immutable::migration;
+    using state = osd::immutable_record;
+    using action = merged_chunk::action;
+    constexpr uint64_t chunk = 42;
+    constexpr uint64_t epoch = 7;
+    osd::immutable_config source;
+    source.set_epoch(epoch);
+    source.set_format(immutable::quorum_config_format);
+    for (const auto osd : {3, 1, 2}) source.add_members(osd);
+    auto make_record = [&](state::State status, uint32_t format, std::string_view bytes, std::string_view attempt = {}) {
+        state record;
+        record.set_state(status);
+        record.set_format(attempt.empty() ? format : format + 3);
+        record.set_epoch(epoch);
+        record.set_chunk_id(chunk);
+        record.set_size(bytes.size());
+        record.set_crc32c_le(encode(bytes));
+        if (!attempt.empty()) record.set_attempt_id(attempt.data(), attempt.size());
+        return record;
+    };
+    const std::string attempt(16, 'a'), other(16, 'b');
+    auto committed = make_record(state::COMMITTED, immutable::quorum_record_format, "abc", attempt);
+    committed.add_prepared_osds(1);
+    committed.add_prepared_osds(2);
+    const auto prepared = make_record(state::PREPARED, immutable::quorum_record_format, "abc", attempt);
+    const auto deleted = make_record(state::DELETED, immutable::quorum_record_format, {});
+    std::array records{source_record{3, &prepared, "abc"}, source_record{1, &committed, "abc"}, source_record{2, nullptr, {}}};
+    merged_chunk result;
+    check(merge(source, chunk, std::span(records).first(2), {}, result) == -EINVAL,
+          "migration cannot treat a pending source as absent");
+    check(!merge(source, chunk, records, {}, result) && result.result == action::data && result.witness == &committed &&
+          result.replicated_payload == "abc", "preserve committed replica and original evidence");
+    check(!merge(source, chunk, records, std::array<std::string_view, 1>{other}, result) && result.result == action::data,
+          "foreign attempt fence does not remove committed data");
+    check(!merge(source, chunk, records, std::array<std::string_view, 1>{attempt}, result) && result.result == action::discard,
+          "matching reclaim fence wins across sources");
+    records[2].record = &deleted;
+    check(!merge(source, chunk, records, {}, result) && result.result == action::tombstone && result.witness == &deleted,
+          "delete tombstone wins across sources");
+    records[2].record = nullptr;
+    records[1].record = &prepared;
+    check(!merge(source, chunk, records, {}, result) && result.result == action::discard,
+          "prepared quorum data cannot be promoted without evidence");
+    records[1].record = &committed;
+    committed.set_prepared_osds(1, 8);
+    check(merge(source, chunk, records, {}, result) == -EILSEQ, "reject a certificate with a foreign OSD");
+    committed.set_prepared_osds(1, 2);
+    records[1].osd = 2;
+    check(merge(source, chunk, records, {}, result) == -ESTALE, "reject misrouted source evidence");
+    records[1].osd = 1;
+    const auto divergent = make_record(state::PREPARED, immutable::quorum_record_format, "abd", attempt);
+    records[0] = {3, &divergent, "abd"};
+    check(merge(source, chunk, records, {}, result) == -EILSEQ, "reject divergent checksum-valid replicas");
+
+    source.set_format(immutable::erasure_config_format);
+    auto* layout = source.mutable_erasure();
+    layout->set_data(2);
+    layout->set_parity(1);
+    layout->set_version(1);
+    auto fragment = [&](state::State status, uint32_t slot, std::string_view bytes) {
+        auto record = make_record(status, immutable::erasure_record_format, bytes);
+        auto* info = record.mutable_fragment();
+        info->set_slot(slot);
+        info->set_layout_version(1);
+        info->set_original_size(3);
+        info->set_content_id(sample_identity.data(), sample_identity.size());
+        if (status == state::COMMITTED) for (const auto osd : {1, 2, 3}) record.add_prepared_osds(osd);
+        return record;
+    };
+    const auto data0 = fragment(state::COMMITTED, 0, "\x01\x02");
+    const auto parity = fragment(state::PREPARED, 2, "\x8f\x01");
+    records = {source_record{3, &data0, "\x01\x02"}, source_record{1, nullptr, {}}, source_record{2, &parity, "\x8f\x01"}};
+    check(!merge(source, chunk, records, {}, result) && result.fragment_count == 2 && result.witness == &data0,
+          "EC prepared fragment may support reconstruction only with committed witness");
+    std::array<char, 2> output{};
+    check(!materialize_fragment(*layout, result, 1, output) && output == std::array<char, 2>{3, 0},
+          "reconstruct and verify target data slot");
+    check(!materialize_fragment(*layout, result, 2, output) && std::string_view(output.data(), output.size()) == "\x8f\x01",
+          "verify existing target parity when only K source slots remain");
+    const auto bad_parity = fragment(state::PREPARED, 2, "\x8f\x02");
+    records[2] = {2, &bad_parity, "\x8f\x02"};
+    check(!merge(source, chunk, records, {}, result), "fragment CRC alone cannot authenticate whole EC chunk");
+    output = {'x', 'y'};
+    check(materialize_fragment(*layout, result, 1, output) == -EILSEQ && output == std::array<char, 2>{'x', 'y'},
+          "whole-chunk digest rejects checksum-valid corruption without releasing destination bytes");
+    records[2] = {2, nullptr, {}};
+    check(merge(source, chunk, records, {}, result) == -ENODATA,
+          "committed EC chunk with fewer than K fragments blocks migration");
+}
+
 int main(int argc, char** argv) {
     checksum_tests();
     erasure_reconstruction_tests();
+    migration_merge_tests();
     osd::immutable_config config;
     config.set_epoch(1);
     config.add_members(1);

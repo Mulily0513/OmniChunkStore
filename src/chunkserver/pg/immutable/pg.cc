@@ -106,20 +106,24 @@ std::optional<ChunkID> pg::next_repair_candidate(ChunkID after) const {
 }
 
 int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd::immutable_record* out, uint32_t format) {
-    if ((format != native_record_format && format != quorum_record_format && format != erasure_record_format) ||
-        !id || value.size() <= sizeof(uint32_t) || value.size() > 4096) return -EILSEQ;
+    if (value.size() <= sizeof(uint32_t) || value.size() > 4096) return -EILSEQ;
     uint32_t expected;
     std::memcpy(&expected, value.data() + value.size() - sizeof(expected), sizeof(expected));
     value.remove_suffix(sizeof(expected));
-    if (checksum::crc32c(value) != le32toh(expected) || !out->ParseFromArray(value.data(), value.size()) ||
-        out->format() != (out->attempt_id().empty() ? format : format + owned_record_format_offset) ||
-        out->epoch() != epoch || out->chunk_id() != id ||
-        (!out->attempt_id().empty() && out->attempt_id().size() != attempt_id_size)) return -EILSEQ;
-    const bool committed = out->state() == osd::immutable_record::COMMITTED;
-    const bool deleted = out->state() == osd::immutable_record::DELETED;
+    if (checksum::crc32c(value) != le32toh(expected) || !out->ParseFromArray(value.data(), value.size())) return -EILSEQ;
+    return validate_native_record(*out, epoch, id, format);
+}
+
+int validate_native_record(const osd::immutable_record& record, uint64_t epoch, ChunkID id, uint32_t format) {
+    if ((format != native_record_format && format != quorum_record_format && format != erasure_record_format) || !id ||
+        record.format() != (record.attempt_id().empty() ? format : format + owned_record_format_offset) ||
+        record.epoch() != epoch || record.chunk_id() != id ||
+        (!record.attempt_id().empty() && record.attempt_id().size() != attempt_id_size)) return -EILSEQ;
+    const bool committed = record.state() == osd::immutable_record::COMMITTED;
+    const bool deleted = record.state() == osd::immutable_record::DELETED;
     const bool erasure = format == erasure_record_format;
-    const auto& prepared = out->prepared_osds();
-    if (out->has_fragment() != (erasure && !deleted)) return -EILSEQ;
+    const auto& prepared = record.prepared_osds();
+    if (record.has_fragment() != (erasure && !deleted)) return -EILSEQ;
     if (committed) {
         const auto count = prepared.size();
         if ((erasure ? (count != 3 && count != 6 && count != 10) : count != 2) || prepared[0] <= 0 ||
@@ -127,11 +131,11 @@ int decode_native_record(std::string_view value, uint64_t epoch, ChunkID id, osd
             std::adjacent_find(prepared.begin(), prepared.end()) != prepared.end()) return -EILSEQ;
     } else if (!prepared.empty()) return -EILSEQ;
     if (deleted)
-        return !out->size() && out->crc32c_le().empty() ? 0 : -EILSEQ;
-    const bool valid_state = (format == native_record_format && out->state() == osd::immutable_record::LIVE) ||
-        (format != native_record_format && (out->state() == osd::immutable_record::PREPARED || committed));
-    return valid_state && out->size() <= checksum::max_size &&
-        out->crc32c_le().size() == checksum::encoded_size(out->size()) ? 0 : -EILSEQ;
+        return !record.size() && record.crc32c_le().empty() ? 0 : -EILSEQ;
+    const bool valid_state = (format == native_record_format && record.state() == osd::immutable_record::LIVE) ||
+        (format != native_record_format && (record.state() == osd::immutable_record::PREPARED || committed));
+    return valid_state && record.size() <= checksum::max_size &&
+        record.crc32c_le().size() == checksum::encoded_size(record.size()) ? 0 : -EILSEQ;
 }
 
 int pg::record(const std::string& name, osd::immutable_record* out, ChunkID id) const {
