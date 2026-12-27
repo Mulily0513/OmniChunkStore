@@ -315,12 +315,21 @@ struct controlplane_test {
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == -1, "immutable Raft membership proof acknowledged");
             pg->clear_confirmed_membership_index();
-            pg->set_placement_epoch(2);
+            pg->set_placement_epoch(0);
             placement.process_pg_map(map);
-            require(placement._pools.at(1).applied == -1, "immutable epoch advanced without a durable transition");
+            require(placement._pools.at(1).applied == -1, "immutable map accepted a missing epoch");
             pg->set_placement_epoch(1);
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == 1, "valid fixed map not applied after rejecting remap");
+            {
+                controlplane unrelated;
+                unrelated._id = 7;
+                pg->set_placement_epoch(2);
+                unrelated.process_pg_map(map);
+                require(unrelated._pools.at(1).applied == 1 && unrelated._observed_pgs.empty() && unrelated._creating.empty(),
+                        "unrelated OSD must accept a migrated map without creating a replica");
+                pg->set_placement_epoch(1);
+            }
             (*map.mutable_poolid_pgmapversion())[1] = 2;
             placement._id = 2;
             pg->set_seal_source(true);

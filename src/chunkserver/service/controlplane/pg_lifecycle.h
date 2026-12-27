@@ -36,6 +36,8 @@ public:
                         std::vector<int32_t> members, std::optional<pg::migration_grant>, pm_complete done);
     void stage_migration(uint64_t pool, uint64_t pg, uint32_t shard, std::vector<int32_t> sources,
                          pg::migration_grant, pg::storage_policy, bool activate, pm_complete done);
+    void select_migrated(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch, std::vector<int32_t> members,
+                         pg::storage_policy, pm_complete done);
     int refresh_pg_peer_endpoints(
       uint64_t pool_id,
       uint64_t pg_id,
@@ -43,7 +45,8 @@ public:
       std::vector<pg::osd_info_t> osds,
       pm_complete&& cb_fn,
       void *arg,
-      pg::storage_policy policy = pg::storage_policy::mutable_raft);
+      pg::storage_policy policy = pg::storage_policy::mutable_raft,
+      uint64_t epoch = pg::fixed_placement_epoch);
 
 
     pg_manager& local(uint32_t shard) { return *_managers.at(shard); }

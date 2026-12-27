@@ -118,6 +118,7 @@ private:
     void process_pg_map(const msg::GetPgMapResponse&);
     bool process_osd_map(const msg::GetOsdMapResponse&);
     void reconcile_pg(int pool, const msg::PGInfo&, pg::storage_policy);
+    void select_migrated_pg(int pool, const msg::PGInfo&, pg::storage_policy, bool member);
     void seal_pg(int pool, const msg::PGInfo&, const pg::pg_info_type*);
     void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
                            std::vector<pg::osd_info_t> peers, pg::storage_policy, callback done);

@@ -22,6 +22,7 @@
 #include <optional>
 #include <map>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 namespace runtime::memory { class dma_buffer_pool; }
@@ -88,11 +89,13 @@ private:
                         const std::vector<int32_t>& members, std::optional<pg::migration_grant>, pm_complete done);
     void stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
                          pg::migration_grant, pg::storage_policy, bool activate, pm_complete);
+    int select_migrated(uint64_t pool, uint64_t pg, uint64_t epoch, std::span<const int32_t> members,
+                        pg::storage_policy, std::optional<uint64_t> previous_generation, uint64_t generation);
     int poll_migration();
     void stop_migrations(std::function<void()>);
     void read_migration(const osd::migration_read_request&, osd::migration_read_reply&, std::function<void(int)>);
     int refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t pg, const std::vector<pg::osd_info_t>&,
-                               pg::storage_policy);
+                               pg::storage_policy, uint64_t epoch);
     void change_membership(routed_shard target, uint64_t pool, uint64_t pg,
                            const std::vector<pg::osd_info_t>&, utils::context*);
     void collect_recovered(recovery_map&);

@@ -274,14 +274,14 @@ int pg_lifecycle::active_partition(uint64_t pool, uint64_t pg, pm_complete&& don
 
 int pg_lifecycle::refresh_pg_peer_endpoints(uint64_t pool, uint64_t pg, uint32_t shard,
                                             std::vector<pg::osd_info_t> osds, pm_complete&& done, void* arg,
-                                            pg::storage_policy policy) {
+                                            pg::storage_policy policy, uint64_t epoch) {
     if (const auto rc = check_active(); rc) return done(arg, rc), rc;
     if (shard >= _managers.size()) return done(arg, -EINVAL), -EINVAL;
     const auto target = find({pool, pg});
     if (!target || target->shard != shard) return done(arg, err::PG_NOT_FOUND), err::PG_NOT_FOUND;
     const auto finish = track(std::move(done), arg);
-    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, osds = std::move(osds), finish, policy] {
-        finish(nullptr, local(target).refresh_peer_endpoints(target, pool, pg, osds, policy));
+    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, osds = std::move(osds), finish, policy, epoch] {
+        finish(nullptr, local(target).refresh_peer_endpoints(target, pool, pg, osds, policy, epoch));
     });
     if (rc) finish(nullptr, rc);
     return rc;
@@ -311,6 +311,36 @@ void pg_lifecycle::stage_migration(uint64_t pool, uint64_t pg, uint32_t shard, s
     const auto rc = _shard.invoke_on(shard, [this, pool, pg, shard, sources = std::move(sources), grant = std::move(grant),
                                            policy, activate, finish]() mutable {
         local(shard).stage_migration(pool, pg, std::move(sources), std::move(grant), policy, activate, finish);
+    });
+    if (rc) finish(nullptr, rc);
+}
+
+void pg_lifecycle::select_migrated(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch,
+                                  std::vector<int32_t> members, pg::storage_policy policy, pm_complete done) {
+    if (const auto rc = check_active(); rc) return done(nullptr, rc);
+    if (shard >= _managers.size()) return done(nullptr, -EINVAL);
+    const pg_key key{pool, pg};
+    const auto pos = _routes.find(key);
+    const auto previous = find(key);
+    if (pos != _routes.end() && (!previous || previous->shard != shard)) return done(nullptr, -ESTALE);
+    if (!previous && members.empty()) return done(nullptr, 0);
+
+    const auto generation = _next_generation++;
+    const bool remove = members.empty();
+    _routes.try_emplace(key, route{{shard, generation}}).first->second.creating = true;
+    const auto finish = track([this, key, previous, remove, shard, generation, done = std::move(done)](void*, int rc) {
+        if ((!rc && remove) || (rc && !previous)) _routes.erase(key);
+        else {
+            auto& entry = _routes.at(key);
+            if (!rc) entry.target = {shard, generation};
+            entry.creating = false;
+        }
+        done(nullptr, rc);
+    }, nullptr);
+    const auto rc = _shard.invoke_on(shard, [this, key, shard, epoch, members = std::move(members),
+                                           policy, previous, generation, finish] {
+        finish(nullptr, local(shard).select_migrated(key.first, key.second, epoch, members, policy,
+            previous ? std::optional(previous->generation) : std::nullopt, generation));
     });
     if (rc) finish(nullptr, rc);
 }

@@ -77,5 +77,6 @@ struct pg_info_type {
     uint32_t shard{};
     bool immutable{};
     storage_policy policy{storage_policy::mutable_raft};
+    uint64_t placement_epoch{};
 };
 }

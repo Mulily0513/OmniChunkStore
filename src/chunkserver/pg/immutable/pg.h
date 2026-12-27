@@ -5,6 +5,7 @@
 #include "localstore/objectstore/object_store.h"
 #include "runtime/memory/dma_buffer_pool.h"
 #include "transport/generated/internal_osd.pb.h"
+#include <algorithm>
 #include <map>
 #include <memory>
 #include <optional>
@@ -88,6 +89,12 @@ public:
     void freeze();
     void on_freeze(std::function<void()> handler);
     const auto& members() const { return _config.members(); }
+    uint64_t placement_epoch() const { return _config.epoch(); }
+    bool retired() const { return !_retirement_proof.empty(); }
+    bool matches_activated(uint64_t epoch, std::span<const int32_t> layout, ::pg::storage_policy policy) const {
+        return activated() && !_frozen && _config_sync == config_sync::durable && epoch == placement_epoch() &&
+               policy == storage_policy() && std::equal(layout.begin(), layout.end(), members().begin(), members().end());
+    }
     bool matches(const std::vector<::pg::osd_info_t>& members) const;
     std::optional<ChunkID> next_repair_candidate(ChunkID after) const;
     using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;

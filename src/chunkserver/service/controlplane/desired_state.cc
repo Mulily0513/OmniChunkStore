@@ -234,16 +234,28 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     const bool exists = local != nullptr;
     const bool remapped = (info.state() & pg_remapped) != 0;
     const bool immutable = info.mode() == msg::IMMUTABLE;
+    const auto epoch = info.placement_epoch();
     if (immutable && (remapped || info.newosdid_size() || info.confirmed_membership_index() ||
-        info.placement_epoch() > ::pg::fixed_placement_epoch)) {
+        !epoch)) {
         _pools.at(pool).failed = true;
         return;
     }
     const bool current_member = has_member(info.osdid(), _id);
+    if (immutable && local && (!local->immutable || local->placement_epoch > epoch)) {
+        _pools.at(pool).failed = true;
+        return;
+    }
+    if (immutable && epoch > ::pg::fixed_placement_epoch) {
+        if (local && local->version > info.version()) {
+            _pools.at(pool).failed = true;
+            return;
+        }
+        if ((current_member && (!local || local->placement_epoch != epoch)) || (!current_member && local))
+            return select_migrated_pg(pool, info, policy, current_member);
+    }
     if (info.has_migration_work()) {
         const auto& work = info.migration_work();
         const auto& targets = work.target_members();
-        const auto epoch = info.placement_epoch();
         if (!immutable || !epoch || work.target_epoch() <= epoch || work.target_epoch() - epoch != 1 ||
             work.permit().size() != 32 || targets.size() != info.osdid_size() ||
             std::any_of(targets.begin(), targets.end(), [](int id) { return id <= 0; }) ||
@@ -296,7 +308,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     const bool change_membership = remapped && current_member && exists;
     const auto& applied_members = change_membership ? info.newosdid() : info.osdid();
     pg::pg_info_type target{pg, info.version(), true, {applied_members.begin(), applied_members.end()},
-                            info.coreindex(), immutable, policy};
+                            info.coreindex(), immutable, policy, epoch};
     auto done = [this, pool, pg, target = std::move(target)](int rc) mutable {
         post([this, pool, pg, target = std::move(target), rc]() mutable {
             --_pg_operations;
@@ -313,7 +325,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     }
     if (immutable || local->immutable) {
         _pm->refresh_pg_peer_endpoints(pool, pg, info.coreindex(), std::move(*current),
-          [done = std::move(done)](void*, int rc) mutable { done(rc); }, nullptr, policy);
+          [done = std::move(done)](void*, int rc) mutable { done(rc); }, nullptr, policy, epoch);
         return;
     }
 
@@ -348,11 +360,40 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
       }, nullptr);
 }
 
+void controlplane::select_migrated_pg(int pool, const msg::PGInfo& info, pg::storage_policy policy, bool member) {
+    const uint64_t pg = info.pgid();
+    std::vector<int32_t> layout;
+    if (member) layout.assign(info.osdid().begin(), info.osdid().end());
+    ++_pools.at(pool).pending;
+    ++_pg_operations;
+    _pm->select_migrated(pool, pg, info.coreindex(), info.placement_epoch(), std::move(layout), policy,
+      [this, pool, pg, info, policy, member](void*, int rc) {
+        post([this, pool, pg, info, policy, member, rc] {
+            --_pg_operations;
+            if (!rc) {
+                const auto key = std::pair<uint64_t, uint64_t>{pool, pg};
+                auto& observed = _observed_pgs[key];
+                observed = {};
+                if (member) {
+                    observed.local = ::pg::pg_info_type{pg, info.version(), !info.seal_source(),
+                        {info.osdid().begin(), info.osdid().end()}, info.coreindex(), true, policy, info.placement_epoch()};
+                } else {
+                    _observed_pgs.erase(key);
+                }
+                ++_observation_generation;
+                if (!_quiescing) reconcile_pg(pool, info, policy);
+            }
+            finish_pool(pool, rc);
+        });
+      });
+}
+
 void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_type* local) {
     const uint64_t pg = info.pgid();
     const auto epoch = info.placement_epoch();
     const auto shard = info.coreindex();
-    if (!local || !local->immutable || local->shard != shard || local->version > info.version() || !epoch ||
+    if (!local || !local->immutable || local->shard != shard || local->version > info.version() ||
+        local->placement_epoch != epoch ||
         !std::equal(local->osds.begin(), local->osds.end(), info.osdid().begin(), info.osdid().end())) {
         _pools.at(pool).failed = true;
         return;

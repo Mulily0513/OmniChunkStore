@@ -1059,6 +1059,8 @@ struct fixture {
 
     void activate_target(std::shared_ptr<immutable::pg> staged) {
         const std::array<int32_t, 1> members{1};
+        check(!staged->matches_activated(2, members, ::pg::storage_policy::immutable_all),
+              "completed but unactivated target is not eligible for routing");
         auto config = staged->migration_source(2, members, members, ::pg::storage_policy::immutable_all);
         check(config.has_value(), "activate only the proven predecessor layout");
         const auto source = *config;
@@ -1082,6 +1084,12 @@ struct fixture {
         using operation = osd::native_chunk_request;
         check(!target->status(2) && target->status(1) == -EAGAIN, "recovered target serves only its activated epoch");
         const std::array<int32_t, 1> members{1};
+        check(pg->retired() && pg->placement_epoch() == 1, "recovered predecessor remains durably retired");
+        check(target->matches_activated(2, members, ::pg::storage_policy::immutable_all) &&
+              !target->matches_activated(3, members, ::pg::storage_policy::immutable_all) &&
+              !target->matches_activated(2, std::array<int32_t, 1>{2}, ::pg::storage_policy::immutable_all) &&
+              !target->matches_activated(2, members, ::pg::storage_policy::immutable_quorum),
+              "recovery selects only the activated epoch, membership and policy");
         const auto source = target->migration_source(2, members, members, ::pg::storage_policy::immutable_all);
         check(source.has_value(), "recover predecessor layout to replay activation acknowledgement");
         target->activate_staged(*source, std::string(32, 'x'), [](int rc) {

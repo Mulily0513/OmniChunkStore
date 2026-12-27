@@ -334,9 +334,12 @@ can carry migrated data only from an activated placement, not the initial
 one. The activation command only opens an existing staged namespace with the
 exact completion proof; it never creates an empty target. The Monitor records
 activation acknowledgements durably and independently of transfer completion.
-Targets can report again after restart by checking the same proof. They remain
-outside Shard routing until placement publication is wired, and ordinary repair
-of migrated payloads still needs a proof-aware path.
+Targets can report again after restart by checking the same proof. The Shard
+can select a published activated namespace by exact epoch, ordered membership
+and policy, without creating missing data. It can only displace a durably
+retired predecessor, and keeps that namespace on disk. Reconciliation uses the
+same selection after restart. The Monitor does not publish the new placement
+yet, and ordinary repair of migrated payloads still needs a proof-aware path.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

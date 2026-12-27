@@ -46,9 +46,9 @@ std::optional<osd::ec_layout> erasure_layout(pg::storage_policy policy) {
 }
 
 bool matches_policy(const immutable::pg& replica, const std::vector<pg::osd_info_t>& peers,
-                    pg::storage_policy policy) {
+                    pg::storage_policy policy, uint64_t epoch = pg::fixed_placement_epoch) {
     return replica.storage_policy() == policy && replica.matches(peers) &&
-           replica.status(pg::fixed_placement_epoch) == 0;
+           replica.status(epoch) == 0;
 }
 }
 
@@ -117,7 +117,7 @@ void pg_manager::collect_recovered(recovery_map& pools) {
             const auto& members = (*pg)->members();
             pools[key.first].push_back({.pg_id = key.second, .active = false,
                 .osds = {members.begin(), members.end()}, .shard = _shard_id, .immutable = true,
-                .policy = (*pg)->storage_policy()});
+                .policy = (*pg)->storage_policy(), .placement_epoch = (*pg)->placement_epoch()});
         }
     }
 }
@@ -189,6 +189,46 @@ void pg_manager::mark_target_completed(const staging_key& key, staged_entry& ent
     const auto& members = entry.replica->members();
     _events->target_completed({key.first.first, key.first.second, _shard_id, key.second,
                                {members.begin(), members.end()}, entry.activated});
+}
+
+int pg_manager::select_migrated(uint64_t pool, uint64_t pg, uint64_t epoch, std::span<const int32_t> members,
+                                ::pg::storage_policy policy, std::optional<uint64_t> previous_generation,
+                                uint64_t generation) {
+    if (!on_owner() || epoch <= ::pg::fixed_placement_epoch) return -EINVAL;
+    const pg_key key{pool, pg};
+    const auto current = _registry.find(key);
+    if ((current != _registry.end()) != previous_generation.has_value()) return -ESTALE;
+    std::shared_ptr<immutable::pg> predecessor;
+    if (current != _registry.end()) {
+        auto& entry = current->second;
+        if (entry.deleting || entry.generation != *previous_generation) return -ESTALE;
+        const auto* local = std::get_if<std::shared_ptr<immutable::pg>>(&entry.pg);
+        if (!local || !*local) return -ESTALE;
+        if ((*local)->matches_activated(epoch, members, policy)) {
+            entry.generation = generation;
+            return 0;
+        }
+        if (!(*local)->retired() || (*local)->placement_epoch() >= epoch) return -ESTALE;
+        predecessor = *local;
+    }
+
+    const auto staged = _staging.find({key, epoch});
+    if (!members.empty() && (staged == _staging.end() || !staged->second.replica ||
+        !staged->second.replica->matches_activated(epoch, members, policy))) return -ESTALE;
+    if (predecessor) {
+        auto [parked, inserted] = _staging.try_emplace({key, predecessor->placement_epoch()});
+        if (!inserted) return -EEXIST;
+        parked->second.replica = std::move(predecessor);
+        _registry.erase(current);
+    }
+    if (members.empty()) return 0;
+
+    auto replica = std::move(staged->second.replica);
+    _staging.erase(staged);
+    observe_freeze(*replica, pool, pg);
+    enable_repair(*replica);
+    _registry.emplace(key, registry_entry{std::move(replica), false, generation, true});
+    return 0;
 }
 
 std::shared_ptr<immutable::migration::transfer> pg_manager::make_transfer(const staging_key& key, const staged_entry& entry) {
@@ -464,9 +504,9 @@ void pg_manager::active_pg(uint64_t pool_id, uint64_t pg_id, routed_shard shard_
 }
 
 int pg_manager::refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t id,
-                                       const std::vector<pg::osd_info_t>& osds, pg::storage_policy policy) {
+                                       const std::vector<pg::osd_info_t>& osds, pg::storage_policy policy, uint64_t epoch) {
     if (auto replica = get_immutable_pg(target, pool, id)) {
-        if (matches_policy(*replica, osds, policy)) {
+        if (matches_policy(*replica, osds, policy, epoch)) {
             _registry.at({pool, id}).ready = true;
             enable_repair(*replica);
             return 0;
