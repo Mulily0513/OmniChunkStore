@@ -71,10 +71,15 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 		t.Fatalf("immutable mode not preserved: %+v, %v", clusterMap, err)
 	}
 	pgInfo := response.GetGetClusterMapResponse().GetGpmResponse().GetPgs()[7]
+	pgInfo.GetPi()[0].PlacementEpoch = 7
 	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 1, WriteAcks: 1}
 	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
 	if err != nil || clusterMap.PGs[0].ImmutableCopies != 1 {
 		t.Fatalf("explicit one-copy policy not preserved: %+v, %v", clusterMap, err)
+	}
+	targets := immutableReplicaTargets(clusterMap, 7, clusterMap.PGs[0])
+	if len(targets) != 1 || targets[0].Epoch() != 7 {
+		t.Fatalf("independent placement epoch not routed: %+v", targets)
 	}
 	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 3, WriteAcks: 2}
 	if _, err := DecodeGetClusterMapResponse(response, 7); err == nil {

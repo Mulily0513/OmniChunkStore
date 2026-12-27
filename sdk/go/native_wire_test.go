@@ -101,7 +101,7 @@ func TestNativeWireAfterRestart(t *testing.T) {
 			check(item.want)
 			request.Epoch = 0
 			check(syscall.EAGAIN)
-			request.Epoch = immutable.Epoch
+			request.Epoch = target.Epoch()
 			request.TargetOsd = 0
 			check(syscall.EAGAIN)
 			request.TargetOsd = target.OSDID

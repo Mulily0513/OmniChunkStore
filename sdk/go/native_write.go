@@ -176,7 +176,7 @@ func (c *nativeClient) writeFragment(ctx context.Context, target routing.Target,
 func writeAttempt(id ChunkID, targets []routing.Target) NativeWriteAttempt {
 	attempt := NativeWriteAttempt{
 		Ref:  NativeChunkRef{PoolID: targets[0].PoolID, ChunkID: id},
-		PGID: targets[0].PGID, Epoch: immutable.Epoch,
+		PGID: targets[0].PGID, Epoch: targets[0].Epoch(),
 	}
 	if scheme := targets[0].Erasure; scheme.Supported() {
 		attempt.Erasure.Version = ec.LayoutVersion
@@ -196,7 +196,7 @@ func (attempt NativeWriteAttempt) checkPlacement(targets []routing.Target) error
 	if err := immutable.ValidateTargets(targets); err != nil {
 		return err
 	}
-	if attempt.Ref.PoolID != targets[0].PoolID || attempt.PGID != targets[0].PGID || attempt.Epoch != immutable.Epoch {
+	if attempt.Ref.PoolID != targets[0].PoolID || attempt.PGID != targets[0].PGID || attempt.Epoch != targets[0].Epoch() {
 		return fmt.Errorf("write attempt %d placement has changed: %w", attempt.Ref.ChunkID, ErrConflict)
 	}
 	if targets[0].Erasure.Supported() {
@@ -230,7 +230,7 @@ func (c *nativeClient) DeleteChunk(ctx context.Context, ref NativeChunkRef) erro
 }
 
 func (c *nativeClient) ReclaimChunkAttempt(ctx context.Context, attempt NativeWriteAttempt) error {
-	if attempt.Epoch != immutable.Epoch || attempt.AttemptID == ([16]byte{}) {
+	if attempt.Epoch == 0 || attempt.AttemptID == ([16]byte{}) {
 		return ErrInvalidArgument
 	}
 	return c.deleteChunk(ctx, attempt.Ref, &attempt)

@@ -180,9 +180,12 @@ the remap bit is absent. This is a safety gate, not a membership-change
 implementation. The Monitor module, SDK module and C++ control-plane
 regression tests cover these rejection paths and valid health-map handling.
 
-A migration protocol must use a placement epoch separate from the health-map
-revision. A safe planned replacement needs these durable steps before the
-fixed-placement guard can allow an exception:
+Immutable PG maps carry a placement epoch separate from the health-map
+revision. New and legacy fixed placements both publish epoch 1. The SDK binds
+native RPCs and write intents to that epoch, rejects mixed-epoch targets and
+refuses reclaim through a different epoch. Monitor and OSD do not yet allow
+epoch advancement. A safe planned replacement needs these durable steps
+before the fixed-placement guard can allow an exception:
 
 1. Record a transition in the Monitor with the old and proposed ordered
    layouts and a new epoch. Fence mutations and repair on the old layout and

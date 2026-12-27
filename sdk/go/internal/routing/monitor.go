@@ -174,6 +174,7 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 			return ClusterMap{}, fmt.Errorf("pool %d PG %d does not match its replication policy", poolKey, info.GetPgid())
 		}
 		result.PGs = append(result.PGs, PG{
+			PlacementEpoch:     info.GetPlacementEpoch(),
 			Immutable:          mode == monitorpb.PoolMode_IMMUTABLE,
 			ImmutableCopies:    policy.GetReplicas(),
 			ImmutableWriteAcks: policy.GetWriteAcks(),

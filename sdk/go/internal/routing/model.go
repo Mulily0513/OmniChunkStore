@@ -67,6 +67,7 @@ type PG struct {
 	PoolID             int32
 	ID                 int32
 	State              uint32
+	PlacementEpoch     uint64
 	ShardID            uint32
 	Replicas           []int32
 	Immutable          bool

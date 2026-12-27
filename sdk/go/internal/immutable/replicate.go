@@ -7,8 +7,6 @@ import (
 	"omnistorage/sdk/go/internal/routing"
 )
 
-const Epoch = 1
-
 func ValidateTargets(targets []routing.Target) error {
 	if len(targets) != 0 && targets[0].Erasure != (ec.Scheme{}) {
 		return ValidateErasureTargets(targets[0].Erasure, targets)
@@ -30,7 +28,7 @@ func ValidateTargets(targets []routing.Target) error {
 	}
 	seen := make(map[int32]bool, len(targets))
 	for _, target := range targets {
-		if !target.Immutable || target.PoolID != targets[0].PoolID || target.PGID != targets[0].PGID ||
+		if !target.Immutable || target.PoolID != targets[0].PoolID || target.PGID != targets[0].PGID || target.Epoch() != targets[0].Epoch() ||
 			target.Erasure != (ec.Scheme{}) || target.ImmutableCopies != configured || target.ImmutableWriteAcks != acks || target.OSDID <= 0 || seen[target.OSDID] {
 			return fmt.Errorf("invalid immutable placement for pool %d PG %d", targets[0].PoolID, targets[0].PGID)
 		}

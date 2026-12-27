@@ -171,6 +171,7 @@ func TestImmutablePoolCommitRejectsUnfencedPlacementChanges(t *testing.T) {
 		{"stage replacement", func(pg *PGConfig) { pg.NewOsdList = []int{1, 2, 4} }},
 		{"set remap bit", func(pg *PGConfig) { pg.SetPgState(PgRemapped) }},
 		{"publish mutable proof", func(pg *PGConfig) { pg.ConfirmedMembershipIndex = 2 }},
+		{"advance placement epoch", func(pg *PGConfig) { pg.PlacementEpoch = 2 }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			next := clonePool(initial)
@@ -235,6 +236,19 @@ func TestOSDDiscoversNewPools(t *testing.T) {
 	discovery, err := c.ProcessGetPgMapMessage(context.Background(), known, true)
 	if err != nil || discovery.Pgs[2] == nil || len(discovery.Pgs[2].Pi) != 1 || discovery.Pgs[2].Pi[0].Mode != msg.PoolMode_IMMUTABLE {
 		t.Fatalf("new pool not discovered: %+v, %v", discovery, err)
+	}
+	if epoch := discovery.Pgs[2].Pi[0].PlacementEpoch; epoch != initialPlacementEpoch {
+		t.Fatalf("legacy fixed placement must publish its initial epoch: %d", epoch)
+	}
+	updated := c.pools.pools[2]
+	pg := updated.PoolPgMap.PgMap["0"]
+	pg.Version = 8
+	pg.PlacementEpoch = initialPlacementEpoch
+	updated.PoolPgMap.PgMap["0"] = pg
+	updated.PoolPgMap.Version = 9
+	refresh, err := c.ProcessGetPgMapMessage(context.Background(), map[int32]int64{2: 1}, false)
+	if err != nil || refresh.Pgs[2] == nil || len(refresh.Pgs[2].Pi) != 1 || refresh.Pgs[2].Pi[0].GetVersion() != 8 || refresh.Pgs[2].Pi[0].GetPlacementEpoch() != initialPlacementEpoch {
+		t.Fatalf("placement epoch must be independent of PG and pool map revisions: %+v, %v", refresh, err)
 	}
 	if len(known) != 1 {
 		t.Fatal("request version vector was mutated")

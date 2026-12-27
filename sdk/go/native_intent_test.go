@@ -5,7 +5,6 @@ import (
 	"testing"
 
 	"omnistorage/sdk/go/internal/ec"
-	"omnistorage/sdk/go/internal/immutable"
 	"omnistorage/sdk/go/internal/routing"
 )
 
@@ -29,14 +28,15 @@ func TestNativeECWriteAttemptFencesEveryOrderedSlot(t *testing.T) {
 }
 
 func TestNativeWriteAttemptPlacement(t *testing.T) {
+	const epoch = 7
 	targets := []routing.Target{
-		{PoolID: 2, PGID: 8, OSDID: 1, Immutable: true},
-		{PoolID: 2, PGID: 8, OSDID: 3, Immutable: true},
-		{PoolID: 2, PGID: 8, OSDID: 2, Immutable: true},
+		{PoolID: 2, PGID: 8, OSDID: 1, Immutable: true, PlacementEpoch: epoch},
+		{PoolID: 2, PGID: 8, OSDID: 3, Immutable: true, PlacementEpoch: epoch},
+		{PoolID: 2, PGID: 8, OSDID: 2, Immutable: true, PlacementEpoch: epoch},
 	}
 	attempt := writeAttempt(101, targets)
 	if attempt.Ref != (NativeChunkRef{PoolID: 2, ChunkID: 101}) || attempt.PGID != 8 ||
-		attempt.Epoch != immutable.Epoch || attempt.OSDIDs != [3]int32{1, 3, 2} {
+		attempt.Epoch != epoch || attempt.OSDIDs != [3]int32{1, 3, 2} {
 		t.Fatalf("unexpected attempt: %+v", attempt)
 	}
 	if err := attempt.checkPlacement([]routing.Target{targets[2], targets[1], targets[0]}); err != nil {
@@ -56,6 +56,10 @@ func TestNativeWriteAttemptPlacement(t *testing.T) {
 	}
 	if err := attempt.checkPlacement(targets[:2]); err == nil {
 		t.Error("incomplete placement must not be used for recovery")
+	}
+	targets[1].PlacementEpoch++
+	if err := attempt.checkPlacement(targets); err == nil {
+		t.Error("mixed-epoch placement must not be used for recovery")
 	}
 }
 

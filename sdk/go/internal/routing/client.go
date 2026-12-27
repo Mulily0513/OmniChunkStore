@@ -21,12 +21,22 @@ import (
 type Target struct {
 	PoolID             uint64
 	PGID               uint64
+	PlacementEpoch     uint64
 	OSDID              int32
 	Endpoints          []Endpoint
 	Immutable          bool
 	ImmutableCopies    uint32
 	ImmutableWriteAcks uint32
 	Erasure            ec.Scheme
+}
+
+const InitialPlacementEpoch uint64 = 1
+
+func (target Target) Epoch() uint64 {
+	if target.PlacementEpoch == 0 {
+		return InitialPlacementEpoch
+	}
+	return target.PlacementEpoch
 }
 
 type Placement struct {
@@ -128,6 +138,7 @@ func immutableReplicaTargets(cluster ClusterMap, poolID uint64, pg PG) []Target 
 	targets := make([]Target, 0, len(pg.Replicas))
 	for _, osdID := range pg.Replicas {
 		target := Target{PoolID: poolID, PGID: uint64(pg.ID), OSDID: osdID, Immutable: true,
+			PlacementEpoch:  pg.PlacementEpoch,
 			ImmutableCopies: pg.ImmutableCopies, ImmutableWriteAcks: pg.ImmutableWriteAcks, Erasure: pg.Erasure}
 		if osd, ok := cluster.OSDs[osdID]; ok && osd.Up && osd.In {
 			if shard, ok := osd.Shards[pg.ShardID]; ok {

@@ -222,7 +222,8 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
     const bool exists = local != nullptr;
     const bool remapped = (info.state() & pg_remapped) != 0;
     const bool immutable = info.mode() == msg::IMMUTABLE;
-    if (immutable && (remapped || info.newosdid_size() || info.confirmed_membership_index())) {
+    if (immutable && (remapped || info.newosdid_size() || info.confirmed_membership_index() ||
+        info.placement_epoch() > ::pg::fixed_placement_epoch)) {
         _pools.at(pool).failed = true;
         return;
     }

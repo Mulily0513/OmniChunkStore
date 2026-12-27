@@ -127,6 +127,7 @@ message PGInfo {
     uint64 confirmed_membership_index = 10;
     int32 observed_leader_id = 11;
     uint64 observed_leader_term = 12;
+    uint64 placement_epoch = 13;
 }
 
 message PGInfos {

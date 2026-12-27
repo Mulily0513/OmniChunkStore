@@ -55,6 +55,7 @@ type PGConfig struct {
 	ConfirmedMembershipIndex uint64  `json:"confirmed_membership_index,omitempty"`
 	ObservedLeaderTerm       uint64  `json:"observed_leader_term,omitempty"`
 	Version                  int64   `json:"version,omitempty"`
+	PlacementEpoch           uint64  `json:"placement_epoch,omitempty"`
 	PgState                  PGSTATE `json:"pgstate,omitempty"`
 	CoreIndex                uint32  `json:"coreindex,omitempty"`
 	OsdList                  []int   `json:"osdlist,omitempty"`
@@ -452,6 +453,9 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		return fmt.Errorf("immutable pool %d: cannot add or remove PGs", next.Poolid)
 	}
 	for id, pg := range next.PoolPgMap.PgMap {
+		if pg.PlacementEpoch > initialPlacementEpoch {
+			return fmt.Errorf("immutable pool %d PG %s: placement epoch requires a durably retired configuration", next.Poolid, id)
+		}
 		if pg.PgInState(PgRemapped) || len(pg.NewOsdList) != 0 || pg.ConfirmedMembershipIndex != 0 {
 			return fmt.Errorf("immutable pool %d PG %s: cannot use a Mutable remap", next.Poolid, id)
 		}
@@ -464,6 +468,15 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		}
 	}
 	return nil
+}
+
+const initialPlacementEpoch uint64 = 1
+
+func publishedPlacementEpoch(mode msg.PoolMode, epoch uint64) uint64 {
+	if mode == msg.PoolMode_IMMUTABLE && epoch == 0 {
+		return initialPlacementEpoch
+	}
+	return epoch
 }
 
 func sameOrderedMembers(first, second []int) bool {
@@ -740,6 +753,7 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 					Mode:                     ppc.Mode,
 					Pgid:                     int32(pgidToi),
 					Version:                  pc.Version,
+					PlacementEpoch:           publishedPlacementEpoch(ppc.Mode, pc.PlacementEpoch),
 					State:                    int32(pc.PgState),
 					Coreindex:                pc.CoreIndex,
 					ConfirmedMembershipIndex: pc.ConfirmedMembershipIndex,
@@ -794,6 +808,7 @@ func (c *Cluster) ProcessGetPgMapMessage(ctx context.Context, pvs map[int32]int6
 					Mode:                     ppc.Mode,
 					Pgid:                     int32(pgidToi),
 					Version:                  pc.Version,
+					PlacementEpoch:           publishedPlacementEpoch(ppc.Mode, pc.PlacementEpoch),
 					State:                    int32(pc.PgState),
 					Coreindex:                pc.CoreIndex,
 					ConfirmedMembershipIndex: pc.ConfirmedMembershipIndex,

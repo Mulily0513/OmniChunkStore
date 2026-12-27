@@ -283,6 +283,10 @@ struct controlplane_test {
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == -1, "immutable Raft membership proof acknowledged");
             pg->clear_confirmed_membership_index();
+            pg->set_placement_epoch(2);
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == -1, "immutable epoch advanced without a durable transition");
+            pg->set_placement_epoch(1);
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == 1, "valid fixed map not applied after rejecting remap");
         }

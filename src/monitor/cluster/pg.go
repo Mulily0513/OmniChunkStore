@@ -64,6 +64,7 @@ func (c *Cluster) CreatePgs(ctx context.Context, pool *PoolConfig, coreNum uint3
 		pg := PGConfig{Version: 1, CoreIndex: entry.Shard, NewCoreIndex: math.MaxUint32, OsdList: entry.OSDs}
 		pg.SetPgState(PgCreating)
 		if pool.Mode == msg.PoolMode_IMMUTABLE {
+			pg.PlacementEpoch = initialPlacementEpoch
 			if len(entry.OSDs) != pool.PGSize {
 				return nil, ENoEnoughOsd
 			}
