@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <endian.h>
+#include <functional>
 #include <memory>
 #include <random>
 #include <utility>
@@ -119,7 +120,9 @@ struct repair_channel : google::protobuf::RpcChannel {
         else if (input->operation() == operation::REPAIR) ++writes;
         else if (input->operation() == operation::READ) ++reads;
         else std::abort();
+        auto started = input->operation() == operation::REPAIR ? std::exchange(on_repair_started, {}) : nullptr;
         receiver->native(input, output, done, controller);
+        if (started) started(*receiver);
     }
 
     std::shared_ptr<immutable::pg> receiver;
@@ -128,6 +131,7 @@ struct repair_channel : google::protobuf::RpcChannel {
     unsigned probes{};
     unsigned writes{};
     unsigned reads{};
+    std::function<void(immutable::pg&)> on_repair_started;
 };
 
 constexpr std::string_view sample_identity = "\x03\x90\x58\xc6\xf2\xc0\xcb\x49\x2c\x53\x3b\x0a\x4d\x14\xef\x77"
@@ -861,9 +865,24 @@ struct fixture {
           [this](int result, std::shared_ptr<immutable::pg> target) {
               check(!result, "create repair target", result);
               auto channel = std::make_shared<repair_channel>(std::move(target));
+              channel->on_repair_started = [](immutable::pg& receiver) {
+                  osd::native_chunk_request remove;
+                  remove.set_pool_id(1);
+                  remove.set_pg_id(3);
+                  remove.set_epoch(1);
+                  remove.set_chunk_id(12);
+                  remove.set_target_osd(2);
+                  remove.set_operation(osd::native_chunk_request::DELETE);
+                  osd::native_chunk_reply reply;
+                  reply.set_state(-EINPROGRESS);
+                  receiver.native(&remove, &reply,
+                    google::protobuf::NewCallback(&check_immediate_reply, &reply), nullptr);
+                  check(reply.state() == -EBUSY, "delete cannot acknowledge while the target repair is in flight", reply.state());
+              };
               check(repairs_in_flight("quorum") == 0, "no repair active before the missing-replica probe");
               pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
                   check(!rc && channel->probes == 1 && channel->writes == 1, "repair sender fills missing replica", rc);
+                  check(!channel->on_repair_started, "the concurrent delete was exercised");
                   check(repairs_in_flight("quorum") == 0, "completed repair releases its gauge slot");
                   pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
                       check(!rc && channel->probes == 2 && channel->writes == 1, "existing copy needs no data transfer", rc);
@@ -881,7 +900,8 @@ struct fixture {
     }
 
     void check_repaired_payload(std::shared_ptr<repair_channel> channel) {
-        check(!native_reply.state() && native_reply.data() == expected_data, "recipient reads repaired payload", native_reply.state());
+        check(!native_reply.state() && native_reply.data() == expected_data,
+              "recipient reads repaired payload before retrying delete", native_reply.state());
         using operation = osd::native_chunk_request;
         native_request.set_operation(operation::DELETE);
         native_request.clear_length();
@@ -910,7 +930,7 @@ struct fixture {
     }
 
     void check_delete_repair_fence(std::shared_ptr<repair_channel> channel) {
-        check(!native_reply.state(), "delete completes durably despite concurrent repair", native_reply.state());
+        check(!native_reply.state(), "retried delete completes durably despite concurrent repair", native_reply.state());
         check_repair_rejected(*channel, -ESTALE);
         check(!channel->receiver->next_repair_candidate(0), "deleted copy is not a repair source");
         native_request.set_operation(osd::native_chunk_request::STAT);

@@ -186,6 +186,15 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveMonitorRestartPreserve
 3. 用同一配置和 etcd 数据目录重启 Monitor。PG Map 恢复后创建 `monitor-restarted`。
 4. 以实际运行且 `PASS` 为准。旧 SDK 必须重新取得不重叠的区间，新 SDK 必须重建相同路由、读旧数据、写读新数据。停机期间使用已知端点直读，不证明 SDK 路由缓存过期后仍可调用公开读取接口。
 
+### 修复与删除交错
+
+`test_immutable` 的 SPDK 持久化用例覆盖两种目标端顺序：修复已经进入写入时，
+并发删除返回 `-EBUSY`；逐字节读回修复数据后重试删除，删除完成前到达的修复
+返回 `-EBUSY`，墓碑落盘后的重放返回 `-ESTALE`。最终 `Stat` 返回不存在，目标
+也不会被选作修复源。该用例在 WSL 的文件后端 SPDK io_uring 通过
+（`delete-repair-order.s1VNVk/verified.log`）；它验证目标端互斥和重放，不代表
+跨节点删除原子性或同时跨多个分片的并发覆盖。
+
 ### 可选：EC 双分片故障与低于 K 的读取
 
 使用独占的 `4+2` 或 `8+2` 单 PG Pool。设置
