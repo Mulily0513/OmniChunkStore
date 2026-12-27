@@ -137,6 +137,7 @@ void controlplane::remove_pg(int pool, uint64_t pg) {
                 observed->second.local.reset();
                 observed->second.leader.reset();
                 observed->second.sealed_epoch = 0;
+                observed->second.retired_epoch = 0;
             }
             observed->second.deleting = false;
             if (!observed->second.local && !observed->second.leader &&
@@ -248,6 +249,7 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
             std::any_of(targets.begin(), targets.end(), [](int id) { return id <= 0; }) ||
             std::set<int>(targets.begin(), targets.end()).size() != static_cast<size_t>(targets.size()) ||
             std::equal(targets.begin(), targets.end(), info.osdid().begin(), info.osdid().end()) ||
+            (work.retire_source() && !current_member) ||
             (current_member ? !info.seal_source() : !has_member(targets, _id))) {
             _pools.at(pool).failed = true;
             return;
@@ -355,6 +357,7 @@ void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_
         return;
     }
     if (!info.has_migration_work() && _observed_pgs.at({pool, pg}).sealed_epoch == epoch) return;
+    const bool retire = info.has_migration_work() && info.migration_work().retire_source();
     std::optional<::pg::migration_grant> grant;
     if (info.has_migration_work()) {
         const auto& work = info.migration_work();
@@ -362,7 +365,7 @@ void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_
                                        work.permit()};
     }
     std::optional<::pg::migration_grant> stage;
-    if (grant && std::find(grant->targets.begin(), grant->targets.end(), _id) != grant->targets.end()) stage = grant;
+    if (!retire && grant && std::find(grant->targets.begin(), grant->targets.end(), _id) != grant->targets.end()) stage = grant;
     std::vector<int32_t> sources{info.osdid().begin(), info.osdid().end()};
     ++_pools.at(pool).pending;
     ++_pg_operations;
@@ -370,14 +373,15 @@ void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_
         --_pg_operations;
         finish_pool(pool, rc);
     };
-    _pm->seal_immutable(pool, pg, shard, epoch, sources, std::move(grant),
-      [this, pool, pg, epoch, shard, policy = local->policy, sources,
+    _pm->fence_immutable(pool, pg, shard, epoch, retire, sources, std::move(grant),
+      [this, pool, pg, epoch, shard, retire, policy = local->policy, sources,
        stage = std::move(stage), finish](void*, int rc) mutable {
-        post([this, pool, pg, epoch, shard, policy, sources = std::move(sources),
+        post([this, pool, pg, epoch, shard, retire, policy, sources = std::move(sources),
               stage = std::move(stage), finish, rc]() mutable {
             if (!rc) {
                 auto& observed = _observed_pgs.at({pool, pg});
                 observed.sealed_epoch = epoch;
+                if (retire) observed.retired_epoch = epoch;
                 observed.frozen_shard = shard;
                 ++_observation_generation;
             }

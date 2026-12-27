@@ -278,6 +278,10 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 		t.Fatal("active PG reported a durable seal")
 	}
 	proof.State = msg.OSDObservedPGState_OSD_PG_FROZEN
+	proof.RetiredPlacementEpoch = 1
+	if err := state.ObserveImmutableSourceRetirement(ctx, 3, proof); err == nil {
+		t.Fatal("recorded retirement before target completions")
+	}
 	if err := state.ObserveImmutableSeal(ctx, 3, proof); err != nil {
 		t.Fatal(err)
 	}
@@ -345,7 +349,7 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 			}
 			continue
 		}
-		if !bytes.Equal(work.GetPermit(), transition.Permit) || work.GetTargetEpoch() != 2 ||
+		if !bytes.Equal(work.GetPermit(), transition.Permit) || work.GetTargetEpoch() != 2 || work.GetRetireSource() ||
 			!reflect.DeepEqual(work.GetTargetMembers(), []int32{4, 1, 2}) || info.GetSealSource() != (id != 4) {
 			t.Fatalf("incorrect migration work after restart for OSD %d", id)
 		}
@@ -427,8 +431,45 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	pool = completionLeader.pools.pools[2]
 	pg = pool.PoolPgMap.PgMap["0"]
 	if !sameOrderedMembers(pg.ImmutableTransition.ReadyTargets, []int{1, 2, 4}) ||
-		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 3 ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 4 ||
 		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
 		t.Fatal("all target completions bypassed the source retirement barrier")
+	}
+	for id, osd := range state.osds.Osdinfo {
+		completionLeader.osds.Osdinfo[id] = osd
+	}
+	for _, id := range []int32{1, 3, 4, 5} {
+		desired, err := completionLeader.DesiredOSDState(ctx, settings.New(client), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := desired.GetPgMap().GetPgs()[2].GetPi()[0].GetMigrationWork()
+		if work.GetRetireSource() != (id == 1 || id == 3) {
+			t.Fatalf("unexpected retirement instruction for OSD %d", id)
+		}
+	}
+	if err := completionLeader.ObserveImmutableSourceRetirement(ctx, 4, proof); err == nil {
+		t.Fatal("accepted retirement from target-only OSD")
+	}
+	proof.Members = []int32{1, 2, 3}
+	if err := completionLeader.ObserveImmutableSourceRetirement(ctx, 3, proof); err == nil {
+		t.Fatal("accepted retirement for reordered source membership")
+	}
+	proof.Members = []int32{3, 1, 2}
+	for _, reporter := range []int32{3, 1, 3, 2} {
+		if err := completionLeader.ObserveImmutableSourceRetirement(ctx, reporter, proof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	retired := New(client, nil)
+	if err := retired.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool = retired.pools.pools[2]
+	pg = pool.PoolPgMap.PgMap["0"]
+	if !sameOrderedMembers(pg.ImmutableTransition.RetiredSources, []int{1, 2, 3}) ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 4 ||
+		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatal("retirement did not survive restart independently of active placement")
 	}
 }

@@ -86,6 +86,7 @@ private:
         std::optional<uint32_t> frozen_shard;
         std::optional<immutable_target_completed> target_completion;
         uint64_t sealed_epoch{};
+        uint64_t retired_epoch{};
         bool deleting{};
     };
     std::map<std::pair<uint64_t, uint64_t>, pg_observation> _observed_pgs;

@@ -84,7 +84,7 @@ private:
                    pm_complete, void*, pg::storage_policy);
     void delete_pg(uint64_t pool, uint64_t pg, uint64_t generation, pm_complete, void*, bool& irreversible);
     void active_pg(uint64_t pool, uint64_t pg, routed_shard target, pm_complete, void*);
-    void seal_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch,
+    void fence_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch, bool retire,
                         const std::vector<int32_t>& members, std::optional<pg::migration_grant>, pm_complete done);
     void stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
                          pg::migration_grant, pg::storage_policy, pm_complete);

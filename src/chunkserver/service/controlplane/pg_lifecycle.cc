@@ -287,16 +287,16 @@ int pg_lifecycle::refresh_pg_peer_endpoints(uint64_t pool, uint64_t pg, uint32_t
     return rc;
 }
 
-void pg_lifecycle::seal_immutable(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch,
+void pg_lifecycle::fence_immutable(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch, bool retire,
                                  std::vector<int32_t> members, std::optional<pg::migration_grant> grant,
                                  pm_complete done) {
     if (const auto rc = check_active(); rc) return done(nullptr, rc);
     const auto target = find({pool, pg});
     if (!target || target->shard != shard) return done(nullptr, err::PG_NOT_FOUND);
     const auto finish = track(std::move(done), nullptr);
-    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, epoch, members = std::move(members),
+    const auto rc = _shard.invoke_on(shard, [this, pool, pg, target = *target, epoch, retire, members = std::move(members),
                                            grant = std::move(grant), finish]() mutable {
-        local(target).seal_immutable(target, pool, pg, epoch, members, std::move(grant), finish);
+        local(target).fence_immutable(target, pool, pg, epoch, retire, members, std::move(grant), finish);
     });
     if (rc) finish(nullptr, rc);
 }

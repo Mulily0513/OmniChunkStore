@@ -317,8 +317,12 @@ payload read, and syncs and flushes a versioned marker tied to the same
 successor layout and permit. Pending retirement rejects export even on
 flush failure. On restart a durable marker prevents reopening export and
 allows only the identical retirement to acknowledge. Retirement leaves the
-old data namespace intact; Monitor orchestration and target activation are
-separate from this local barrier.
+old data namespace intact. The last target acknowledgement changes the
+management revision so the Monitor requests retirement from source members
+only. The Monitor persists retirement acknowledgements independently of seal
+or completion, after matching the frozen source's shard, epoch and ordered
+members. Even a fully retired source set does not yet publish or activate
+the new placement.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

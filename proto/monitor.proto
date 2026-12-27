@@ -118,6 +118,7 @@ message ImmutableMigrationWork {
     uint64 target_epoch = 1;
     repeated int32 target_members = 2;
     bytes permit = 3;
+    bool retire_source = 4;
 }
 
 message PGInfo {
@@ -507,6 +508,7 @@ message OSDObservedPG {
     PoolMode mode = 11;
     uint64 sealed_placement_epoch = 12;
     ImmutableTargetCompletion immutable_target_completion = 13;
+    uint64 retired_placement_epoch = 14;
 }
 
 message OSDShardStatus {

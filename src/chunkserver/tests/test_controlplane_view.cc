@@ -191,16 +191,19 @@ struct controlplane_test {
         request.set_page_size(2);
         msg::OSDStatusReply frozen;
         require(control->get_management_status(request, frozen).ok() && frozen.pgs_size() == 2 &&
-          frozen.pgs(1).state() == msg::OSD_PG_FROZEN && !frozen.pgs(1).sealed_placement_epoch(),
+          frozen.pgs(1).state() == msg::OSD_PG_FROZEN && !frozen.pgs(1).sealed_placement_epoch() &&
+          !frozen.pgs(1).retired_placement_epoch(),
           "generic freeze was not isolated from durable seal evidence");
         control->_observed_pgs.at({2, 4}).sealed_epoch = 1;
         msg::OSDStatusReply sealed;
         require(control->get_management_status(request, sealed).ok() && sealed.pgs_size() == 2 &&
-          sealed.pgs(1).sealed_placement_epoch() == 1 && sealed.pgs(1).members_size() == 3,
+          sealed.pgs(1).sealed_placement_epoch() == 1 && sealed.pgs(1).members_size() == 3 &&
+          !sealed.pgs(1).retired_placement_epoch(),
           "durable seal missing from the source observation");
         control->_pools[2];
         control->_pools[3];
         auto events = control->events();
+        control->_observed_pgs.at({2, 4}).retired_epoch = 1;
         events->target_completed({2, 4, 1, 2, {4, 1, 2}});
         events->target_completed({3, 0, 2, 2, {4, 1, 2}});
         require(!control->_observed_pgs.at({3, 0}).local, "target completion entered the serving registry");
@@ -211,6 +214,7 @@ struct controlplane_test {
         const auto& retained = completed.pgs(1);
         const auto& target = completed.pgs(2);
         require(retained.state() == msg::OSD_PG_FROZEN && retained.sealed_placement_epoch() == 1 &&
+          retained.retired_placement_epoch() == 1 &&
           retained.members(0) == 1 && retained.immutable_target_completion().members(0) == 4,
           "retained target completion must not replace the source seal or member order");
         require(target.state() == msg::OSD_PG_RECOVERED && target.mode() == msg::IMMUTABLE &&
@@ -336,6 +340,11 @@ struct controlplane_test {
             require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
                     placement._observed_pgs.empty() && placement._creating.empty(),
                     "target-only work with a malformed permit was acknowledged or exposed");
+            work->set_permit(std::string(32, 'p'));
+            work->set_retire_source(true);
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
+                    placement._observed_pgs.empty(), "target-only OSD accepted a source retirement instruction");
         }
             controlplane control;
         control._id = 7;

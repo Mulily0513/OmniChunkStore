@@ -260,7 +260,10 @@ grpc::Status controlplane::get_management_status(const msg::OSDStatusRequest& re
             pg.set_state(msg::OSD_PG_FROZEN);
             pg.set_mode(msg::IMMUTABLE);
         }
-        if (observed.local && !observed.deleting) pg.set_sealed_placement_epoch(observed.sealed_epoch);
+        if (observed.local && !observed.deleting) {
+            pg.set_sealed_placement_epoch(observed.sealed_epoch);
+            pg.set_retired_placement_epoch(observed.retired_epoch);
+        }
         if (const auto& completion = observed.target_completion; completion && !observed.deleting) {
             if (!observed.local) {
                 pg.set_shard_id(completion->shard);

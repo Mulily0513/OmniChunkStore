@@ -91,13 +91,18 @@ std::shared_ptr<immutable::pg> pg_manager::get_immutable_pg(routed_shard shard, 
     return entry ? *entry : nullptr;
 }
 
-void pg_manager::seal_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch,
+void pg_manager::fence_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch, bool retire,
                                 const std::vector<int32_t>& members, std::optional<pg::migration_grant> grant,
                                 pm_complete done) {
     auto replica = get_immutable_pg(target, pool, pg);
     if (!replica) return done(nullptr, err::PG_NOT_FOUND);
     const auto& stored = replica->members();
     if (!std::equal(stored.begin(), stored.end(), members.begin(), members.end())) return done(nullptr, -ESTALE);
+    if (retire) {
+        if (!grant) return done(nullptr, -EINVAL);
+        return replica->retire_source(epoch, grant->target_epoch, grant->targets, grant->permit,
+          [replica, done = std::move(done)](int rc) { done(nullptr, rc); });
+    }
     replica->seal(epoch, [replica, epoch, grant = std::move(grant), done = std::move(done)](int rc) {
         if (!rc && grant) rc = replica->authorize_export(epoch, grant->target_epoch, grant->targets, grant->permit);
         done(nullptr, rc);
