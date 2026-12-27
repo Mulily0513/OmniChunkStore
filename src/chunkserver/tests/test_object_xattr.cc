@@ -10,6 +10,7 @@ struct spdk_blob {
 };
 static int fail_call = -1;
 static int calls = 0;
+static int remove_error = 0;
 static std::vector<std::string> order;
 
 extern "C" int spdk_blob_set_xattr(spdk_blob* blob, const char* name,
@@ -27,6 +28,11 @@ extern "C" int spdk_blob_get_xattr_value(spdk_blob* blob, const char* name,
     *value = attr->second.data();
     *length = attr->second.size();
     return 0;
+}
+
+extern "C" int spdk_blob_remove_xattr(spdk_blob* blob, const char* name) {
+    if (remove_error != 0) return remove_error;
+    return blob->attrs.erase(name) == 0 ? -ENOENT : 0;
 }
 
 template<class T> static std::string encoded(const T& value) {
@@ -61,6 +67,28 @@ int main() {
             return 1;
         }
     }
+    spdk_blob reused;
+    reused.attrs["type"] = encoded(blob_type::free);
+    reused.attrs["staging_id"] = "previous-attempt";
+    remove_error = -EIO;
+    if (attrs.blob_set_xattr(&reused) != -EIO ||
+        reused.attrs["type"] != encoded(blob_type::free) ||
+        reused.attrs["staging_id"] != "previous-attempt") {
+        std::fputs("staging identity removal failure published the blob\n", stderr);
+        return 1;
+    }
+    remove_error = 0;
+    if (attrs.blob_set_xattr(&reused) != 0 || reused.attrs.contains("staging_id") ||
+        reused.attrs["type"] != encoded(blob_type::object)) {
+        std::fputs("reused blob retained its previous staging identity\n", stderr);
+        return 1;
+    }
+    attrs.staging_id = "current-attempt";
+    if (attrs.blob_set_xattr(&reused) != 0 || reused.attrs["staging_id"] != attrs.staging_id) {
+        std::fputs("current staging identity was not bound\n", stderr);
+        return 1;
+    }
+    attrs.staging_id.clear();
     spdk_blob old_blob;
     attrs.blob_set_xattr(&old_blob);
     old_blob.attrs.erase("size");
