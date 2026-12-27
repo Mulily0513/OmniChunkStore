@@ -8,10 +8,15 @@
 #include <string_view>
 #include <tuple>
 #include <prometheus/counter.h>
+#include <prometheus/gauge.h>
 #include <prometheus/histogram.h>
 #include <prometheus/registry.h>
 
 namespace observability {
+
+namespace {
+enum class repair_event { missing, corrupt, repaired, failed, count };
+}
 
 struct io_metrics::impl {
     explicit impl(prometheus::Registry& registry)
@@ -57,11 +62,16 @@ struct io_metrics::impl {
             .Name("omnistore_chunkserver_immutable_repair_payload_bytes_total")
             .Help("Payload bytes durably acknowledged by repair destinations.")
             .Register(registry);
+        auto& in_flight = prometheus::BuildGauge()
+            .Name("omnistore_chunkserver_immutable_repairs_in_flight")
+            .Help("Active repair attempts after a missing or corrupt response, excluding probe-only work.")
+            .Register(registry);
         constexpr std::array events{"missing", "corrupt", "repaired", "failed"};
         static_assert(events.size() == static_cast<size_t>(repair_event::count));
         for (size_t mode = 0; mode != repair_events.size(); ++mode) {
             const auto* policy = mode == 0 ? "quorum" : "erasure";
             repair_bytes[mode] = &repaired.Add({{"policy", policy}});
+            repairs_in_flight[mode] = &in_flight.Add({{"policy", policy}});
             for (size_t event = 0; event != events.size(); ++event) {
                 repair_events[mode][event] = &repairs.Add({{"policy", policy}, {"event", events[event]}});
             }
@@ -80,6 +90,7 @@ struct io_metrics::impl {
                static_cast<size_t>(payload_stage::count)> payload_paths;
     std::array<std::array<prometheus::Counter*, static_cast<size_t>(repair_event::count)>, 2> repair_events;
     std::array<prometheus::Counter*, 2> repair_bytes;
+    std::array<prometheus::Gauge*, 2> repairs_in_flight;
 
     using stage_key = std::tuple<std::string, std::string, bool>;
     using object_stage_key = std::tuple<std::string, std::string, std::string, bool>;
@@ -168,14 +179,27 @@ void set_io_metrics(io_metrics* metrics) noexcept {
     global_metrics.store(metrics, std::memory_order_release);
 }
 
-void io_metrics::observe_repair(bool erasure, repair_event event, uint64_t bytes) noexcept {
+void io_metrics::begin_repair(bool erasure, bool corrupt) noexcept {
+    const auto event = corrupt ? repair_event::corrupt : repair_event::missing;
     _impl->repair_events[erasure][static_cast<size_t>(event)]->Increment();
-    if (event == repair_event::repaired) _impl->repair_bytes[erasure]->Increment(static_cast<double>(bytes));
+    _impl->repairs_in_flight[erasure]->Increment();
 }
 
-void observe_repair(bool erasure, repair_event event, uint64_t bytes) noexcept {
+void io_metrics::end_repair(bool erasure, int result, uint64_t bytes) noexcept {
+    const auto event = result ? repair_event::failed : repair_event::repaired;
+    _impl->repair_events[erasure][static_cast<size_t>(event)]->Increment();
+    if (!result) _impl->repair_bytes[erasure]->Increment(static_cast<double>(bytes));
+    _impl->repairs_in_flight[erasure]->Decrement();
+}
+
+void begin_repair(bool erasure, bool corrupt) noexcept {
     auto* metrics = global_metrics.load(std::memory_order_acquire);
-    if (metrics) metrics->observe_repair(erasure, event, bytes);
+    if (metrics) metrics->begin_repair(erasure, corrupt);
+}
+
+void end_repair(bool erasure, int result, uint64_t bytes) noexcept {
+    auto* metrics = global_metrics.load(std::memory_order_acquire);
+    if (metrics) metrics->end_repair(erasure, result, bytes);
 }
 
 void observe_stage(const char* operation,

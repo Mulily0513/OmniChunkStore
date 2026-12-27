@@ -13,7 +13,7 @@ target_link_options(test_object_destroy PRIVATE
   LINKER:--wrap=spdk_blob_close LINKER:--wrap=spdk_bs_delete_blob)
 
 add_executable(test_immutable test_immutable.cc)
-target_link_libraries(test_immutable PRIVATE immutable_pg)
+target_link_libraries(test_immutable PRIVATE immutable_pg prometheus-cpp::core)
 target_link_options(test_immutable PRIVATE LINKER:--wrap=spdk_blob_sync_md
   LINKER:--wrap=spdk_blob_io_write LINKER:--wrap=spdk_blob_io_read)
 

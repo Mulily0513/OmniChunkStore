@@ -11,11 +11,10 @@ namespace immutable {
 namespace {
 using request = osd::native_chunk_request;
 using repair_clock = std::chrono::steady_clock;
-using observability::repair_event;
 
 void observe_repair_completed(bool erasure, repair_clock::time_point start, uint64_t bytes, int rc) {
     if (start == repair_clock::time_point{}) return;
-    observability::observe_repair(erasure, rc ? repair_event::failed : repair_event::repaired, bytes);
+    observability::end_repair(erasure, rc, bytes);
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(repair_clock::now() - start);
     observability::observe_stage("immutable_repair", erasure ? "erasure" : "quorum", elapsed.count(), rc);
 }
@@ -77,7 +76,7 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
         (new repair_rpc(channels[target], probe, [self](int rc) {
             if (rc != -ENOENT && rc != -EILSEQ) return self->finish(rc);
             self->started = repair_clock::now();
-            observability::observe_repair(true, rc == -ENOENT ? repair_event::missing : repair_event::corrupt);
+            observability::begin_repair(true, rc == -EILSEQ);
             if (!self->active()) return self->finish(-EAGAIN);
             self->owner->read_repair_source(self->probe.chunk_id(),
               [self](int result, osd::immutable_record record, dma_buffer payload) {
@@ -242,7 +241,7 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
     auto* stat = new repair_rpc(channel, probe,
       [self = shared_from_this(), channel, probe, finish = std::move(finish)](int rc) mutable {
           if (rc != -ENOENT) return finish(rc);
-          observability::observe_repair(false, repair_event::missing);
+          observability::begin_repair(false, false);
           self->read_repair_source(probe.chunk_id(),
             [self, channel, probe, done = std::move(finish), started = repair_clock::now()]
             (int result, osd::immutable_record value, dma_buffer payload) mutable {

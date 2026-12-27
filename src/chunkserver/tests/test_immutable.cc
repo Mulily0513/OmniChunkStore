@@ -5,9 +5,11 @@
 #include "localstore/objectstore/blob_recovery.h"
 #include "pg/blob_types.h"
 #include "runtime/core_sharded.h"
+#include "runtime/observability/io_metrics.h"
 #include "transport/rpc/rpc_controller.h"
 #include <spdk/bdev.h>
 #include <spdk/event.h>
+#include <prometheus/registry.h>
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -245,6 +247,19 @@ void erasure_reconstruction_tests() {
 }
 
 struct fixture {
+    prometheus::Registry repair_metrics_registry;
+    observability::io_metrics repair_metrics{repair_metrics_registry};
+
+    double repairs_in_flight(std::string_view policy) const {
+        for (const auto& family : repair_metrics_registry.Collect()) {
+            if (family.name != "omnistore_chunkserver_immutable_repairs_in_flight") continue;
+            for (const auto& metric : family.metric) {
+                if (metric.label.size() == 1 && metric.label.front().name == "policy" && metric.label.front().value == policy)
+                    return metric.gauge.value;
+            }
+        }
+        return -1;
+    }
     std::string bdev = "EE_LogTest";
     std::shared_ptr<immutable::pg> pg;
     std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool;
@@ -710,9 +725,11 @@ struct fixture {
     void ec_repair_step() {
         using operation = osd::native_chunk_request;
         if (native_stage == 2 || native_stage == 4 || native_stage == 5 || native_stage == 7) {
+            const bool missing = native_stage == 2;
             if (native_stage == 5) corrupt_next_payload_read = true;
             pg->repair_ec_peer({ec_target, ec_source, {}}, 1, 5, 23, 0, [this](int rc) {
                 check(rc == (native_stage == 7 ? -ESTALE : 0), "EC repair completion", rc);
+                check(repairs_in_flight("erasure") == 0, "EC repair releases its gauge slot");
                 check(!corrupt_next_payload_read && ec_source->reads == (native_stage < 5 ? 1 : 2) && ec_target->writes == ec_source->reads,
                       "EC repair fetches and writes only for missing or corrupt targets");
                 if (native_stage++ < 7) return ec_repair_step();
@@ -726,6 +743,7 @@ struct fixture {
                     });
                 });
             });
+            if (missing) check(repairs_in_flight("erasure") == 1, "missing-fragment repair counts while SPDK IO is pending");
             return;
         }
         native_reply.Clear();
@@ -843,10 +861,13 @@ struct fixture {
           [this](int result, std::shared_ptr<immutable::pg> target) {
               check(!result, "create repair target", result);
               auto channel = std::make_shared<repair_channel>(std::move(target));
+              check(repairs_in_flight("quorum") == 0, "no repair active before the missing-replica probe");
               pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
                   check(!rc && channel->probes == 1 && channel->writes == 1, "repair sender fills missing replica", rc);
+                  check(repairs_in_flight("quorum") == 0, "completed repair releases its gauge slot");
                   pg->repair_peer(channel, 1, 3, 12, 2, [this, channel](int rc) {
                       check(!rc && channel->probes == 2 && channel->writes == 1, "existing copy needs no data transfer", rc);
+                      check(repairs_in_flight("quorum") == 0, "healthy probe does not count as an active repair");
                       native_request.set_operation(osd::native_chunk_request::READ);
                       native_request.set_target_osd(2);
                       native_request.set_length(expected_data.size());
@@ -855,6 +876,7 @@ struct fixture {
                         google::protobuf::NewCallback(this, &fixture::check_repaired_payload, channel), nullptr);
                   });
               });
+              check(repairs_in_flight("quorum") == 1, "missing-replica repair counts while SPDK IO is pending");
           }, true);
     }
 
@@ -1073,7 +1095,9 @@ int main(int argc, char** argv) {
     iobuf.large_pool_count = 256;
     if (int rc = spdk_iobuf_set_opts(&iobuf)) return rc;
     fixture test;
+    observability::set_io_metrics(&test.repair_metrics);
     const auto rc = spdk_app_start(&opts, start_fault_test, &test);
     spdk_app_fini();
+    observability::set_io_metrics(nullptr);
     return rc;
 }

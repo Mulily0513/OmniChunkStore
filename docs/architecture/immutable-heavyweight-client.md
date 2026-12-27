@@ -439,3 +439,21 @@ sequenceDiagram
     end
     SDK-->>Upper: Return requested bytes
 ```
+
+## Repair Metrics
+
+`omnistore_chunkserver_immutable_repairs_in_flight{policy}` measures active
+repair attempts from a missing or corrupt response until completion, by `quorum`
+or `erasure`. A healthy or unreachable-peer probe does not increment it. The
+scheduler advances a cursor with one operation in flight per shard; there is no
+materialized pending queue. A zero gauge does not imply full replication.
+
+Use the rate of `omnistore_chunkserver_immutable_repair_payload_bytes_total`
+for durably acknowledged repair throughput, `omnistore_chunkserver_immutable_repair_events_total`
+for attempt and observation rates, and the `immutable_repair` stage histogram
+for elapsed time after detection. Missing and corrupt events may repeat across
+sources and scans; they are not counts of unique under-replicated chunks or
+missing fragments. Monitor tracks placement, not per-chunk durability; an OSD
+cannot infer JuiceFS publication or orphan state from a local PREPARED or
+COMMITTED record. Exact cluster-wide gauges require reconciliation of replica
+inventory or the upper-layer publication journal, not summing repair events.
