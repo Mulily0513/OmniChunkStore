@@ -386,8 +386,17 @@ and restarting an intact disk does not prove repair of a lost fragment.
 The same durability checks passed over TCP and Soft-RoCE with six OSDs for
 EC(4,2) and ten OSDs for EC(8,2). The wider Soft-RoCE runs used the `4daf9a19`
 SDK and file-backed SPDK io_uring; the three phases passed for each layout.
-Each live run removed one slot; tests of every tolerated loss pattern are
-codec tests, not multi-OSD experiments. An
+Those live runs removed one slot. A later Soft-RoCE/io_uring run, using the
+`48ad34ce` production changes and the extended SDK durability test based on
+`aafdf26a`, tested two missing data slots for both EC(4,2) and EC(8,2).
+At K live slots, full and range reads matched byte-for-byte, and a new write
+failed without publishing a reference. At K−1, both reads returned
+`ErrUnavailable`, zero bytes and left the destination unchanged. Restarting
+the original disks and marking the automatically evicted OSDs back `IN`
+preserved the ordered placement. Direct reads verified every slot before
+deletion. Both runs completed successfully in `ec-double-loss.TOzmbn`.
+This does not cover every tolerated loss pattern, lost-disk reconstruction,
+or replacement. An
 additional EC(2,1) TCP run stopped the first data-slot OSD, found the unique
 encoded fragment on its private lab disk and flipped one payload byte without
 touching the metadata. After restart, the SDK verified the independently

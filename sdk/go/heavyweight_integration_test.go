@@ -460,6 +460,17 @@ func TestLiveErasureDurability(t *testing.T) {
 		}
 		ref = NativeChunkRef{PoolID: poolID, ChunkID: ChunkID(chunkID)}
 	}
+	if phase == "insufficient" {
+		for _, span := range []struct{ offset, length uint32 }{{0, uint32(len(payload))}, {4093, 192 * 1024}} {
+			sentinel := bytes.Repeat([]byte{0xa5}, int(span.length))
+			output := append([]byte(nil), sentinel...)
+			n, err := client.ReadAt(ctx, ref, span.offset, output)
+			if n != 0 || !errors.Is(err, ErrUnavailable) || !bytes.Equal(output, sentinel) {
+				t.Fatalf("read below K: offset=%d bytes=%d error=%v destination unchanged=%t", span.offset, n, err, bytes.Equal(output, sentinel))
+			}
+		}
+		return
+	}
 	output := make([]byte, len(payload))
 	if n, err := client.ReadAt(ctx, ref, 0, output); err != nil || n != len(payload) || !bytes.Equal(output, payload) {
 		t.Fatalf("%s full read: bytes=%d error=%v", phase, n, err)
@@ -490,8 +501,8 @@ func TestLiveErasureDurability(t *testing.T) {
 		t.Fatalf("%s EC coding samples: %v", phase, stages)
 	}
 	if phase == "degraded" {
-		if _, err := client.PutChunk(ctx, poolID, payload); err == nil {
-			t.Fatal("EC write succeeded without every fragment")
+		if ref, err := client.PutChunk(ctx, poolID, payload); err == nil || ref != (NativeChunkRef{}) {
+			t.Fatalf("EC write published without every fragment: ref=%+v error=%v", ref, err)
 		}
 		return
 	}

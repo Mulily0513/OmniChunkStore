@@ -186,6 +186,25 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveMonitorRestartPreserve
 3. 用同一配置和 etcd 数据目录重启 Monitor。PG Map 恢复后创建 `monitor-restarted`。
 4. 以实际运行且 `PASS` 为准。旧 SDK 必须重新取得不重叠的区间，新 SDK 必须重建相同路由、读旧数据、写读新数据。停机期间使用已知端点直读，不证明 SDK 路由缓存过期后仍可调用公开读取接口。
 
+### 可选：EC 双分片故障与低于 K 的读取
+
+使用独占的 `4+2` 或 `8+2` 单 PG Pool。设置
+`OMNISTORE_IMMUTABLE_TEST_MONITOR`、`OMNISTORE_IMMUTABLE_TEST_POOL`、
+`OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma`，并将 `OMNISTORE_EC_TEST_REF_FILE`
+指向本轮新建目录下的文件。在 `sdk/go` 对各阶段分别运行：
+
+```bash
+OMNISTORE_EC_TEST_PHASE="$phase" \
+go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveErasureDurability$' -timeout 42s
+```
+
+1. `write`：记录有序 PG 成员列表；写入并逐槽直接比对分片，保存 Chunk 引用。
+2. `degraded`：停止两个数据槽 OSD，确认只剩 K 个可用槽。完整读和范围读均需逐字节匹配；新写不得成功或返回引用。
+3. `insufficient`：再停止一个数据槽 OSD，确认只剩 K−1 个可用槽。完整读和范围读均须返回 `ErrUnavailable`、零字节，并保持目标缓冲区不变。
+4. `restart`：用原 ID、原盘、原地址逐个重启，不运行 `mkfs`。如果 Monitor 已把离线成员标为 `OUT`，在它重新上线后只对同一 ID 执行 `omnistorectl osd in <id>`。确认有序成员列表不变，再逐槽核对原数据、执行删除并验证 `Stat` 返回不存在。
+
+这个流程只验证双故障读取、低于 K 的失败语义及原盘重启，不验证丢盘后的分片重建或成员替换。
+
 Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变更。恢复测试保留
 原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。
