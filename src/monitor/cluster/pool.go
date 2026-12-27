@@ -429,6 +429,17 @@ func (c *Cluster) commitPool(ctx context.Context, pool *PoolConfig) error {
 	if err := validateFixedPlacement(previous, pool); err != nil {
 		return err
 	}
+	if previous == nil && pool.Mode == msg.PoolMode_IMMUTABLE {
+		for id, pg := range pool.PoolPgMap.PgMap {
+			if pg.PlacementEpoch > initialPlacementEpoch || pg.ImmutableTransition != nil {
+				return fmt.Errorf("immutable pool %d PG %s: new placement must start at the initial epoch", pool.Poolid, id)
+			}
+		}
+	}
+	return c.persistPool(ctx, pool)
+}
+
+func (c *Cluster) persistPool(ctx context.Context, pool *PoolConfig) error {
 	data, err := json.Marshal(pool)
 	if err == nil {
 		err = c.metadata.Put(ctx, fmt.Sprintf("%s%d", ConfigPoolsKeyPrefix, pool.Poolid), string(data))
@@ -462,8 +473,8 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		if err := pg.validateImmutableTransition(next.PGSize); err != nil {
 			return fmt.Errorf("immutable pool %d PG %s: %w", next.Poolid, id, err)
 		}
-		if pg.PlacementEpoch > initialPlacementEpoch {
-			return fmt.Errorf("immutable pool %d PG %s: placement epoch requires a durably retired configuration", next.Poolid, id)
+		if pg.PlacementEpoch > initialPlacementEpoch && (len(pg.OsdList) != next.PGSize || !validImmutableMembers(pg.OsdList)) {
+			return fmt.Errorf("immutable pool %d PG %s: invalid migrated placement", next.Poolid, id)
 		}
 		if pg.PgInState(PgRemapped) || len(pg.NewOsdList) != 0 || pg.ConfirmedMembershipIndex != 0 {
 			return fmt.Errorf("immutable pool %d PG %s: cannot use a Mutable remap", next.Poolid, id)
@@ -474,6 +485,9 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		old, exists := previous.PoolPgMap.PgMap[id]
 		if !exists || old.CoreIndex != pg.CoreIndex || !sameOrderedMembers(old.OsdList, pg.OsdList) {
 			return fmt.Errorf("immutable pool %d PG %s: cannot change ordered placement", next.Poolid, id)
+		}
+		if publishedPlacementEpoch(next.Mode, old.PlacementEpoch) != publishedPlacementEpoch(next.Mode, pg.PlacementEpoch) {
+			return fmt.Errorf("immutable pool %d PG %s: epoch change requires migration publication", next.Poolid, id)
 		}
 		if err := validateImmutableTransitionAdvance(old.ImmutableTransition, pg.ImmutableTransition); err != nil {
 			return fmt.Errorf("immutable pool %d PG %s: %w", next.Poolid, id, err)

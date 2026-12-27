@@ -173,19 +173,17 @@ version. Under the existing trusted SDK and unique-ID assumptions:
    Remapping cannot silently substitute a node in existing commit evidence.
 
 The fixed-placement guard runs at the Monitor's durable PG-map update. It
-rejects changes to the ordered members, shard or PG IDs; OSD availability
-still updates the PG health and map revision. The Monitor rejects Mutable
+rejects ordinary changes to the ordered members, shard or PG IDs; OSD
+availability still updates the PG health and map revision. The Monitor rejects Mutable
 remap metadata on reload, and both SDK and OSD reject it on receipt even if
-the remap bit is absent. This is a safety gate, not a membership-change
-implementation. The Monitor module, SDK module and C++ control-plane
+the remap bit is absent. The Monitor module, SDK module and C++ control-plane
 regression tests cover these rejection paths and valid health-map handling.
 
 Immutable PG maps carry a placement epoch separate from the health-map
 revision. New and legacy fixed placements both publish epoch 1. The SDK binds
 native RPCs and write intents to that epoch, rejects mixed-epoch targets and
-refuses reclaim through a different epoch. Monitor and OSD do not yet allow
-epoch advancement. A safe planned replacement needs these durable steps
-before the fixed-placement guard can allow an exception:
+refuses reclaim through a different epoch. The planned replacement path
+advances the epoch only after these durable steps:
 
 1. Record a transition in the Monitor with the old and proposed ordered
    layouts and a new epoch. Fence mutations and repair on the old layout and
@@ -219,7 +217,8 @@ the target layout. A staged transition asks only its source OSDs to seal via
 the fenced management desired-state snapshot. The OSD uses the existing
 shard route and checks the ordered members before sealing. Only a durable
 seal reports its epoch; an ordinary fault freeze is not evidence. The
-transition starter remains internal until transfer and activation are ready.
+transition starter remains internal pending migrated-data repair and
+end-to-end validation.
 
 The sealed source can stream one record at a time on its owner shard. The
 scan retains source-epoch records and certificates, including prepared EC
@@ -338,8 +337,12 @@ Targets can report again after restart by checking the same proof. The Shard
 can select a published activated namespace by exact epoch, ordered membership
 and policy, without creating missing data. It can only displace a durably
 retired predecessor, and keeps that namespace on disk. Reconciliation uses the
-same selection after restart. The Monitor does not publish the new placement
-yet, and ordinary repair of migrated payloads still needs a proof-aware path.
+same selection after restart. The final target activation acknowledgement
+atomically advances the epoch and ordered layout in fenced etcd, updates
+the PG and pool map versions, and removes the completed transition. A stale
+Monitor cannot publish; a retry after failover resumes from durable evidence.
+Ordinary repair of migrated payloads still needs a proof-aware path, so the
+migration starter remains internal.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

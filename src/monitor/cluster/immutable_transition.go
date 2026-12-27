@@ -209,7 +209,11 @@ func (c *Cluster) observeImmutableSeal(ctx context.Context, poolID PoolID, pgID 
 		return err
 	}
 	current := pg.ImmutableTransition
-	if current == nil || epoch != publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) || shard != pg.CoreIndex ||
+	activeEpoch := publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch)
+	if epoch != 0 && epoch < activeEpoch {
+		return nil
+	}
+	if current == nil || epoch != activeEpoch || shard != pg.CoreIndex ||
 		!sameOrderedMembers(pg.OsdList, members) || !listContain(pg.OsdList, reporter) {
 		return fmt.Errorf("seal does not match the persisted source layout")
 	}
@@ -267,6 +271,9 @@ func (c *Cluster) ObserveImmutableTargetCompletion(ctx context.Context, reporter
 	}
 	current := pg.ImmutableTransition
 	epoch := publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch)
+	if completion.GetEpoch() != 0 && completion.GetEpoch() <= epoch {
+		return nil
+	}
 	if current == nil || len(current.Permit) != migrationPermitSize || epoch == math.MaxUint64 ||
 		completion.GetEpoch() != epoch+1 || proof.GetShardId() != pg.CoreIndex ||
 		!listContain(current.Targets, int(reporter)) || len(completion.GetMembers()) != len(current.Targets) {
@@ -282,12 +289,18 @@ func (c *Cluster) ObserveImmutableTargetCompletion(ctx context.Context, reporter
 			return fmt.Errorf("target activation requires durable retirement of every source")
 		}
 		if listContain(current.ActiveTargets, int(reporter)) {
+			if len(current.ActiveTargets) == len(current.Targets) {
+				return c.publishImmutablePlacement(ctx, pool, key, pg)
+			}
 			return nil
 		}
 		transition := *current
 		transition.ActiveTargets = append(append([]int(nil), current.ActiveTargets...), int(reporter))
 		sort.Ints(transition.ActiveTargets)
 		pg.ImmutableTransition = &transition
+		if len(transition.ActiveTargets) == len(transition.Targets) {
+			return c.publishImmutablePlacement(ctx, pool, key, pg)
+		}
 		return c.commitImmutableTransition(ctx, pool, key, pg, false)
 	}
 	if listContain(current.ReadyTargets, int(reporter)) {
@@ -317,6 +330,9 @@ func (c *Cluster) ObserveImmutableSourceRetirement(ctx context.Context, reporter
 		return err
 	}
 	current := pg.ImmutableTransition
+	if epoch < publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) {
+		return nil
+	}
 	if current == nil || len(current.ReadyTargets) != len(current.Targets) ||
 		epoch != publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) || proof.GetShardId() != pg.CoreIndex ||
 		!listContain(pg.OsdList, int(reporter)) || len(proof.GetMembers()) != len(pg.OsdList) {
@@ -335,6 +351,26 @@ func (c *Cluster) ObserveImmutableSourceRetirement(ctx context.Context, reporter
 	sort.Ints(transition.RetiredSources)
 	pg.ImmutableTransition = &transition
 	return c.commitImmutableTransition(ctx, pool, key, pg, len(transition.RetiredSources) == len(pg.OsdList))
+}
+
+func (c *Cluster) publishImmutablePlacement(ctx context.Context, pool *PoolConfig, key string, ready PGConfig) error {
+	transition := ready.ImmutableTransition
+	if transition == nil || len(transition.ActiveTargets) != len(ready.OsdList) {
+		return fmt.Errorf("publication requires every target to be durably activated")
+	}
+	next := clonePool(pool)
+	next.PoolPgMap.PgMap[key] = ready
+	if err := validateFixedPlacement(pool, next); err != nil {
+		return err
+	}
+	ready.OsdList = append([]int(nil), transition.Targets...)
+	ready.PlacementEpoch = publishedPlacementEpoch(pool.Mode, ready.PlacementEpoch) + 1
+	ready.ImmutableTransition = nil
+	c.reconcilePgHealth(&ready, pool.PGSize, true, pool.readQuorum())
+	ready.Version++
+	next.PoolPgMap.Version++
+	next.PoolPgMap.PgMap[key] = ready
+	return c.persistPool(ctx, next)
 }
 
 func (c *Cluster) commitImmutableTransition(ctx context.Context, pool *PoolConfig, key string, pg PGConfig, desiredChanged bool) error {

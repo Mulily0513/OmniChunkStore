@@ -492,7 +492,7 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if err := completionLeader.ObserveImmutableTargetCompletion(ctx, 3, targetProof); err == nil {
 		t.Fatal("accepted activation from source-only OSD")
 	}
-	for _, reporter := range []int32{4, 1, 4, 2} {
+	for _, reporter := range []int32{4, 1, 4} {
 		if err := completionLeader.ObserveImmutableTargetCompletion(ctx, reporter, targetProof); err != nil {
 			t.Fatal(err)
 		}
@@ -502,9 +502,64 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	}
 	pool = retired.pools.pools[2]
 	pg = pool.PoolPgMap.PgMap["0"]
-	if !sameOrderedMembers(pg.ImmutableTransition.ActiveTargets, []int{1, 2, 4}) ||
+	if !sameOrderedMembers(pg.ImmutableTransition.ActiveTargets, []int{1, 4}) ||
 		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 5 ||
 		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
-		t.Fatal("activation acknowledgements must be durable without publishing the placement")
+		t.Fatal("partial activation acknowledgements must survive restart without publishing the placement")
+	}
+	if err := client.Revoke(ctx, completionLease); err != nil {
+		t.Fatal(err)
+	}
+	if err := completionLeader.ObserveImmutableTargetCompletion(ctx, 2, targetProof); !errors.Is(err, metadata.ErrFenceLost) {
+		t.Fatalf("stale leader published placement: %v", err)
+	}
+	if rejected := completionLeader.pools.pools[2]; rejected.PoolPgMap.Version != 5 ||
+		!sameOrderedMembers(rejected.PoolPgMap.PgMap["0"].OsdList, sources) {
+		t.Fatal("failed publication changed the in-memory layout")
+	}
+	publishLease, err := client.Grant(ctx, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishRevision, err := client.AcquireLeaseKey(ctx, "/test/transition-leader", "publish leader", publishLease)
+	if err != nil || publishRevision <= completionRevision {
+		t.Fatalf("acquire publish leader: revision %d, error %v", publishRevision, err)
+	}
+	publisher := New(client.WithFence("/test/transition-leader", publishRevision), nil)
+	if err := publisher.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for id, osd := range state.osds.Osdinfo {
+		publisher.osds.Osdinfo[id] = osd
+	}
+	if err := publisher.ObserveImmutableTargetCompletion(ctx, 2, targetProof); err != nil {
+		t.Fatal(err)
+	}
+	if err := retired.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool = retired.pools.pools[2]
+	pg = pool.PoolPgMap.PgMap["0"]
+	if pg.ImmutableTransition != nil || !sameOrderedMembers(pg.OsdList, []int{4, 1, 2}) ||
+		pool.PoolPgMap.Version != 6 || pg.Version != 6 || pg.PlacementEpoch != 2 {
+		t.Fatalf("published layout was not durable: %+v", pg)
+	}
+	if err := publisher.ObserveImmutableTargetCompletion(ctx, 2, targetProof); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.ObserveImmutableSeal(ctx, 3, proof); err != nil {
+		t.Fatal(err)
+	}
+	if err := publisher.ObserveImmutableSourceRetirement(ctx, 3, proof); err != nil {
+		t.Fatal(err)
+	}
+	public, err = publisher.ProcessGetPgMapMessage(ctx, nil, false)
+	if err != nil || len(public.GetPgs()[2].GetPi()) != 1 {
+		t.Fatalf("missing published PG: %+v, %v", public, err)
+	}
+	info := public.GetPgs()[2].GetPi()[0]
+	if info.GetVersion() != 6 || info.GetPlacementEpoch() != 2 ||
+		!reflect.DeepEqual(info.GetOsdid(), []int32{4, 1, 2}) || info.GetMigrationWork() != nil || info.GetSealSource() {
+		t.Fatalf("incorrect public placement after commit and retransmission: %+v", info)
 	}
 }
