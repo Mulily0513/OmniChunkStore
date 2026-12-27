@@ -110,6 +110,15 @@ type Request struct {
 }
 
 func (t *Tracker) Begin(osd int32, op Operation, bytes uint64, now time.Time, force bool) (Request, bool) {
+	return t.begin(osd, op, bytes, now, force, false)
+}
+
+func (t *Tracker) BeginRequired(osd int32, op Operation, bytes uint64, now time.Time) Request {
+	request, _ := t.begin(osd, op, bytes, now, true, true)
+	return request
+}
+
+func (t *Tracker) begin(osd int32, op Operation, bytes uint64, now time.Time, force, required bool) (Request, bool) {
 	t.sweep(now)
 	for {
 		value, ok := t.nodes.Load(osd)
@@ -123,8 +132,8 @@ func (t *Tracker) Begin(osd int32, op Operation, bytes uint64, now time.Time, fo
 			continue
 		}
 		state := node.stats.State
-		fallback := force && op == Read && state == Isolated && now.Before(node.retryAt)
-		if force && op == Read && (state == Probing || (fallback && node.fallback)) {
+		fallback := !required && force && op == Read && state == Isolated && now.Before(node.retryAt)
+		if !required && force && op == Read && (state == Probing || (fallback && node.fallback)) {
 			node.mu.Unlock()
 			return Request{}, false
 		}

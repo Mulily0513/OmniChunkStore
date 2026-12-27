@@ -122,7 +122,7 @@ func (c *nativeClient) putChunk(ctx context.Context, poolID uint64, data []byte,
 						c.base.metrics.observePayloadPath(payloadNativeCopy, len(data))
 					}
 				})
-				sample, _ := c.health.Begin(target.OSDID, health.Write, uint64(len(data)), time.Now(), true)
+				sample := c.health.BeginRequired(target.OSDID, health.Write, uint64(len(data)), time.Now())
 				err := c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, "put", payload)
 				sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
 				if errors.Is(err, ErrConflict) {
@@ -167,7 +167,7 @@ func (c *nativeClient) writeFragment(ctx context.Context, target routing.Target,
 			c.base.metrics.observePayloadPath(payloadNativeCopy, len(request.Data))
 		}
 	}
-	sample, _ := c.health.Begin(target.OSDID, health.Write, uint64(len(request.Data)), time.Now(), true)
+	sample := c.health.BeginRequired(target.OSDID, health.Write, uint64(len(request.Data)), time.Now())
 	err := c.callWithPayload(ctx, target, request, &datapb.NativeChunkReply{}, operation, wire, payload)
 	sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
 	return err

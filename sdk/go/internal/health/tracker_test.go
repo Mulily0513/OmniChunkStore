@@ -52,6 +52,32 @@ func TestTrackerIsolationAndRecovery(t *testing.T) {
 	}
 }
 
+func TestRequiredFragmentReadsAreTrackedWhileProbeInFlight(t *testing.T) {
+	var tracker Tracker
+	now := time.Now()
+	for attempt := 0; attempt < failureLimit; attempt++ {
+		tracker.BeginRequired(7, Read, 0, now).Finish(now, Failure)
+	}
+	now = now.Add(cooldown)
+	probe := tracker.BeginRequired(7, Read, 256, now)
+	fragment := tracker.BeginRequired(7, Read, 512, now)
+	if stats := tracker.Snapshot(7, now); stats.State != Probing || stats.Inflight != 2 || stats.Bytes != 768 {
+		t.Fatalf("required reads not tracked: %+v", stats)
+	}
+	if _, admitted := tracker.Begin(7, Read, 0, now, true); admitted {
+		t.Fatal("required read bypass enabled discretionary probes")
+	}
+	now = now.Add(time.Millisecond)
+	fragment.Finish(now, Success)
+	if stats := tracker.Snapshot(7, now); stats.State != Probing || stats.Inflight != 1 || stats.Bytes != 256 {
+		t.Fatalf("non-probe completion changed probe state: %+v", stats)
+	}
+	probe.Finish(now, Success)
+	if stats := tracker.Snapshot(7, now); stats.State != Healthy || stats.Inflight != 0 || stats.Bytes != 0 {
+		t.Fatalf("required reads did not drain: %+v", stats)
+	}
+}
+
 func TestTrackerDoesNotPenalizeCanceledWork(t *testing.T) {
 	var tracker Tracker
 	now := time.Now()

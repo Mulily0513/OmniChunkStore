@@ -238,7 +238,7 @@ func (c *nativeClient) callFragment(operation string) immutable.FragmentCall {
 			wire = "stat"
 		}
 		var reply datapb.NativeChunkReply
-		sample, _ := c.health.Begin(target.OSDID, health.Read, request.Length, time.Now(), true)
+		sample := c.health.BeginRequired(target.OSDID, health.Read, request.Length, time.Now())
 		err := c.call(ctx, target, request, &reply, operation, wire)
 		sample.Finish(time.Now(), immutable.HealthOutcome(ctx, err))
 		return &reply, err
