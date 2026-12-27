@@ -212,6 +212,50 @@ tests/infrastructure/performance/
 
 ## 性能测试
 
+### 直接测量 Immutable Chunk
+
+在专用集群中先创建目标 Immutable Pool，确认 PG 全部就绪。针对不同副本或 EC
+策略重复以下命令；测试会写入数据并在结束时删除自己创建的 Chunk：
+
+```sh
+cd tests/integration/omnistore/sdk/go
+OMNISTORE_E2E_MONITORS=127.0.0.1:3333 OMNISTORE_E2E_DATA_TRANSPORT=tcp \
+OMNISTORE_IMMUTABLE_PERF=1 OMNISTORE_IMMUTABLE_PERF_POOL_ID=1 \
+OMNISTORE_IMMUTABLE_PERF_CONCURRENCY=1,8 OMNISTORE_IMMUTABLE_PERF_DATASET_MIB=256 \
+OMNISTORE_IMMUTABLE_PERF_OPS=128 OMNISTORE_IMMUTABLE_PERF_BATCH_OPS=128 \
+go test -mod=readonly -count=1 -tags integration -v \
+  -run '^TestImmutablePerformanceMatrix$/^(read-4MiB|write-4MiB)'
+```
+
+物理 RDMA + SPDK NVMe 环境需由测试集群直接提供相应硬件，SDK 在 Linux 以
+`CGO_ENABLED=1` 编译并加载对应的 `libomnistore_rdma_native.so`，编译标签增加
+`omnistore_rdma`，并强制 `OMNISTORE_E2E_DATA_TRANSPORT=rdma`。不要把 `auto`
+在故障时回退后的结果记为 RDMA。对照 Backup Read 时固定其他参数，使用
+`OMNISTORE_IMMUTABLE_PERF_HEDGE_INFLIGHT` 和 `OMNISTORE_IMMUTABLE_PERF_HEDGE_DELAY`；
+预算 0 禁用 Backup Read，正预算且延迟 0 使用动态阈值。可选的
+`OMNISTORE_IMMUTABLE_PERF_OSD_PIDS` 仅在同一 PID 命名空间统计 OSD CPU 时间。
+P99.9 至少需要每个子测试 10,000 个有效样本；短跑只用于检查矩阵和量级。
+
+在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
+10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
+并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：
+
+| 策略 | 顺序读 | 随机读 | 单 Chunk 热读 | 写入 |
+| --- | ---: | ---: | ---: | ---: |
+| 1/1 | 3459.0 | 4230.8 | 2168.2 | 1313.0 |
+| 2/2 | 3337.1 | 3788.8 | 2834.5 | 1045.8 |
+| 3/3 | 3712.6 | 3732.6 | 3649.8 | 742.3 |
+| 3/2 | 3429.7 | 3984.8 | 3594.3 | 731.1 |
+| EC 4+2 | 1347.1 | 1327.9 | 1381.4 | 656.8 |
+| EC 8+2 | 908.7 | 1114.0 | 731.0 | 388.8 |
+
+这是单次短跑，不是物理硬件、长期稳定性或备读收益的证据。写入吞吐不含随后
+删除，原始日志另外报告含删除的 IOPS、CPU 时间、P50/P95/P99。未测量实际网卡／
+磁盘字节、分配量或 P99.9。WSL 原始日志保存在仓库同级的
+`.cache/heavy-client-v2.8AvhiK/perf-tcp.qdBcQd/`。
+
+### JuiceFS 后端对比
+
 在同一台 AMD64 主机执行 `make performance`，或用 `SUITE=jfs-omni` 和
 `SUITE=jfs-rados` 分开执行。两者固定同一 JuiceFS 提交，并依次用官方
 `juicefs bench` 测 FUSE、用 `juicefs objbench --storage s3` 测 Gateway。

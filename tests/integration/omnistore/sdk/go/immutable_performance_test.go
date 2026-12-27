@@ -94,7 +94,13 @@ func perfOSDCPU(t *testing.T) time.Duration {
 
 func TestImmutablePerformanceMatrix(t *testing.T) {
 	if os.Getenv("OMNISTORE_IMMUTABLE_PERF") != "1" {
-		t.Skip("requires an isolated three-replica immutable pool with ID 2")
+		t.Skip("requires a dedicated immutable benchmark pool")
+	}
+	pool := uint64(perfInt(t, "POOL_ID", 2, 1, math.MaxInt32))
+	hedgeBudget := perfInt(t, "HEDGE_INFLIGHT", 0, 0, 64)
+	hedgeDelay := perfDuration(t, "HEDGE_DELAY")
+	if hedgeDelay > 0 && hedgeBudget == 0 {
+		t.Fatal("HEDGE_DELAY requires a positive HEDGE_INFLIGHT")
 	}
 	operations := perfInt(t, "OPS", 128, 1, 1000000)
 	batchSize := perfInt(t, "BATCH_OPS", 128, 1, 1024)
@@ -128,7 +134,8 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		defer cancel()
 	}
 	cfg := omnistore.Config{Monitors: immutableMonitors(), DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
-		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20}
+		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20,
+		BackupRead: omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
 	client, err := omnistore.NewNative(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -148,23 +155,28 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		}
 	}()
 	for len(seed) < cap(seed) {
-		ref, err := client.PutChunk(ctx, 2, payload)
+		ref, err := client.PutChunk(ctx, pool, payload)
 		if err != nil {
 			t.Fatal(err)
 		}
 		seed = append(seed, ref)
 	}
-	t.Logf("dataset=%d MiB batch=%d op_cap=%d warmup=%s duration=%s repeats=%d",
-		dataset, batchSize, operations, warmup, duration, repeats)
+	t.Logf("pool=%d transport=%s hedge_inflight=%d hedge_delay=%s dataset=%d MiB batch=%d op_cap=%d warmup=%s duration=%s repeats=%d",
+		pool, cfg.DataTransport, hedgeBudget, hedgeDelay, dataset, batchSize, operations, warmup, duration, repeats)
 	for _, workload := range []perfWorkload{
 		{"read-4KiB-random", 4 << 10, false, true},
 		{"read-32KiB-random", 32 << 10, false, true},
 		{"read-128KiB-random", 128 << 10, false, true},
 		{"read-1MiB", 1 << 20, false, false},
 		{"read-4MiB-sequential", perfChunkSize, false, false},
+		{"read-4MiB-hot-chunk", perfChunkSize, false, false},
 		{"write-4MiB-sequential-write-once", perfChunkSize, true, false},
 		{"read-4MiB-random", perfChunkSize, false, true},
 	} {
+		targets := seed
+		if workload.name == "read-4MiB-hot-chunk" {
+			targets = seed[:1]
+		}
 		for _, workers := range concurrency {
 			for repeat := 1; repeat <= repeats; repeat++ {
 				name := fmt.Sprintf("%s/c%d/r%d", workload.name, workers, repeat)
@@ -177,7 +189,7 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 							if remaining := operations - count; remaining < size {
 								size = remaining
 							}
-							batch, active, removed, sdkUsed, osdUsed := runPerfBatch(t, ctx, client, payload, seed, workload,
+							batch, active, removed, sdkUsed, osdUsed := runPerfBatch(t, ctx, client, pool, payload, targets, workload,
 								random, count, size, workers)
 							if report {
 								samples = append(samples, batch...)
@@ -200,7 +212,7 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 	}
 }
 
-func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
+func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
 	random *rand.Rand, base, size, workers int) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
 	t.Helper()
 	references := make([]omnistore.NativeChunkRef, size)
@@ -235,7 +247,7 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 			for index := worker; index < size; index += workers {
 				started := time.Now()
 				if workload.write {
-					references[index], errs[index] = client.PutChunk(ctx, 2, payload)
+					references[index], errs[index] = client.PutChunk(ctx, pool, payload)
 				} else {
 					count, err := client.ReadAt(ctx, references[index], offsets[index], buffer)
 					errs[index] = err
