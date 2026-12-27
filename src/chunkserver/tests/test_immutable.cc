@@ -1081,6 +1081,15 @@ struct fixture {
     void verify_activated_target(std::shared_ptr<immutable::pg> target) {
         using operation = osd::native_chunk_request;
         check(!target->status(2) && target->status(1) == -EAGAIN, "recovered target serves only its activated epoch");
+        const std::array<int32_t, 1> members{1};
+        const auto source = target->migration_source(2, members, members, ::pg::storage_policy::immutable_all);
+        check(source.has_value(), "recover predecessor layout to replay activation acknowledgement");
+        target->activate_staged(*source, std::string(32, 'x'), [](int rc) {
+            check(rc == -ESTALE, "recovered activation still rejects a different permit", rc);
+        });
+        target->activate_staged(*source, std::string(32, 'p'), [](int rc) {
+            check(!rc, "recovered activation acknowledges the same permit", rc);
+        });
         operation stat;
         stat.set_operation(operation::STAT);
         stat.set_target_osd(1);

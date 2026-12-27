@@ -302,15 +302,15 @@ void pg_lifecycle::fence_immutable(uint64_t pool, uint64_t pg, uint32_t shard, u
 }
 
 void pg_lifecycle::stage_migration(uint64_t pool, uint64_t pg, uint32_t shard, std::vector<int32_t> sources,
-                                   pg::migration_grant grant, pg::storage_policy policy, pm_complete done) {
+                                   pg::migration_grant grant, pg::storage_policy policy, bool activate, pm_complete done) {
     if (const auto rc = check_active(); rc) return done(nullptr, rc);
     if (shard >= _managers.size()) return done(nullptr, -EINVAL);
     const auto active = find({pool, pg});
     if (active && active->shard != shard) return done(nullptr, -ESTALE);
     const auto finish = track(std::move(done), nullptr);
     const auto rc = _shard.invoke_on(shard, [this, pool, pg, shard, sources = std::move(sources), grant = std::move(grant),
-                                           policy, finish]() mutable {
-        local(shard).stage_migration(pool, pg, std::move(sources), std::move(grant), policy, finish);
+                                           policy, activate, finish]() mutable {
+        local(shard).stage_migration(pool, pg, std::move(sources), std::move(grant), policy, activate, finish);
     });
     if (rc) finish(nullptr, rc);
 }

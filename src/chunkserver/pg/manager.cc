@@ -123,10 +123,21 @@ void pg_manager::collect_recovered(recovery_map& pools) {
 }
 
 void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
-                                 ::pg::migration_grant grant, ::pg::storage_policy policy, pm_complete done) {
+                                 ::pg::migration_grant grant, ::pg::storage_policy policy, bool activate, pm_complete done) {
     if (!on_owner() || grant.permit.size() != 32 || grant.target_epoch <= ::pg::fixed_placement_epoch ||
         std::find(grant.targets.begin(), grant.targets.end(), _node_id) == grant.targets.end()) return done(nullptr, -EINVAL);
     const staging_key key{{pool, pg}, grant.target_epoch};
+    if (activate) {
+        const auto found = _staging.find(key);
+        if (found == _staging.end() || !found->second.replica) return done(nullptr, -ENOENT);
+        auto replica = found->second.replica;
+        auto source = replica->migration_source(key.second, sources, grant.targets, policy);
+        if (!source) return done(nullptr, -ESTALE);
+        return replica->activate_staged(*source, grant.permit, [this, key, replica, done = std::move(done)](int rc) {
+            if (!rc) mark_target_completed(key, _staging.at(key), true);
+            done(nullptr, rc);
+        });
+    }
     auto [it, inserted] = _staging.try_emplace(key);
     if (!inserted && !it->second.replica) return done(nullptr, -EBUSY);
     std::vector<::pg::osd_info_t> members;
@@ -171,11 +182,13 @@ void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t
                       policy == ::pg::storage_policy::immutable_quorum, erasure_layout(policy), key.second);
 }
 
-void pg_manager::mark_target_completed(const staging_key& key, staged_entry& entry) {
-    if (std::exchange(entry.complete, true) || !_events || !_events->target_completed) return;
+void pg_manager::mark_target_completed(const staging_key& key, staged_entry& entry, bool activated) {
+    const bool completed = std::exchange(entry.complete, true);
+    const bool changed = activated && !std::exchange(entry.activated, true);
+    if ((completed && !changed) || !_events || !_events->target_completed) return;
     const auto& members = entry.replica->members();
     _events->target_completed({key.first.first, key.first.second, _shard_id, key.second,
-                               {members.begin(), members.end()}});
+                               {members.begin(), members.end()}, entry.activated});
 }
 
 std::shared_ptr<immutable::migration::transfer> pg_manager::make_transfer(const staging_key& key, const staged_entry& entry) {

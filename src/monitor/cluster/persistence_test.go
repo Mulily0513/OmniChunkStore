@@ -444,9 +444,13 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		work := desired.GetPgMap().GetPgs()[2].GetPi()[0].GetMigrationWork()
-		if work.GetRetireSource() != (id == 1 || id == 3) {
+		if work.GetRetireSource() != (id == 1 || id == 3) || work.GetActivateTarget() {
 			t.Fatalf("unexpected retirement instruction for OSD %d", id)
 		}
+	}
+	targetProof.ImmutableTargetCompletion.Activated = true
+	if err := completionLeader.ObserveImmutableTargetCompletion(ctx, 4, targetProof); err == nil {
+		t.Fatal("accepted activation before all sources retired")
 	}
 	if err := completionLeader.ObserveImmutableSourceRetirement(ctx, 4, proof); err == nil {
 		t.Fatal("accepted retirement from target-only OSD")
@@ -468,8 +472,39 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	pool = retired.pools.pools[2]
 	pg = pool.PoolPgMap.PgMap["0"]
 	if !sameOrderedMembers(pg.ImmutableTransition.RetiredSources, []int{1, 2, 3}) ||
-		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 4 ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 5 ||
 		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
 		t.Fatal("retirement did not survive restart independently of active placement")
+	}
+	for id, osd := range state.osds.Osdinfo {
+		retired.osds.Osdinfo[id] = osd
+	}
+	for id := int32(1); id <= 5; id++ {
+		desired, err := retired.DesiredOSDState(ctx, settings.New(client), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		work := desired.GetPgMap().GetPgs()[2].GetPi()[0].GetMigrationWork()
+		if work.GetActivateTarget() != (id == 1 || id == 2 || id == 4) {
+			t.Fatalf("unexpected activation instruction for OSD %d", id)
+		}
+	}
+	if err := completionLeader.ObserveImmutableTargetCompletion(ctx, 3, targetProof); err == nil {
+		t.Fatal("accepted activation from source-only OSD")
+	}
+	for _, reporter := range []int32{4, 1, 4, 2} {
+		if err := completionLeader.ObserveImmutableTargetCompletion(ctx, reporter, targetProof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := retired.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool = retired.pools.pools[2]
+	pg = pool.PoolPgMap.PgMap["0"]
+	if !sameOrderedMembers(pg.ImmutableTransition.ActiveTargets, []int{1, 2, 4}) ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 5 ||
+		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatal("activation acknowledgements must be durable without publishing the placement")
 	}
 }

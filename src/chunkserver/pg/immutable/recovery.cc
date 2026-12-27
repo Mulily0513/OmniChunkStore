@@ -63,7 +63,7 @@ bool valid_config(const osd::immutable_config& config, int node) {
 
 std::optional<osd::immutable_config> pg::migration_source(uint64_t target_epoch,
     std::span<const int32_t> sources, std::span<const int32_t> targets, ::pg::storage_policy policy) const {
-    if (!staging_ready() || target_epoch != _config.epoch() || policy != storage_policy() || sources.empty() ||
+    if ((!staging_ready() && !activated()) || target_epoch != _config.epoch() || policy != storage_policy() || sources.empty() ||
         sources.size() != targets.size() || !std::equal(targets.begin(), targets.end(), members().begin(), members().end()))
         return {};
     auto source = _config;

@@ -119,6 +119,7 @@ message ImmutableMigrationWork {
     repeated int32 target_members = 2;
     bytes permit = 3;
     bool retire_source = 4;
+    bool activate_target = 5;
 }
 
 message PGInfo {
@@ -492,6 +493,7 @@ enum OSDObservedPGState {
 message ImmutableTargetCompletion {
     uint64 epoch = 1;
     repeated int32 members = 2;
+    bool activated = 3;
 }
 
 message OSDObservedPG {

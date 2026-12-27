@@ -87,7 +87,7 @@ private:
     void fence_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch, bool retire,
                         const std::vector<int32_t>& members, std::optional<pg::migration_grant>, pm_complete done);
     void stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
-                         pg::migration_grant, pg::storage_policy, pm_complete);
+                         pg::migration_grant, pg::storage_policy, bool activate, pm_complete);
     int poll_migration();
     void stop_migrations(std::function<void()>);
     void read_migration(const osd::migration_read_request&, osd::migration_read_reply&, std::function<void(int)>);
@@ -127,9 +127,10 @@ private:
         std::string permit;
         std::chrono::steady_clock::time_point retry;
         bool complete{};
+        bool activated{};
     };
     std::shared_ptr<immutable::migration::transfer> make_transfer(const staging_key&, const staged_entry&);
-    void mark_target_completed(const staging_key&, staged_entry&);
+    void mark_target_completed(const staging_key&, staged_entry&, bool activated = false);
     std::map<staging_key, staged_entry> _staging;
     std::optional<staging_key> _migration_cursor;
     std::shared_ptr<immutable::migration::transfer> _migration;

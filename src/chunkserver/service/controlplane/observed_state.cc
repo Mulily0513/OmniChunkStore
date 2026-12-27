@@ -146,7 +146,8 @@ std::shared_ptr<const pg_event_handlers> controlplane::events() {
             const auto pool = owner->_pools.find(event.pool_id);
             if (pool == owner->_pools.end() || pool->second.removed) return;
             auto& completion = owner->_observed_pgs[{event.pool_id, event.pg_id}].target_completion;
-            if (completion && completion->epoch >= event.epoch) return;
+            if (completion && (completion->epoch > event.epoch ||
+                (completion->epoch == event.epoch && (completion->activated || !event.activated)))) return;
             completion = std::move(event);
             ++owner->_observation_generation;
         });
@@ -272,6 +273,7 @@ grpc::Status controlplane::get_management_status(const msg::OSDStatusRequest& re
             }
             auto& target = *pg.mutable_immutable_target_completion();
             target.set_epoch(completion->epoch);
+            target.set_activated(completion->activated);
             for (const auto id : completion->members) target.add_members(id);
         }
         if (++first != _observed_pgs.end() && i + 1 == count)

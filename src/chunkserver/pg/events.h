@@ -30,6 +30,7 @@ struct immutable_target_completed {
     uint32_t shard;
     uint64_t epoch;
     std::vector<int32_t> members;
+    bool activated{};
 };
 
 struct pg_event_handlers {

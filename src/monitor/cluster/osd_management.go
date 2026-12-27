@@ -132,9 +132,10 @@ func (c *Cluster) DesiredOSDState(ctx context.Context, config *settings.Manager,
 					continue
 				}
 				work := &msg.ImmutableMigrationWork{
-					TargetEpoch:  info.PlacementEpoch + 1,
-					Permit:       append([]byte(nil), transition.Permit...),
-					RetireSource: info.SealSource && len(transition.ReadyTargets) == len(transition.Targets),
+					TargetEpoch:    info.PlacementEpoch + 1,
+					Permit:         append([]byte(nil), transition.Permit...),
+					RetireSource:   info.SealSource && len(transition.ReadyTargets) == len(transition.Targets),
+					ActivateTarget: listContain(transition.Targets, int(id)) && len(transition.RetiredSources) == len(pg.OsdList),
 				}
 				for _, member := range transition.Targets {
 					work.TargetMembers = append(work.TargetMembers, int32(member))

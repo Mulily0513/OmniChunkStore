@@ -17,6 +17,7 @@ type immutableTransition struct {
 	SealedSources  []int  `json:"sealed_sources,omitempty"`
 	ReadyTargets   []int  `json:"ready_targets,omitempty"`
 	RetiredSources []int  `json:"retired_sources,omitempty"`
+	ActiveTargets  []int  `json:"active_targets,omitempty"`
 	Permit         []byte `json:"permit,omitempty"`
 }
 
@@ -57,6 +58,13 @@ func (pg PGConfig) validateImmutableTransition(width int) error {
 		}
 		last = source
 	}
+	last = 0
+	for _, target := range transition.ActiveTargets {
+		if len(transition.RetiredSources) != width || target <= last || !listContain(transition.Targets, target) {
+			return fmt.Errorf("invalid immutable target activation evidence")
+		}
+		last = target
+	}
 	return nil
 }
 
@@ -73,7 +81,8 @@ func validImmutableMembers(members []int) bool {
 
 func validateImmutableTransitionAdvance(old, next *immutableTransition) error {
 	if old == nil {
-		if next != nil && (len(next.SealedSources) != 0 || len(next.Permit) != 0 || len(next.ReadyTargets) != 0 || len(next.RetiredSources) != 0) {
+		if next != nil && (len(next.SealedSources) != 0 || len(next.Permit) != 0 || len(next.ReadyTargets) != 0 ||
+			len(next.RetiredSources) != 0 || len(next.ActiveTargets) != 0) {
 			return fmt.Errorf("migration evidence requires a persisted transition")
 		}
 		return nil
@@ -97,6 +106,11 @@ func validateImmutableTransitionAdvance(old, next *immutableTransition) error {
 	for _, source := range old.RetiredSources {
 		if !listContain(next.RetiredSources, source) {
 			return fmt.Errorf("cannot discard durable source retirement")
+		}
+	}
+	for _, target := range old.ActiveTargets {
+		if !listContain(next.ActiveTargets, target) {
+			return fmt.Errorf("cannot discard durable target activation")
 		}
 	}
 	return nil
@@ -263,6 +277,19 @@ func (c *Cluster) ObserveImmutableTargetCompletion(ctx context.Context, reporter
 			return fmt.Errorf("target completion has different ordered members")
 		}
 	}
+	if completion.GetActivated() {
+		if len(current.RetiredSources) != len(pg.OsdList) || !listContain(current.ReadyTargets, int(reporter)) {
+			return fmt.Errorf("target activation requires durable retirement of every source")
+		}
+		if listContain(current.ActiveTargets, int(reporter)) {
+			return nil
+		}
+		transition := *current
+		transition.ActiveTargets = append(append([]int(nil), current.ActiveTargets...), int(reporter))
+		sort.Ints(transition.ActiveTargets)
+		pg.ImmutableTransition = &transition
+		return c.commitImmutableTransition(ctx, pool, key, pg, false)
+	}
 	if listContain(current.ReadyTargets, int(reporter)) {
 		return nil
 	}
@@ -307,7 +334,7 @@ func (c *Cluster) ObserveImmutableSourceRetirement(ctx context.Context, reporter
 	transition.RetiredSources = append(append([]int(nil), current.RetiredSources...), int(reporter))
 	sort.Ints(transition.RetiredSources)
 	pg.ImmutableTransition = &transition
-	return c.commitImmutableTransition(ctx, pool, key, pg, false)
+	return c.commitImmutableTransition(ctx, pool, key, pg, len(transition.RetiredSources) == len(pg.OsdList))
 }
 
 func (c *Cluster) commitImmutableTransition(ctx context.Context, pool *PoolConfig, key string, pg PGConfig, desiredChanged bool) error {

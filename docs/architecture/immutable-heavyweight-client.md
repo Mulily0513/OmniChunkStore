@@ -321,8 +321,7 @@ old data namespace intact. The last target acknowledgement changes the
 management revision so the Monitor requests retirement from source members
 only. The Monitor persists retirement acknowledgements independently of seal
 or completion, after matching the frozen source's shard, epoch and ordered
-members. Even a fully retired source set does not yet publish or activate
-the new placement.
+members. Only a fully retired source set authorizes target activation.
 
 The local activation operation validates the durable completion marker
 against the predecessor and permit, then syncs and flushes activation in the
@@ -332,8 +331,12 @@ target epoch, local fragment slot and bytes' checksums. It does not mint a
 prepare certificate or overwrite the installation witness. A current-epoch
 native tombstone takes precedence over that witness. A later sealed export
 can carry migrated data only from an activated placement, not the initial
-one. This operation is not wired to placement publication or Shard routing
-yet, and ordinary repair of migrated payloads still needs a proof-aware path.
+one. The activation command only opens an existing staged namespace with the
+exact completion proof; it never creates an empty target. The Monitor records
+activation acknowledgements durably and independently of transfer completion.
+Targets can report again after restart by checking the same proof. They remain
+outside Shard routing until placement publication is wired, and ordinary repair
+of migrated payloads still needs a proof-aware path.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
