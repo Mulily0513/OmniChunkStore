@@ -11,6 +11,7 @@ import (
 	"hash/crc32"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"syscall"
 	"testing"
@@ -24,6 +25,118 @@ import (
 	"omnistorage/sdk/go/internal/routing"
 	"omnistorage/sdk/go/internal/transport"
 )
+
+type liveBarriers string
+
+func (barriers liveBarriers) signal(t *testing.T, name string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(string(barriers), name), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (barriers liveBarriers) wait(t *testing.T, ctx context.Context, name string) {
+	t.Helper()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(filepath.Join(string(barriers), name)); err == nil {
+			return
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("waiting for %s: %v", name, ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func TestLiveMonitorRestartPreservesImmutablePlacementAndIDs(t *testing.T) {
+	barriers := liveBarriers(os.Getenv("OMNISTORE_MONITOR_RESTART_TEST_BARRIERS"))
+	if barriers == "" {
+		t.Skip("requires an isolated single-Monitor cluster and restart runner")
+	}
+	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if monitor == "" || err != nil || pool == 0 {
+		t.Fatal("requires an isolated Monitor and Immutable 3/3 pool")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	defer cancel()
+	config := Config{Monitors: []string{monitor}, DataTransport: liveHeavyweightTransport(), MaxRetries: 5, RequestTimeout: 2 * time.Second}
+	client, err := NewNative(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	sdk := client.(*nativeClient)
+	payload := bytes.Repeat([]byte("stored before Monitor restart"), 4096)
+	ref, err := client.PutChunk(ctx, pool, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets, err := sdk.place(ctx, ref, "native_read")
+	if err != nil || len(targets) != 3 || targets[0].ImmutableCopies != 3 || targets[0].ImmutableWriteAcks != 3 || targets[0].Erasure.Supported() {
+		t.Fatalf("expected live 3/3 placement: %v, %v", targets, err)
+	}
+	beforeStart, beforeEnd, err := sdk.base.routing.AllocateChunkIDRange(ctx)
+	if err != nil || beforeStart <= uint64(ref.ChunkID) || beforeEnd < beforeStart {
+		t.Fatalf("invalid pre-restart reservation [%d,%d]: %v", beforeStart, beforeEnd, err)
+	}
+	barriers.signal(t, "client-ready")
+	barriers.wait(t, ctx, "monitor-stopped")
+	offline, stop := context.WithTimeout(ctx, 2*time.Second)
+	start, end, err := sdk.base.routing.AllocateChunkIDRange(offline)
+	stop()
+	if err == nil || start != 0 || end != 0 {
+		t.Fatalf("allocation while single Monitor is stopped returned [%d,%d]: %v", start, end, err)
+	}
+	for _, target := range targets {
+		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
+		request.Length = uint64(len(payload))
+		var reply datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil || !bytes.Equal(reply.Data, payload) {
+			t.Fatalf("OSD %d did not serve the acknowledged bytes with Monitor offline: %v", target.OSDID, err)
+		}
+	}
+	barriers.signal(t, "offline-verified")
+	barriers.wait(t, ctx, "monitor-restarted")
+	afterStart, afterEnd, err := sdk.base.routing.AllocateChunkIDRange(ctx)
+	if err != nil || afterStart <= beforeEnd || afterEnd < afterStart {
+		t.Fatalf("same SDK did not recover allocation or reused pre-crash range [%d,%d]: [%d,%d], %v",
+			beforeStart, beforeEnd, afterStart, afterEnd, err)
+	}
+	fresh, err := NewNative(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	restored, err := fresh.(*nativeClient).place(ctx, ref, "native_read")
+	if err != nil || !reflect.DeepEqual(restored, targets) {
+		t.Fatalf("fresh routing has different placement after restart: before=%+v after=%+v err=%v", targets, restored, err)
+	}
+	data := make([]byte, len(payload))
+	if count, err := fresh.ReadAt(ctx, ref, 0, data); err != nil || count != len(payload) || !bytes.Equal(data, payload) {
+		t.Fatalf("fresh SDK could not read pre-crash data: bytes=%d err=%v", count, err)
+	}
+	newPayload := []byte("stored after Monitor restart")
+	newRef, err := fresh.PutChunk(ctx, pool, newPayload)
+	if err != nil || uint64(newRef.ChunkID) <= afterEnd {
+		t.Fatalf("fresh SDK did not allocate beyond [%d,%d]: ref=%+v err=%v", afterStart, afterEnd, newRef, err)
+	}
+	if count, err := fresh.ReadAt(ctx, newRef, 0, data[:len(newPayload)]); err != nil || count != len(newPayload) || !bytes.Equal(data[:count], newPayload) {
+		t.Fatalf("post-restart write did not read back: bytes=%d err=%v", count, err)
+	}
+	for _, chunk := range []NativeChunkRef{ref, newRef} {
+		if err := fresh.DeleteChunk(ctx, chunk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Logf("Monitor outage preserved all three replicas; reserved ranges before [%d,%d] and after [%d,%d], new ID %d",
+		beforeStart, beforeEnd, afterStart, afterEnd, newRef.ChunkID)
+}
 
 func TestLiveRDMAReadAfterOSDRestart(t *testing.T) {
 	monitor, barriers := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR"), os.Getenv("OMNISTORE_RDMA_TEST_BARRIERS")
@@ -76,27 +189,6 @@ func TestLiveRDMAReadAfterOSDRestart(t *testing.T) {
 		}
 		return nil
 	}
-	signal := func(name string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(barriers, name), nil, 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	wait := func(name string) {
-		t.Helper()
-		for {
-			if _, err := os.Stat(filepath.Join(barriers, name)); err == nil {
-				return
-			} else if !os.IsNotExist(err) {
-				t.Fatal(err)
-			}
-			select {
-			case <-ctx.Done():
-				t.Fatalf("waiting for %s: %v", name, ctx.Err())
-			case <-time.After(25 * time.Millisecond):
-			}
-		}
-	}
 	peer, err := findPeer()
 	if err != nil {
 		t.Fatal(err)
@@ -104,8 +196,8 @@ func TestLiveRDMAReadAfterOSDRestart(t *testing.T) {
 	if err := read(peer); err != nil {
 		t.Fatalf("warm direct RDMA read: %v", err)
 	}
-	signal("client-ready")
-	wait("peer-stopped")
+	liveBarriers(barriers).signal(t, "client-ready")
+	liveBarriers(barriers).wait(t, ctx, "peer-stopped")
 	if err := read(peer); !errors.Is(err, transport.ErrUnknownOutcome) && !errors.Is(err, transport.ErrConnect) && !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected transport failure for stopped OSD: %v", err)
 	} else {
@@ -115,8 +207,8 @@ func TestLiveRDMAReadAfterOSDRestart(t *testing.T) {
 	if count, err := public.ReadAt(ctx, ref, 0, data); err != nil || count != len(payload) || !bytes.Equal(data, payload) {
 		t.Fatalf("degraded public read: bytes=%d err=%v", count, err)
 	}
-	signal("failure-observed")
-	wait("peer-restarted")
+	liveBarriers(barriers).signal(t, "failure-observed")
+	liveBarriers(barriers).wait(t, ctx, "peer-restarted")
 	for {
 		reopened, err := findPeer()
 		if err == nil {

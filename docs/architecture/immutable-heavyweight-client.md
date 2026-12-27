@@ -410,6 +410,16 @@ the original bytes from the OSD whose ACK was suppressed, verified idempotent
 reclaim and rejected stale replay, then confirmed the new ID still read back.
 This verifies SDK behavior against real durable replies, not wire-level loss.
 
+`TestLiveMonitorRestartPreservesImmutablePlacementAndIDs` passed in the
+three-OSD WSL Soft-RoCE/io_uring lab with a single embedded-etcd Monitor.
+After SIGKILL of the Monitor, allocation failed but all three unchanged OSDs
+served the original bytes through their known endpoints. After restarting on
+the same etcd directory, the old SDK's next reservation was `[131073,196608]`,
+above the pre-crash `[65537,131072]`. A fresh SDK resolved the same placement,
+read the original chunk, and wrote and read back ID `196609`. This is not a
+multi-Monitor failover test or a guarantee of cached public reads during a
+prolonged Monitor outage.
+
 `TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
 with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
 the client read the previously acknowledged bytes, appended data through the

@@ -139,6 +139,26 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveQuorumLostRDMACommitAC
 允许重试时发布新 ID、直接读回被丢弃 ACK 对应的已提交字节，以及幂等回收
 与迟到重放防复活。它不模拟链路层丢包或丢失 RDMA completion。
 
+### 可选：单 Monitor 崩溃与 ChunkID 高水位恢复
+
+使用独立的单 Monitor（内嵌 etcd）和三 OSD Immutable 3/3 Pool。
+两端共享一个全新的同步目录；下面以原生 RDMA 构建为例：
+
+```bash
+cd sdk/go
+export OMNISTORE_IMMUTABLE_TEST_MONITOR=127.0.0.1:3333
+export OMNISTORE_IMMUTABLE_TEST_POOL=1 OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma
+OMNISTORE_MONITOR_RESTART_TEST_BARRIERS="$(mktemp -d)"
+export OMNISTORE_MONITOR_RESTART_TEST_BARRIERS
+printf '%s\n' "$OMNISTORE_MONITOR_RESTART_TEST_BARRIERS"
+go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveMonitorRestartPreservesImmutablePlacementAndIDs$' -timeout 75s
+```
+
+1. 等待 `client-ready` 后，只对本次实验的 Monitor 发送 `SIGKILL`，确认退出后创建 `monitor-stopped`。不停止 OSD。
+2. 等待 `offline-verified`，表示无法申请新区间，且三个已知 OSD 端点均读回原数据。
+3. 用同一配置和 etcd 数据目录重启 Monitor。PG Map 恢复后创建 `monitor-restarted`。
+4. 以实际运行且 `PASS` 为准。旧 SDK 必须重新取得不重叠的区间，新 SDK 必须重建相同路由、读旧数据、写读新数据。停机期间使用已知端点直读，不证明 SDK 路由缓存过期后仍可调用公开读取接口。
+
 Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变更。恢复测试保留
 原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。
