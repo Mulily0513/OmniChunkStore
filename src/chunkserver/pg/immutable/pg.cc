@@ -539,7 +539,7 @@ void pg::finish_seal() {
 void pg::finish_stop() {
     finish_seal();
     if (_seal) return;
-    if (!_stop || !_mutations.empty() || !_readers.empty() || _repair_active) return;
+    if (!_stop || !_mutations.empty() || !_readers.empty() || _repair_active || _export_active) return;
     _objects.stop([self = shared_from_this(), done = std::exchange(_stop, {})](void*, int rc) mutable {
         if (rc) return done(rc);
         spdk_blob_close(self->_config_blob, [](void* arg, int result) {

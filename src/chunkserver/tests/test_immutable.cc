@@ -286,6 +286,9 @@ struct fixture {
     spdk_bdev_io_stat before{}, after{};
     std::shared_ptr<repair_channel> ec_target, ec_source;
     bool seal_write_done{};
+    std::shared_ptr<immutable::pg::export_scan> export_cursor;
+    std::set<immutable::ChunkID> exported;
+    bool export_corruption_seen{};
 
     void inject(spdk_bdev_io_type operation, uint32_t type) {
         const vbdev_error_inject_opts opts{.io_type = operation, .error_type = type,
@@ -629,37 +632,130 @@ struct fixture {
                   pg = std::move(replica);
                   pg->seal(2, [](int rc) { check(rc == -ESTALE, "wrong epoch cannot seal", rc); });
                   check(!pg->status(1), "wrong epoch must leave the replica serving");
-                  native_request.Clear();
-                  native_request.set_target_osd(1);
-                  native_request.set_epoch(1);
-                  native_request.set_chunk_id(1);
-                  expected_data = "drained before sealing";
-                  set_native_put();
-                  pg->native(&native_request, &native_reply, google::protobuf::NewCallback(+[](fixture* self) {
-                      check(!self->native_reply.state(), "admitted write completes before seal", self->native_reply.state());
-                      self->seal_write_done = true;
-                  }, this), nullptr);
-                  check(!seal_write_done, "fixture must have an admitted write when sealing starts");
-                  metadata_flush_bdev = bdev.data();
-                  seal_metadata_fault = metadata_fault::sync;
-                  pg->seal(1, [this](int rc) {
-                      check(rc == -EIO && seal_write_done, "seal waits for write and propagates metadata sync failure", rc);
-                      require_sealed();
-                      seal_metadata_fault = metadata_fault::flush;
-                      pg->seal(1, [this](int rc) {
-                          check(rc == -EIO, "failed Flush must not acknowledge seal", rc);
-                          require_sealed();
-                          pg->seal(1, [this](int rc) {
-                              check(!rc, "retry persists the seal", rc);
-                              pg->seal(1, [](int rc) { check(!rc, "durable seal is idempotent", rc); });
-                              if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
-                              stop();
-                          });
-                      });
-                  });
-                  require_sealed();
-                  pg->seal(1, [](int rc) { check(rc == -EBUSY, "duplicate seal cannot bypass pending I/O", rc); });
+                  check(pg->begin_export(1, export_cursor) == -EAGAIN && !export_cursor,
+                        "unsealed replica cannot export");
+                  prepare_export_marker(osd::native_chunk_request::DELETE, 2, &fixture::prepare_export_reclaim);
               });
+        });
+    }
+
+    void prepare_export_marker(osd::native_chunk_request::Operation operation, uint64_t id,
+                               void (fixture::*next)()) {
+        native_request.Clear();
+        native_request.set_epoch(1);
+        native_request.set_chunk_id(id);
+        native_request.set_target_osd(1);
+        native_request.set_operation(operation);
+        if (operation == osd::native_chunk_request::RECLAIM)
+            native_request.set_attempt_id(std::string(16, 'r'));
+        pg->native(&native_request, &native_reply, google::protobuf::NewCallback(+[](fixture* self, void (fixture::*next)()) {
+            check(!self->native_reply.state(), "persist export marker", self->native_reply.state());
+            (self->*next)();
+        }, this, next), nullptr);
+    }
+
+    void prepare_export_reclaim() {
+        prepare_export_marker(osd::native_chunk_request::RECLAIM, 3, &fixture::start_seal_write);
+    }
+
+    void start_seal_write() {
+        native_request.Clear();
+        native_request.set_target_osd(1);
+        native_request.set_epoch(1);
+        native_request.set_chunk_id(1);
+        expected_data = "drained before sealing";
+        set_native_put();
+        pg->native(&native_request, &native_reply, google::protobuf::NewCallback(+[](fixture* self) {
+            check(!self->native_reply.state(), "admitted write completes before seal", self->native_reply.state());
+            self->seal_write_done = true;
+        }, this), nullptr);
+        check(!seal_write_done, "fixture must have an admitted write when sealing starts");
+        metadata_flush_bdev = bdev.data();
+        seal_metadata_fault = metadata_fault::sync;
+        pg->seal(1, [this](int rc) {
+            check(rc == -EIO && seal_write_done, "seal waits for write and propagates metadata sync failure", rc);
+            require_sealed();
+            seal_metadata_fault = metadata_fault::flush;
+            pg->seal(1, [this](int rc) {
+                check(rc == -EIO, "failed Flush must not acknowledge seal", rc);
+                require_sealed();
+                pg->seal(1, [this](int rc) {
+                    check(!rc, "retry persists the seal", rc);
+                    pg->seal(1, [](int rc) { check(!rc, "durable seal is idempotent", rc); });
+                    if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
+                    stop();
+                });
+            });
+        });
+        require_sealed();
+        pg->seal(1, [](int rc) { check(rc == -EBUSY, "duplicate seal cannot bypass pending I/O", rc); });
+    }
+
+    void verify_sealed_export() {
+        check(pg->begin_export(2, export_cursor) == -ESTALE && !export_cursor, "wrong export epoch");
+        check(!pg->begin_export(1, export_cursor), "begin export on recovered sealed PG");
+        corrupt_next_payload_read = true;
+        verify_next_export();
+    }
+
+    void verify_next_export() {
+        using entry = immutable::pg::export_entry;
+        pg->next_export(export_cursor, [this](int rc, std::optional<entry> item) {
+            if (rc == -EILSEQ) {
+                check(!item && !std::exchange(export_corruption_seen, true), "corrupted source bytes must not be exported");
+                return verify_next_export();
+            }
+            check(!rc, "read next sealed entry", rc);
+            if (!item) {
+                check(export_corruption_seen && exported == std::set<immutable::ChunkID>{1, 2, 3},
+                      "complete scan retains corrupt cursor until retry and transfers every key");
+                export_cursor.reset();
+                return stop();
+            }
+            check(exported.insert(item->id).second, "export cursor repeated a key");
+            if (item->id == 1) {
+                check(item->type == entry::kind::record && item->record.state() == osd::immutable_record::LIVE &&
+                      item->record.epoch() == 1 && item->payload &&
+                      std::string_view(item->payload.data(), item->record.size()) == "drained before sealing",
+                      "export verified LIVE payload and identity");
+            } else if (item->id == 2) {
+                check(item->type == entry::kind::record && item->record.state() == osd::immutable_record::DELETED && !item->payload,
+                      "export tombstone without payload");
+            } else if (item->id == 3) {
+                check(item->type == entry::kind::reclaim && item->reclaimed_attempt == std::string(16, 'r') && !item->payload,
+                      "export exact reclaimed attempt without payload");
+            }
+            item.reset();
+            verify_next_export();
+        });
+    }
+
+    void verify_ec_export(std::function<void()> done) {
+        pg->seal(1, [this, done = std::move(done)](int rc) mutable {
+            check(!rc, "seal recovered EC PG before export", rc);
+            check(!pg->begin_export(1, export_cursor), "begin export on sealed EC PG");
+            verify_next_ec_export(std::move(done));
+        });
+    }
+
+    void verify_next_ec_export(std::function<void()> done) {
+        using entry = immutable::pg::export_entry;
+        pg->next_export(export_cursor, [this, done = std::move(done)](int rc, std::optional<entry> item) mutable {
+            check(!rc && item.has_value(), "find committed EC fragment in export scan", rc);
+            if (item->id != 23) {
+                item.reset();
+                return verify_next_ec_export(std::move(done));
+            }
+            const auto& record = item->record;
+            check(item->type == entry::kind::record && record.state() == osd::immutable_record::COMMITTED &&
+                  record.fragment().slot() == 2 && record.fragment().content_id() == sample_identity &&
+                  record.prepared_osds_size() == 3 && record.prepared_osds(0) == 1 &&
+                  record.prepared_osds(1) == 2 && record.prepared_osds(2) == 3 && item->payload &&
+                  std::string_view(item->payload.data(), record.size()) == "\x8f\x01",
+                  "export preserves EC payload, slot identity and original commit certificate");
+            item.reset();
+            export_cursor.reset();
+            done();
         });
     }
 
@@ -1107,17 +1203,19 @@ void start_restore_test(fixture& test) {
                               std::string_view(fragment.data(), record.size()) == "\x8f\x01",
                               "recover exact EC repair source after process restart", result);
                         fragment = {};
-                        test.pg->stop([&test, state](int rc) {
+                        test.verify_ec_export([&test, state] {
+                          test.pg->stop([&test, state](int rc) {
                             check(!rc && state->sealed_config, "recover sealed config blob", rc);
                             auto sealed_objects = state->objects[0].extract("1.13.native");
-                            check(!sealed_objects.empty() && sealed_objects.mapped().size() == 1,
-                                  "admitted write persisted before seal acknowledgement");
+                            check(!sealed_objects.empty() && sealed_objects.mapped().size() == 3,
+                                  "admitted write and migration markers persisted before seal acknowledgement");
                             rc = immutable::restore(1, 0, 1, 13, state->sealed_config, std::move(sealed_objects.mapped()),
                                                     test.payload_pool, &test.pg);
                             check(!rc, "restore sealed replica", rc);
                             test.require_sealed();
                             test.pg->seal(1, [](int rc) { check(!rc, "restored seal remains idempotent", rc); });
-                            test.stop();
+                            test.verify_sealed_export();
+                          });
                         });
                     });
                 });

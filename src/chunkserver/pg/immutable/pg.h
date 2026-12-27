@@ -40,6 +40,24 @@ public:
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     int status(uint64_t epoch) const;
     void seal(uint64_t epoch, completion done);
+    struct export_entry {
+        enum class kind { no_record, record, reclaim };
+        kind type{};
+        ChunkID id{};
+        std::string reclaimed_attempt;
+        osd::immutable_record record;
+        dma_buffer payload;
+    };
+    class export_scan {
+        friend class pg;
+        export_scan(std::weak_ptr<pg> owner, object_store::const_iterator cursor)
+          : _owner(std::move(owner)), _cursor(cursor) {}
+        std::weak_ptr<pg> _owner;
+        object_store::const_iterator _cursor;
+    };
+    using export_complete = std::function<void(int, std::optional<export_entry>)>;
+    int begin_export(uint64_t epoch, std::shared_ptr<export_scan>& scan);
+    void next_export(std::shared_ptr<export_scan> scan, export_complete done);
     void freeze();
     void on_freeze(std::function<void()> handler);
     const auto& members() const { return _config.members(); }
@@ -108,6 +126,7 @@ private:
     bool _frozen{false};
     bool _seal_requested{};
     bool _sealing_metadata{};
+    bool _export_active{};
     std::function<void()> _on_freeze;
     completion _seal;
     completion _stop;

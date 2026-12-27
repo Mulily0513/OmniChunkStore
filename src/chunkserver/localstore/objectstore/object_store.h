@@ -221,6 +221,9 @@ public:
   }
   
   using iterator = container::iterator;
+  using const_iterator = container::const_iterator;
+  const_iterator objects_begin() const { return table.begin(); }
+  const_iterator objects_end() const { return table.end(); }
   std::string pg;
   // Metadata views are borrowed until the next mutation on this shard.
   int get_xattr(const std::string&, const char*, std::string_view&) const;

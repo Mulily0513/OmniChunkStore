@@ -221,6 +221,16 @@ shard route and checks the ordered members before sealing. Only a durable
 seal reports its epoch; an ordinary fault freeze is not evidence. The
 transition starter remains internal until transfer and activation are ready.
 
+The sealed source can stream one record at a time on its owner shard. The
+scan retains source-epoch records and certificates, including prepared EC
+fragments, and exports tombstones and per-attempt reclaim fences separately.
+It checks metadata, certificate membership and payload checksums before
+returning an entry. A failure does not advance the cursor, and the cursor is
+valid only for that in-memory PG instance. After OSD restart, a transfer must
+start a new scan and replay into an idempotent receiver; it must not reuse a
+cursor or assume the same hash-table order. This is a local source primitive,
+not a remote transfer or a proof that a target has installed the data.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the
