@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -98,6 +99,81 @@ func perfOSDCPU(t *testing.T) time.Duration {
 type perfBdevBytes struct {
 	Read  uint64 `json:"bytes_read"`
 	Write uint64 `json:"bytes_written"`
+}
+
+type perfRDMAPort struct {
+	tx, rx string
+	unit   string
+	scale  uint64
+}
+
+func newPerfRDMAPort(t *testing.T, port string) perfRDMAPort {
+	t.Helper()
+	if port == "" {
+		return perfRDMAPort{}
+	}
+	for _, candidate := range []perfRDMAPort{
+		{filepath.Join(port, "counters/port_xmit_data"), filepath.Join(port, "counters/port_rcv_data"), "bytes", 4},
+		{filepath.Join(port, "hw_counters/sent_pkts"), filepath.Join(port, "hw_counters/rcvd_pkts"), "packets", 1},
+	} {
+		_, txErr := os.Stat(candidate.tx)
+		_, rxErr := os.Stat(candidate.rx)
+		if txErr == nil && rxErr == nil {
+			return candidate
+		}
+		if !os.IsNotExist(txErr) || !os.IsNotExist(rxErr) {
+			t.Fatalf("incomplete RDMA %s counters at %s: tx=%v rx=%v", candidate.unit, port, txErr, rxErr)
+		}
+	}
+	t.Fatalf("no supported RDMA port counters at %s", port)
+	return perfRDMAPort{}
+}
+
+type perfRDMACounts struct{ tx, rx uint64 }
+
+func (port perfRDMAPort) snapshot(t *testing.T) perfRDMACounts {
+	t.Helper()
+	if port.unit == "" {
+		return perfRDMACounts{}
+	}
+	read := func(path string) uint64 {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := strconv.ParseUint(strings.TrimSpace(string(body)), 10, 64)
+		if err != nil {
+			t.Fatalf("read RDMA counter %s: %v", path, err)
+		}
+		return value
+	}
+	return perfRDMACounts{tx: read(port.tx), rx: read(port.rx)}
+}
+
+func TestPerfRDMAPortCounterUnits(t *testing.T) {
+	root := t.TempDir()
+	write := func(relative, value string) {
+		t.Helper()
+		path := filepath.Join(root, relative)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("hw_counters/sent_pkts", "100")
+	write("hw_counters/rcvd_pkts", "200")
+	port := newPerfRDMAPort(t, root)
+	if counts := port.snapshot(t); port.unit != "packets" || port.scale != 1 || counts != (perfRDMACounts{tx: 100, rx: 200}) {
+		t.Fatalf("unexpected packet counters: port=%+v counts=%+v", port, counts)
+	}
+	write("counters/port_xmit_data", "500")
+	write("counters/port_rcv_data", "600")
+	port = newPerfRDMAPort(t, root)
+	if counts := port.snapshot(t); port.unit != "bytes" || port.scale != 4 || counts != (perfRDMACounts{tx: 500, rx: 600}) {
+		t.Fatalf("unexpected 4-byte word counters: port=%+v counts=%+v", port, counts)
+	}
 }
 
 func perfBdevSnapshot(t *testing.T, sockets []string) []perfBdevBytes {
@@ -196,6 +272,11 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20,
 		BackupRead: omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
 	var registry *prometheus.Registry
+	rdmaPortPath := os.Getenv("OMNISTORE_IMMUTABLE_PERF_RDMA_PORT")
+	if rdmaPortPath != "" && cfg.DataTransport != "rdma" {
+		t.Fatal("RDMA_PORT requires explicit RDMA transport")
+	}
+	rdmaPort := newPerfRDMAPort(t, rdmaPortPath)
 	var bdevSockets []string
 	if raw := os.Getenv("OMNISTORE_IMMUTABLE_PERF_SPDK_SOCKETS"); raw != "" {
 		seen := make(map[string]bool)
@@ -263,9 +344,12 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 						var samples []time.Duration
 						var elapsed, cleanup, sdkCPU, osdCPU time.Duration
 						var bdevTotal perfBdevBytes
+						var rdmaTotal perfRDMACounts
+						var port perfRDMAPort
 						var sockets []string
 						if report {
 							sockets = bdevSockets
+							port = rdmaPort
 						}
 						for count := 0; count < operations && (count == 0 || limit == 0 || elapsed < limit); {
 							size := batchSize
@@ -273,7 +357,7 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 								size = remaining
 							}
 							batch, active, removed, sdkUsed, osdUsed := runPerfBatch(t, ctx, client, pool, payload, targets, workload,
-								random, count, size, workers, sockets, &bdevTotal)
+								random, count, size, workers, sockets, &bdevTotal, port, &rdmaTotal)
 							if report {
 								samples = append(samples, batch...)
 							}
@@ -283,6 +367,9 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 						}
 						if report {
 							reportPerf(t, workload, samples, elapsed, cleanup, sdkCPU, osdCPU)
+							if port.unit != "" {
+								t.Logf("rdma_port_unit=%s rdma_port_tx=%d rdma_port_rx=%d", port.unit, rdmaTotal.tx, rdmaTotal.rx)
+							}
 							if len(sockets) > 0 {
 								logicalBytes := uint64(len(samples)) * uint64(workload.size)
 								t.Logf("spdk_bdev_read_bytes=%d spdk_bdev_write_bytes=%d logical_bytes=%d spdk_read_amp=%.5f spdk_write_amp=%.5f",
@@ -346,7 +433,8 @@ func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) 
 }
 
 func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
-	random *rand.Rand, base, size, workers int, bdevSockets []string, bdevTotal *perfBdevBytes) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
+	random *rand.Rand, base, size, workers int, bdevSockets []string, bdevTotal *perfBdevBytes,
+	rdmaPort perfRDMAPort, rdmaTotal *perfRDMACounts) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
 	t.Helper()
 	references := make([]omnistore.NativeChunkRef, size)
 	offsets := make([]uint32, size)
@@ -401,6 +489,7 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 	}
 	ready.Wait()
 	bdevStart := perfBdevSnapshot(t, bdevSockets)
+	rdmaStart := rdmaPort.snapshot(t)
 	osdStart := perfOSDCPU(t)
 	cpuStart := perfCPU(t)
 	started := time.Now()
@@ -409,6 +498,12 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 	elapsed := time.Since(started)
 	cpu := perfCPU(t) - cpuStart
 	osdCPU := perfOSDCPU(t) - osdStart
+	rdmaEnd := rdmaPort.snapshot(t)
+	if rdmaEnd.tx < rdmaStart.tx || rdmaEnd.rx < rdmaStart.rx {
+		t.Fatal("RDMA port counters reset during workload")
+	}
+	rdmaTotal.tx += (rdmaEnd.tx - rdmaStart.tx) * rdmaPort.scale
+	rdmaTotal.rx += (rdmaEnd.rx - rdmaStart.rx) * rdmaPort.scale
 	for index, after := range perfBdevSnapshot(t, bdevSockets) {
 		before := bdevStart[index]
 		if after.Read < before.Read || after.Write < before.Write {

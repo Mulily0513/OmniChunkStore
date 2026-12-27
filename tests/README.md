@@ -284,6 +284,22 @@ WSL 三副本 3/3、TCP + SPDK io_uring（`spdk-bdev.zEHWwg/run.log`），每项
 | 1 | 1871.5 | 0.473 ms | 0.977 ms | 1.626 ms | 2.521 ms |
 | 8 | 14341.7 | 0.486 ms | 0.893 ms | 1.501 ms | 3.031 ms |
 
+显式 RDMA 可以用 `OMNISTORE_IMMUTABLE_PERF_RDMA_PORT=/sys/class/infiniband/<device>/ports/<port>`
+记录 Linux RDMA 端口计数差值。优先读取 `port_xmit_data` / `port_rcv_data`（4 字节
+为单位，报告时换算成字节）；若二者均不存在，只在 `sent_pkts` / `rcvd_pkts` 均存在
+时报告包数。采样排除预热和写后清理，但统计整个端口，必须使用专用测试端口；
+同机部署的发送与接收可能计到同一批报文，不可相加作为链路流量。
+
+WSL 三副本 3/3、强制 Soft-RoCE + file-backed SPDK io_uring 的矩阵通过了并发
+1、8 下的全部负载（`perf-rxe.5tyZnx/run.log`，每例 128 次）。RXE 没有字节计数，
+以下发送与接收包数分别记录，不估算带宽。吞吐是逻辑吞吐，不是物理网卡或 NVMe 带宽。
+
+| 操作（并发 1） | 逻辑 MiB/s | RXE TX / RX 包 | SPDK bdev 放大 |
+| --- | ---: | ---: | ---: |
+| 4 KiB 随机读 | 5.4 | 1536 / 1536 | 读 8.00000× |
+| 4 MiB 顺序读 | 659.6 | 525184 / 525184 | 读 1.00000× |
+| 4 MiB Write Once | 289.5 | 1575552 / 1575552 | 写 3.00643× |
+
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
 并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：
