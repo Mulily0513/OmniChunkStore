@@ -723,6 +723,20 @@ same-endpoint OSD restart and single-Monitor restart/ChunkID tests described
 above. All three harnesses exited zero; logs and checksums are retained in
 `da5a7d2d-acceptance/e9164fd3-live-faults/` in the WSL lab archive.
 
+The same unmodified binaries also passed the 3/3 write-interruption and 3/2
+client-boundary COMMIT-ACK loss tests. For 3/3, both surviving OSDs served the
+original 4 MiB while the third was paused. Killing the paused OSD disconnected
+the RDMA client, which returned an unknown outcome and no reference. After
+same-disk restart the retry used a new identity, all replicas rejected replay
+after reclaim, and direct reads verified the new bytes on all three copies.
+For the 3/2 pre-SEND replay, only the RPC server object was rebuilt with the
+test patch and relinked against the same libraries into a separate lab OSD
+binary. Two successful COMMIT replies were suppressed before SEND, one per
+subtest. The SDK never published the uncertain ID, retried with a fresh ID
+when allowed, and directly verified previously committed bytes and reclaim
+fencing. Both test logs and sets of hashes are in the same archive; neither
+injection is evidence of physical link-level loss or HCA completion loss.
+
 `TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
 with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
 the client read the previously acknowledged bytes, appended data through the
