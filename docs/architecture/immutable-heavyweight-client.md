@@ -699,6 +699,55 @@ These single runs measure a small, repeatedly read dataset on colocated
 software endpoints. They do not establish physical RDMA or NVMe bandwidth,
 hardware zero-copy rate, write tail latency, or multi-shard scaling.
 
+### Long-sample policy comparison
+
+WSL TCP + SPDK `io_uring` on sparse tmpfs-backed devices, 8 PGs, 64 MiB
+balanced seed, concurrency 8, Backup Read disabled, and 10,000 successful
+operations per case. The cluster was fresh per policy, with one OSD per
+required member. Writes include durable acknowledgements; throughput below
+excludes batch cleanup but includes the active workload's write latency.
+
+| Policy | Sequential read MiB/s | Write MiB/s | Write P99 ms | Write P99.9 ms | SPDK write amplification |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Replication(3,3) | 4534.5 | 848.6 | 50.89 | 58.20 | 3.00587 |
+| Replication(3,2) | 4501.8 | 881.2 | 57.51 | 68.17 | 2.94770 |
+| EC(4,2) | 1731.6 | 1254.2 | 44.27 | 54.05 | 1.51760 |
+
+An initial 8 GiB device hit a BlobStore allocation error during the write
+case. The passing runs above used 32 GiB sparse devices so the test could
+retain tombstones for 10,000 distinct writes. The different OSD counts,
+software networking and file-backed storage limit the comparison; one run
+per policy does not establish physical device utilization or regression.
+
+### RDMA/NVMe measurement on an existing test cluster
+
+Create a dedicated Immutable test pool on an isolated RDMA/SPDK NVMe
+deployment. The benchmark allocates, writes and deletes real test chunks; do
+not point it at a business pool. Build `libomnistore_rdma_native.so` from the
+same revision as the SDK and make it available to the linker and loader:
+
+```sh
+export CGO_LDFLAGS="-L$OMNISTORE_NATIVE_LIB_DIR"
+export LD_LIBRARY_PATH="$OMNISTORE_NATIVE_LIB_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OMNISTORE_E2E_MONITORS="$TEST_MONITORS"
+export OMNISTORE_IMMUTABLE_PERF_POOL_ID="$TEST_POOL_ID"
+export OMNISTORE_IMMUTABLE_PERF_RDMA_PORT="$TEST_CLIENT_RDMA_PORT_SYSFS"
+export OMNISTORE_IMMUTABLE_PERF_UNIFORM_PGS=8
+bash tests/performance/immutable/run-attached.sh --dedicated-test-pool
+```
+
+The runner requests explicit RDMA and reports latency, SDK CPU, RSS,
+allocations and client port counters. With `OMNISTORE_IMMUTABLE_PERF_PAGE_LEASE=1`,
+it also counts native and fallback leases; configure sufficient
+`OMNISTORE_IMMUTABLE_PERF_NATIVE_PAYLOAD_SLOTS` for the selected concurrency.
+When OSD sockets and PIDs are accessible on the same host, pass the existing
+`OMNISTORE_IMMUTABLE_PERF_SPDK_SOCKETS` and
+`OMNISTORE_IMMUTABLE_PERF_OSD_PIDS` lists. For distributed hosts, sample the
+corresponding per-OSD CPU and SPDK bdev counters on each server. Keep the
+RDMA port exclusive to the test and record link rates and device limits
+before interpreting byte counter deltas as utilization. Packet-only RXE
+counters do not measure byte bandwidth. Physical runs remain unverified.
+
 ### EC read and write sequence
 
 ```mermaid
