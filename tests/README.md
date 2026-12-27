@@ -106,6 +106,12 @@ make performance
 的 ChunkServer、Monitor、CLI 二进制，两次提交间这三个组件的生产源码未变。
 来宾日志与构建版本保存在 WSL 实验目录 `jfs-verified-launcher.Wc5kqn`；不是 GitHub Actions 结果。
 
+后续在 WSL 从 `1ba4591d` 的 SDK 重建 JuiceFS `bd3b4a6b`，复用宽条带 EC
+验证的 ChunkServer、RDMA native、Monitor 和 CLI 二进制。使用独立 QEMU/KVM
+来宾和同样的三块仿真 NVMe，运行仓库的 guest 脚本；FUSE、Gateway 和全局
+通过标记均出现，来宾正常退出。此轮不包含随后提出的 RDMA receive-repost 修改。
+版本、二进制摘要和来宾输出位于 WSL 实验目录 `jfs-current-qemu.zvCoAz`。
+
 固定的 JuiceFS 版本使用数值 ChunkID 和 BlockMap v2；本地可用 `JUICEFS_COMMIT` 指定其他兼容提交。
 
 本地 Docker 集成、扩展测试、故障恢复和性能测试仍可手动执行：
