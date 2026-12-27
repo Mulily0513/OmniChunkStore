@@ -385,6 +385,12 @@ SDK 验证首个数据槽位 OSD 被 SIGKILL 后的降级全量/范围读、拒�
 在仓库同级 `.cache/heavy-client-v2.8AvhiK/rxe-wide-ec.MpWiPy/`，成功日志分别为
 `ec-4-2-mem2048/run.log` 和 `ec-8-2-mem2048/run.log`。
 
+RDMA client 接收重投递改为先移除旧 WR ID，再登记新 ID，并处理重复 ID 和投递失败。
+重编 ChunkServer 和 RDMA native 库后，六 OSD EC(4,2) 持久性三阶段与同配置
+16 个性能子测试均通过，日志未再出现 receive context 缺失。并发 8 的 4 MiB
+写入为 581.1 MiB/s，含清理为 89.2 IOPS。单轮复测不证明旧异常已确定归因，
+也不构成性能优化结论。日志与二进制摘要在 `rdma-repost.8CVOia/ec42.tm4xkF/`。
+
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
 并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：

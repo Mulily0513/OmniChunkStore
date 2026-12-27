@@ -1091,13 +1091,24 @@ public:
                 }
                 }
 
-                _dispatch_id.inc_request_id();
-                it->second->wr.wr_id = _dispatch_id.value();
-                it->second->wr.next = nullptr;
-                _sock->receive(&(it->second->wr));
-                rdma_probe.receive_wr_posted();
-                _recv_ctx_map.emplace(it->second->wr.wr_id, it->second);
                 _recv_ctx_map.erase(it);
+                _dispatch_id.inc_request_id();
+                auto& wr = recv_ctx->wr;
+                wr.wr_id = _dispatch_id.value();
+                wr.next = nullptr;
+                auto [entry, inserted] = _recv_ctx_map.emplace(wr.wr_id, recv_ctx);
+                if (!inserted) {
+                    SPDK_ERRLOG("Duplicate receive work request id '%lu'\n", wr.wr_id);
+                    request_shutdown(state::bad_event);
+                    return true;
+                }
+                if (auto err = _sock->receive(&wr)) {
+                    _recv_ctx_map.erase(entry);
+                    SPDK_ERRLOG("Failed to repost receive work request: %s\n", err->message().c_str());
+                    request_shutdown(state::bad_event);
+                    return true;
+                }
+                rdma_probe.receive_wr_posted();
             }
             case ::IBV_WC_RDMA_WRITE:
             default:
