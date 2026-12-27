@@ -334,6 +334,29 @@ WSL Soft-RoCE + file-backed SPDK io_uring，3/3、16 MiB 热种子集、4 MiB
 不能用此数据推断物理 RDMA/NVMe 性能、JuiceFS 缓存长期持有 lease 的成本或
 其他 Pool 策略的 P99.9。
 
+#### Soft-RoCE 复制策略对照
+
+SDK `699e39c1` 和重建后的 RDMA native 库，复用先前 JuiceFS 验收的
+Monitor/OSD 二进制。在同一台 WSL 主机、相同的三 OSD 配置上，为每种策略
+分别新建四 PG 的独占 Pool 和临时盘。强制 Soft-RoCE + file-backed SPDK
+io_uring，16 MiB 种子集、并发 1/8、每例 128 次、每批 8 次，不启用备读。
+三组各 16 个子测试均通过。下表为并发 8 的 4 MiB 逻辑吞吐（MiB/s），写入
+不含随后 Delete，最后一列为同一写入区间的 SPDK bdev 层写放大。
+
+| 策略 | 顺序读 | 随机读 | 单 Chunk 热读 | 写入 | 写 P99 | bdev 写放大 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1/1 | 1155.0 | 1142.7 | 1009.0 | 1349.4 | 30.62 ms | 1.00201× |
+| 3/2 | 1640.4 | 1659.8 | 1716.8 | 577.1 | 67.00 ms | 3.00137× |
+| 3/3 | 1589.3 | 1664.4 | 1681.7 | 550.0 | 68.22 ms | 3.00528× |
+
+本次 3/2 仍并发发往三个成员；W=2 约束返回条件，不等于只写两份。
+区间设备字节包含背景修复，不足以拆分前台和后台写入，也不能由单轮差异断言
+3/2 更快。128 样本不报告 P99.9，四个种子 Chunk 不证明 PG 分布均匀；
+RXE 仍只记录内核端口包计数，不从包数换算实际网络带宽或放大。CPU、分配量、
+RSS、IOPS、P50/P95/P99 及原始指标见仓库同级 `.cache/heavy-client-v2.8AvhiK/`
+中的 `rxe-repl-full-11.UKq9k2/run.log`、`rxe-repl-full-32.t7RV3N/run.log` 和
+`rxe-repl-full-33.ihGxqY/run.log`。不是物理 RDMA/NVMe 性能，也未测 RDMA 下的 EC(4,2)/EC(8,2)。
+
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
 并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：
