@@ -3,10 +3,12 @@
 #include "error.h"
 #include "pg/blob_recovery.h"
 #include "pg/blob_types.h"
+#include "pg/immutable/pg.h"
 #include "pg/mutable_runtime.h"
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include <boost/property_tree/ptree.hpp>
+#include <charconv>
 #include <cstring>
 
 SPDK_LOG_REGISTER_COMPONENT(osd)
@@ -357,14 +359,36 @@ struct pg_lifecycle::recovery_shard {
         if (!spdk_blob_get_xattr_value(blob, "type", &type, &length) && length == sizeof(kind))
             std::memcpy(&kind, type, length);
         const auto immutable_name = name + pg::native_object_namespace_suffix;
-        const auto immutable = kind == blob_type::immutable_pg;
-        if (immutable && state->objects.contains(name)) {
+        const auto is_immutable = kind == blob_type::immutable_pg;
+        const auto epoch_marker = name.find(immutable::staging_epoch_prefix, dot + 1);
+        if (epoch_marker != std::string::npos) {
+            if (!is_immutable) return state->done->complete(-EILSEQ);
+            const auto* first = name.data() + epoch_marker + immutable::staging_epoch_prefix.size();
+            const auto* last = name.data() + name.size();
+            uint64_t epoch{};
+            const auto parsed = std::from_chars(first, last, epoch);
+            if (parsed.ec != std::errc{} || parsed.ptr != last || !epoch ||
+                name != immutable::partition_name(key.first, key.second, epoch) || state->objects.contains(name))
+                return state->done->complete(-EILSEQ);
+            auto objects = state->objects.extract(immutable_name);
+            auto* pending = state.release();
+            auto owner = lifecycle.shared_from_this();
+            const auto dispatched = lifecycle._shard.invoke_on(shard,
+              [owner, shard, key, epoch, pending, partition = recovered_pg_partition{
+                  blob, objects.empty() ? object_store::container{} : std::move(objects.mapped())}]() mutable {
+                const auto result = owner->local(shard).load_staging(key.first, key.second, epoch, std::move(partition));
+                owner->post([pending, result] { next(pending, result); });
+            });
+            if (dispatched) next(pending, dispatched);
+            return;
+        }
+        if (is_immutable && state->objects.contains(name)) {
             SPDK_ERRLOG("Unsupported legacy Immutable objects for PG %s on shard %u; refusing recovery\n",
                         name.c_str(), shard);
             return state->done->complete(-ENOTSUP);
         }
-        if (!immutable && state->objects.contains(immutable_name)) return state->done->complete(-EUCLEAN);
-        auto objects = state->objects.extract(immutable ? immutable_name : name);
+        if (!is_immutable && state->objects.contains(immutable_name)) return state->done->complete(-EUCLEAN);
+        auto objects = state->objects.extract(is_immutable ? immutable_name : name);
         lifecycle.load_partition(shard, key,
           {blob, objects.empty() ? object_store::container{} : std::move(objects.mapped())},
           next, state.release());

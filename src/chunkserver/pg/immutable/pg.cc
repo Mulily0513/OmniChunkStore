@@ -48,12 +48,12 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
   : _node(node), _shard(shard), _config_blob(config_blob), _config(std::move(config)),
     _objects(storage_manager::open_object_store(shard)),
     _payload_pool(std::move(payload_pool)) {
-    const auto name = std::to_string(pool) + "." + std::to_string(id);
+    const auto name = partition_name(pool, id, staging() ? _config.epoch() : 0);
     _objects.set_pg(name + ::pg::native_object_namespace_suffix);
     _objects.load(std::move(objects));
     if (erasure())
         _fragment_slot = std::find(members().begin(), members().end(), _node) - members().begin();
-    if (!sealed() && repairs()) {
+    if (!fenced() && repairs()) {
         _objects.visit_names([this](const std::string& key) {
             if (key.size() != sizeof(ChunkID)) return 0;
             ChunkID id;
@@ -507,6 +507,7 @@ void pg::stop(completion done) {
 
 void pg::seal(uint64_t epoch, completion done) {
     if (epoch != _config.epoch()) return done(-ESTALE);
+    if (staging()) return done(-EAGAIN);
     if (_frozen) return done(-EIO);
     if (sealed()) return done(0);
     if (_seal) return done(-EBUSY);

@@ -77,6 +77,7 @@ private:
     std::shared_ptr<mutable_pg> get_mutable_pg(routed_shard shard_id, uint64_t pool_id, uint64_t pg_id);
     std::shared_ptr<immutable::pg> get_immutable_pg(routed_shard shard_id, uint64_t pool_id, uint64_t pg_id);
     void load_pg(uint64_t pool, uint64_t pg, uint64_t generation, recovered_pg_partition, pm_complete, void*);
+    int load_staging(uint64_t pool, uint64_t pg, uint64_t epoch, recovered_pg_partition);
     void create_pg(uint64_t pool, uint64_t pg, std::vector<pg::osd_info_t>, uint64_t generation,
                    pm_complete, void*, pg::storage_policy);
     void delete_pg(uint64_t pool, uint64_t pg, uint64_t generation, pm_complete, void*, bool& irreversible);
@@ -112,6 +113,7 @@ private:
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     using pg_key = std::pair<uint64_t, uint64_t>;
     std::map<pg_key, registry_entry> _registry;
+    std::map<std::pair<pg_key, uint64_t>, std::shared_ptr<immutable::pg>> _staging;
     std::shared_ptr<connect_cache> _connections;
     uint32_t _repair_interval_ms;
     utils::simple_poller _repair_poller;

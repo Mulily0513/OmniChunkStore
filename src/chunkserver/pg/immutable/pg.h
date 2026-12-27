@@ -20,6 +20,9 @@ inline constexpr uint32_t variable_config_format = 2;
 inline constexpr uint32_t quorum_config_format = 3;
 inline constexpr uint32_t erasure_config_format = 4;
 inline constexpr uint32_t sealed_config_bit = 1U << 31;
+inline constexpr uint32_t staging_config_bit = 1U << 30;
+inline constexpr uint32_t config_state_bits = sealed_config_bit | staging_config_bit;
+inline constexpr std::string_view staging_epoch_prefix = ".epoch.";
 inline constexpr uint32_t native_record_format = 3;
 inline constexpr uint32_t quorum_record_format = 4;
 inline constexpr uint32_t erasure_record_format = 5;
@@ -30,6 +33,7 @@ inline constexpr size_t attempt_id_size = 16;
 inline constexpr size_t reclaim_key_size = sizeof(ChunkID) + attempt_id_size;
 
 bool valid_config(const osd::immutable_config&, int node);
+std::string partition_name(uint64_t pool, uint64_t id, uint64_t staging_epoch = 0);
 int validate_native_record(const osd::immutable_record&, uint64_t epoch, ChunkID id, uint32_t format);
 int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*,
                          uint32_t format = native_record_format);
@@ -66,8 +70,8 @@ public:
     std::optional<ChunkID> next_repair_candidate(ChunkID after) const;
     using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;
     void read_repair_source(ChunkID, repair_read_complete);
-    bool quorum() const { return (_config.format() & ~sealed_config_bit) == quorum_config_format; }
-    bool erasure() const { return (_config.format() & ~sealed_config_bit) == erasure_config_format; }
+    bool quorum() const { return (_config.format() & ~config_state_bits) == quorum_config_format; }
+    bool erasure() const { return (_config.format() & ~config_state_bits) == erasure_config_format; }
     ::pg::storage_policy storage_policy() const {
         if (erasure()) return ::pg::ec_policy(_config.erasure().data(), _config.erasure().parity());
         return quorum() ? ::pg::storage_policy::immutable_quorum : ::pg::storage_policy::immutable_all;
@@ -108,7 +112,8 @@ private:
     void finish_stop();
     void finish_seal();
     bool sealed() const { return (_config.format() & sealed_config_bit) != 0; }
-    bool fenced() const { return _frozen || _seal_requested || sealed(); }
+    bool staging() const { return (_config.format() & staging_config_bit) != 0; }
+    bool fenced() const { return _frozen || _seal_requested || sealed() || staging(); }
 
     int _node;
     uint32_t _shard;
@@ -137,8 +142,8 @@ using pg_complete = std::function<void(int, std::shared_ptr<pg>)>;
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum = false,
-            std::optional<osd::ec_layout> erasure = {});
+            std::optional<osd::ec_layout> erasure = {}, uint64_t staging_epoch = 0);
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config,
             object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-            std::shared_ptr<pg>* result);
+            std::shared_ptr<pg>* result, uint64_t staging_epoch = 0);
 }

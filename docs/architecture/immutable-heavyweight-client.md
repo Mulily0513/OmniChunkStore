@@ -243,6 +243,16 @@ target-epoch certificate or count an installation acknowledgement. The
 receiver still has to persist the result and prove completion before the
 new layout can become visible.
 
+An OSD that belongs to both placements keeps the sealed source and staged
+target in separate durable partitions. The source retains the existing
+`pool.pg` partition and `pool.pg.native` object namespace; staging uses
+`pool.pg.epoch.E` and `pool.pg.epoch.E.native` for target epoch `E`. Recovery
+requires the staging bit and epoch in the config to match the partition name.
+The owner shard restores staged partitions outside the serving PG registry;
+they cannot accept native requests, run ordinary repair, or act as sealed
+sources. A staged config is not evidence that any Chunk has been installed
+or that the target is safe to publish.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the

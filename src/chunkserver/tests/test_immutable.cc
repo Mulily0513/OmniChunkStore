@@ -624,6 +624,35 @@ struct fixture {
         check(reply.state() == -EAGAIN, "sealed replica rejects old DELETE", reply.state());
     }
 
+    void require_staging(const std::shared_ptr<immutable::pg>& staged) {
+        check(staged->status(1) == -EAGAIN && staged->status(2) == -EAGAIN && !staged->next_repair_candidate(0),
+              "staged replica does not serve either epoch or run ordinary repair");
+        staged->seal(2, [](int rc) { check(rc == -EAGAIN, "staging is not source seal evidence", rc); });
+        std::shared_ptr<immutable::pg::export_scan> scan;
+        check(staged->begin_export(2, scan) == -EAGAIN && !scan, "staging is not exportable");
+        osd::native_chunk_request request;
+        request.set_target_osd(1);
+        request.set_epoch(2);
+        request.set_chunk_id(1);
+        request.set_operation(osd::native_chunk_request::DELETE);
+        osd::native_chunk_reply reply;
+        staged->native(&request, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+        check(reply.state() == -EAGAIN, "target epoch native DELETE remains fenced", reply.state());
+    }
+
+    void persist_staging() {
+        immutable::create(1, 0, 1, 13, {{.node_id = 1}}, payload_pool,
+          [this](int rc, std::shared_ptr<immutable::pg> staged) {
+              check(!rc, "create target alongside the sealed source", rc);
+              require_staging(staged);
+              if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
+              staged->stop([this, staged](int rc) {
+                  check(!rc, "close target staging replica", rc);
+                  stop();
+              });
+          }, false, {}, 2);
+    }
+
     void start_seal() {
         pg->stop([this](int rc) {
             check(!rc, "close previous faulted replica", rc);
@@ -683,8 +712,7 @@ struct fixture {
                 pg->seal(1, [this](int rc) {
                     check(!rc, "retry persists the seal", rc);
                     pg->seal(1, [](int rc) { check(!rc, "durable seal is idempotent", rc); });
-                    if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
-                    stop();
+                    persist_staging();
                 });
             });
         });
@@ -1156,6 +1184,7 @@ void start_restore_test(fixture& test) {
         spdk_blob* config{};
         spdk_blob* ec_config{};
         spdk_blob* sealed_config{};
+        spdk_blob* staged_config{};
         std::string uuid;
     };
     auto state = std::make_shared<recovery_state>();
@@ -1167,6 +1196,7 @@ void start_restore_test(fixture& test) {
         if (attrs->pg == "1.3") state->config = blob;
         if (attrs->pg == "1.5") state->ec_config = blob;
         if (attrs->pg == "1.13") state->sealed_config = blob;
+        if (attrs->pg == "1.13.epoch.2") state->staged_config = blob;
         return 0;
     }});
     blobstore_load(test.bdev, [&test, state](void*, int rc) {
@@ -1215,7 +1245,19 @@ void start_restore_test(fixture& test) {
                             check(!rc, "restore sealed replica", rc);
                             test.require_sealed();
                             test.pg->seal(1, [](int rc) { check(!rc, "restored seal remains idempotent", rc); });
-                            test.verify_sealed_export();
+                            check(state->staged_config, "target staging config survives process restart");
+                            std::shared_ptr<immutable::pg> staged;
+                            rc = immutable::restore(1, 0, 1, 13, state->staged_config, {}, test.payload_pool, &staged);
+                            check(rc == -EILSEQ && !staged, "staging cannot recover as an active partition", rc);
+                            rc = immutable::restore(1, 0, 1, 13, state->staged_config, {}, test.payload_pool, &staged, 3);
+                            check(rc == -EILSEQ && !staged, "staging cannot recover under another epoch", rc);
+                            rc = immutable::restore(1, 0, 1, 13, state->staged_config, {}, test.payload_pool, &staged, 2);
+                            check(!rc && staged, "recover target beside sealed source", rc);
+                            test.require_staging(staged);
+                            staged->stop([&test, staged](int rc) {
+                                check(!rc, "close restored target", rc);
+                                test.verify_sealed_export();
+                            });
                           });
                         });
                     });

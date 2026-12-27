@@ -188,7 +188,7 @@ void pg_manager::create_pg(
 
 void pg_manager::stop_instances(utils::complete_fun fun, void* arg) {
     auto& registry = _registry;
-    if (registry.empty()) return fun(arg, 0);
+    if (registry.empty() && _staging.empty()) return fun(arg, 0);
 
     struct stop_batch {
         std::vector<instance> pgs;
@@ -219,9 +219,11 @@ void pg_manager::stop_instances(utils::complete_fun fun, void* arg) {
     auto batch = std::make_shared<stop_batch>();
     batch->done = std::move(fun);
     batch->arg = arg;
-    batch->pgs.reserve(registry.size());
+    batch->pgs.reserve(registry.size() + _staging.size());
     for (auto& [_, entry] : registry) batch->pgs.push_back(std::move(entry.pg));
     registry.clear();
+    for (auto& [_, staged] : _staging) batch->pgs.push_back(std::move(staged));
+    _staging.clear();
     batch->remaining = batch->pgs.size();
 
     for (auto& instance : batch->pgs) {
@@ -233,6 +235,17 @@ void pg_manager::stop_instances(utils::complete_fun fun, void* arg) {
     }
     batch->starting = false;
     if (batch->finish_pending) batch->finish();
+}
+
+int pg_manager::load_staging(uint64_t pool, uint64_t pg, uint64_t epoch, recovered_pg_partition partition) {
+    const auto key = std::pair{pg_key{pool, pg}, epoch};
+    if (_staging.contains(key)) return -EEXIST;
+    auto& [blob, objects] = partition;
+    std::shared_ptr<immutable::pg> instance;
+    const auto rc = immutable::restore(_node_id, _shard_id, pool, pg, blob, std::move(objects),
+                                       _payload_pool, &instance, epoch);
+    if (!rc) _staging.emplace(key, std::move(instance));
+    return rc;
 }
 
 void pg_manager::load_pg(uint64_t pool_id, uint64_t pg_id, uint64_t incarnation, recovered_pg_partition partition, pm_complete cb_fn, void *arg){

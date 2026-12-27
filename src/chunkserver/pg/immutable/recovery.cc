@@ -9,11 +9,19 @@
 #include <algorithm>
 
 namespace immutable {
+std::string partition_name(uint64_t pool, uint64_t id, uint64_t staging_epoch) {
+    auto name = std::to_string(pool) + "." + std::to_string(id);
+    if (staging_epoch) name.append(staging_epoch_prefix).append(std::to_string(staging_epoch));
+    return name;
+}
+
 bool valid_config(const osd::immutable_config& config, int node) {
     const auto count = config.members_size();
-    const auto format = config.format() & ~sealed_config_bit;
+    const auto format = config.format() & ~config_state_bits;
     const auto replica_format = count == 3 ? legacy_config_format : variable_config_format;
     if (!config.epoch()) return false;
+    if ((config.format() & staging_config_bit) &&
+        (config.epoch() <= ::pg::fixed_placement_epoch || (config.format() & sealed_config_bit))) return false;
     if (format == erasure_config_format) {
         const auto& layout = config.erasure();
         const auto data = layout.data(), parity = layout.parity();
@@ -52,9 +60,9 @@ struct create_context {
 void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
             const std::vector<::pg::osd_info_t>& members,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, pg_complete complete, bool quorum,
-            std::optional<osd::ec_layout> erasure) {
+            std::optional<osd::ec_layout> erasure, uint64_t staging_epoch) {
     osd::immutable_config config;
-    config.set_epoch(::pg::fixed_placement_epoch);
+    config.set_epoch(staging_epoch ? staging_epoch : ::pg::fixed_placement_epoch);
     config.set_format(quorum ? quorum_config_format : (members.size() == 3 ? legacy_config_format : variable_config_format));
     if (erasure) {
         if (quorum) return complete(-EINVAL, {});
@@ -62,6 +70,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
         *config.mutable_erasure() = std::move(*erasure);
     }
     for (const auto& member : members) config.add_members(member.node_id);
+    if (staging_epoch) config.set_format(config.format() | staging_config_bit);
     if (!valid_config(config, node)) { complete(-EINVAL, {}); return; }
     if (!payload_pool || !payload_pool->initialized()) { complete(-ENOMEM, {}); return; }
     if (spdk_bs_get_io_unit_size(global_blobstore(shard)) != object_store::unit_size) {
@@ -69,7 +78,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
         return;
     }
     auto* ctx = new create_context{node, shard, pool, id,
-        {shard, std::to_string(pool) + "." + std::to_string(id)}, config.SerializeAsString(),
+        {shard, partition_name(pool, id, staging_epoch)}, config.SerializeAsString(),
         config, std::move(payload_pool), std::move(complete)};
     spdk_blob_opts opts;
     spdk_blob_opts_init(&opts, sizeof(opts));
@@ -95,7 +104,7 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
 int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
             object_store::container objects,
             std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-            std::shared_ptr<pg>* result) {
+            std::shared_ptr<pg>* result, uint64_t staging_epoch) {
     const void* value = nullptr;
     size_t length = 0;
     osd::immutable_config config;
@@ -104,6 +113,10 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     if (spdk_blob_get_xattr_value(config_blob, "immutable_config", &value, &length) ||
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;
+    const auto attrs = log_xattr::parse_xattr(config_blob);
+    if (!attrs || attrs->shard_id != shard || attrs->pg != partition_name(pool, id, staging_epoch) ||
+        static_cast<bool>(config.format() & staging_config_bit) != (staging_epoch != 0) ||
+        (staging_epoch && config.epoch() != staging_epoch)) return -EILSEQ;
     for (const auto& [key, object] : objects) {
         if ((key.size() != sizeof(ChunkID) && key.size() != reclaim_key_size) ||
             std::string_view(key).substr(0, sizeof(ChunkID)) == std::string_view("\0\0\0\0\0\0\0\0", sizeof(ChunkID)) ||
