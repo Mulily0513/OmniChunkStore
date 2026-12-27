@@ -179,6 +179,14 @@ The SPDK io_uring fixture covers retry, staged-write recovery and the delete
 fence. This receiver fixture does not verify discovery, autonomous sending
 or repair of a corrupted COMMITTED copy.
 
+The same fixture verifies the delete-first race on a repaired quorum
+replica. While local DELETE is still in flight, a valid REPAIR for the same
+ChunkID is rejected as busy. After the durable DELETE completes, replay is
+rejected as stale, STAT returns NotFound and the repair index excludes the
+deleted Chunk. The full fixture and its same-disk restore pass both completed
+in WSL (`delete-repair.iN4OZf`). This tests the receiving mutation fence,
+not all message orderings of a distributed delete.
+
 Quorum PGs derive a local repair-source index from COMMITTED records and
 update it after durable metadata completion. The index is not persistent:
 recovery rebuilds it from the same xattrs that authorize local reads. The

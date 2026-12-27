@@ -860,6 +860,42 @@ struct fixture {
 
     void check_repaired_payload(std::shared_ptr<repair_channel> channel) {
         check(!native_reply.state() && native_reply.data() == expected_data, "recipient reads repaired payload", native_reply.state());
+        using operation = osd::native_chunk_request;
+        native_request.set_operation(operation::DELETE);
+        native_request.clear_length();
+        native_reply.set_state(-EINPROGRESS);
+        channel->receiver->native(&native_request, &native_reply,
+          google::protobuf::NewCallback(this, &fixture::check_delete_repair_fence, channel), nullptr);
+        check(native_reply.state() == -EINPROGRESS, "delete must be in flight during the repair attempt");
+        check_repair_rejected(*channel, -EBUSY);
+    }
+
+    static void check_immediate_reply(osd::native_chunk_reply*) {}
+
+    void check_repair_rejected(repair_channel& channel, int expected) {
+        using operation = osd::native_chunk_request;
+        auto repair = native_request;
+        repair.set_operation(operation::REPAIR);
+        repair.set_data(expected_data);
+        repair.set_length(expected_data.size());
+        repair.set_crc32c_le(encode(expected_data));
+        repair.add_prepared_osds(2);
+        repair.add_prepared_osds(3);
+        osd::native_chunk_reply reply;
+        reply.set_state(-EINPROGRESS);
+        channel.receiver->native(&repair, &reply, google::protobuf::NewCallback(&check_immediate_reply, &reply), nullptr);
+        check(reply.state() == expected, "concurrent or late repair must not defeat delete", reply.state());
+    }
+
+    void check_delete_repair_fence(std::shared_ptr<repair_channel> channel) {
+        check(!native_reply.state(), "delete completes durably despite concurrent repair", native_reply.state());
+        check_repair_rejected(*channel, -ESTALE);
+        check(!channel->receiver->next_repair_candidate(0), "deleted copy is not a repair source");
+        native_request.set_operation(osd::native_chunk_request::STAT);
+        native_reply.set_state(-EINPROGRESS);
+        channel->receiver->native(&native_request, &native_reply,
+          google::protobuf::NewCallback(&check_immediate_reply, &native_reply), nullptr);
+        check(native_reply.state() == -ENOENT, "deleted copy stays invisible after repair replay", native_reply.state());
         channel->receiver->stop([this](int rc) {
             check(!rc, "close repair target", rc);
             native_request.set_target_osd(1);
