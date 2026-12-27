@@ -249,7 +249,10 @@ go test -mod=readonly -count=1 -tags integration -v \
 `omnistore_rdma`，并强制 `OMNISTORE_E2E_DATA_TRANSPORT=rdma`。不要把 `auto`
 在故障时回退后的结果记为 RDMA。对照 Backup Read 时固定其他参数，使用
 `OMNISTORE_IMMUTABLE_PERF_HEDGE_INFLIGHT` 和 `OMNISTORE_IMMUTABLE_PERF_HEDGE_DELAY`；
-预算 0 禁用 Backup Read，正预算且延迟 0 使用动态阈值。可选的
+预算 0 禁用 Backup Read，正预算且延迟 0 使用动态阈值。两组均可设置
+`OMNISTORE_IMMUTABLE_PERF_HEDGE_METRICS=1`，输出每个读子测试在预热之后的
+备读发出数和胜出数。开启备读时，跨采样批次的迟到请求可能影响 bdev 字节差值，
+因此该差值是采样窗口内的磁盘读放大，不是每个 RPC 的精确归因。可选的
 `OMNISTORE_IMMUTABLE_PERF_OSD_PIDS` 仅在同一 PID 命名空间统计 OSD CPU 时间。
 P99.9 至少需要每个子测试 10,000 个有效样本；短跑只用于检查矩阵和量级。
 

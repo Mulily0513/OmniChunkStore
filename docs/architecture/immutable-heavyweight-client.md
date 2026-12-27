@@ -756,6 +756,29 @@ per policy does not establish physical device utilization or regression.
 The [matched Backup Read comparison](../../tests/README.md) is a separate
 single-request experiment with a 200 ms pause in both arms.
 
+### Backup Read under healthy concurrent load
+
+On the same isolated WSL TCP + SPDK `io_uring` 3/3 cluster, four runs used
+off/on/on/off order, a balanced 64 MiB seed across eight PGs, concurrency 8,
+and 10,000 successful 4 MiB reads per workload per run (80,000 total, excluding
+warmup). No OSD was paused. Both arms collected SDK metrics. Enabled runs
+used a fixed 2 ms delay and an SDK budget of eight. Each cell is the range
+over its two runs; the P99.9 column is not a pooled percentile.
+
+| Workload / Backup Read | MiB/s | P99.9 ms | SPDK read amplification | Backup launches / wins per 10,000 reads |
+| --- | ---: | ---: | ---: | ---: |
+| Multi-PG sequential / off | 4913.0–4951.8 | 15.09–15.20 | 1.00000 | 0 / 0 |
+| Multi-PG sequential / on | 3353.8–3406.6 | 22.39–23.28 | 1.30680–1.30800 | 3216–3228 / 850–921 |
+| Single hot chunk / off | 4954.3–5004.0 | 14.81–14.93 | 1.00000 | 0 / 0 |
+| Single hot chunk / on | 3404.0–3412.6 | 21.13–21.41 | 1.30310–1.30480 | 3146–3181 / 862–868 |
+
+This aggressive threshold hurt both throughput and tail latency on healthy
+nodes. The comparison does not establish an optimal threshold or adaptive
+policy behavior. SPDK bdev deltas are sampled per batch; late speculative
+work can cross a sample boundary. The ratios are not physical NVMe or
+network amplification. The run logs and binary hashes are retained in the
+WSL lab archive `da5a7d2d-acceptance/backup-concurrent/`.
+
 ### RDMA/NVMe measurement on an existing test cluster
 
 Create a dedicated Immutable test pool on an isolated RDMA/SPDK NVMe

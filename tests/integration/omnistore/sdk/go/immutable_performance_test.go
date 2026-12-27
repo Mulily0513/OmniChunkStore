@@ -337,10 +337,12 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 			bdevSockets = append(bdevSockets, socket)
 		}
 	}
-	if os.Getenv("OMNISTORE_IMMUTABLE_PERF_TCP_WIRE") == "1" {
-		if cfg.DataTransport != "tcp" || hedgeBudget != 0 {
-			t.Fatal("TCP_WIRE requires explicit TCP and disabled Backup Read (no outstanding speculative replies at measurement boundaries)")
-		}
+	measureTCPWire := os.Getenv("OMNISTORE_IMMUTABLE_PERF_TCP_WIRE") == "1"
+	measureHedges := os.Getenv("OMNISTORE_IMMUTABLE_PERF_HEDGE_METRICS") == "1"
+	if measureTCPWire && (cfg.DataTransport != "tcp" || hedgeBudget != 0) {
+		t.Fatal("TCP_WIRE requires explicit TCP and disabled Backup Read (no outstanding speculative replies at measurement boundaries)")
+	}
+	if measureTCPWire || measureHedges {
 		registry = prometheus.NewRegistry()
 		cfg.MetricsRegisterer = registry
 	}
@@ -460,12 +462,22 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 					if workload.write {
 						wireOperation = "native_put"
 					}
-					beforeSent, beforeReceived := perfTCPWire(t, registry, wireOperation)
+					var beforeSent, beforeReceived, beforeLaunch, beforeWin float64
+					if measureTCPWire {
+						beforeSent, beforeReceived = perfTCPWire(t, registry, wireOperation)
+					}
+					if measureHedges && !workload.write {
+						beforeLaunch, beforeWin = perfBackupReads(t, registry)
+					}
 					run(duration, true)
-					if registry != nil {
+					if measureTCPWire {
 						afterSent, afterReceived := perfTCPWire(t, registry, wireOperation)
 						t.Logf("tcp_data_rpc_request_bytes=%.0f tcp_data_rpc_response_bytes=%.0f",
 							afterSent-beforeSent, afterReceived-beforeReceived)
+					}
+					if measureHedges && !workload.write {
+						afterLaunch, afterWin := perfBackupReads(t, registry)
+						t.Logf("backup_reads_launched=%.0f backup_reads_won=%.0f", afterLaunch-beforeLaunch, afterWin-beforeWin)
 					}
 				})
 			}
@@ -550,6 +562,32 @@ func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) 
 		}
 	}
 	return sent, received
+}
+
+func perfBackupReads(t *testing.T, registry *prometheus.Registry) (launched, won float64) {
+	t.Helper()
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "omnistore_sdk_backup_reads_total" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			for _, label := range metric.Label {
+				if label.GetName() == "event" && label.GetValue() == "launched" {
+					launched = metric.GetCounter().GetValue()
+				}
+				if label.GetName() == "event" && label.GetValue() == "won" {
+					won = metric.GetCounter().GetValue()
+				}
+			}
+		}
+		return launched, won
+	}
+	t.Fatal("SDK backup-read metrics not registered")
+	return 0, 0
 }
 
 func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
