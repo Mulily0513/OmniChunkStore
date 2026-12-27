@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"hash/crc32"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
@@ -20,7 +21,124 @@ import (
 	"omnistorage/sdk/go/internal/ec"
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/transport"
 )
+
+func TestLiveRDMAReadAfterOSDRestart(t *testing.T) {
+	monitor, barriers := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR"), os.Getenv("OMNISTORE_RDMA_TEST_BARRIERS")
+	if monitor == "" || barriers == "" || liveHeavyweightTransport() != "rdma" {
+		t.Skip("requires an isolated RDMA cluster and restart runner")
+	}
+	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
+	if err != nil || pool == 0 {
+		t.Fatal("requires a dedicated Immutable pool ID")
+	}
+	public, err := NewNative(Config{Monitors: []string{monitor}, DataTransport: "rdma", MaxRetries: 8, RequestTimeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer public.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	payload := bytes.Repeat([]byte{0x29, 0x30, 0x31, 0x53}, 1<<20)
+	ref, err := public.PutChunk(ctx, pool, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sdk := public.(*nativeClient)
+	findPeer := func() (routing.Target, error) {
+		targets, err := sdk.place(ctx, ref, "native_read")
+		if err != nil {
+			return routing.Target{}, err
+		}
+		for _, target := range targets {
+			if target.OSDID == 1 {
+				for _, endpoint := range target.Endpoints {
+					if endpoint.Transport == transport.RDMA {
+						target.Endpoints = []transport.Endpoint{endpoint}
+						return target, nil
+					}
+				}
+			}
+		}
+		return routing.Target{}, transport.ErrNoEndpoint
+	}
+	read := func(target routing.Target) error {
+		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
+		request.Length = uint64(len(payload))
+		var reply datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil {
+			return err
+		}
+		if !bytes.Equal(reply.Data, payload) {
+			t.Fatalf("direct read from OSD %d did not match acknowledged payload: bytes=%d", target.OSDID, len(reply.Data))
+		}
+		return nil
+	}
+	signal := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(barriers, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wait := func(name string) {
+		t.Helper()
+		for {
+			if _, err := os.Stat(filepath.Join(barriers, name)); err == nil {
+				return
+			} else if !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("waiting for %s: %v", name, ctx.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+	}
+	peer, err := findPeer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := read(peer); err != nil {
+		t.Fatalf("warm direct RDMA read: %v", err)
+	}
+	signal("client-ready")
+	wait("peer-stopped")
+	if err := read(peer); !errors.Is(err, transport.ErrUnknownOutcome) && !errors.Is(err, transport.ErrConnect) && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected transport failure for stopped OSD: %v", err)
+	} else {
+		t.Logf("old endpoint failed after process death: %v", err)
+	}
+	data := make([]byte, len(payload))
+	if count, err := public.ReadAt(ctx, ref, 0, data); err != nil || count != len(payload) || !bytes.Equal(data, payload) {
+		t.Fatalf("degraded public read: bytes=%d err=%v", count, err)
+	}
+	signal("failure-observed")
+	wait("peer-restarted")
+	for {
+		reopened, err := findPeer()
+		if err == nil {
+			if reopened.Endpoints[0] != peer.Endpoints[0] {
+				t.Fatalf("expected restart on the same endpoint: got %v, want %v", reopened.Endpoints[0], peer.Endpoints[0])
+			}
+			err = read(reopened)
+			if err == nil {
+				t.Logf("same SDK verified restarted replica at unchanged endpoint %v", peer.Endpoints[0])
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("restarted replica did not serve its acknowledged payload: %v", err)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := public.DeleteChunk(ctx, ref); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestLiveHeavyweightPublicAPI(t *testing.T) {
 	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")

@@ -99,6 +99,28 @@ OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness SUITE=mutable
 这是受控单故障 smoke 测试，不是完整线性一致性、掉电持久性或生产可用性认证。
 已有 Mutable 模型也不等于多客户端并发覆盖的线性一致性检查。
 
+### 可选：RDMA 同地址 OSD 重启
+
+在独立的三 OSD Immutable 3/3 测试集群运行，不要指向共享或生产集群。
+测试需要 RDMA 构建和一个双方都能访问的全新同步目录；进程管理由实验集群的操作者负责。
+
+```bash
+cd sdk/go
+export OMNISTORE_IMMUTABLE_TEST_MONITOR=127.0.0.1:3333
+export OMNISTORE_IMMUTABLE_TEST_POOL=1
+export OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma
+OMNISTORE_RDMA_TEST_BARRIERS="$(mktemp -d)"
+export OMNISTORE_RDMA_TEST_BARRIERS
+printf '%s\n' "$OMNISTORE_RDMA_TEST_BARRIERS"
+go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveRDMAReadAfterOSDRestart$' -timeout 75s
+```
+
+1. 等待 `client-ready`：SDK 已写入 4 MiB 并直接从 OSD 1 读回。
+2. 确认是本次实验的 OSD 1，发送 `SIGKILL` 并确认进程退出，再创建 `peer-stopped`。
+3. 等待 `failure-observed`：对原端点的直接读取报告传输故障，且同一 SDK 已从存活副本读回数据。
+4. 使用相同配置、磁盘、地址和端口重启 OSD 1，不运行 `mkfs`。确认节点重新注册后，创建 `peer-restarted`。
+5. 以测试实际运行且 `PASS` 为准。测试会拒绝端点变化，直接从重启的 OSD 比对完整 payload，然后删除测试 Chunk。
+
 Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变更。恢复测试保留
 原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。

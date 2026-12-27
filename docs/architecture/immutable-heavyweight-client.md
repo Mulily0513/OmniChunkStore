@@ -388,6 +388,17 @@ full and cross-chunk range reads and deletion. Each path used separate
 Redis databases. These are functional checks, not benchmark measurements
 or evidence for the current Soft-RoCE + SPDK NVMe configuration.
 
+`TestLiveRDMAReadAfterOSDRestart` passed twice on the `af07675d` SDK base
+with three Immutable 3/3 OSDs using WSL Soft-RoCE and file-backed SPDK
+io_uring. The second run required the original IP and port to remain unchanged.
+One SDK instance wrote and read 4 MiB; after SIGKILL of OSD 1 it observed a
+connection failure on that endpoint and read identical bytes through a surviving
+replica. After same-disk restart without formatting, the same instance read
+all 4 MiB directly from OSD 1, compared every byte and deleted the test chunk.
+This verifies same-endpoint reconnect and intact-disk recovery, not an RDMA
+write or COMMIT response-loss case. The opt-in test and barrier procedure are
+documented in [the robustness guide](../../tests/robustness/README.md).
+
 `TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
 with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
 the client read the previously acknowledged bytes, appended data through the
