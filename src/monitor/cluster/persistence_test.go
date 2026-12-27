@@ -18,6 +18,51 @@ import (
 	"github.com/google/uuid"
 )
 
+func TestRestoredDownOSDKeepsMembershipGraceWithoutAHeartbeat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LCUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	cfg.LPUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	server, err := embed.StartEtcd(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	client, err := metadata.NewEtcdClient([]string{server.Clients[0].Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	state := New(client, nil)
+	if err := state.publishOSDs(ctx, map[OSDID]*OSDInfo{1: {Osdid: 1, IsIn: true}}, true); err != nil {
+		t.Fatal(err)
+	}
+	reloaded := New(client, nil)
+	before := time.Now()
+	if err := reloaded.LoadOSDMapFromEtcd(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if node := reloaded.osds.Osdinfo[1]; node == nil || !node.IsIn || node.IsUp {
+		t.Fatalf("restore changed persisted OSD state: %+v", node)
+	}
+	last := reloaded.heartbeats[1].lastHeartBeat
+	if last.Add(heartbeatInterval).After(now) {
+		t.Fatalf("restored down OSD looks like it sent a heartbeat: %v", last)
+	}
+	outAt := last.Add(osdDownInterval + osdDownOutInterval)
+	if outAt.Before(before.Add(osdDownOutInterval)) || outAt.After(now.Add(osdDownOutInterval)) {
+		t.Fatalf("restored down OSD should get exactly one auto-out grace window, got %v", outAt)
+	}
+}
+
 func TestRejectedMutationsKeepPublishedState(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()

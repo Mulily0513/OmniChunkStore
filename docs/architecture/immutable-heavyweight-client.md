@@ -223,7 +223,8 @@ the target layout. A staged transition asks only its source OSDs to seal via
 the fenced management desired-state snapshot. The OSD uses the existing
 shard route and checks the ordered members before sealing. Only a durable
 seal reports its epoch; an ordinary fault freeze is not evidence. The
-transition starter remains internal pending end-to-end validation.
+transition starter remains internal. The lab invokes it inside the fenced
+Monitor leader without adding a production RPC or CLI command.
 
 The sealed source can stream one record at a time on its owner shard. The
 scan retains source-epoch records and certificates, including prepared EC
@@ -355,6 +356,31 @@ the existing trusted OSD RPC boundary, checks epoch, identity and checksum,
 and serializes the write with delete and reclaim. The digest is a placement
 fence, not a per-chunk attestation or a replacement for transport security.
 Repaired records recover as `MIGRATED` only under the activated configuration.
+
+In a four-OSD WSL TCP + SPDK `io_uring` lab, pausing the new replica and
+killing the Monitor during migration left the original placement published.
+After restarting the Monitor and resuming the replica, the target layout
+published; a warm SDK read the original bytes, saw the deletion and could
+write and delete new chunks even after all four OSDs restarted. The EC(2,1)
+lab also corrupted a known fragment on the stopped target disk. A direct
+request to that OSD rejected the checksum mismatch, then returned the
+reconstructed fragment after background repair and again after restart.
+The target also rejected requests carrying the old epoch. The same targeted
+corruption and restart checks passed with Replication(3,3) and
+Replication(3,2), including a down but still in OSD recorded in the Monitor
+map before restart. A separate 3/3 run moved `[1,2,3]` to `[1,2,4]` and back
+to `[1,2,3]` at epochs 1, 2 and 3. The same SDK checked the bytes, tombstone
+and new writes and deletes after each publication and after all OSDs restarted.
+
+Heartbeat timestamps are volatile. A Monitor restart preserves a down OSD's
+persisted in/out membership and starts one normal auto-out grace interval
+for it. That grace does not mark the OSD up; fresh heartbeats are required.
+
+On `da5a7d2d`, JuiceFS `bd3b4a6b` passed FUSE and S3 Gateway against an
+Immutable 3/3 pool on both TCP + SPDK `io_uring` and Soft-RoCE + SPDK NVMe
+with emulated QEMU NVMe devices. Neither result measures physical NIC or
+NVMe performance.
+Both backends also passed with the Monitor heartbeat restore fix applied.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
@@ -557,8 +583,10 @@ upgrade the Monitor, OSDs and SDK before provisioning. An existing pool cannot
 be converted in place. The PG map retains slot order, and an OSD only activates
 a recovered EC PG when its persisted layout, placement epoch, shard and ordered
 members match. At least K live slots are needed to read, and all K+M are needed
-for a successful write. This first version does not support member replacement
-or changing slot order on existing EC PGs.
+for a successful write. Planned member replacement uses the durable transition
+described above and transfers slot-correct fragments before publishing the
+new map. A health change alone cannot reorder slots or replace a member;
+permanent source loss without its retirement evidence is not supported.
 
 `TestLiveErasureDurability` passed on three OSDs with EC(2,1) over both TCP
 and Soft-RoCE in WSL, using file-backed SPDK io_uring. The test reads back

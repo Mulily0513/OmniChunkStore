@@ -199,9 +199,9 @@ func (c *Cluster) LoadOSDMapFromEtcd(ctx context.Context) (err error) {
 		if c.osdCoreNum == 0 {
 			c.osdCoreNum = info.CoreNum
 		}
-		heartbeat := &HeartBeatInfo{osdid: OSDID(info.Osdid)}
-		if info.IsUp {
-			heartbeat.lastHeartBeat = restoredAt
+		heartbeat := &HeartBeatInfo{osdid: OSDID(info.Osdid), lastHeartBeat: restoredAt}
+		if !info.IsUp {
+			heartbeat.lastHeartBeat = restoredAt.Add(-osdDownInterval)
 		}
 		c.heartbeats[OSDID(info.Osdid)] = heartbeat
 		// A previous term can end after the OSD map commit and before
