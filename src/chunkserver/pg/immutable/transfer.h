@@ -40,4 +40,6 @@ private:
     int _error{};
     bool _active{};
 };
+
+transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel>, osd::migration_read_request route);
 }

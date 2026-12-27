@@ -521,6 +521,19 @@ void pg_manager::process(const osd::native_chunk_request* request, osd::native_c
       }, fail);
 }
 
+void pg_manager::process(const osd::migration_read_request* request, osd::migration_read_reply* response,
+                         google::protobuf::Closure* done) {
+    auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
+    if (!on_owner() || request->shard_id() != _shard_id || request->source_osd() != _node_id)
+        return finish(-ESTALE);
+    const auto entry = _registry.find({request->pool_id(), request->pg_id()});
+    if (entry == _registry.end() || entry->second.deleting) return finish(-ESTALE);
+    const auto* local = std::get_if<std::shared_ptr<immutable::pg>>(&entry->second.pg);
+    if (!local || !*local) return finish(-ENOTSUP);
+    auto replica = *local;
+    replica->migration_read(*request, *response, std::move(finish));
+}
+
 namespace {
 
 class ring_write_done : public google::protobuf::Closure {

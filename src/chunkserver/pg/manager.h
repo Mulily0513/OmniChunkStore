@@ -51,6 +51,7 @@ public:
               uint32_t limit, list_complete done);
     void process(const osd::native_chunk_request*, osd::native_chunk_reply*, google::protobuf::Closure*,
                  google::protobuf::RpcController*);
+    void process(const osd::migration_read_request*, osd::migration_read_reply*, google::protobuf::Closure*);
     void process(std::unique_ptr<osd::write_request>, osd::write_reply*, google::protobuf::Closure*);
     void process(const osd::write_request*, osd::write_reply*, google::protobuf::Closure*);
     void process(const osd::read_request*, osd::read_reply*, google::protobuf::Closure*,

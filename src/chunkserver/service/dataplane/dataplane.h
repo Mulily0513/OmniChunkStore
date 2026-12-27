@@ -92,6 +92,9 @@ public:
                          osd::write_reply* response,
                          google::protobuf::Closure* done) override;
 
+    void process_migration_read(google::protobuf::RpcController*, const osd::migration_read_request*,
+                                osd::migration_read_reply*, google::protobuf::Closure*) override;
+
 private:
     pg_manager* _pm;
     msg::rpc_server& _server;

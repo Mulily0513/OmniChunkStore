@@ -277,9 +277,19 @@ Replays may reinstall a key seen on multiple sources, but never require a
 PG-wide set of seen IDs. An ambiguous source or target step stops the
 transfer; recovery starts both sweeps again with fresh cursors. Completion
 requires reaching the end of the second sweep on every source after all
-installations have acknowledged. This is a local transfer coordinator;
-network adapters, management fencing and a durable activation barrier are
-not yet wired.
+installations have acknowledged.
+
+The peer RPC carries source OSD, shard, PG, both epochs and a replay ID.
+The source only serves a sealed PG with an explicitly installed matching
+permit and target membership. It keeps one cursor per authorized target,
+requires the expected sweep and ordinal, and rejects a cursor from an old
+replay rather than silently skipping an entry. A target restarts with a new
+replay ID if a response is lost after the source advanced. The permit and
+cursor are not persisted with blob data; a restarted source must receive
+the management authorization again. The RPC and target adapter are tested
+with a local Protobuf channel that drops a successful scan reply. Issuing
+the permit via the fenced Monitor control plane, scheduling real peer I/O,
+and publishing after a durable activation barrier are not yet wired.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

@@ -97,8 +97,35 @@ message commit_ring_write_request {
     uint32 serialized_size = 3;
 }
 
+message migration_read_request {
+    enum Operation { UNKNOWN = 0; FENCES = 1; KEYS = 2; CHUNK = 3; }
+    uint64 pool_id = 1;
+    uint64 pg_id = 2;
+    uint32 shard_id = 3;
+    uint64 source_epoch = 4;
+    uint64 target_epoch = 5;
+    int32 source_osd = 6;
+    int32 target_osd = 7;
+    bytes permit = 8;
+    bytes replay = 9;
+    Operation operation = 10;
+    uint64 ordinal = 11;
+    uint64 chunk_id = 12;
+}
+
+message migration_read_reply {
+    enum Kind { END = 0; UNUSED = 1; RECORD = 2; FENCE = 3; }
+    int32 state = 1;
+    Kind kind = 2;
+    uint64 chunk_id = 3;
+    bytes reclaimed_attempt = 4;
+    immutable_record record = 5;
+    bytes payload = 6;
+}
+
 service internal_rpc_service_osd {
     rpc process_rpc_bench(bench_request) returns (bench_response);
     rpc process_acquire_write_ring(acquire_write_ring_request) returns (acquire_write_ring_response);
     rpc process_commit_ring_write(commit_ring_write_request) returns (write_reply);
+    rpc process_migration_read(migration_read_request) returns (migration_read_reply);
 }

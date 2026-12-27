@@ -117,6 +117,34 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
 }
 
 namespace {
+struct migration_channel : google::protobuf::RpcChannel {
+    explicit migration_channel(std::shared_ptr<immutable::pg> receiver, bool interrupt)
+      : receiver(std::move(receiver)), interrupt(interrupt) {}
+
+    void CallMethod(const google::protobuf::MethodDescriptor* method, google::protobuf::RpcController* controller,
+                    const google::protobuf::Message* request, google::protobuf::Message* reply,
+                    google::protobuf::Closure* done) override {
+        const auto* input = dynamic_cast<const osd::migration_read_request*>(request);
+        auto* output = dynamic_cast<osd::migration_read_reply*>(reply);
+        check(input && output && method->name() == "process_migration_read", "migration uses internal RPC");
+        check(input->pool_id() == 1 && input->pg_id() == 13 && input->source_epoch() == 1 &&
+              input->target_epoch() == 2 && input->source_osd() == 1 && input->target_osd() == 1,
+              "migration preserves route identity");
+        const bool lose_reply = interrupt && input->operation() == osd::migration_read_request::KEYS;
+        receiver->migration_read(*input, *output, [output, controller, lose_reply, done](int rc) {
+            output->set_state(rc);
+            if (lose_reply) {
+                check(!rc, "lose a reply after the source cursor already advanced", rc);
+                controller->SetFailed("fixture lost the response");
+            }
+            done->Run();
+        });
+    }
+
+    std::shared_ptr<immutable::pg> receiver;
+    bool interrupt;
+};
+
 struct repair_channel : google::protobuf::RpcChannel {
     explicit repair_channel(std::shared_ptr<immutable::pg> receiver, uint64_t group = 3, int node = 2)
       : receiver(std::move(receiver)), group(group), node(node) {}
@@ -783,30 +811,29 @@ struct fixture {
         config.set_epoch(1);
         config.set_format(immutable::variable_config_format | immutable::sealed_config_bit);
         config.add_members(1);
-        auto cursor = std::make_shared<std::shared_ptr<immutable::pg::export_scan>>();
-        auto sweeps = std::make_shared<unsigned>(0);
-        migration_transfer::source source{
-            .key = [replica = pg, cursor, sweeps](migration_transfer::sweep pass, uint64_t offset,
-                                                 migration_transfer::source::key_complete done) {
-                if (!offset) {
-                    check((*sweeps)++ == static_cast<unsigned>(pass), "start a fresh cursor for each sweep");
-                    if (auto rc = replica->begin_export(1, *cursor)) return done(rc, {});
-                }
-                std::optional<immutable::pg::export_key> entry;
-                const auto rc = replica->next_export_key(*cursor, entry);
-                done(rc, std::move(entry));
-            },
-            .read = [replica = pg, sweeps, interrupt](immutable::ChunkID id, migration_transfer::source::read_complete done) {
-                check(*sweeps == 2, "point reads start only after the fence sweep finishes");
-                if (interrupt) return done(-ETIMEDOUT, {});
-                replica->read_export_chunk(1, id, [done = std::move(done)](int rc, std::optional<immutable::pg::export_entry> entry) {
-                    if (rc || !entry) return done(rc, {});
-                    std::string bytes;
-                    if (entry->payload) bytes.assign(entry->payload.data(), entry->record.size());
-                    done(0, migration_transfer::piece{std::move(entry->record), std::move(bytes)});
-                });
-            },
-        };
+        osd::migration_read_request route;
+        route.set_pool_id(1);
+        route.set_pg_id(13);
+        route.set_source_osd(1);
+        route.set_target_osd(1);
+        route.set_source_epoch(1);
+        route.set_target_epoch(2);
+        route.set_permit(std::string(32, 'p'));
+        route.set_replay(std::string(16, interrupt ? 'i' : 'r'));
+        route.set_operation(osd::migration_read_request::FENCES);
+        osd::migration_read_reply reply;
+        if (interrupt) pg->migration_read(route, reply, [](int rc) {
+            check(rc == -EACCES, "sealed PG cannot export without a transition permit", rc);
+        });
+        const std::array<int32_t, 1> targets{1};
+        check(!pg->authorize_export(1, 2, targets, route.permit()), "authorize only the declared migration target");
+        route.set_target_osd(2);
+        pg->migration_read(route, reply, [](int rc) { check(rc == -EACCES, "undeclared target rejected", rc); });
+        route.set_target_osd(1);
+        route.set_ordinal(4);
+        pg->migration_read(route, reply, [](int rc) { check(rc == -ESTALE, "cannot resume a missing cursor", rc); });
+        route.clear_ordinal();
+        auto source = immutable::migration::remote_source(std::make_shared<migration_channel>(pg, interrupt), std::move(route));
         auto replay = std::make_shared<migration_transfer>(std::move(config),
             std::vector<migration_transfer::source>{std::move(source)}, staged);
         pump_transfer(std::move(staged), std::move(replay), interrupt, 0);
@@ -817,9 +844,9 @@ struct fixture {
         check(steps < 20, "fixture replay consumes bounded steps");
         replay->step([this, staged, replay, interrupt, steps](int rc, bool complete) {
             if (rc) {
-                check(interrupt && rc == -ETIMEDOUT && !complete, "lost source reply cannot attest transfer completion", rc);
+                check(interrupt && rc == -EIO && !complete, "lost source reply cannot attest transfer completion", rc);
                 replay->step([](int rc, bool complete) {
-                    check(rc == -ETIMEDOUT && !complete, "failed replay cannot continue a possibly advanced cursor", rc);
+                    check(rc == -EIO && !complete, "failed replay cannot continue a possibly advanced cursor", rc);
                 });
                 return start_transfer_replay(staged, false);
             }

@@ -1,10 +1,85 @@
 #include "transfer.h"
 #include "migration.h"
+#include "transport/rpc/rpc_controller.h"
 
 #include <algorithm>
 #include <limits>
 
 namespace immutable::migration {
+namespace {
+using request = osd::migration_read_request;
+using reply = osd::migration_read_reply;
+
+struct migration_rpc : google::protobuf::Closure {
+    using complete = std::function<void(int, reply&)>;
+
+    migration_rpc(std::shared_ptr<google::protobuf::RpcChannel> channel, request input, complete done)
+      : channel(std::move(channel)), input(std::move(input)), done(std::move(done)) {}
+
+    void start() {
+        osd::internal_rpc_service_osd_Stub service(channel.get());
+        service.process_migration_read(&controller, &input, &output, this);
+    }
+
+    void Run() override {
+        const std::unique_ptr<migration_rpc> keep(this);
+        done(controller.Failed() ? -EIO : output.state(), output);
+    }
+
+    std::shared_ptr<google::protobuf::RpcChannel> channel;
+    request input;
+    complete done;
+    msg::rpc_controller controller;
+    reply output;
+};
+
+bool empty_end(const reply& response) {
+    return response.kind() == reply::END && !response.chunk_id() && !response.has_record() &&
+           response.reclaimed_attempt().empty() && response.payload().empty();
+}
+}
+
+transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel> channel, request route) {
+    if (!channel || route.replay().size() != 16 || route.permit().size() != 32) return {};
+    return {
+        .key = [channel, route](transfer::sweep pass, uint64_t ordinal, transfer::source::key_complete done) {
+            if (pass == transfer::sweep::complete) return done(-EINVAL, {});
+            auto input = route;
+            input.set_operation(pass == transfer::sweep::fences ? request::FENCES : request::KEYS);
+            input.set_ordinal(ordinal);
+            input.clear_chunk_id();
+            (new migration_rpc(channel, std::move(input), [done = std::move(done)](int rc, reply& output) {
+                if (rc || empty_end(output)) return done(rc, {});
+                if (output.has_record() || !output.payload().empty()) return done(-EILSEQ, {});
+                using kind = pg::export_key::kind;
+                pg::export_key entry{.id = output.chunk_id(), .reclaimed_attempt = std::move(*output.mutable_reclaimed_attempt())};
+                switch (output.kind()) {
+                case reply::UNUSED: entry.type = kind::no_record; break;
+                case reply::RECORD: entry.type = kind::record; break;
+                case reply::FENCE: entry.type = kind::reclaim; break;
+                default: return done(-EILSEQ, {});
+                }
+                done(0, std::move(entry));
+            }))->start();
+        },
+        .read = [channel, route](ChunkID id, transfer::source::read_complete done) {
+            auto input = route;
+            input.set_operation(request::CHUNK);
+            input.set_chunk_id(id);
+            input.clear_ordinal();
+            (new migration_rpc(channel, std::move(input), [id, done = std::move(done)](int rc, reply& output) {
+                if (rc || empty_end(output)) return done(rc, {});
+                if (output.kind() != reply::RECORD || output.chunk_id() != id || !output.has_record() ||
+                    !output.reclaimed_attempt().empty()) return done(-EILSEQ, {});
+                transfer::piece result;
+                result.record.Swap(output.mutable_record());
+                result.payload = std::move(*output.mutable_payload());
+                done(0, std::move(result));
+            }))->start();
+        },
+    };
+}
+
 transfer::transfer(osd::immutable_config config, std::vector<source> sources, std::shared_ptr<pg> target)
   : _config(std::move(config)), _sources(std::move(sources)), _target(std::move(target)) {
     if (!_target || _sources.empty() || _sources.size() > _pieces.size() ||

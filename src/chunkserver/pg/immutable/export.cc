@@ -2,6 +2,8 @@
 
 #include <cstring>
 #include <endian.h>
+#include <limits>
+#include <openssl/crypto.h>
 
 namespace immutable {
 int pg::export_status(uint64_t epoch) const {
@@ -90,5 +92,87 @@ void pg::read_export_entry(const std::string& key, export_entry entry, export_co
           }
           self->finish_stop();
       });
+}
+
+int pg::authorize_export(uint64_t source_epoch, uint64_t target_epoch, std::span<const int32_t> targets,
+                         std::string_view permit) {
+    if (const auto rc = export_status(source_epoch)) return rc;
+    if (target_epoch <= source_epoch || target_epoch - source_epoch != 1 || permit.size() != 32 ||
+        targets.size() != static_cast<size_t>(members().size())) return -EINVAL;
+    std::set<int32_t> authorized;
+    for (const auto id : targets)
+        if (id <= 0 || !authorized.insert(id).second) return -EINVAL;
+    if (!_export_permit.empty()) {
+        if (CRYPTO_memcmp(permit.data(), _export_permit.data(), permit.size()) ||
+            !std::all_of(targets.begin(), targets.end(), [this](auto id) { return _export_targets.contains(id); }))
+            return -ESTALE;
+        return 0;
+    }
+    _export_permit.assign(permit);
+    for (const auto id : targets) _export_targets.try_emplace(id);
+    return 0;
+}
+
+void pg::migration_read(const osd::migration_read_request& request, osd::migration_read_reply& response,
+                        completion done) {
+    using operation = osd::migration_read_request;
+    using reply = osd::migration_read_reply;
+    if (const auto rc = export_status(request.source_epoch())) return done(rc);
+    if (request.source_osd() != _node || request.shard_id() != _shard ||
+        request.target_epoch() <= request.source_epoch() || request.target_epoch() - request.source_epoch() != 1)
+        return done(-ESTALE);
+    const auto target = _export_targets.find(request.target_osd());
+    if (target == _export_targets.end() || request.permit().size() != 32 || _export_permit.size() != 32 ||
+        CRYPTO_memcmp(request.permit().data(), _export_permit.data(), _export_permit.size())) return done(-EACCES);
+    if (request.replay().size() != 16 || _export_active) return done(request.replay().size() != 16 ? -EINVAL : -EBUSY);
+    auto& replay = target->second;
+    if (request.operation() == operation::CHUNK) {
+        if (!request.chunk_id() || request.ordinal()) return done(-EINVAL);
+        if (replay.token != request.replay() ||
+            (replay.pass != operation::KEYS && !(replay.pass == operation::FENCES && replay.ended)))
+            return done(-ESTALE);
+        return read_export_chunk(request.source_epoch(), request.chunk_id(),
+          [&response, done = std::move(done)](int rc, std::optional<export_entry> entry) {
+              if (rc || !entry) return done(rc);
+              response.set_kind(reply::RECORD);
+              response.set_chunk_id(entry->id);
+              response.mutable_record()->Swap(&entry->record);
+              if (entry->payload) response.set_payload(entry->payload.data(), response.record().size());
+              done(0);
+          });
+    }
+    if ((request.operation() != operation::FENCES && request.operation() != operation::KEYS) || request.chunk_id())
+        return done(-EINVAL);
+    const bool start = request.ordinal() == 0;
+    if (start && request.operation() == operation::FENCES && replay.token != request.replay()) {
+        replay = {.token = request.replay(), .pass = operation::FENCES, .cursor = {}};
+    } else if (start && request.operation() == operation::KEYS && replay.token == request.replay() &&
+               replay.pass == operation::FENCES && replay.ended) {
+        replay = {.token = request.replay(), .pass = operation::KEYS, .cursor = {}};
+    }
+    if (replay.token != request.replay() || replay.pass != request.operation() || replay.ended ||
+        replay.ordinal != request.ordinal()) return done(-ESTALE);
+    if (replay.ordinal == std::numeric_limits<uint64_t>::max()) return done(-EOVERFLOW);
+    if (!replay.cursor) {
+        if (const auto rc = begin_export(request.source_epoch(), replay.cursor)) return done(rc);
+    }
+    std::optional<export_key> entry;
+    if (const auto rc = next_export_key(replay.cursor, entry)) return done(rc);
+    ++replay.ordinal;
+    if (!entry) {
+        replay.ended = true;
+        replay.cursor.reset();
+        return done(0);
+    }
+    response.set_chunk_id(entry->id);
+    switch (entry->type) {
+    case export_key::kind::no_record: response.set_kind(reply::UNUSED); break;
+    case export_key::kind::record: response.set_kind(reply::RECORD); break;
+    case export_key::kind::reclaim:
+        response.set_kind(reply::FENCE);
+        response.set_reclaimed_attempt(std::move(entry->reclaimed_attempt));
+        break;
+    }
+    done(0);
 }
 }

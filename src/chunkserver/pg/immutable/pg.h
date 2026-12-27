@@ -69,6 +69,9 @@ public:
     int next_export_key(const std::shared_ptr<export_scan>&, std::optional<export_key>&);
     void next_export(std::shared_ptr<export_scan> scan, export_complete done);
     void read_export_chunk(uint64_t epoch, ChunkID, export_complete);
+    int authorize_export(uint64_t source_epoch, uint64_t target_epoch,
+                         std::span<const int32_t> targets, std::string_view permit);
+    void migration_read(const osd::migration_read_request&, osd::migration_read_reply&, completion);
     void install_staged_chunk(const osd::immutable_config& source, ChunkID,
                               std::span<const migration::source_record>, completion);
     void install_staged_reclaim(ChunkID, std::string_view attempt, completion);
@@ -151,6 +154,15 @@ private:
     bool _seal_requested{};
     bool _sealing_metadata{};
     bool _export_active{};
+    struct export_replay {
+        std::string token;
+        uint64_t ordinal{};
+        osd::migration_read_request::Operation pass{};
+        std::shared_ptr<export_scan> cursor;
+        bool ended{};
+    };
+    std::string _export_permit;
+    std::map<int32_t, export_replay> _export_targets;
     std::optional<std::string> _staging_unflushed;
     std::function<void()> _on_freeze;
     completion _seal;
