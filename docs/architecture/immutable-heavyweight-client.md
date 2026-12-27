@@ -709,6 +709,20 @@ read the original chunk, and wrote and read back ID `196609`. This is not a
 multi-Monitor failover test or a guarantee of cached public reads during a
 prolonged Monitor outage.
 
+### Same-build live fault replay
+
+On SDK `e9164fd3`, the TCP and Soft-RoCE clusters used identical SDK,
+Monitor and OSD binaries and file-backed SPDK `io_uring`. In the 3/2 test,
+the third replica was offline when the writer got two durable COMMIT ACKs.
+The writer overwrote its input buffer and was killed without closing the SDK.
+After stopping one acknowledged replica, a new SDK read and compared the data
+from the surviving replica. Both stopped OSDs then restarted on their intact
+disks. Direct reads verified all three copies before Delete and NotFound.
+On a separate Soft-RoCE 3/3 cluster, the same binary set also passed the 4 MiB
+same-endpoint OSD restart and single-Monitor restart/ChunkID tests described
+above. All three harnesses exited zero; logs and checksums are retained in
+`da5a7d2d-acceptance/e9164fd3-live-faults/` in the WSL lab archive.
+
 `TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
 with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
 the client read the previously acknowledged bytes, appended data through the
