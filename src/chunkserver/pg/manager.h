@@ -129,6 +129,7 @@ private:
         bool complete{};
     };
     std::shared_ptr<immutable::migration::transfer> make_transfer(const staging_key&, const staged_entry&);
+    void mark_target_completed(const staging_key&, staged_entry&);
     std::map<staging_key, staged_entry> _staging;
     std::optional<staging_key> _migration_cursor;
     std::shared_ptr<immutable::migration::transfer> _migration;

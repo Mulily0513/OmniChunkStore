@@ -78,7 +78,7 @@ void controlplane::forget_observed_leader(uint64_t pool, uint64_t pg) {
     if (observed == _observed_pgs.end() || !observed->second.leader) return;
     observed->second.leader.reset();
     if (!observed->second.local && !observed->second.membership &&
-        !observed->second.frozen_shard && !observed->second.deleting)
+        !observed->second.frozen_shard && !observed->second.target_completion && !observed->second.deleting)
         _observed_pgs.erase(observed);
     ++_observation_generation;
 }
@@ -87,7 +87,8 @@ void controlplane::acknowledge_membership(const msg::GetPgMapResponse& map) {
     const auto complete = [this](auto it, bool confirmed) {
         auto done = std::move(it->second.membership->acknowledge);
         it->second.membership.reset();
-        if (!it->second.local && !it->second.leader && !it->second.frozen_shard && !it->second.deleting)
+        if (!it->second.local && !it->second.leader && !it->second.frozen_shard &&
+            !it->second.target_completion && !it->second.deleting)
             _observed_pgs.erase(it);
         ++_observation_generation;
         if (done) done(confirmed);
@@ -136,6 +137,18 @@ std::shared_ptr<const pg_event_handlers> controlplane::events() {
                 owner->_observed_pgs[{pool, pg}].frozen_shard = shard;
                 ++owner->_observation_generation;
             }
+        });
+    };
+    handlers->target_completed = [weak = weak_from_this()](immutable_target_completed event) {
+        if (auto self = weak.lock()) self->post([weak, event = std::move(event)]() mutable {
+            auto owner = weak.lock();
+            if (!owner || owner->_quiescing) return;
+            const auto pool = owner->_pools.find(event.pool_id);
+            if (pool == owner->_pools.end() || pool->second.removed) return;
+            auto& completion = owner->_observed_pgs[{event.pool_id, event.pg_id}].target_completion;
+            if (completion && completion->epoch >= event.epoch) return;
+            completion = std::move(event);
+            ++owner->_observation_generation;
         });
     };
     handlers->recovered_membership = [weak = weak_from_this()](pg_membership_changed event) {
@@ -248,6 +261,16 @@ grpc::Status controlplane::get_management_status(const msg::OSDStatusRequest& re
             pg.set_mode(msg::IMMUTABLE);
         }
         if (observed.local && !observed.deleting) pg.set_sealed_placement_epoch(observed.sealed_epoch);
+        if (const auto& completion = observed.target_completion; completion && !observed.deleting) {
+            if (!observed.local) {
+                pg.set_shard_id(completion->shard);
+                pg.set_mode(msg::IMMUTABLE);
+                pg.set_state(msg::OSD_PG_RECOVERED);
+            }
+            auto& target = *pg.mutable_immutable_target_completion();
+            target.set_epoch(completion->epoch);
+            for (const auto id : completion->members) target.add_members(id);
+        }
         if (++first != _observed_pgs.end() && i + 1 == count)
             reply.set_next_cursor(std::to_string(pg.pool_id()) + "/" + std::to_string(pg.pg_id()));
     }

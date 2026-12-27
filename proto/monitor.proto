@@ -488,6 +488,11 @@ enum OSDObservedPGState {
     OSD_PG_DELETING = 4;
 }
 
+message ImmutableTargetCompletion {
+    uint64 epoch = 1;
+    repeated int32 members = 2;
+}
+
 message OSDObservedPG {
     uint64 pool_id = 1;
     uint64 pg_id = 2;
@@ -501,6 +506,7 @@ message OSDObservedPG {
     repeated int32 committed_members = 10;
     PoolMode mode = 11;
     uint64 sealed_placement_epoch = 12;
+    ImmutableTargetCompletion immutable_target_completion = 13;
 }
 
 message OSDShardStatus {

@@ -140,7 +140,7 @@ void controlplane::remove_pg(int pool, uint64_t pg) {
             }
             observed->second.deleting = false;
             if (!observed->second.local && !observed->second.leader &&
-                !observed->second.membership && !observed->second.frozen_shard)
+                !observed->second.membership && !observed->second.frozen_shard && !observed->second.target_completion)
                 _observed_pgs.erase(observed);
             ++_observation_generation;
             --_pg_operations;
@@ -161,8 +161,18 @@ void controlplane::process_pg_map(const msg::GetPgMapResponse& response) {
         state.removed = true;
         std::vector<uint64_t> remove;
         for (auto it = _observed_pgs.lower_bound({id, 0});
-             it != _observed_pgs.end() && it->first.first == static_cast<uint64_t>(id); ++it) {
-            if (it->second.local) remove.push_back(it->first.second);
+             it != _observed_pgs.end() && it->first.first == static_cast<uint64_t>(id);) {
+            const auto observed = it++;
+            if (observed->second.target_completion) {
+                observed->second.target_completion.reset();
+                ++_observation_generation;
+                if (!observed->second.local && !observed->second.leader && !observed->second.membership &&
+                    !observed->second.frozen_shard && !observed->second.deleting) {
+                    _observed_pgs.erase(observed);
+                    continue;
+                }
+            }
+            if (observed->second.local) remove.push_back(observed->first.second);
         }
         for (const auto pg : remove) remove_pg(id, pg);
         finish_pool(id, 0);

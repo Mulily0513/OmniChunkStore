@@ -306,8 +306,11 @@ syncs and flushes a versioned completion marker on its configuration blob.
 The marker holds a digest of the ordered predecessor and target configurations
 and the permit, not the permit itself. Recovery accepts it only for the same
 authorized transition and can skip replay without reaching the sources. A
-failed flush does not publish completion in memory. The marker is not yet
-reported to Monitor and does not activate the target or publish placement.
+failed flush does not publish completion in memory. The OSD reports the
+validated completion as a separate observation from its serving or sealed
+source layout. The Monitor checks the reporting target, shard, epoch and
+ordered target members, then records each acknowledgement in fenced etcd
+metadata without changing the published PG map or activating the target.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

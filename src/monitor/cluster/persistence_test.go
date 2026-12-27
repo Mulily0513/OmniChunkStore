@@ -264,6 +264,11 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	}
 	proof := &msg.OSDObservedPG{PoolId: 2, Mode: msg.PoolMode_IMMUTABLE, State: msg.OSDObservedPGState_OSD_PG_FROZEN,
 		Members: []int32{3, 1, 2}}
+	targetProof := &msg.OSDObservedPG{PoolId: 2, Mode: msg.PoolMode_IMMUTABLE, State: msg.OSDObservedPGState_OSD_PG_RECOVERED,
+		ImmutableTargetCompletion: &msg.ImmutableTargetCompletion{Epoch: 2, Members: []int32{4, 1, 2}}}
+	if err := state.ObserveImmutableTargetCompletion(ctx, 4, targetProof); err == nil {
+		t.Fatal("recorded target completion before migration authorization")
+	}
 	if err := state.ObserveImmutableSeal(ctx, 3, proof); err != nil || len(state.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources) != 0 {
 		t.Fatalf("generic freeze counted as durable seal: %v", err)
 	}
@@ -367,5 +372,63 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 			t.Fatal("unfenced transition change published")
 		}
 		pg = pool.PoolPgMap.PgMap["0"]
+	}
+	if err := restarted.ObserveImmutableTargetCompletion(ctx, 3, targetProof); err == nil {
+		t.Fatal("recorded completion from a source-only OSD")
+	}
+	targetProof.ImmutableTargetCompletion.Members = []int32{1, 2, 4}
+	if err := restarted.ObserveImmutableTargetCompletion(ctx, 4, targetProof); err == nil {
+		t.Fatal("recorded completion for the wrong ordered target placement")
+	}
+	targetProof.ImmutableTargetCompletion.Members = []int32{4, 1, 2}
+	targetProof.ImmutableTargetCompletion.Epoch = 3
+	if err := restarted.ObserveImmutableTargetCompletion(ctx, 4, targetProof); err == nil {
+		t.Fatal("recorded completion for the wrong target epoch")
+	}
+	targetProof.ImmutableTargetCompletion.Epoch = 2
+	targetProof.ShardId = 1
+	if err := restarted.ObserveImmutableTargetCompletion(ctx, 4, targetProof); err == nil {
+		t.Fatal("recorded completion from the wrong shard")
+	}
+	targetProof.ShardId = 0
+	for _, reporter := range []int32{4, 1, 4} {
+		if err := restarted.ObserveImmutableTargetCompletion(ctx, reporter, targetProof); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := client.Revoke(ctx, newLease); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.ObserveImmutableTargetCompletion(ctx, 2, targetProof); !errors.Is(err, metadata.ErrFenceLost) {
+		t.Fatalf("stale leader recorded completion: %v", err)
+	}
+	completionLease, err := client.Grant(ctx, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	completionRevision, err := client.AcquireLeaseKey(ctx, "/test/transition-leader", "completion leader", completionLease)
+	if err != nil || completionRevision <= newRevision {
+		t.Fatalf("acquire completion leader: revision %d, error %v", completionRevision, err)
+	}
+	completionLeader := New(client.WithFence("/test/transition-leader", completionRevision), nil)
+	if err := completionLeader.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool = completionLeader.pools.pools[2]
+	pg = pool.PoolPgMap.PgMap["0"]
+	if !sameOrderedMembers(pg.ImmutableTransition.ReadyTargets, []int{1, 4}) ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 3 ||
+		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatal("completion evidence did not survive restart independently of active placement")
+	}
+	if err := completionLeader.ObserveImmutableTargetCompletion(ctx, 2, targetProof); err != nil {
+		t.Fatal(err)
+	}
+	pool = completionLeader.pools.pools[2]
+	pg = pool.PoolPgMap.PgMap["0"]
+	if !sameOrderedMembers(pg.ImmutableTransition.ReadyTargets, []int{1, 2, 4}) ||
+		!sameOrderedMembers(pg.OsdList, sources) || pool.PoolPgMap.Version != 3 ||
+		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatal("all target completions bypassed the source retirement barrier")
 	}
 }

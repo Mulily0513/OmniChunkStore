@@ -147,7 +147,7 @@ void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t
             entry.source = std::move(source);
             entry.permit = std::move(grant.permit);
         }
-        entry.complete = !proof;
+        if (!proof) mark_target_completed(key, entry);
         if (!entry.complete && !_migration_polling) {
             _migration_poller.register_poller([](void* opaque) {
                 return static_cast<pg_manager*>(opaque)->poll_migration();
@@ -164,6 +164,13 @@ void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t
     }
     immutable::create(_node_id, _shard_id, pool, pg, members, _payload_pool, std::move(ready),
                       policy == ::pg::storage_policy::immutable_quorum, erasure_layout(policy), key.second);
+}
+
+void pg_manager::mark_target_completed(const staging_key& key, staged_entry& entry) {
+    if (std::exchange(entry.complete, true) || !_events || !_events->target_completed) return;
+    const auto& members = entry.replica->members();
+    _events->target_completed({key.first.first, key.first.second, _shard_id, key.second,
+                               {members.begin(), members.end()}});
 }
 
 std::shared_ptr<immutable::migration::transfer> pg_manager::make_transfer(const staging_key& key, const staged_entry& entry) {
@@ -225,7 +232,7 @@ int pg_manager::poll_migration() {
         }
         if (!rc && !complete) return;
         auto& entry = _staging.at(*_migration_cursor);
-        entry.complete = !rc && complete;
+        if (!rc && complete) mark_target_completed(*_migration_cursor, entry);
         entry.retry = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         _migration.reset();
     });

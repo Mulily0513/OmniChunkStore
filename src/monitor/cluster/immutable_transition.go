@@ -15,6 +15,7 @@ import (
 type immutableTransition struct {
 	Targets       []int  `json:"targets"`
 	SealedSources []int  `json:"sealed_sources,omitempty"`
+	ReadyTargets  []int  `json:"ready_targets,omitempty"`
 	Permit        []byte `json:"permit,omitempty"`
 }
 
@@ -41,6 +42,13 @@ func (pg PGConfig) validateImmutableTransition(width int) error {
 		len(transition.SealedSources) != width || pg.PlacementEpoch == math.MaxUint64) {
 		return fmt.Errorf("migration permit requires every source to be sealed")
 	}
+	last = 0
+	for _, target := range transition.ReadyTargets {
+		if len(transition.Permit) != migrationPermitSize || target <= last || !listContain(transition.Targets, target) {
+			return fmt.Errorf("invalid immutable target completion evidence")
+		}
+		last = target
+	}
 	return nil
 }
 
@@ -57,8 +65,8 @@ func validImmutableMembers(members []int) bool {
 
 func validateImmutableTransitionAdvance(old, next *immutableTransition) error {
 	if old == nil {
-		if next != nil && (len(next.SealedSources) != 0 || len(next.Permit) != 0) {
-			return fmt.Errorf("seal evidence requires a persisted transition")
+		if next != nil && (len(next.SealedSources) != 0 || len(next.Permit) != 0 || len(next.ReadyTargets) != 0) {
+			return fmt.Errorf("migration evidence requires a persisted transition")
 		}
 		return nil
 	}
@@ -71,6 +79,11 @@ func validateImmutableTransitionAdvance(old, next *immutableTransition) error {
 	for _, source := range old.SealedSources {
 		if !listContain(next.SealedSources, source) {
 			return fmt.Errorf("cannot discard durable seal evidence")
+		}
+	}
+	for _, target := range old.ReadyTargets {
+		if !listContain(next.ReadyTargets, target) {
+			return fmt.Errorf("cannot discard durable target completion")
 		}
 	}
 	return nil
@@ -207,6 +220,44 @@ func (c *Cluster) ObserveImmutableSeal(ctx context.Context, reporter int32, proo
 	}
 	return c.observeImmutableSeal(ctx, PoolID(proof.GetPoolId()), proof.GetPgId(), int(reporter),
 		proof.GetShardId(), proof.GetSealedPlacementEpoch(), members)
+}
+
+func (c *Cluster) ObserveImmutableTargetCompletion(ctx context.Context, reporter int32, proof *msg.OSDObservedPG) error {
+	completion := proof.GetImmutableTargetCompletion()
+	if completion == nil {
+		return nil
+	}
+	if proof.GetMode() != msg.PoolMode_IMMUTABLE || proof.GetPoolId() > math.MaxInt32 ||
+		(proof.GetState() != msg.OSDObservedPGState_OSD_PG_RECOVERED && proof.GetState() != msg.OSDObservedPGState_OSD_PG_FROZEN) {
+		return fmt.Errorf("invalid immutable target observation")
+	}
+	c.mutation.Lock()
+	defer c.mutation.Unlock()
+	key := strconv.FormatUint(proof.GetPgId(), 10)
+	pool, pg, err := c.immutableTransitionPG(PoolID(proof.GetPoolId()), key)
+	if err != nil {
+		return err
+	}
+	current := pg.ImmutableTransition
+	epoch := publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch)
+	if current == nil || len(current.Permit) != migrationPermitSize || epoch == math.MaxUint64 ||
+		completion.GetEpoch() != epoch+1 || proof.GetShardId() != pg.CoreIndex ||
+		!listContain(current.Targets, int(reporter)) || len(completion.GetMembers()) != len(current.Targets) {
+		return fmt.Errorf("target completion does not match the authorized placement")
+	}
+	for slot, member := range completion.GetMembers() {
+		if int(member) != current.Targets[slot] {
+			return fmt.Errorf("target completion has different ordered members")
+		}
+	}
+	if listContain(current.ReadyTargets, int(reporter)) {
+		return nil
+	}
+	transition := *current
+	transition.ReadyTargets = append(append([]int(nil), current.ReadyTargets...), int(reporter))
+	sort.Ints(transition.ReadyTargets)
+	pg.ImmutableTransition = &transition
+	return c.commitImmutableTransition(ctx, pool, key, pg, false)
 }
 
 func (c *Cluster) commitImmutableTransition(ctx context.Context, pool *PoolConfig, key string, pg PGConfig, desiredChanged bool) error {

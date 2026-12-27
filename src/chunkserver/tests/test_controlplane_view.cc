@@ -198,6 +198,28 @@ struct controlplane_test {
         require(control->get_management_status(request, sealed).ok() && sealed.pgs_size() == 2 &&
           sealed.pgs(1).sealed_placement_epoch() == 1 && sealed.pgs(1).members_size() == 3,
           "durable seal missing from the source observation");
+        control->_pools[2];
+        control->_pools[3];
+        auto events = control->events();
+        events->target_completed({2, 4, 1, 2, {4, 1, 2}});
+        events->target_completed({3, 0, 2, 2, {4, 1, 2}});
+        require(!control->_observed_pgs.at({3, 0}).local, "target completion entered the serving registry");
+        request.set_page_size(3);
+        msg::OSDStatusReply completed;
+        require(control->get_management_status(request, completed).ok() && completed.pgs_size() == 3,
+          "missing retained or target-only completion observation");
+        const auto& retained = completed.pgs(1);
+        const auto& target = completed.pgs(2);
+        require(retained.state() == msg::OSD_PG_FROZEN && retained.sealed_placement_epoch() == 1 &&
+          retained.members(0) == 1 && retained.immutable_target_completion().members(0) == 4,
+          "retained target completion must not replace the source seal or member order");
+        require(target.state() == msg::OSD_PG_RECOVERED && target.mode() == msg::IMMUTABLE &&
+          target.shard_id() == 2 && !target.sealed_placement_epoch() && target.members().empty() &&
+          target.immutable_target_completion().epoch() == 2 && target.immutable_target_completion().members(2) == 2,
+          "target-only completion must not be reported as active or sealed");
+        const auto generation = completed.observation_generation();
+        events->target_completed({2, 4, 1, 2, {4, 1, 2}});
+        require(control->_observation_generation == generation, "duplicate completion invalidated the observation page");
     }
 
     static void test_stalled_shard_observation() {

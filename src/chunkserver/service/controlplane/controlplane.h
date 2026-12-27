@@ -84,6 +84,7 @@ private:
         std::optional<pg_leader_elected> leader;
         std::optional<membership_observation> membership;
         std::optional<uint32_t> frozen_shard;
+        std::optional<immutable_target_completed> target_completion;
         uint64_t sealed_epoch{};
         bool deleting{};
     };

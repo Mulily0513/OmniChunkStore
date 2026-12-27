@@ -24,6 +24,14 @@ struct pg_membership_changed {
     uint32_t shard;
 };
 
+struct immutable_target_completed {
+    uint64_t pool_id;
+    uint64_t pg_id;
+    uint32_t shard;
+    uint64_t epoch;
+    std::vector<int32_t> members;
+};
+
 struct pg_event_handlers {
     using acknowledge = std::function<void(bool)>;
     std::function<void(pg_leader_elected)> leader_elected;
@@ -32,4 +40,5 @@ struct pg_event_handlers {
     std::function<void(pg_membership_changed, acknowledge)> membership_changed;
     std::function<void(pg_membership_changed)> recovered_membership;
     std::function<void(uint64_t, uint64_t, uint32_t)> immutable_frozen;
+    std::function<void(immutable_target_completed)> target_completed;
 };
