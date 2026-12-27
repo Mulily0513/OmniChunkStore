@@ -19,6 +19,7 @@ inline constexpr uint32_t legacy_config_format = 1;
 inline constexpr uint32_t variable_config_format = 2;
 inline constexpr uint32_t quorum_config_format = 3;
 inline constexpr uint32_t erasure_config_format = 4;
+inline constexpr uint32_t sealed_config_bit = 1U << 31;
 inline constexpr uint32_t native_record_format = 3;
 inline constexpr uint32_t quorum_record_format = 4;
 inline constexpr uint32_t erasure_record_format = 5;
@@ -38,6 +39,7 @@ public:
        spdk_blob* config_blob, osd::immutable_config config,
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool);
     int status(uint64_t epoch) const;
+    void seal(uint64_t epoch, completion done);
     void freeze();
     void on_freeze(std::function<void()> handler);
     const auto& members() const { return _config.members(); }
@@ -45,8 +47,8 @@ public:
     std::optional<ChunkID> next_repair_candidate(ChunkID after) const;
     using repair_read_complete = std::function<void(int, osd::immutable_record, dma_buffer)>;
     void read_repair_source(ChunkID, repair_read_complete);
-    bool quorum() const { return _config.format() == quorum_config_format; }
-    bool erasure() const { return _config.format() == erasure_config_format; }
+    bool quorum() const { return (_config.format() & ~sealed_config_bit) == quorum_config_format; }
+    bool erasure() const { return (_config.format() & ~sealed_config_bit) == erasure_config_format; }
     ::pg::storage_policy storage_policy() const {
         if (erasure()) return ::pg::ec_policy(_config.erasure().data(), _config.erasure().parity());
         return quorum() ? ::pg::storage_policy::immutable_quorum : ::pg::storage_policy::immutable_all;
@@ -85,6 +87,9 @@ private:
     void read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offset, uint64_t length,
                      osd::native_chunk_reply*, google::protobuf::Closure*, google::protobuf::RpcController*, bool verify_only = false);
     void finish_stop();
+    void finish_seal();
+    bool sealed() const { return (_config.format() & sealed_config_bit) != 0; }
+    bool fenced() const { return _frozen || _seal_requested || sealed(); }
 
     int _node;
     uint32_t _shard;
@@ -101,7 +106,10 @@ private:
     std::set<std::string> _mutations;
     std::map<std::string, uint32_t> _readers;
     bool _frozen{false};
+    bool _seal_requested{};
+    bool _sealing_metadata{};
     std::function<void()> _on_freeze;
+    completion _seal;
     completion _stop;
 };
 

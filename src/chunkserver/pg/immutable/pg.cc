@@ -53,7 +53,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     _objects.load(std::move(objects));
     if (erasure())
         _fragment_slot = std::find(members().begin(), members().end(), _node) - members().begin();
-    if (repairs()) {
+    if (!sealed() && repairs()) {
         _objects.visit_names([this](const std::string& key) {
             if (key.size() != sizeof(ChunkID)) return 0;
             ChunkID id;
@@ -73,12 +73,12 @@ void pg::freeze() {
 }
 
 void pg::on_freeze(std::function<void()> handler) {
-    if (_frozen) handler();
+    if (fenced()) handler();
     else _on_freeze = std::move(handler);
 }
 
 int pg::status(uint64_t epoch) const {
-    return _frozen || epoch != _config.epoch() ? -EAGAIN : 0;
+    return fenced() || epoch != _config.epoch() ? -EAGAIN : 0;
 }
 
 bool pg::matches(const std::vector<::pg::osd_info_t>& members) const {
@@ -99,7 +99,7 @@ bool pg::accepts_fragment(const osd::ec_fragment& fragment, uint64_t size) const
 }
 
 std::optional<ChunkID> pg::next_repair_candidate(ChunkID after) const {
-    if (_frozen) return std::nullopt;
+    if (fenced()) return std::nullopt;
     const auto candidate = _committed.upper_bound(after);
     if (candidate == _committed.end()) return std::nullopt;
     return *candidate;
@@ -380,7 +380,7 @@ void pg::read_repair_source(ChunkID id, repair_read_complete done) {
     auto finish = [self = shared_from_this(), name, value, done = std::move(done)](int rc, dma_buffer payload) mutable {
         auto reader = self->_readers.find(name);
         if (--reader->second == 0) self->_readers.erase(reader);
-        if (!rc && self->_frozen) rc = -EAGAIN;
+        if (!rc && self->fenced()) rc = -EAGAIN;
         if (rc) done(rc, {}, {});
         else done(0, std::move(value), std::move(payload));
         self->finish_stop();
@@ -413,7 +413,7 @@ void pg::read_object(std::string name, ChunkID id, uint64_t epoch, uint64_t offs
           auto& readers = self->_readers;
           auto reader = readers.find(name);
           if (--reader->second == 0) readers.erase(reader);
-          if (!rc && verify_only && self->_frozen) rc = -EAGAIN;
+          if (!rc && verify_only && self->fenced()) rc = -EAGAIN;
           if (!rc && !verify_only) {
               auto* transport = dynamic_cast<msg::rpc_controller*>(controller);
               if (transport && range.length >= 1024 * 1024) {
@@ -501,7 +501,44 @@ void pg::stop(completion done) {
     finish_stop();
 }
 
+void pg::seal(uint64_t epoch, completion done) {
+    if (epoch != _config.epoch()) return done(-ESTALE);
+    if (_frozen) return done(-EIO);
+    if (sealed()) return done(0);
+    if (_seal) return done(-EBUSY);
+    _seal = std::move(done);
+    _seal_requested = true;
+    if (_on_freeze) std::exchange(_on_freeze, {})();
+    finish_seal();
+}
+
+void pg::finish_seal() {
+    if (!_seal || _sealing_metadata || !_mutations.empty() || !_readers.empty() || _repair_active) return;
+    if (_frozen) return std::exchange(_seal, {})(-EIO);
+    auto next = _config;
+    next.set_format(next.format() | sealed_config_bit);
+    const auto value = next.SerializeAsString();
+    const auto rc = spdk_blob_set_xattr(_config_blob, "immutable_config", value.data(), value.size());
+    if (rc) return std::exchange(_seal, {})(rc);
+    _sealing_metadata = true;
+    auto complete = [self = shared_from_this(), next = std::move(next)](int rc) mutable {
+        if (!rc) self->_config = std::move(next);
+        self->_sealing_metadata = false;
+        std::exchange(self->_seal, {})(rc);
+        self->finish_stop();
+    };
+    spdk_blob_sync_md(_config_blob, [](void* arg, int rc) {
+        const std::unique_ptr<completion> done(static_cast<completion*>(arg));
+        (*done)(rc);
+    }, new completion([shard = _shard, complete = std::move(complete)](int rc) mutable {
+        if (rc) return complete(rc);
+        storage_flush(shard, std::move(complete));
+    }));
+}
+
 void pg::finish_stop() {
+    finish_seal();
+    if (_seal) return;
     if (!_stop || !_mutations.empty() || !_readers.empty() || _repair_active) return;
     _objects.stop([self = shared_from_this(), done = std::exchange(_stop, {})](void*, int rc) mutable {
         if (rc) return done(rc);

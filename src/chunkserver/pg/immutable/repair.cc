@@ -68,7 +68,7 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
     }
 
     bool active() const {
-        return !owner->_frozen && owner->_committed.contains(probe.chunk_id());
+        return !owner->fenced() && owner->_committed.contains(probe.chunk_id());
     }
 
     void start() {
@@ -198,7 +198,7 @@ bool pg::repair_step(connect_cache& cache, uint64_t pool, uint64_t pg_id, comple
 }
 
 void pg::repair_ec_peer(repair_channels channels, uint64_t pool, uint64_t pg_id, ChunkID id, uint32_t slot, completion done) {
-    if (_frozen || _repair_active) return done(-EAGAIN);
+    if (fenced() || _repair_active) return done(-EAGAIN);
     if (!erasure() || channels.size() != static_cast<size_t>(members().size()) || slot >= channels.size() ||
         slot == _fragment_slot || !channels[slot]) return done(-EINVAL);
     if (!_committed.contains(id)) return done(-ENOENT);
@@ -220,7 +220,7 @@ void pg::repair_ec_peer(repair_channels channels, uint64_t pool, uint64_t pg_id,
 
 void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint64_t pool, uint64_t pg_id,
                      ChunkID id, int peer, completion done) {
-    if (_frozen || _repair_active) return done(-EAGAIN);
+    if (fenced() || _repair_active) return done(-EAGAIN);
     if (!channel || peer == _node || !quorum() || std::find(members().begin(), members().end(), peer) == members().end())
         return done(-EINVAL);
     if (!_committed.contains(id)) return done(-ENOENT);
@@ -250,7 +250,7 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
                     done(rc);
                 };
                 if (result) return finish(result);
-                if (self->_frozen || !self->_committed.contains(probe.chunk_id())) return finish(-EAGAIN);
+                if (self->fenced() || !self->_committed.contains(probe.chunk_id())) return finish(-EAGAIN);
                 probe.set_operation(request::REPAIR);
                 if (!value.attempt_id().empty()) {
                     probe.set_operation(request::OWNED_REPAIR);

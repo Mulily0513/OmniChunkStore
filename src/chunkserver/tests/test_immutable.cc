@@ -44,6 +44,7 @@ void check(bool condition, const char* message, int rc = 0) {
 
 enum class metadata_fault { none, sync, flush };
 metadata_fault live_metadata_fault = metadata_fault::none;
+metadata_fault seal_metadata_fault = metadata_fault::none;
 char* metadata_flush_bdev = nullptr;
 char* expected_dma_write = nullptr;
 size_t expected_dma_write_bytes = 0;
@@ -86,11 +87,17 @@ extern "C" void __wrap_spdk_blob_io_write(spdk_blob* blob, spdk_io_channel* chan
 extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete complete, void* arg) {
     const void* value = nullptr;
     size_t size = 0;
-    if (live_metadata_fault == metadata_fault::none ||
-        spdk_blob_get_xattr_value(blob, "immutable_record", &value, &size) != 0) {
+    auto* fault = &live_metadata_fault;
+    auto* key = "immutable_record";
+    if (seal_metadata_fault != metadata_fault::none &&
+        spdk_blob_get_xattr_value(blob, "immutable_config", &value, &size) == 0) {
+        fault = &seal_metadata_fault;
+        key = "immutable_config";
+    }
+    if (*fault == metadata_fault::none || spdk_blob_get_xattr_value(blob, key, &value, &size) != 0) {
         return __real_spdk_blob_sync_md(blob, complete, arg);
     }
-    if (std::exchange(live_metadata_fault, metadata_fault::none) == metadata_fault::sync) {
+    if (std::exchange(*fault, metadata_fault::none) == metadata_fault::sync) {
         return complete(arg, -EIO);
     }
     __real_spdk_blob_sync_md(blob, [](void* opaque, int rc) {
@@ -278,6 +285,7 @@ struct fixture {
     std::vector<std::pair<uint64_t, uint64_t>> ranges;
     spdk_bdev_io_stat before{}, after{};
     std::shared_ptr<repair_channel> ec_target, ec_source;
+    bool seal_write_done{};
 
     void inject(spdk_bdev_io_type operation, uint32_t type) {
         const vbdev_error_inject_opts opts{.io_type = operation, .error_type = type,
@@ -596,6 +604,62 @@ struct fixture {
                 core_sharded::stop_all();
                 spdk_app_stop(0);
             }, nullptr);
+        });
+    }
+
+    void require_sealed() {
+        check(pg->status(1) == -EAGAIN && pg->status(2) == -EAGAIN && !pg->next_repair_candidate(0),
+              "sealed replica rejects both old and future native epochs and stops repair");
+        osd::native_chunk_request stale;
+        stale.set_target_osd(1);
+        stale.set_epoch(1);
+        stale.set_chunk_id(1);
+        stale.set_operation(osd::native_chunk_request::DELETE);
+        osd::native_chunk_reply reply;
+        pg->native(&stale, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+        check(reply.state() == -EAGAIN, "sealed replica rejects old DELETE", reply.state());
+    }
+
+    void start_seal() {
+        pg->stop([this](int rc) {
+            check(!rc, "close previous faulted replica", rc);
+            immutable::create(1, 0, 1, 13, {{.node_id = 1}}, payload_pool,
+              [this](int rc, std::shared_ptr<immutable::pg> replica) {
+                  check(!rc, "create source for placement seal", rc);
+                  pg = std::move(replica);
+                  pg->seal(2, [](int rc) { check(rc == -ESTALE, "wrong epoch cannot seal", rc); });
+                  check(!pg->status(1), "wrong epoch must leave the replica serving");
+                  native_request.Clear();
+                  native_request.set_target_osd(1);
+                  native_request.set_epoch(1);
+                  native_request.set_chunk_id(1);
+                  expected_data = "drained before sealing";
+                  set_native_put();
+                  pg->native(&native_request, &native_reply, google::protobuf::NewCallback(+[](fixture* self) {
+                      check(!self->native_reply.state(), "admitted write completes before seal", self->native_reply.state());
+                      self->seal_write_done = true;
+                  }, this), nullptr);
+                  check(!seal_write_done, "fixture must have an admitted write when sealing starts");
+                  metadata_flush_bdev = bdev.data();
+                  seal_metadata_fault = metadata_fault::sync;
+                  pg->seal(1, [this](int rc) {
+                      check(rc == -EIO && seal_write_done, "seal waits for write and propagates metadata sync failure", rc);
+                      require_sealed();
+                      seal_metadata_fault = metadata_fault::flush;
+                      pg->seal(1, [this](int rc) {
+                          check(rc == -EIO, "failed Flush must not acknowledge seal", rc);
+                          require_sealed();
+                          pg->seal(1, [this](int rc) {
+                              check(!rc, "retry persists the seal", rc);
+                              pg->seal(1, [](int rc) { check(!rc, "durable seal is idempotent", rc); });
+                              if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
+                              stop();
+                          });
+                      });
+                  });
+                  require_sealed();
+                  pg->seal(1, [](int rc) { check(rc == -EBUSY, "duplicate seal cannot bypass pending I/O", rc); });
+              });
         });
     }
 
@@ -967,7 +1031,7 @@ struct fixture {
         if (++native_stage == std::size(expected)) {
             check(pg->status(1) == -EAGAIN, "failed commit flush freezes replica");
             check(!pg->next_repair_candidate(0), "frozen replica cannot source repairs");
-            return stop();
+            return start_seal();
         }
         if (native_stage == 19) {
             return pg->read_repair_source(12, [this](int rc, osd::immutable_record value, immutable::dma_buffer payload) {
@@ -994,6 +1058,7 @@ void start_restore_test(fixture& test) {
         std::vector<localstore::object_blob_index> objects{1};
         spdk_blob* config{};
         spdk_blob* ec_config{};
+        spdk_blob* sealed_config{};
         std::string uuid;
     };
     auto state = std::make_shared<recovery_state>();
@@ -1004,6 +1069,7 @@ void start_restore_test(fixture& test) {
         if (!attrs || shard != 0) return -EILSEQ;
         if (attrs->pg == "1.3") state->config = blob;
         if (attrs->pg == "1.5") state->ec_config = blob;
+        if (attrs->pg == "1.13") state->sealed_config = blob;
         return 0;
     }});
     blobstore_load(test.bdev, [&test, state](void*, int rc) {
@@ -1035,13 +1101,24 @@ void start_restore_test(fixture& test) {
                     check(!restored && test.pg->erasure(), "restore EC replica", restored);
                     check(test.pg->next_repair_candidate(0) == 22 && test.pg->next_repair_candidate(22) == 23 &&
                           !test.pg->next_repair_candidate(23), "restore EC commit index without tombstones or staged data");
-                    test.pg->read_repair_source(23, [&test](int result, osd::immutable_record record, immutable::dma_buffer fragment) {
+                    test.pg->read_repair_source(23, [&test, state](int result, osd::immutable_record record, immutable::dma_buffer fragment) {
                         check(!result && fragment && record.fragment().slot() == 2 &&
                               record.fragment().content_id() == sample_identity &&
                               std::string_view(fragment.data(), record.size()) == "\x8f\x01",
                               "recover exact EC repair source after process restart", result);
                         fragment = {};
-                        test.stop();
+                        test.pg->stop([&test, state](int rc) {
+                            check(!rc && state->sealed_config, "recover sealed config blob", rc);
+                            auto sealed_objects = state->objects[0].extract("1.13.native");
+                            check(!sealed_objects.empty() && sealed_objects.mapped().size() == 1,
+                                  "admitted write persisted before seal acknowledgement");
+                            rc = immutable::restore(1, 0, 1, 13, state->sealed_config, std::move(sealed_objects.mapped()),
+                                                    test.payload_pool, &test.pg);
+                            check(!rc, "restore sealed replica", rc);
+                            test.require_sealed();
+                            test.pg->seal(1, [](int rc) { check(!rc, "restored seal remains idempotent", rc); });
+                            test.stop();
+                        });
                     });
                 });
             });

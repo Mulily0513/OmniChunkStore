@@ -11,15 +11,16 @@
 namespace immutable {
 bool valid_config(const osd::immutable_config& config, int node) {
     const auto count = config.members_size();
-    const auto format = count == 3 ? legacy_config_format : variable_config_format;
+    const auto format = config.format() & ~sealed_config_bit;
+    const auto replica_format = count == 3 ? legacy_config_format : variable_config_format;
     if (!config.epoch()) return false;
-    if (config.format() == erasure_config_format) {
+    if (format == erasure_config_format) {
         const auto& layout = config.erasure();
         const auto data = layout.data(), parity = layout.parity();
         if (layout.version() != 1 || !erasure::supported(data, parity) ||
             static_cast<uint32_t>(count) != data + parity) return false;
     } else if (config.has_erasure() || count < 1 || count > 3 ||
-        (config.format() != format && !(count == 3 && config.format() == quorum_config_format))) return false;
+        (format != replica_format && !(count == 3 && format == quorum_config_format))) return false;
     std::set<int> seen;
     for (int member : config.members())
         if (member <= 0 || !seen.insert(member).second) return false;

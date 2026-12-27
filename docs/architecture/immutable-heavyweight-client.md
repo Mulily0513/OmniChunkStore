@@ -201,6 +201,15 @@ before the fixed-placement guard can allow an exception:
    marked OUT. Permanent loss needs a separate recovery proof that covers
    tombstones and reclaimed attempts, not just reconstructable payloads.
 
+The source PG's one-way seal is a local primitive for the first step. It
+rejects new native I/O and repair, drains admitted work, then syncs and
+flushes a seal bit on the PG's configuration blob before acknowledging it.
+An older OSD binary rejects the sealed format; a current OSD restores it
+without reopening native I/O. A failed sync or flush never acknowledges the
+seal and leaves the running PG fenced while the same seal is retried. The
+seal is not exposed through the control plane yet and neither transfers
+records nor advances the placement epoch.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the
