@@ -27,7 +27,7 @@ type NativeChunkRef struct {
 
 // NativeClient operates on allocator-owned Write Once chunks, not legacy string keys.
 type NativeClient interface {
-	// PutChunk borrows data until it returns, and returns a reference only after every configured replica durably acknowledges it.
+	// PutChunk borrows data until it returns and returns a reference only after the pool's durable write policy is met.
 	PutChunk(ctx context.Context, poolID uint64, data []byte) (NativeChunkRef, error)
 	ReadAt(ctx context.Context, ref NativeChunkRef, offset uint32, dst []byte) (int, error)
 	StatChunk(ctx context.Context, ref NativeChunkRef) (ChunkInfo, error)
@@ -48,6 +48,7 @@ type nativeClient struct {
 	active         sync.WaitGroup
 	close          sync.Once
 	closeErr       error
+	closeMetrics   func()
 	readLeases     int32
 	maxReadLeases  int32
 }
@@ -85,6 +86,14 @@ func NewNative(cfg Config) (NativeClient, error) {
 			return ids, err
 		}),
 	}
+	if cfg.MetricsRegisterer != nil {
+		collector := newOSDHealthMetrics(&native.health)
+		if err := cfg.MetricsRegisterer.Register(collector); err != nil {
+			native.Close()
+			return nil, fmt.Errorf("register SDK OSD health metrics: %w", err)
+		}
+		native.closeMetrics = func() { cfg.MetricsRegisterer.Unregister(collector) }
+	}
 	if base.metrics != nil && cfg.BackupRead.Inflight > 0 {
 		native.hedges.OnLaunch = base.metrics.backupLaunched.Inc
 		native.hedges.OnWin = base.metrics.backupWon.Inc
@@ -103,6 +112,9 @@ func (c *nativeClient) Close() error {
 		c.ids.Close()
 		c.active.Wait()
 		c.hedges.Wait()
+		if c.closeMetrics != nil {
+			c.closeMetrics()
+		}
 		c.closeErr = c.base.Close()
 	})
 	return c.closeErr

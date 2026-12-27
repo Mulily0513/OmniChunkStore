@@ -72,6 +72,24 @@ func (t *Tracker) Snapshot(osd int32, now time.Time) Snapshot {
 	node := value.(*node)
 	node.mu.Lock()
 	defer node.mu.Unlock()
+	return node.snapshot(now)
+}
+
+func (t *Tracker) Visit(now time.Time, visit func(int32, Snapshot)) {
+	t.nodes.Range(func(key, value interface{}) bool {
+		node := value.(*node)
+		node.mu.Lock()
+		visible := !node.retired && (node.stats.Inflight != 0 || now.Sub(node.lastUsed) < retention)
+		stats := node.snapshot(now)
+		node.mu.Unlock()
+		if visible {
+			visit(key.(int32), stats)
+		}
+		return true
+	})
+}
+
+func (node *node) snapshot(now time.Time) Snapshot {
 	stats := node.stats
 	if stats.State == Isolated && !now.Before(node.retryAt) {
 		stats.ProbeDue = true

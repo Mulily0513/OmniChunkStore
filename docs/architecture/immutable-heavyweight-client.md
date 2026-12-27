@@ -267,6 +267,15 @@ the logical SHA-256 pass. Fragment RPCs contribute to the SDK's local OSD health
 tracker, including outstanding payload bytes. The tracker does not skip EC
 slots or reduce the number of required ACKs.
 
+Native clients with a registered metrics registry expose
+`omnistore_sdk_osd_inflight_requests`, `omnistore_sdk_osd_inflight_bytes`,
+`omnistore_sdk_osd_latency_ewma_seconds` and `omnistore_sdk_osd_health_state`.
+These scrape the local health tracker, not the Monitor; the labels are OSD ID
+and, for latency only, read/write direction. The byte gauge counts requested
+payload in flight, not bytes observed on the wire. Idle samples expire and the
+collector is unregistered on client close. No request-time metrics labels are
+allocated to export these gauges.
+
 Provision a new Immutable EC pool with:
 
 ```sh

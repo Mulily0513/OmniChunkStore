@@ -9,7 +9,56 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"omnistorage/sdk/go/internal/health"
 )
+
+func TestSDKOSDHealthMetricsUseTrackerState(t *testing.T) {
+	var tracker health.Tracker
+	now := time.Now().Add(-time.Second)
+	old, _ := tracker.Begin(1, health.Read, 1, now.Add(-time.Hour), false)
+	old.Finish(now.Add(-time.Hour+time.Millisecond), health.Success)
+	previous, _ := tracker.Begin(7, health.Read, 1024, now.Add(-5*time.Millisecond), false)
+	previous.Finish(now, health.Success)
+	failed, _ := tracker.Begin(7, health.Write, 8192, now, true)
+	failed.Finish(now, health.Failure)
+	active, _ := tracker.Begin(7, health.Read, 4096, now, false)
+	defer active.Finish(time.Now(), health.Neutral)
+	registry := prometheus.NewPedanticRegistry()
+	registry.MustRegister(newOSDHealthMetrics(&tracker))
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{
+		"omnistore_sdk_osd_inflight_requests":          1,
+		"omnistore_sdk_osd_inflight_bytes":             4096,
+		"omnistore_sdk_osd_health_state":               float64(health.Degraded),
+		"omnistore_sdk_osd_latency_ewma_seconds/read":  .005,
+		"omnistore_sdk_osd_latency_ewma_seconds/write": 0,
+	}
+	for _, family := range families {
+		for _, metric := range family.Metric {
+			name := family.GetName()
+			for _, label := range metric.Label {
+				switch label.GetName() {
+				case "osd":
+					if label.GetValue() != "7" {
+						t.Fatalf("unexpected OSD: %s", label.GetValue())
+					}
+				case "operation":
+					name += "/" + label.GetValue()
+				}
+			}
+			if value, ok := want[name]; !ok || metric.GetGauge().GetValue() != value {
+				t.Fatalf("unexpected metric %s: %v", name, metric)
+			}
+			delete(want, name)
+		}
+	}
+	if len(want) != 0 {
+		t.Fatalf("missing metrics: %v", want)
+	}
+}
 
 func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 	if metrics, err := newSDKMetrics(nil); err != nil || metrics != nil {
