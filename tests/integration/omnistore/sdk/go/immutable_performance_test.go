@@ -287,6 +287,10 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 	if dataset%4 != 0 {
 		t.Fatal("DATASET_MIB must be a multiple of 4")
 	}
+	pgCount := perfInt(t, "UNIFORM_PGS", 0, 2, 256)
+	if pgCount != 0 && dataset/4%pgCount != 0 {
+		t.Fatal("the number of dataset chunks must be divisible by UNIFORM_PGS")
+	}
 	repeats := perfInt(t, "REPEAT", 1, 1, 20)
 	warmup := perfDuration(t, "WARMUP")
 	duration := perfDuration(t, "DURATION")
@@ -373,12 +377,16 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 			}
 		}
 	}()
-	for len(seed) < cap(seed) {
-		ref, err := client.PutChunk(ctx, pool, payload)
-		if err != nil {
-			t.Fatal(err)
+	if pgCount != 0 {
+		seedUniformPGs(t, ctx, client, pool, payload, &seed, pgCount)
+	} else {
+		for len(seed) < cap(seed) {
+			ref, err := client.PutChunk(ctx, pool, payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			seed = append(seed, ref)
 		}
-		seed = append(seed, ref)
 	}
 	t.Logf("pool=%d transport=%s hedge_inflight=%d hedge_delay=%s native_payload_slots=%d dataset=%d MiB batch=%d op_cap=%d warmup=%s duration=%s repeats=%d",
 		pool, cfg.DataTransport, hedgeBudget, hedgeDelay, cfg.NativePayloadSlots, dataset, batchSize, operations, warmup, duration, repeats)
@@ -463,6 +471,51 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 			}
 		}
 	}
+}
+
+func seedUniformPGs(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed *[]omnistore.NativeChunkRef, pgCount int) {
+	t.Helper()
+	intent, ok := client.(omnistore.NativeIntentClient)
+	if !ok {
+		t.Fatal("UNIFORM_PGS requires the native write intent API")
+	}
+	target := cap(*seed)
+	perPG := target / pgCount
+	buckets := make(map[uint64][]omnistore.NativeChunkRef, pgCount)
+	for attempt := 0; len(*seed) < target && attempt < 8*target; attempt++ {
+		var observed omnistore.NativeWriteAttempt
+		ref, err := intent.PutChunkWithIntent(ctx, pool, payload, func(_ context.Context, next omnistore.NativeWriteAttempt) error {
+			observed = next
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pg := observed.PGID
+		if ref != observed.Ref || len(buckets[pg]) == perPG || (buckets[pg] == nil && len(buckets) == pgCount) {
+			if err := client.DeleteChunk(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+			if ref != observed.Ref || buckets[pg] == nil {
+				t.Fatalf("unexpected write intent for ref %+v: %+v", ref, observed)
+			}
+			continue
+		}
+		buckets[pg] = append(buckets[pg], ref)
+		*seed = append(*seed, ref)
+	}
+	if len(*seed) != target {
+		t.Fatalf("unable to seed %d PGs with %d chunks each: kept %d of %d", pgCount, perPG, len(*seed), target)
+	}
+	pgs := make([]uint64, 0, pgCount)
+	for pg := range buckets {
+		pgs = append(pgs, pg)
+	}
+	sort.Slice(pgs, func(first, second int) bool { return pgs[first] < pgs[second] })
+	for index := range *seed {
+		(*seed)[index] = buckets[pgs[index%pgCount]][index/pgCount]
+	}
+	t.Logf("uniform_read_seed pg_ids=%v chunks_per_pg=%d sequential_reads=round_robin random_reads=uniform_over_seed", pgs, perPG)
 }
 
 func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) (sent, received float64) {

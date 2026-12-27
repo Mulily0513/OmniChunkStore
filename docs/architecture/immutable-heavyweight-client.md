@@ -455,6 +455,31 @@ the client read the previously acknowledged bytes, appended data through the
 replacement Leader and compared the combined result. This does not replace
 the full Mutable regression suite.
 
+### Long-sample multi-PG read verification
+
+`uniform-pg-tail.TXJbQI` used WSL Soft-RoCE with three OSDs and file-backed
+SPDK io_uring, a 3/3 pool, and Backup Read disabled. The 64 MiB dataset
+contained two 4 MiB chunks per PG, verified by Native Write Intent for all
+eight PGs. At concurrency 8, each case measured 10,000 successful reads;
+sequential assigned exactly 1,250 reads per PG, random sampled equally
+weighted chunks with replacement, and the hot case used one chunk.
+
+| Workload | MiB/s | IOPS | P50 ms | P95 ms | P99 ms | P99.9 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sequential across PGs | 2193.2 | 548.3 | 14.64 | 17.95 | 19.84 | 23.50 |
+| Random across PGs | 2150.2 | 537.6 | 14.83 | 18.47 | 20.26 | 23.41 |
+| Single hot chunk | 2181.1 | 545.3 | 14.66 | 18.08 | 20.16 | 23.84 |
+
+Each case measured 1.00× SPDK bdev read amplification. SDK and aggregate
+OSD CPU time were respectively 12.02–12.66 s and 54.69–55.73 s per case;
+the SDK sampled RSS peaked at about 285 MiB and 46.34–48.09 Go allocations
+were recorded per operation. RXE exported packet counts, not wire bytes.
+These single runs measure a small, repeatedly read dataset on colocated
+software endpoints. They do not establish physical RDMA or NVMe bandwidth,
+hardware zero-copy rate, write tail latency, or multi-shard scaling.
+
+### EC read and write sequence
+
 ```mermaid
 sequenceDiagram
     participant Upper as JuiceFS or native caller

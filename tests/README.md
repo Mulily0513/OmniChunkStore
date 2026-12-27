@@ -253,6 +253,15 @@ go test -mod=readonly -count=1 -tags integration -v \
 `OMNISTORE_IMMUTABLE_PERF_OSD_PIDS` 仅在同一 PID 命名空间统计 OSD CPU 时间。
 P99.9 至少需要每个子测试 10,000 个有效样本；短跑只用于检查矩阵和量级。
 
+多 PG 读取对比时，将 `OMNISTORE_IMMUTABLE_PERF_UNIFORM_PGS` 设为目标池的 PG 数
+（至少 2），并确认所有 PG 已就绪。数据集的 4 MiB Chunk 数必须能被 PG 数整除。
+准备阶段用 Native Write Intent 返回的实际 PG ID 分桶，只保留每个 PG 相同数量的
+Chunk，并打印 PG ID 及每 PG 的 Chunk 数；无法构造均衡数据集则失败。
+顺序读在各 PG 之间轮转，随机读在均衡样本中等概率选 Chunk；热点读仍只用一个
+Chunk。做长尾对比可用 `OPS=10000`、`BATCH_OPS=200`（均带
+`OMNISTORE_IMMUTABLE_PERF_` 前缀），用 `-run` 只选择读子测试，避免把长样本数
+同时应用到写入负载。
+
 显式 TCP 且关闭 Backup Read 时，可追加 `OMNISTORE_IMMUTABLE_PERF_TCP_WIRE=1`。
 它使用 `omnistore_sdk_tcp_wire_bytes_total` 的前后差值，记录实际进出 SDK TCP
 socket 的数据 RPC 帧字节数（包含 Protobuf、帧头及已发生的部分 I/O）。读统计
