@@ -25,6 +25,24 @@
 
 The gates are ordered dependencies, not a claim that later features are available.
 
+## Current module boundaries
+
+| Module | Owns | Does not own |
+| --- | --- | --- |
+| `sdk/go` | Public APIs, client lifetime, operation budgets and intent callbacks; assembly in `native.go`, read/write/lease entry points in `native_*.go` | Authoritative membership, publication or on-disk state |
+| `internal/routing` and `internal/health` | Placement snapshot and Mutable leader cache; per-client load, latency and failure observations | Routing health never changes placement or ACK counts |
+| `internal/immutable` and `internal/ec` | Write Once allocation and operation policies, backup reads, replica fan-out, EC coding and fragment layout | Device I/O and DMA completion |
+| `internal/mutable` | Mutable request policy using existing leader routing | Immutable placement and quorum decisions |
+| `internal/transport`, `internal/protocol` and `internal/status` | Calls and transport-specific lifetimes; message schemas and shared status definitions | Publication, retry with new chunk identity or replica selection |
+| Monitor and etcd | Authoritative cluster maps, redundancy strategy and persisted allocation ranges | Per-chunk data, commit evidence or a repair inventory |
+| Immutable PG, owner Shard and LocalStore | PG validates identity and transitions; the Shard owns bounded repair scheduling; LocalStore persists records and data | None may publish a JuiceFS reference or silently change PG membership |
+
+An ACK proves the required local durability transition, not filesystem visibility.
+JuiceFS records the attempt before sending and owns publication; if a response
+is ambiguous, retry uses a different ChunkID, and GC needs proof that the old
+attempt can no longer publish. Neither SDK health nor repair events are inputs
+to changing an existing pool's durability policy.
+
 ## SDK read scheduling (P0)
 
 Each native client tracks OSD access quality independently. Read and Stat choose

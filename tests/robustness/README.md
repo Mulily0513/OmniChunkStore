@@ -139,6 +139,13 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveQuorumLostRDMACommitAC
 允许重试时发布新 ID、直接读回被丢弃 ACK 对应的已提交字节，以及幂等回收
 与迟到重放防复活。它不模拟链路层丢包或丢失 RDMA completion。
 
+在 `48ad34ce` 重编的原生库和 ChunkServer 上，以上两个子用例均重新通过。同一套
+WSL Soft-RoCE + file-backed SPDK io_uring 集群先通过四项 `datardma` 原生回归：
+多端点并行；对端暂停导致 deadline 后、恢复后同一 handle 可用；对端暂停且有挂起
+请求时可取消及关闭；持有 4 MiB 注册发送槽时取消，不会提前循环使用该槽。
+这些测试暂停独占实验 OSD，未注入精确的网络 ACK 丢失，也未证明生产长尾行为。
+运行脚本、版本、摘要和日志在 WSL 的 `rdma-final-faults.sjwcM9`。
+
 ### 可选：单 Monitor 崩溃与 ChunkID 高水位恢复
 
 使用独立的单 Monitor（内嵌 etcd）和三 OSD Immutable 3/3 Pool。
