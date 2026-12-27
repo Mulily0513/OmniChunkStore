@@ -124,29 +124,25 @@ func TestLiveBackupReadWithPausedPrimary(t *testing.T) {
 			const pause = 200 * time.Millisecond
 			destination := make([]byte, len(payload))
 			resume := make(chan error, 1)
-			if !hedged {
-				timer := time.AfterFunc(pause, func() { resume <- peer.Signal(syscall.SIGCONT) })
-				defer timer.Stop()
-			}
 			started := time.Now()
+			timer := time.AfterFunc(pause, func() { resume <- peer.Signal(syscall.SIGCONT) })
+			defer timer.Stop()
 			count, err := reader.ReadAt(ctx, ref, 0, destination)
 			elapsed := time.Since(started)
 			if err != nil || count != len(payload) || !bytes.Equal(destination, payload) {
 				t.Fatalf("read after pausing chosen primary: size=%d err=%v", count, err)
 			}
 			if hedged {
-				if launched != 1 || won != 1 {
-					t.Fatalf("expected one backup winner, launched=%d won=%d", launched, won)
+				if elapsed >= pause || launched != 1 || won != 1 {
+					t.Fatalf("expected one backup winner before resume, elapsed=%s launched=%d won=%d", elapsed, launched, won)
 				}
-			} else if elapsed < pause-20*time.Millisecond || launched != 0 || won != 0 {
+			} else if elapsed < pause || launched != 0 || won != 0 {
 				t.Fatalf("expected primary to wait for resume, elapsed=%s launched=%d won=%d", elapsed, launched, won)
-			} else if err := <-resume; err != nil {
-				t.Fatal(err)
 			}
 			for index := range destination {
 				destination[index] = 0x55
 			}
-			if err := peer.Signal(syscall.SIGCONT); err != nil {
+			if err := <-resume; err != nil {
 				t.Fatal(err)
 			}
 			if err := reader.Close(); err != nil {

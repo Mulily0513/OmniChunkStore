@@ -741,16 +741,20 @@ excludes batch cleanup but includes the active workload's write latency.
 
 | Policy | Sequential read MiB/s | Write MiB/s | Write P99 ms | Write P99.9 ms | SPDK write amplification |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| Replication(1,1) | 2193.5 | 1342.4 | 32.82 | 36.30 | 1.00195 |
 | Replication(3,3) | 4534.5 | 848.6 | 50.89 | 58.20 | 3.00587 |
 | Replication(3,2) | 4501.8 | 881.2 | 57.51 | 68.17 | 2.94770 |
 | EC(4,2) | 1731.6 | 1254.2 | 44.27 | 54.05 | 1.51760 |
 | EC(8,2) | 1384.0 | 1216.9 | 49.79 | 61.21 | 1.27932 |
 
-An initial 8 GiB device hit a BlobStore allocation error during the write
-case. The passing runs above used 32 GiB sparse devices so the test could
+The first 1/1 run hit a BlobStore allocation error on an 8 GiB device during
+the write case. The passing runs used 32 GiB sparse devices so the test could
 retain tombstones for 10,000 distinct writes. The different OSD counts,
 software networking and file-backed storage limit the comparison; one run
 per policy does not establish physical device utilization or regression.
+
+The [matched Backup Read comparison](../../tests/README.md) is a separate
+single-request experiment with a 200 ms pause in both arms.
 
 ### RDMA/NVMe measurement on an existing test cluster
 
