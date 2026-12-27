@@ -437,7 +437,16 @@ Suppressing one response at the Go transport boundary yielded no reference
 without retry, and a new ChunkID and write intent with retry. The test read
 the original bytes from the OSD whose ACK was suppressed, verified idempotent
 reclaim and rejected stale replay, then confirmed the new ID still read back.
-This verifies SDK behavior against real durable replies, not wire-level loss.
+That first injection verified SDK behavior against real durable replies, not
+missing RDMA sends. A later three-OSD Soft-RoCE run independently suppressed
+one successful `OWNED_COMMIT` response per attempt at the RDMA server before
+serialization and SEND. The SDK observed a real timeout while the other
+replica acknowledged. Without retry it returned `ErrUnknownOutcome` wrapping
+the timeout; with retry it published a fresh ID. The dropped responder still
+served the original bytes, and reclaim and replay checks passed. Write Once
+preserves potential mutation on cancellation or timeout without marking a
+request canceled before replica fan-out as uncertain. These results do not
+model physical packet loss or dropped HCA completions.
 
 `TestLiveMonitorRestartPreservesImmutablePlacementAndIDs` passed in the
 three-OSD WSL Soft-RoCE/io_uring lab with a single embedded-etcd Monitor.

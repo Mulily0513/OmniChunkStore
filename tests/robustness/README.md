@@ -166,6 +166,21 @@ WSL Soft-RoCE + file-backed SPDK io_uring 集群先通过四项 `datardma` 原�
 这些测试暂停独占实验 OSD，未注入精确的网络 ACK 丢失，也未证明生产长尾行为。
 运行脚本、版本、摘要和日志在 WSL 的 `rdma-final-faults.sjwcM9`。
 
+要在 RDMA 回包实际发送前注入，请只在独立实验源码副本应用
+`git apply tests/robustness/fault/rdma-commit-ack-drop.patch`，重新构建 ChunkServer。
+三台实验 OSD 与 SDK 测试进程须共享一个全新的 `/lab/markers` 目录。用实验二进制
+启动 OSD，并在上述命令额外导出
+`OMNISTORE_QUORUM_TEST_COMMIT_ACK_MARKERS=/lab/markers`。SDK 不再丢弃收到的回包；
+它在首次写入前创建 ChunkID 标记，首个已持久化 COMMIT 的 RDMA 服务端原子消费标记，
+记录 `TEST_OMNI_RDMA_DROP_COMMIT_ACK`，然后在序列化和 SEND 前直接释放回包任务。
+验证两条服务端记录分别对应两个子用例，且标记目录为空。不要发布注入版本。
+
+WSL Soft-RoCE + file-backed SPDK io_uring 中，两种注入模式均通过
+（`rdma-commit-pre-send.uB09SO/run.log`）。预发送测试观察到另一副本正常回复、
+SDK 对缺失回包实际超时，并从被抑制的 OSD 直读验证已提交字节。不重试返回
+`ErrUnknownOutcome` 且不发布引用；允许重试时只发布新 ChunkID。该用例不模拟
+硬件丢包或丢失 HCA completion。
+
 ### 可选：单 Monitor 崩溃与 ChunkID 高水位恢复
 
 使用独立的单 Monitor（内嵌 etcd）和三 OSD Immutable 3/3 Pool。

@@ -237,8 +237,30 @@ func TestWriteOnceCancellationStopsBeforeReplicaFanout(t *testing.T) {
 				t.Errorf("canceled before send: %+v", event)
 			}
 		}, nil)
-	if id != 0 || retries != 0 || allocated != 1 || !errors.Is(err, context.Canceled) {
+	if id != 0 || retries != 0 || allocated != 1 || !errors.Is(err, context.Canceled) || errors.Is(err, transport.ErrUnknownOutcome) {
 		t.Fatalf("id=%d retries=%d allocated=%d err=%v", id, retries, allocated, err)
+	}
+}
+
+func TestWriteOnceKeepsUncertaintyWhenRetryIsCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id, retries, err := WriteOnce(ctx, 2, []byte("payload"), 2,
+		func(context.Context) (uint64, error) { return 42, nil },
+		func(_ context.Context, id uint64) ([]routing.Target, error) { return nativeTargets(id), nil }, nil,
+		func(_ context.Context, target routing.Target, _ *datapb.NativeChunkRequest) error {
+			if target.OSDID == 1 {
+				return context.DeadlineExceeded
+			}
+			return nil
+		}, func(checksum func()) { checksum() }, func(value AbandonedID) {
+			if !value.MayHaveData || !errors.Is(value.Err, transport.ErrUnknownOutcome) || !errors.Is(value.Err, context.DeadlineExceeded) {
+				t.Errorf("wrong abandoned outcome: %+v", value)
+			}
+			cancel()
+		}, nil)
+	if id != 0 || retries != 0 || !errors.Is(err, transport.ErrUnknownOutcome) || !errors.Is(err, context.Canceled) {
+		t.Fatalf("id=%d retries=%d err=%v", id, retries, err)
 	}
 }
 

@@ -1,0 +1,30 @@
+diff --git a/src/chunkserver/transport/rdma/server.h b/src/chunkserver/transport/rdma/server.h
+--- a/src/chunkserver/transport/rdma/server.h
++++ b/src/chunkserver/transport/rdma/server.h
+@@ -25,5 +25,7 @@
+ #include <google/protobuf/descriptor.h>
+ #include <google/protobuf/message.h>
+ #include <google/protobuf/service.h>
+-
++#include "transport/generated/chunkserver.pb.h"
++#include <unistd.h>
++
+ #include <boost/property_tree/ptree.hpp>
+@@ -1221,3 +1223,17 @@
++        const auto* request = dynamic_cast<const osd::native_chunk_request*>(task->request_body.get());
++        const auto* reply = dynamic_cast<const osd::native_chunk_reply*>(task->response_body.get());
++        if (request && reply && request->operation() == osd::native_chunk_request::OWNED_COMMIT &&
++            !task->rpc_ctrlr->Failed() && reply->state() == 0) {
++            const auto marker = "/lab/markers/" + std::to_string(request->chunk_id());
++            if (::unlink(marker.c_str()) == 0) {
++                SPDK_NOTICELOG("TEST_OMNI_RDMA_DROP_COMMIT_ACK chunk=%lu osd=%d\n",
++                               static_cast<unsigned long>(request->chunk_id()), request->target_osd());
++                task->conn->rpc_tasks.erase(task->id);
++                _on_fligh_tasks.erase(it);
++                return;
++            }
++        }
++
+         if (task->rpc_ctrlr->Failed()) {
+             SPDK_ERRLOG("ERROR: Exec rpc failed: %s\n", task->rpc_ctrlr->ErrorText().c_str());
+             make_response_data(task, status::server_error);

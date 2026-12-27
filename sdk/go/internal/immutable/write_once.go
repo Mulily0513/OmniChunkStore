@@ -110,6 +110,7 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 	var id uint64
 	made := 0
 	registrationFailed := false
+	uncertain := false
 	err := transport.DoWithPolicy(ctx, attempts, func(err error) bool {
 		return !registrationFailed && RetryNative(err)
 	}, func(ctx context.Context) error {
@@ -149,6 +150,10 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 			}, &outcome)
 		}
 		if err != nil {
+			if outcome.MayHaveData {
+				err = uncertainWriteError(err)
+				uncertain = uncertain || errors.Is(err, transport.ErrUnknownOutcome)
+			}
 			outcome.Err = err
 			abandoned(outcome)
 		}
@@ -156,9 +161,20 @@ func WriteOnce(ctx context.Context, poolID uint64, payload []byte, attempts int,
 	})
 	if err != nil {
 		id = 0
+		if uncertain {
+			err = uncertainWriteError(err)
+		}
 	}
 	if made > 0 {
 		made--
 	}
 	return id, made, err
+}
+
+func uncertainWriteError(err error) error {
+	if !errors.Is(err, transport.ErrUnknownOutcome) &&
+		(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+		return &transport.UnknownOutcomeError{Cause: err}
+	}
+	return err
 }

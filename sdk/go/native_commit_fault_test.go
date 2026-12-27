@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +25,7 @@ type dropCommitACKBackend struct {
 	transport.Backend
 	first   atomic.Uint64
 	commits atomic.Int32
+	armDir  string
 	dropped chan string
 }
 
@@ -39,16 +41,34 @@ func (backend *dropCommitACKBackend) PreparePayload(data []byte) transport.Prepa
 func (backend *dropCommitACKBackend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
 	err := backend.Backend.CallProto(ctx, address, service, method, request, response)
 	command, ok := request.(*datapb.NativeChunkRequest)
-	if err != nil || !ok || command.GetOperation() != datapb.NativeChunkRequest_OWNED_COMMIT || command.GetChunkId() != backend.first.Load() {
+	if !ok || command.GetOperation() != datapb.NativeChunkRequest_OWNED_COMMIT || command.GetChunkId() != backend.first.Load() {
+		return err
+	}
+	if backend.armDir != "" && errors.Is(err, context.DeadlineExceeded) {
+		backend.dropped <- address
+		return err
+	}
+	if err != nil {
 		return err
 	}
 	reply, ok := response.(*datapb.NativeChunkReply)
-	if ok && reply.GetState() == 0 && backend.commits.Add(1) == 1 {
+	if ok && reply.GetState() == 0 && backend.commits.Add(1) == 1 && backend.armDir == "" {
 		backend.dropped <- address
 		reply.Reset()
 		return &transport.UnknownOutcomeError{Cause: errors.New("injected loss of successful OWNED_COMMIT response")}
 	}
 	return nil
+}
+
+func (backend *dropCommitACKBackend) arm(attempt NativeWriteAttempt) error {
+	if !backend.first.CompareAndSwap(0, uint64(attempt.Ref.ChunkID)) || backend.armDir == "" {
+		return nil
+	}
+	return os.WriteFile(backend.marker(attempt.Ref.ChunkID), nil, 0600)
+}
+
+func (backend *dropCommitACKBackend) marker(id ChunkID) string {
+	return filepath.Join(backend.armDir, strconv.FormatUint(uint64(id), 10))
 }
 
 func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
@@ -60,6 +80,7 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 	if monitor == "" || err != nil || pool == 0 || liveHeavyweightTransport() != "rdma" {
 		t.Fatal("requires an isolated RDMA monitor and 3/2 pool ID")
 	}
+	armDir := os.Getenv("OMNISTORE_QUORUM_TEST_COMMIT_ACK_MARKERS")
 	for retries, name := range []string{"no-retry", "fresh-id-retry"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -77,7 +98,7 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fault := &dropCommitACKBackend{Backend: rdma, dropped: make(chan string, 1)}
+			fault := &dropCommitACKBackend{Backend: rdma, dropped: make(chan string, 3), armDir: armDir}
 			sdk.base.transport = transport.NewDataRPC(nil, fault)
 			payload := []byte("durable quorum payload with one lost COMMIT response")
 			var attempts []NativeWriteAttempt
@@ -110,13 +131,23 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 					}
 				}
 				attempts = append(attempts, attempt)
-				fault.first.CompareAndSwap(0, uint64(attempt.Ref.ChunkID))
-				return nil
+				return fault.arm(attempt)
 			})
-			if len(attempts) != retries+1 || fault.commits.Load() != 2 {
-				t.Fatalf("expected both real COMMITs and %d intents: commits=%d intents=%d write=%v", retries+1, fault.commits.Load(), len(attempts), err)
+			expectedReplies := int32(2)
+			if armDir != "" {
+				expectedReplies = 1
+			}
+			if len(attempts) != retries+1 || fault.commits.Load() != expectedReplies || len(fault.dropped) != 1 {
+				t.Fatalf("expected %d COMMIT replies, one lost ACK and %d intents: replies=%d lost=%d intents=%d write=%v",
+					expectedReplies, retries+1, fault.commits.Load(), len(fault.dropped), len(attempts), err)
 			}
 			first := attempts[0]
+			if armDir != "" {
+				if _, markerErr := os.Stat(fault.marker(first.Ref.ChunkID)); !errors.Is(markerErr, os.ErrNotExist) {
+					t.Fatalf("the RDMA server did not consume the drop marker: %v", markerErr)
+				}
+				t.Logf("RDMA reply suppressed before SEND for chunk %d", first.Ref.ChunkID)
+			}
 			if retries == 0 {
 				if !errors.Is(err, ErrUnknownOutcome) || ref != (NativeChunkRef{}) {
 					t.Fatalf("lost ACK must not publish a reference: ref=%+v err=%v", ref, err)
