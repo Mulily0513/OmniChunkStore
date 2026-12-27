@@ -45,9 +45,11 @@ public:
     pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
        spdk_blob* config_blob, osd::immutable_config config,
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-       bool config_durable = true, std::string migration_proof = {});
+       bool config_durable = true, std::string migration_proof = {}, std::string retirement_proof = {});
     int status(uint64_t epoch) const;
     void seal(uint64_t epoch, completion done);
+    void retire_source(uint64_t epoch, uint64_t target_epoch, std::span<const int32_t> targets,
+                       std::string_view permit, completion);
     struct export_key {
         enum class kind { no_record, record, reclaim };
         kind type{};
@@ -138,6 +140,8 @@ private:
                      osd::native_chunk_reply*, google::protobuf::Closure*, google::protobuf::RpcController*, bool verify_only = false);
     void finish_stop();
     void finish_seal();
+    void finish_retirement();
+    void sync_config_blob(completion);
     bool sealed() const { return (_config.format() & sealed_config_bit) != 0; }
     bool staging() const { return (_config.format() & staging_config_bit) != 0; }
     bool staging_ready() const { return staging() && !_frozen && _config_sync == config_sync::durable; }
@@ -173,7 +177,12 @@ private:
         bool ended{};
     };
     std::string _export_permit;
+    std::vector<int32_t> _export_order;
     std::map<int32_t, export_replay> _export_targets;
+    std::string _retirement_proof;
+    std::string _retirement_pending;
+    completion _retire;
+    bool _retiring_metadata{};
     std::optional<std::string> _staging_unflushed;
     std::function<void()> _on_freeze;
     completion _seal;

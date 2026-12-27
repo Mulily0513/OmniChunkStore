@@ -49,6 +49,7 @@ metadata_fault live_metadata_fault = metadata_fault::none;
 metadata_fault seal_metadata_fault = metadata_fault::none;
 metadata_fault staging_metadata_fault = metadata_fault::none;
 metadata_fault migration_proof_fault = metadata_fault::none;
+metadata_fault retirement_metadata_fault = metadata_fault::none;
 char* metadata_flush_bdev = nullptr;
 char* expected_dma_write = nullptr;
 size_t expected_dma_write_bytes = 0;
@@ -93,7 +94,11 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
     size_t size = 0;
     auto* fault = &live_metadata_fault;
     auto* key = "immutable_record";
-    if (migration_proof_fault != metadata_fault::none &&
+    if (retirement_metadata_fault != metadata_fault::none &&
+        spdk_blob_get_xattr_value(blob, "immutable_migration_retired_v1", &value, &size) == 0) {
+        fault = &retirement_metadata_fault;
+        key = "immutable_migration_retired_v1";
+    } else if (migration_proof_fault != metadata_fault::none &&
         spdk_blob_get_xattr_value(blob, "immutable_migration_complete_v1", &value, &size) == 0) {
         fault = &migration_proof_fault;
         key = "immutable_migration_complete_v1";
@@ -806,6 +811,7 @@ struct fixture {
                 });
                 return staged->stop([this, staged](int rc) {
                     check(!rc, "close target with restored completion", rc);
+                    if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_RETIREMENT")) return verify_retired_source();
                     verify_sealed_export();
                 });
             }
@@ -986,6 +992,7 @@ struct fixture {
                 check(export_corruption_seen && exported == std::set<immutable::ChunkID>{1, 2, 3},
                       "complete scan retains corrupt cursor until retry and transfers every key");
                 export_cursor.reset();
+                if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_RETIREMENT")) return retire_source();
                 return stop();
             }
             check(exported.insert(item->id).second, "export cursor repeated a key");
@@ -1003,6 +1010,49 @@ struct fixture {
             }
             item.reset();
             verify_next_export();
+        });
+    }
+
+    void retire_source() {
+        const std::array<int32_t, 1> targets{1};
+        const std::string permit(32, 'p');
+        check(!pg->authorize_export(1, 2, targets, permit), "restore source authorization before retirement");
+        pg->retire_source(1, 2, targets, std::string(32, 'x'), [](int rc) {
+            check(rc == -ESTALE, "wrong grant cannot retire the source", rc);
+        });
+        auto drained = std::make_shared<bool>(false);
+        pg->read_export_chunk(1, 1, [drained](int rc, std::optional<immutable::pg::export_entry> entry) {
+            check(rc == -EAGAIN && !entry, "in-flight export cannot return data after retirement starts", rc);
+            *drained = true;
+        });
+        check(!*drained, "fixture has a payload read in flight");
+        metadata_flush_bdev = bdev.data();
+        retirement_metadata_fault = metadata_fault::flush;
+        pg->retire_source(1, 2, targets, permit, [this, drained, targets, permit](int rc) {
+            check(*drained && rc == -EIO && retirement_metadata_fault == metadata_fault::none,
+                  "failed retirement flush cannot acknowledge the retirement barrier", rc);
+            std::shared_ptr<immutable::pg::export_scan> scan;
+            check(pg->begin_export(1, scan) == -EAGAIN && !scan, "failed retirement stays fenced for retry");
+            pg->retire_source(1, 2, targets, permit, [](int rc) {
+                check(!rc, "retry persists the same retirement barrier", rc);
+                std::_Exit(42);
+            });
+        });
+    }
+
+    void verify_retired_source() {
+        require_sealed();
+        const std::array<int32_t, 1> targets{1};
+        const std::string permit(32, 'p');
+        std::shared_ptr<immutable::pg::export_scan> scan;
+        check(pg->begin_export(1, scan) == -EAGAIN && !scan && pg->authorize_export(1, 2, targets, permit) == -EAGAIN,
+              "recovered retirement prevents reopening exports with the same permit");
+        pg->retire_source(1, 2, targets, std::string(32, 'x'), [](int rc) {
+            check(rc == -ESTALE, "recovered retirement rejects a different successor grant", rc);
+        });
+        pg->retire_source(1, 2, targets, permit, [this](int rc) {
+            check(!rc, "recovered retirement acknowledges the same successor", rc);
+            stop();
         });
     }
 

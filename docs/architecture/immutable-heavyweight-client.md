@@ -312,6 +312,14 @@ source layout. The Monitor checks the reporting target, shard, epoch and
 ordered target members, then records each acknowledgement in fenced etcd
 metadata without changing the published PG map or activating the target.
 
+The source retirement primitive stops new exports, drains the in-flight
+payload read, and syncs and flushes a versioned marker tied to the same
+successor layout and permit. Pending retirement rejects export even on
+flush failure. On restart a durable marker prevents reopening export and
+allows only the identical retirement to acknowledge. Retirement leaves the
+old data namespace intact; Monitor orchestration and target activation are
+separate from this local barrier.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the

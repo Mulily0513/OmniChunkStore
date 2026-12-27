@@ -12,6 +12,7 @@
 namespace immutable {
 namespace {
 constexpr auto migration_proof_key = "immutable_migration_complete_v1";
+constexpr auto retirement_proof_key = "immutable_migration_retired_v1";
 
 std::string migration_digest(const osd::immutable_config& source, const osd::immutable_config& target,
                              std::string_view permit) {
@@ -21,6 +22,16 @@ std::string migration_digest(const osd::immutable_config& source, const osd::imm
     if (!SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(),
                 reinterpret_cast<unsigned char*>(digest.data()))) return {};
     return digest;
+}
+
+int read_migration_proof(spdk_blob* blob, const char* key, bool allowed, std::string& proof) {
+    const void* value = nullptr;
+    size_t length = 0;
+    const auto rc = spdk_blob_get_xattr_value(blob, key, &value, &length);
+    if (rc) return rc == -ENOENT ? 0 : rc;
+    if (!allowed || !value || length != SHA256_DIGEST_LENGTH) return -EILSEQ;
+    proof.assign(static_cast<const char*>(value), length);
+    return 0;
 }
 }
 std::string partition_name(uint64_t pool, uint64_t id, uint64_t staging_epoch) {
@@ -98,6 +109,10 @@ void pg::persist_migration_completion(const osd::immutable_config& source, std::
         done(rc ? rc : (self->_frozen ? -ESHUTDOWN : 0));
         self->finish_stop();
     };
+    sync_config_blob(std::move(complete));
+}
+
+void pg::sync_config_blob(completion complete) {
     spdk_blob_sync_md(_config_blob, [](void* arg, int rc) {
         const std::unique_ptr<completion> done(static_cast<completion*>(arg));
         (*done)(rc);
@@ -105,6 +120,50 @@ void pg::persist_migration_completion(const osd::immutable_config& source, std::
         if (rc) return complete(rc);
         storage_flush(shard, std::move(complete));
     }));
+}
+
+void pg::retire_source(uint64_t epoch, uint64_t target_epoch, std::span<const int32_t> targets,
+                       std::string_view permit, completion done) {
+    if (epoch != _config.epoch()) return done(-ESTALE);
+    if (!sealed() || _frozen) return done(-EAGAIN);
+    if (target_epoch <= epoch || target_epoch - epoch != 1 || permit.size() != 32 || targets.empty() ||
+        targets.size() != static_cast<size_t>(members().size())) return done(-EINVAL);
+    auto target = _config;
+    target.set_epoch(target_epoch);
+    target.set_format((target.format() & ~sealed_config_bit) | staging_config_bit);
+    target.clear_members();
+    for (const auto member : targets) target.add_members(member);
+    if (!valid_config(target, targets.front())) return done(-EINVAL);
+    auto proof = migration_digest(_config, target, permit);
+    if (proof.empty()) return done(-EIO);
+    if (!_retirement_proof.empty()) return done(_retirement_proof == proof ? 0 : -ESTALE);
+    if (!_retirement_pending.empty()) {
+        if (_retirement_pending != proof) return done(-ESTALE);
+        if (_retire) return done(-EBUSY);
+    } else {
+        if (const auto rc = authorize_export(epoch, target_epoch, targets, permit)) return done(rc);
+        _retirement_pending = std::move(proof);
+        _export_targets.clear();
+        _export_permit.clear();
+        _export_order.clear();
+    }
+    _retire = std::move(done);
+    finish_retirement();
+}
+
+void pg::finish_retirement() {
+    if (!_retire || _export_active || _retiring_metadata) return;
+    if (_frozen) return std::exchange(_retire, {})(-ESHUTDOWN);
+    const auto rc = spdk_blob_set_xattr(_config_blob, retirement_proof_key, _retirement_pending.data(),
+                                        _retirement_pending.size());
+    if (rc) return std::exchange(_retire, {})(rc);
+    _retiring_metadata = true;
+    sync_config_blob([self = shared_from_this()](int rc) {
+        self->_retiring_metadata = false;
+        if (!rc) self->_retirement_proof = std::exchange(self->_retirement_pending, {});
+        std::exchange(self->_retire, {})(rc);
+        self->finish_stop();
+    });
 }
 
 namespace {
@@ -189,12 +248,10 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     if (!attrs || attrs->shard_id != shard || attrs->pg != partition_name(pool, id, staging_epoch) ||
         static_cast<bool>(config.format() & staging_config_bit) != (staging_epoch != 0) ||
         (staging_epoch && config.epoch() != staging_epoch)) return -EILSEQ;
-    std::string proof;
-    const auto proof_status = spdk_blob_get_xattr_value(config_blob, migration_proof_key, &value, &length);
-    if (!proof_status) {
-        if (!staging_epoch || !value || length != SHA256_DIGEST_LENGTH) return -EILSEQ;
-        proof.assign(static_cast<const char*>(value), length);
-    } else if (proof_status != -ENOENT) return proof_status;
+    std::string proof, retirement;
+    if (const auto rc = read_migration_proof(config_blob, migration_proof_key, staging_epoch != 0, proof)) return rc;
+    if (const auto rc = read_migration_proof(config_blob, retirement_proof_key, config.format() & sealed_config_bit,
+                                             retirement)) return rc;
     for (const auto& [key, object] : objects) {
         if ((key.size() != sizeof(ChunkID) && key.size() != reclaim_key_size) ||
             std::string_view(key).substr(0, sizeof(ChunkID)) == std::string_view("\0\0\0\0\0\0\0\0", sizeof(ChunkID)) ||
@@ -204,7 +261,8 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
     localstore::take_recovered_objects(shard, objects);
     // Restore the object index directly from the object blobs.
     *result = std::make_shared<pg>(node, shard, pool, id, config_blob,
-                                  std::move(config), std::move(objects), std::move(payload_pool), true, std::move(proof));
+                                  std::move(config), std::move(objects), std::move(payload_pool), true,
+                                  std::move(proof), std::move(retirement));
     return 0;
 }
 }

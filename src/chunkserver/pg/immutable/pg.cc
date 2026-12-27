@@ -58,11 +58,12 @@ uint32_t read_word(std::string_view input) {
 
 pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
        osd::immutable_config config, object_store::container objects,
-       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, bool config_durable, std::string migration_proof)
+       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, bool config_durable, std::string migration_proof,
+       std::string retirement_proof)
   : _node(node), _shard(shard), _config_blob(config_blob), _config(std::move(config)),
     _objects(storage_manager::open_object_store(shard)),
     _payload_pool(std::move(payload_pool)), _config_sync(config_durable ? config_sync::durable : config_sync::pending),
-    _migration_proof(std::move(migration_proof)) {
+    _migration_proof(std::move(migration_proof)), _retirement_proof(std::move(retirement_proof)) {
     const auto name = partition_name(pool, id, staging() ? _config.epoch() : 0);
     _objects.set_pg(name + ::pg::native_object_namespace_suffix);
     _objects.load(std::move(objects));
@@ -704,18 +705,13 @@ void pg::finish_seal() {
         std::exchange(self->_seal, {})(rc);
         self->finish_stop();
     };
-    spdk_blob_sync_md(_config_blob, [](void* arg, int rc) {
-        const std::unique_ptr<completion> done(static_cast<completion*>(arg));
-        (*done)(rc);
-    }, new completion([shard = _shard, complete = std::move(complete)](int rc) mutable {
-        if (rc) return complete(rc);
-        storage_flush(shard, std::move(complete));
-    }));
+    sync_config_blob(std::move(complete));
 }
 
 void pg::finish_stop() {
     finish_seal();
-    if (_seal) return;
+    finish_retirement();
+    if (_seal || _retire) return;
     if (!_stop || !_mutations.empty() || !_readers.empty() || _repair_active || _export_active ||
         _config_sync == config_sync::flushing || _persisting_migration) return;
     _objects.stop([self = shared_from_this(), done = std::exchange(_stop, {})](void*, int rc) mutable {

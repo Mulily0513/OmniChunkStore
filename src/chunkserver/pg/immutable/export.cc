@@ -8,7 +8,7 @@
 namespace immutable {
 int pg::export_status(uint64_t epoch) const {
     if (epoch != _config.epoch()) return -ESTALE;
-    if (!sealed() || _frozen) return -EAGAIN;
+    if (!sealed() || _frozen || !_retirement_pending.empty() || !_retirement_proof.empty()) return -EAGAIN;
     return 0;
 }
 
@@ -84,7 +84,7 @@ void pg::read_export_entry(const std::string& key, export_entry entry, export_co
       [self = shared_from_this(), entry = std::move(entry), done = std::move(done)]
       (int rc, dma_buffer payload) mutable {
           self->_export_active = false;
-          if (!rc && self->_frozen) rc = -EAGAIN;
+          if (!rc) rc = self->export_status(self->_config.epoch());
           if (rc) done(rc, {});
           else {
               entry.payload = std::move(payload);
@@ -104,11 +104,12 @@ int pg::authorize_export(uint64_t source_epoch, uint64_t target_epoch, std::span
         if (id <= 0 || !authorized.insert(id).second) return -EINVAL;
     if (!_export_permit.empty()) {
         if (CRYPTO_memcmp(permit.data(), _export_permit.data(), permit.size()) ||
-            !std::all_of(targets.begin(), targets.end(), [this](auto id) { return _export_targets.contains(id); }))
+            !std::equal(targets.begin(), targets.end(), _export_order.begin(), _export_order.end()))
             return -ESTALE;
         return 0;
     }
     _export_permit.assign(permit);
+    _export_order.assign(targets.begin(), targets.end());
     for (const auto id : targets) _export_targets.try_emplace(id);
     return 0;
 }
