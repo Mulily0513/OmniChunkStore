@@ -301,6 +301,9 @@ func (node *osdProbe) observePGs(ctx context.Context, state *cluster.Cluster) {
 			if int(shard) >= len(status.GetShards()) || !status.GetShards()[shard].GetReady() {
 				continue
 			}
+			if err := state.ObserveImmutableSeal(ctx, node.id, pg); err != nil && ctx.Err() == nil {
+				observability.Warn(ctx, "cannot reconcile immutable PG seal: ", err)
+			}
 			if err := state.ObservePGMembership(ctx, node.id, pg); err != nil && ctx.Err() == nil {
 				observability.Warn(ctx, "cannot reconcile PG membership: ", err)
 			}

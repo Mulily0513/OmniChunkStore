@@ -171,6 +171,22 @@ func (c *Cluster) observeImmutableSeal(ctx context.Context, poolID PoolID, pgID 
 	return c.commitImmutableTransition(ctx, pool, key, pg, false)
 }
 
+func (c *Cluster) ObserveImmutableSeal(ctx context.Context, reporter int32, proof *msg.OSDObservedPG) error {
+	if proof.GetSealedPlacementEpoch() == 0 {
+		return nil
+	}
+	if proof.GetMode() != msg.PoolMode_IMMUTABLE || proof.GetState() != msg.OSDObservedPGState_OSD_PG_FROZEN ||
+		proof.GetPoolId() > math.MaxInt32 {
+		return fmt.Errorf("invalid immutable seal observation")
+	}
+	members := make([]int, 0, len(proof.GetMembers()))
+	for _, member := range proof.GetMembers() {
+		members = append(members, int(member))
+	}
+	return c.observeImmutableSeal(ctx, PoolID(proof.GetPoolId()), proof.GetPgId(), int(reporter),
+		proof.GetShardId(), proof.GetSealedPlacementEpoch(), members)
+}
+
 func (c *Cluster) commitImmutableTransition(ctx context.Context, pool *PoolConfig, key string, pg PGConfig, desiredChanged bool) error {
 	next := clonePool(pool)
 	if desiredChanged {

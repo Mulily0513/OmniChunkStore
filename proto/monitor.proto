@@ -128,6 +128,7 @@ message PGInfo {
     int32 observed_leader_id = 11;
     uint64 observed_leader_term = 12;
     uint64 placement_epoch = 13;
+    bool seal_source = 14;
 }
 
 message PGInfos {
@@ -492,6 +493,7 @@ message OSDObservedPG {
     OSDObservedPGState state = 9;
     repeated int32 committed_members = 10;
     PoolMode mode = 11;
+    uint64 sealed_placement_epoch = 12;
 }
 
 message OSDShardStatus {

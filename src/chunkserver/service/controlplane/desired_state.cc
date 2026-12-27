@@ -136,6 +136,7 @@ void controlplane::remove_pg(int pool, uint64_t pg) {
             if (!rc) {
                 observed->second.local.reset();
                 observed->second.leader.reset();
+                observed->second.sealed_epoch = 0;
             }
             observed->second.deleting = false;
             if (!observed->second.local && !observed->second.leader &&
@@ -228,6 +229,13 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
         return;
     }
     const bool current_member = has_member(info.osdid(), _id);
+    if (info.seal_source()) {
+        if (!immutable || !current_member) {
+            _pools.at(pool).failed = true;
+            return;
+        }
+        return seal_pg(pool, info, local);
+    }
     if (!current_member && !(remapped && has_member(info.newosdid(), _id))) {
         if (exists && info.version() >= local->version) remove_pg(pool, pg);
         return;
@@ -298,6 +306,33 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
             }, nullptr);
         });
       }, nullptr);
+}
+
+void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_type* local) {
+    const uint64_t pg = info.pgid();
+    const auto epoch = info.placement_epoch();
+    const auto shard = info.coreindex();
+    if (!local || !local->immutable || local->shard != shard || local->version > info.version() || !epoch ||
+        !std::equal(local->osds.begin(), local->osds.end(), info.osdid().begin(), info.osdid().end())) {
+        _pools.at(pool).failed = true;
+        return;
+    }
+    if (_observed_pgs.at({pool, pg}).sealed_epoch == epoch) return;
+    ++_pools.at(pool).pending;
+    ++_pg_operations;
+    _pm->seal_immutable(pool, pg, shard, epoch, {info.osdid().begin(), info.osdid().end()},
+      [this, pool, pg, epoch, shard](void*, int rc) {
+        post([this, pool, pg, epoch, shard, rc] {
+            if (!rc) {
+                auto& observed = _observed_pgs.at({pool, pg});
+                observed.sealed_epoch = epoch;
+                observed.frozen_shard = shard;
+                ++_observation_generation;
+            }
+            --_pg_operations;
+            finish_pool(pool, rc);
+        });
+      });
 }
 
 void controlplane::start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,

@@ -191,7 +191,13 @@ struct controlplane_test {
         request.set_page_size(2);
         msg::OSDStatusReply frozen;
         require(control->get_management_status(request, frozen).ok() && frozen.pgs_size() == 2 &&
-          frozen.pgs(1).state() == msg::OSD_PG_FROZEN, "frozen PG was reported as active");
+          frozen.pgs(1).state() == msg::OSD_PG_FROZEN && !frozen.pgs(1).sealed_placement_epoch(),
+          "generic freeze was not isolated from durable seal evidence");
+        control->_observed_pgs.at({2, 4}).sealed_epoch = 1;
+        msg::OSDStatusReply sealed;
+        require(control->get_management_status(request, sealed).ok() && sealed.pgs_size() == 2 &&
+          sealed.pgs(1).sealed_placement_epoch() == 1 && sealed.pgs(1).members_size() == 3,
+          "durable seal missing from the source observation");
     }
 
     static void test_stalled_shard_observation() {
@@ -289,6 +295,13 @@ struct controlplane_test {
             pg->set_placement_epoch(1);
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == 1, "valid fixed map not applied after rejecting remap");
+            (*map.mutable_poolid_pgmapversion())[1] = 2;
+            placement._id = 2;
+            pg->set_seal_source(true);
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
+                    placement._observed_pgs.empty() && placement._creating.empty(),
+                    "missing seal source was created or treated as durably sealed");
         }
             controlplane control;
         control._id = 7;

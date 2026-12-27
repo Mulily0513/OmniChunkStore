@@ -88,6 +88,15 @@ std::shared_ptr<immutable::pg> pg_manager::get_immutable_pg(routed_shard shard, 
     return entry ? *entry : nullptr;
 }
 
+void pg_manager::seal_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch,
+                                const std::vector<int32_t>& members, pm_complete done) {
+    auto replica = get_immutable_pg(target, pool, pg);
+    if (!replica) return done(nullptr, err::PG_NOT_FOUND);
+    const auto& stored = replica->members();
+    if (!std::equal(stored.begin(), stored.end(), members.begin(), members.end())) return done(nullptr, -ESTALE);
+    replica->seal(epoch, [done = std::move(done)](int rc) { done(nullptr, rc); });
+}
+
 void pg_manager::collect_recovered(recovery_map& pools) {
     for (const auto& [key, entry] : _registry) {
         if (auto* pg = std::get_if<std::shared_ptr<mutable_pg>>(&entry.pg)) {

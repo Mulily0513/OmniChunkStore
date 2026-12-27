@@ -207,8 +207,7 @@ flushes a seal bit on the PG's configuration blob before acknowledging it.
 An older OSD binary rejects the sealed format; a current OSD restores it
 without reopening native I/O. A failed sync or flush never acknowledges the
 seal and leaves the running PG fenced while the same seal is retried. The
-seal is not exposed through the control plane yet and neither transfers
-records nor advances the placement epoch.
+seal neither transfers records nor advances the placement epoch.
 
 The Monitor stores an immutable transition candidate in the same fenced
 etcd transaction as the PG configuration. It validates target width,
@@ -216,8 +215,11 @@ shard availability and failure domains before staging. The source is the
 unchanged active layout, and each seal acknowledgement must match its
 epoch, shard, ordered members and reporting OSD. Progress is monotonic and
 survives Monitor leader replacement. Seal evidence by itself cannot publish
-the target layout. The transition methods do not yet command live OSDs or
-consume their management reports.
+the target layout. A staged transition asks only its source OSDs to seal via
+the fenced management desired-state snapshot. The OSD uses the existing
+shard route and checks the ordered members before sealing. Only a durable
+seal reports its epoch; an ordinary fault freeze is not evidence. The
+transition starter remains internal until transfer and activation are ready.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

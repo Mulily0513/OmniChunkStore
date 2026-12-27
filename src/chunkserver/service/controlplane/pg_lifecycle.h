@@ -32,6 +32,8 @@ public:
     int delete_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     void recover(pg_recovery& recovery, utils::complete_fun done);
     int active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
+    void seal_immutable(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch,
+                        std::vector<int32_t> members, pm_complete done);
     int refresh_pg_peer_endpoints(
       uint64_t pool_id,
       uint64_t pg_id,

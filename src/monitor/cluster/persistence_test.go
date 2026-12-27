@@ -4,6 +4,7 @@ package cluster
 import (
 	"context"
 	"errors"
+	"monitor/config/settings"
 	"monitor/metadata"
 	msg "monitor/transport/protocol/generated"
 	"net/url"
@@ -232,6 +233,16 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err != nil {
 		t.Fatal(err)
 	}
+	for _, id := range []int32{3, 4} {
+		desired, err := state.DesiredOSDState(ctx, settings.New(fenced), id)
+		if err != nil || desired.GetPgMap().GetPgs()[2].GetPi()[0].GetSealSource() != (id == 3) {
+			t.Fatalf("unexpected seal direction for OSD %d: %v, %v", id, desired, err)
+		}
+	}
+	public, err := state.ProcessGetPgMapMessage(ctx, nil, false)
+	if err != nil || public.GetPgs()[2].GetPi()[0].GetSealSource() {
+		t.Fatalf("management command leaked into the public PG map: %v, %v", public, err)
+	}
 	targets[0] = 5
 	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err == nil {
 		t.Fatal("transition target could be changed after scheduling")
@@ -245,7 +256,18 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if err := state.observeImmutableSeal(ctx, 2, 0, 3, 0, 1, []int{1, 2, 3}); err == nil {
 		t.Fatal("wrong ordered layout counted as seal evidence")
 	}
-	if err := state.observeImmutableSeal(ctx, 2, 0, 3, 0, 1, sources); err != nil {
+	proof := &msg.OSDObservedPG{PoolId: 2, Mode: msg.PoolMode_IMMUTABLE, State: msg.OSDObservedPGState_OSD_PG_FROZEN,
+		Members: []int32{3, 1, 2}}
+	if err := state.ObserveImmutableSeal(ctx, 3, proof); err != nil || len(state.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources) != 0 {
+		t.Fatalf("generic freeze counted as durable seal: %v", err)
+	}
+	proof.SealedPlacementEpoch = 1
+	proof.State = msg.OSDObservedPGState_OSD_PG_ACTIVE
+	if err := state.ObserveImmutableSeal(ctx, 3, proof); err == nil {
+		t.Fatal("active PG reported a durable seal")
+	}
+	proof.State = msg.OSDObservedPGState_OSD_PG_FROZEN
+	if err := state.ObserveImmutableSeal(ctx, 3, proof); err != nil {
 		t.Fatal(err)
 	}
 	if err := client.Revoke(ctx, lease); err != nil {

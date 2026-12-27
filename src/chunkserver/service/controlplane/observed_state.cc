@@ -247,6 +247,7 @@ grpc::Status controlplane::get_management_status(const msg::OSDStatusRequest& re
             pg.set_state(msg::OSD_PG_FROZEN);
             pg.set_mode(msg::IMMUTABLE);
         }
+        if (observed.local && !observed.deleting) pg.set_sealed_placement_epoch(observed.sealed_epoch);
         if (++first != _observed_pgs.end() && i + 1 == count)
             reply.set_next_cursor(std::to_string(pg.pool_id()) + "/" + std::to_string(pg.pg_id()));
     }

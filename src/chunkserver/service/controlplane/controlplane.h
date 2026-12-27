@@ -84,6 +84,7 @@ private:
         std::optional<pg_leader_elected> leader;
         std::optional<membership_observation> membership;
         std::optional<uint32_t> frozen_shard;
+        uint64_t sealed_epoch{};
         bool deleting{};
     };
     std::map<std::pair<uint64_t, uint64_t>, pg_observation> _observed_pgs;
@@ -115,6 +116,7 @@ private:
     void process_pg_map(const msg::GetPgMapResponse&);
     bool process_osd_map(const msg::GetOsdMapResponse&);
     void reconcile_pg(int pool, const msg::PGInfo&, pg::storage_policy);
+    void seal_pg(int pool, const msg::PGInfo&, const pg::pg_info_type*);
     void start_pg_creation(uint64_t pool, uint64_t pg, uint32_t shard,
                            std::vector<pg::osd_info_t> peers, pg::storage_policy, callback done);
     void remove_pg(int pool, uint64_t pg);

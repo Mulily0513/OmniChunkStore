@@ -120,6 +120,15 @@ func (c *Cluster) DesiredOSDState(ctx context.Context, config *settings.Manager,
 		if err != nil {
 			return nil, err
 		}
+		c.pools.RwMutex.RLock()
+		for poolID, layout := range pgs.Pgs {
+			pool := c.pools.pools[PoolID(poolID)]
+			for _, info := range layout.Pi {
+				pg := pool.PoolPgMap.PgMap[strconv.FormatInt(int64(info.Pgid), 10)]
+				info.SealSource = pg.ImmutableTransition != nil && listContain(pg.OsdList, int(id))
+			}
+		}
+		c.pools.RwMutex.RUnlock()
 	}
 	return &msg.OSDDesiredState{
 		Revision: revision,
