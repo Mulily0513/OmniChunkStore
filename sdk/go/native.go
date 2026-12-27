@@ -94,6 +94,9 @@ func NewNative(cfg Config) (NativeClient, error) {
 		}
 		native.closeMetrics = func() { cfg.MetricsRegisterer.Unregister(collector) }
 	}
+	if base.metrics != nil {
+		native.readPolicy.OnAttempt = base.metrics.observeReplicaAttempt
+	}
 	if base.metrics != nil && cfg.BackupRead.Inflight > 0 {
 		native.hedges.OnLaunch = base.metrics.backupLaunched.Inc
 		native.hedges.OnWin = base.metrics.backupWon.Inc

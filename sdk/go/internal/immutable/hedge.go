@@ -113,6 +113,7 @@ func HedgedReply(ctx context.Context, policy *ReadPolicy, targets []routing.Targ
 		budget.workers.Add(1)
 		sent++
 		running++
+		policy.observeAttempt(sent, backup)
 		if backup && budget.OnLaunch != nil {
 			budget.OnLaunch()
 		}
@@ -180,5 +181,5 @@ func HedgedReply(ctx context.Context, policy *ReadPolicy, targets []routing.Targ
 			failed = preferReadError(failed, result.err)
 		}
 	}
-	return readSequential(ctx, targets, tracker, length, seen, sent, failed, call)
+	return policy.readSequential(ctx, targets, tracker, length, seen, sent, failed, call)
 }

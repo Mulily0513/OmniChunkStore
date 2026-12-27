@@ -33,6 +33,7 @@ type sdkMetrics struct {
 	tcpWireBytes        *prometheus.CounterVec
 	requestSize         *prometheus.HistogramVec
 	retries             *prometheus.CounterVec
+	replicaAttempts     [immutable.ReplicaAttemptCount]prometheus.Counter
 	backupLaunched      prometheus.Counter
 	backupWon           prometheus.Counter
 }
@@ -152,12 +153,23 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 	}, []string{"event"})
 	m.backupLaunched = backup.WithLabelValues("launched")
 	m.backupWon = backup.WithLabelValues("won")
-	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.tcpWireBytes, m.requestSize, m.retries, backup} {
+	replicaAttempts := prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "omnistore", Subsystem: "sdk", Name: "replica_read_attempts_total",
+		Help: "Admitted replica Read or Stat attempts by role, excluding EC fragment requests and transport retries.",
+	}, []string{"role"})
+	m.replicaAttempts[immutable.ReplicaInitial] = replicaAttempts.WithLabelValues("initial")
+	m.replicaAttempts[immutable.ReplicaBackup] = replicaAttempts.WithLabelValues("backup")
+	m.replicaAttempts[immutable.ReplicaFailover] = replicaAttempts.WithLabelValues("failover")
+	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.tcpWireBytes, m.requestSize, m.retries, backup, replicaAttempts} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}
 	}
 	return m, nil
+}
+
+func (m *sdkMetrics) observeReplicaAttempt(attempt immutable.ReplicaAttempt) {
+	m.replicaAttempts[attempt].Inc()
 }
 
 func (m *sdkMetrics) observeTCPWire(operation string, sent, received int64) {

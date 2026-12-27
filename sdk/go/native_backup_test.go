@@ -59,6 +59,59 @@ func TestNativeReadRefreshesRouteButDoesNotRetryNotFound(t *testing.T) {
 	}
 }
 
+func TestNativeReplicaReadMetricsSeparateFailoverFromBackup(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	api, err := NewNative(Config{Monitors: []string{"127.0.0.1:1"}, DataTransport: "tcp", MetricsRegisterer: registry})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer api.Close()
+	client := api.(*nativeClient)
+	targets := []routing.Target{
+		{OSDID: 1, Immutable: true},
+		{OSDID: 2, Immutable: true},
+		{OSDID: 3, Immutable: true},
+	}
+	var calls int
+	retries, err := client.readPolicy.FirstReply(context.Background(), targets, &client.health, 4096, func(context.Context, routing.Target) error {
+		calls++
+		if calls == 1 {
+			return dataStateError("read", -2)
+		}
+		return nil
+	})
+	if err != nil || retries != 1 || calls != 2 {
+		t.Fatalf("replica calls=%d retries=%d err=%v", calls, retries, err)
+	}
+	assertReplicaReadAttempts(t, registry, map[string]float64{"initial": 1, "backup": 0, "failover": 1})
+}
+
+func assertReplicaReadAttempts(t *testing.T, registry *prometheus.Registry, want map[string]float64) {
+	t.Helper()
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() == "omnistore_sdk_replica_read_attempts_total" {
+			for _, metric := range family.GetMetric() {
+				if labels := metric.GetLabel(); len(labels) == 1 && labels[0].GetName() == "role" {
+					got[labels[0].GetValue()] = metric.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("replica attempts = %v, want %v", got, want)
+	}
+	for role, count := range want {
+		if value, ok := got[role]; !ok || value != count {
+			t.Fatalf("replica attempts = %v, want %v", got, want)
+		}
+	}
+}
+
 func TestNativeBackupTCPDoesNotWriteDestinationAfterReturn(t *testing.T) {
 	listen := func() net.Listener {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -135,6 +188,7 @@ func TestNativeBackupTCPDoesNotWriteDestinationAfterReturn(t *testing.T) {
 	if string(destination) != "user" {
 		t.Fatalf("late TCP response overwrote destination: %q", destination)
 	}
+	assertReplicaReadAttempts(t, registry, map[string]float64{"initial": 1, "backup": 1, "failover": 0})
 	families, err := registry.Gather()
 	if err != nil {
 		t.Fatal(err)

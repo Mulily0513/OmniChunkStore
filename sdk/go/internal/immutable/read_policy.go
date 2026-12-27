@@ -13,13 +13,37 @@ import (
 	"omnistorage/sdk/go/internal/transport"
 )
 
+type ReplicaAttempt uint8
+
+const (
+	ReplicaInitial ReplicaAttempt = iota
+	ReplicaBackup
+	ReplicaFailover
+	ReplicaAttemptCount
+)
+
 type ReadPolicy struct {
-	sequence uint64
+	sequence  uint64
+	OnAttempt func(ReplicaAttempt)
 }
 
 var readSeed = uint64(time.Now().UnixNano())
 
 func NewReadPolicy() ReadPolicy { return ReadPolicy{sequence: atomic.AddUint64(&readSeed, 1)} }
+
+func (policy *ReadPolicy) observeAttempt(sent int, backup bool) {
+	if policy.OnAttempt == nil {
+		return
+	}
+	switch {
+	case backup:
+		policy.OnAttempt(ReplicaBackup)
+	case sent == 1:
+		policy.OnAttempt(ReplicaInitial)
+	default:
+		policy.OnAttempt(ReplicaFailover)
+	}
+}
 
 func (policy *ReadPolicy) FirstReply(ctx context.Context, targets []routing.Target, tracker *health.Tracker, length uint64,
 	call func(context.Context, routing.Target) error) (int, error) {
@@ -27,13 +51,13 @@ func (policy *ReadPolicy) FirstReply(ctx context.Context, targets []routing.Targ
 		return 0, err
 	}
 	policy.Rank(targets, tracker, time.Now())
-	_, retries, err := readSequential(ctx, targets, tracker, length, 0, 0, nil, func(ctx context.Context, target routing.Target) (ReadResult, error) {
+	_, retries, err := policy.readSequential(ctx, targets, tracker, length, 0, 0, nil, func(ctx context.Context, target routing.Target) (ReadResult, error) {
 		return nil, call(ctx, target)
 	})
 	return retries, err
 }
 
-func readSequential(ctx context.Context, targets []routing.Target, tracker *health.Tracker, length uint64,
+func (policy *ReadPolicy) readSequential(ctx context.Context, targets []routing.Target, tracker *health.Tracker, length uint64,
 	seen uint64, sent int, failed error, call func(context.Context, routing.Target) (ReadResult, error)) (ReadResult, int, error) {
 	var skipped routing.Target
 	skippedCount := 0
@@ -54,6 +78,7 @@ func readSequential(ctx context.Context, targets []routing.Target, tracker *heal
 		}
 		sent++
 		reply, err := call(ctx, target)
+		policy.observeAttempt(sent, false)
 		request.Finish(time.Now(), HealthOutcome(ctx, err))
 		if err == nil {
 			return reply, retryCount(sent), nil
@@ -67,6 +92,7 @@ func readSequential(ctx context.Context, targets []routing.Target, tracker *heal
 		if request, admitted := tracker.Begin(skipped.OSDID, health.Read, length, time.Now(), true); admitted {
 			sent++
 			reply, err := call(ctx, skipped)
+			policy.observeAttempt(sent, false)
 			request.Finish(time.Now(), HealthOutcome(ctx, err))
 			if err == nil {
 				return reply, retryCount(sent), nil

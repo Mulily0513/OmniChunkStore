@@ -56,6 +56,13 @@ fallback per isolated OSD. Skipped replicas cannot prove global absence.
 Inactive health entries expire without a periodic background worker. Health
 does not remove any member from the write fan-out or change the 3/3 ACK rule.
 
+`omnistore_sdk_replica_read_attempts_total{role}` counts admitted replica
+Read and Stat attempts. `initial` is the first admitted target for a placement
+snapshot; `backup` is speculative work; `failover` is a subsequent serial
+attempt after failure. Health-skipped candidates, EC fragment requests, and
+retries within one transport call are not counted. The three fixed roles do
+not add per-OSD or per-ChunkID time series.
+
 Verified in personal WSL: all Go SDK tests and race tests for `internal/health`
 and `internal/immutable`. No cluster or hardware performance claim is made here.
 
