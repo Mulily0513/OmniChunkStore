@@ -121,6 +121,24 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveRDMAReadAfterOSDRestar
 4. 使用相同配置、磁盘、地址和端口重启 OSD 1，不运行 `mkfs`。确认节点重新注册后，创建 `peer-restarted`。
 5. 以测试实际运行且 `PASS` 为准。测试会拒绝端点变化，直接从重启的 OSD 比对完整 payload，然后删除测试 Chunk。
 
+### 可选：RDMA 3/2 COMMIT 响应丢失
+
+在独立的三 OSD Immutable 3/2 Pool 中，使用当前源码重新构建的
+`libomnistore_rdma_native`，确保测试进程加载的是该版本：
+
+```bash
+cd sdk/go
+OMNISTORE_IMMUTABLE_TEST_MONITOR=127.0.0.1:3333 \
+OMNISTORE_IMMUTABLE_TEST_POOL=1 OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma \
+OMNISTORE_QUORUM_TEST_DROP_COMMIT_ACK=1 \
+go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveQuorumLostRDMACommitACK$' -timeout 65s
+```
+
+测试通过真实 RDMA 向 OSD 提交；收到第一条成功 `OWNED_COMMIT` 响应后，
+在 Go 传输边界向 SDK 返回结果不明。测试分别检查禁止重试时不返回引用、
+允许重试时发布新 ID、直接读回被丢弃 ACK 对应的已提交字节，以及幂等回收
+与迟到重放防复活。它不模拟链路层丢包或丢失 RDMA completion。
+
 Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变更。恢复测试保留
 原数据卷并让原节点返回，不将这些尚未实现的能力算作通过。
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。

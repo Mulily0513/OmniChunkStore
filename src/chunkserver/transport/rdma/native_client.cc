@@ -229,7 +229,9 @@ static int call_with_payload(omni_rdma_client* client, const char* address, uint
         if (payload) {
             using chunk_request = osd::native_chunk_request;
             const auto* write = dynamic_cast<const chunk_request*>(task->input.get());
-            if (!write || (write->operation() != chunk_request::PUT && write->operation() != chunk_request::PREPARE) ||
+            if (!write || (write->operation() != chunk_request::PUT && write->operation() != chunk_request::PREPARE &&
+                           write->operation() != chunk_request::OWNED_PUT &&
+                           write->operation() != chunk_request::OWNED_PREPARE) ||
                 payload->pool != client->payloads ||
                 !task->controller.attach_request_bytes(*write, chunk_request::kDataFieldNumber, payload->bytes, payload->size))
                 return OMNI_RDMA_INVALID;

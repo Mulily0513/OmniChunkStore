@@ -399,6 +399,17 @@ This verifies same-endpoint reconnect and intact-disk recovery, not an RDMA
 write or COMMIT response-loss case. The opt-in test and barrier procedure are
 documented in [the robustness guide](../../tests/robustness/README.md).
 
+On the same Soft-RoCE and file-backed io_uring backend, the separate
+`TestLiveQuorumLostRDMACommitACK` passed with a 3/2 pool and a freshly built
+native library. The native send guard now accepts registered buffers for
+`OWNED_PREPARE` and `OWNED_PUT`, without changing buffer ownership or frame
+layout. Two replicas returned successful COMMITs for each initial attempt.
+Suppressing one response at the Go transport boundary yielded no reference
+without retry, and a new ChunkID and write intent with retry. The test read
+the original bytes from the OSD whose ACK was suppressed, verified idempotent
+reclaim and rejected stale replay, then confirmed the new ID still read back.
+This verifies SDK behavior against real durable replies, not wire-level loss.
+
 `TestLiveMutableCachedLeaderFailover` passed on `996587fa` using three OSDs
 with TCP and file-backed SPDK io_uring in WSL. After killing the cached Leader,
 the client read the previously acknowledged bytes, appended data through the
