@@ -217,8 +217,7 @@ the target layout. A staged transition asks only its source OSDs to seal via
 the fenced management desired-state snapshot. The OSD uses the existing
 shard route and checks the ordered members before sealing. Only a durable
 seal reports its epoch; an ordinary fault freeze is not evidence. The
-transition starter remains internal pending migrated-data repair and
-end-to-end validation.
+transition starter remains internal pending end-to-end validation.
 
 The sealed source can stream one record at a time on its owner shard. The
 scan retains source-epoch records and certificates, including prepared EC
@@ -341,8 +340,15 @@ same selection after restart. The final target activation acknowledgement
 atomically advances the epoch and ordered layout in fenced etcd, updates
 the PG and pool map versions, and removes the completed transition. A stale
 Monitor cannot publish; a retry after failover resumes from durable evidence.
-Ordinary repair of migrated payloads still needs a proof-aware path, so the
-migration starter remains internal.
+Activated PGs index migrated data for the existing bounded repair scan. A
+replica verifies the local payload before sending it; EC repair reconstructs
+and checks the whole-chunk identity before writing the destination slot.
+Migrated repair uses the target's durable completion digest, not a newly
+minted write certificate. The receiver compares that digest to its own under
+the existing trusted OSD RPC boundary, checks epoch, identity and checksum,
+and serializes the write with delete and reclaim. The digest is a placement
+fence, not a per-chunk attestation or a replacement for transport security.
+Repaired records recover as `MIGRATED` only under the activated configuration.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

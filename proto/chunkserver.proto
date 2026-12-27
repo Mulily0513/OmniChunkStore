@@ -138,6 +138,7 @@ message native_chunk_request {
     ec_fragment fragment = 13;
     uint32 ec_access_version = 14;
     bytes attempt_id = 15;
+    bytes migration_proof = 16;
 }
 
 message native_chunk_reply {

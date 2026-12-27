@@ -151,6 +151,7 @@ struct pg::ec_repair : std::enable_shared_from_this<pg::ec_repair> {
         request.set_crc32c_le(size ? checksum::encode(std::string_view(payload.data(), size)) : std::string{});
         *request.mutable_fragment() = anchor.fragment();
         request.mutable_fragment()->set_slot(target);
+        if (anchor.state() == osd::immutable_record::MIGRATED) request.set_migration_proof(owner->_migration_proof);
         request.mutable_prepared_osds()->Swap(anchor.mutable_prepared_osds());
         auto call = std::make_unique<repair_rpc>(channels[target], std::move(request),
             [self = shared_from_this()](int result) { self->finish(result); });
@@ -221,7 +222,8 @@ void pg::repair_ec_peer(repair_channels channels, uint64_t pool, uint64_t pg_id,
 void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint64_t pool, uint64_t pg_id,
                      ChunkID id, int peer, completion done) {
     if (fenced() || _repair_active) return done(-EAGAIN);
-    if (!channel || peer == _node || !quorum() || std::find(members().begin(), members().end(), peer) == members().end())
+    if (!channel || peer == _node || erasure() || !repairs() ||
+        std::find(members().begin(), members().end(), peer) == members().end())
         return done(-EINVAL);
     if (!_committed.contains(id)) return done(-ENOENT);
 
@@ -232,7 +234,7 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
         self->finish_stop();
     };
     request probe;
-    probe.set_operation(request::STAT);
+    probe.set_operation(activated() ? request::VERIFY_FRAGMENT : request::STAT);
     probe.set_pool_id(pool);
     probe.set_pg_id(pg_id);
     probe.set_epoch(_config.epoch());
@@ -240,8 +242,8 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
     probe.set_target_osd(peer);
     auto* stat = new repair_rpc(channel, probe,
       [self = shared_from_this(), channel, probe, finish = std::move(finish)](int rc) mutable {
-          if (rc != -ENOENT) return finish(rc);
-          observability::begin_repair(false, false);
+          if (rc != -ENOENT && !(self->activated() && rc == -EILSEQ)) return finish(rc);
+          observability::begin_repair(false, rc == -EILSEQ);
           self->read_repair_source(probe.chunk_id(),
             [self, channel, probe, done = std::move(finish), started = repair_clock::now()]
             (int result, osd::immutable_record value, dma_buffer payload) mutable {
@@ -258,6 +260,7 @@ void pg::repair_peer(std::shared_ptr<google::protobuf::RpcChannel> channel, uint
                 }
                 probe.set_length(value.size());
                 probe.set_crc32c_le(std::move(*value.mutable_crc32c_le()));
+                if (value.state() == osd::immutable_record::MIGRATED) probe.set_migration_proof(self->_migration_proof);
                 probe.mutable_prepared_osds()->Swap(value.mutable_prepared_osds());
                 auto rpc = std::make_unique<repair_rpc>(channel, std::move(probe), std::move(finish));
                 if (value.size()) {

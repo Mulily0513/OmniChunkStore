@@ -112,7 +112,10 @@ void pg::activate_staged(const osd::immutable_config& source, std::string_view p
     if (rc) return done(rc);
     _config_sync = config_sync::flushing;
     sync_config_blob([self = shared_from_this(), next = std::move(next), done = std::move(done)](int rc) mutable {
-        if (!rc) self->_config = std::move(next);
+        if (!rc) {
+            self->_config = std::move(next);
+            self->index_repair_records();
+        }
         self->_config_sync = config_sync::durable;
         done(rc ? rc : (self->_frozen ? -ESHUTDOWN : 0));
         self->finish_stop();

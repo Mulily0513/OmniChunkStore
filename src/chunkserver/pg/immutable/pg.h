@@ -105,7 +105,7 @@ public:
         if (erasure()) return ::pg::ec_policy(_config.erasure().data(), _config.erasure().parity());
         return quorum() ? ::pg::storage_policy::immutable_quorum : ::pg::storage_policy::immutable_all;
     }
-    bool repairs() const { return quorum() || erasure(); }
+    bool repairs() const { return quorum() || erasure() || (activated() && members().size() > 1); }
     bool repair_step(connect_cache&, uint64_t pool, uint64_t pg_id, completion);
     void repair_peer(std::shared_ptr<google::protobuf::RpcChannel>, uint64_t pool, uint64_t pg_id,
                      ChunkID id, int peer, completion);
@@ -151,6 +151,7 @@ private:
     void finish_seal();
     void finish_retirement();
     void sync_config_blob(completion);
+    void index_repair_records();
     bool sealed() const { return (_config.format() & sealed_config_bit) != 0; }
     bool staging() const { return (_config.format() & staging_config_bit) != 0; }
     bool activated() const { return (_config.format() & activated_config_bit) != 0; }

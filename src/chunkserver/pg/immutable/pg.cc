@@ -69,6 +69,10 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     _objects.load(std::move(objects));
     if (erasure())
         _fragment_slot = std::find(members().begin(), members().end(), _node) - members().begin();
+    index_repair_records();
+}
+
+void pg::index_repair_records() {
     if (!fenced() && repairs()) {
         _objects.visit_names([this](const std::string& key) {
             if (key.size() != sizeof(ChunkID)) return 0;
@@ -76,7 +80,8 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
             std::memcpy(&id, key.data(), sizeof(id));
             id = be64toh(id);
             osd::immutable_record value;
-            if (!live_record(key, _config.epoch(), &value, id) && value.state() == osd::immutable_record::COMMITTED)
+            if (!live_record(key, _config.epoch(), &value, id) &&
+                (value.state() == osd::immutable_record::COMMITTED || value.state() == osd::immutable_record::MIGRATED))
                 _committed.insert(id);
             return 0;
         });
@@ -176,7 +181,7 @@ int pg::record(const std::string& name, osd::immutable_record* out, ChunkID id) 
     if (rc) return rc;
     const auto result = decode_native_record(value, _config.epoch(), id, out, record_format());
     if (result) return result;
-    if (out->state() == osd::immutable_record::MIGRATED) return -EILSEQ;
+    if (out->state() == osd::immutable_record::MIGRATED && (!activated() || _migration_proof.empty())) return -EILSEQ;
     if (out->state() == osd::immutable_record::COMMITTED &&
         !valid_certificate(out->prepared_osds(), members(), certificate_size())) return -EILSEQ;
     if (erasure() && out->state() != osd::immutable_record::DELETED &&
@@ -197,7 +202,8 @@ void pg::persist(const std::string& name, const osd::immutable_record& record, c
       [self = shared_from_this(), id = record.chunk_id(), state = record.state(), done = std::move(done)](int rc) {
           if (rc) self->freeze();
           else if (self->repairs()) {
-              if (state == osd::immutable_record::COMMITTED) self->_committed.insert(id);
+              if (state == osd::immutable_record::COMMITTED || state == osd::immutable_record::MIGRATED)
+                  self->_committed.insert(id);
               else if (state == osd::immutable_record::DELETED) self->_committed.erase(id);
           }
           done(rc);
@@ -254,11 +260,14 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
     const auto id = request.chunk_id();
     using operation = osd::native_chunk_request;
     const bool repair = op == operation::REPAIR;
+    const bool migrated_repair = repair && !request.migration_proof().empty();
     const bool prepare = repair || op == operation::PREPARE;
     const auto bytes = external ? std::string_view(external->data.get(), external->size) : std::string_view(request.data());
-    if (repair && (bytes.size() != request.length() ||
-        !valid_certificate(request.prepared_osds(), members(), certificate_size())))
-        return done(-EINVAL);
+    if (repair && bytes.size() != request.length()) return done(-EINVAL);
+    if (migrated_repair) {
+        if (!activated() || request.migration_proof() != _migration_proof) return done(-ESTALE);
+        if (request.prepared_osds_size()) return done(-EINVAL);
+    } else if (repair && !valid_certificate(request.prepared_osds(), members(), certificate_size())) return done(-EINVAL);
     osd::immutable_record value;
     const auto rc = record(name, &value, id);
     if (!rc) {
@@ -268,8 +277,8 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
             (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
         if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
         if (!repair) return done(0);
-        if (value.state() == osd::immutable_record::MIGRATED) return done(-ENOTSUP);
-        if (!erasure()) return commit_native(name, request, std::move(done));
+        if (migrated_repair != (value.state() == osd::immutable_record::MIGRATED)) return done(-ESTALE);
+        if (!migrated_repair && !erasure()) return commit_native(name, request, std::move(done));
     } else if (rc == -ENODATA) {
         std::string_view owner;
         const auto ownership = _objects.get_xattr(name, "staging_id", owner);
@@ -282,9 +291,9 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
     value.set_epoch(_config.epoch());
     value.set_chunk_id(id);
     value.set_format(record_format() + (request.attempt_id().empty() ? 0 : owned_record_format_offset));
-    value.set_state(repair ? osd::immutable_record::COMMITTED :
+    value.set_state(migrated_repair ? osd::immutable_record::MIGRATED : repair ? osd::immutable_record::COMMITTED :
                     prepare ? osd::immutable_record::PREPARED : osd::immutable_record::LIVE);
-    if (repair) {
+    if (repair && !migrated_repair) {
         *value.mutable_prepared_osds() = request.prepared_osds();
         std::sort(value.mutable_prepared_osds()->begin(), value.mutable_prepared_osds()->end());
     }
@@ -654,6 +663,7 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
         (!writes_payload && !request->data().empty()) ||
         (!writes_payload && op != operation::COMMIT && !request->crc32c_le().empty()) ||
         (!supplies_certificate && request->prepared_osds_size()) ||
+        (op != operation::REPAIR && !request->migration_proof().empty()) ||
         (op != operation::READ && request->offset()) ||
         (op != operation::READ && !supplies_certificate && request->length())) return finish(-EINVAL);
     if (const auto rc = status(request->epoch())) return finish(rc);
@@ -662,8 +672,9 @@ void pg::native(const osd::native_chunk_request* request, osd::native_chunk_repl
     const bool access = op == operation::READ || op == operation::STAT || op == operation::DELETE || op == operation::RECLAIM || verify_only;
     if (request->ec_access_version() != (erasure() && access ? _config.erasure().version() : 0))
         return finish(-ENOTSUP);
-    if (((quorum() || erasure()) && op == operation::PUT) || (verify_only && !erasure()) ||
-        (!quorum() && !erasure() && (op == operation::PREPARE || supplies_certificate)))
+    if (((quorum() || erasure()) && op == operation::PUT) || (verify_only && !erasure() && !activated()) ||
+        (!quorum() && !erasure() && (op == operation::PREPARE || op == operation::COMMIT ||
+          (op == operation::REPAIR && request->migration_proof().empty()))))
         return finish(-ENOTSUP);
     if (fragment_write && !accepts_fragment(request->fragment(), op == operation::COMMIT ? request->length() :
         external ? external->size : request->data().size())) return finish(-EINVAL);

@@ -1080,7 +1080,7 @@ struct fixture {
         });
     }
 
-    void verify_activated_target(std::shared_ptr<immutable::pg> target) {
+    void verify_activated_target(std::shared_ptr<immutable::pg> target, spdk_blob* config) {
         using operation = osd::native_chunk_request;
         check(!target->status(2) && target->status(1) == -EAGAIN, "recovered target serves only its activated epoch");
         const std::array<int32_t, 1> members{1};
@@ -1106,6 +1106,36 @@ struct fixture {
         osd::native_chunk_reply reply;
         target->native(&stat, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
         check(reply.state() == -ENOENT, "migrated tombstone is not readable after activation", reply.state());
+        if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_REPAIR")) {
+            const void* proof{};
+            size_t proof_size{};
+            check(!spdk_blob_get_xattr_value(config, "immutable_migration_complete_v1", &proof, &proof_size) &&
+                  proof && proof_size == 32, "read durable target activation proof");
+            native_request = stat;
+            native_request.set_operation(operation::REPAIR);
+            expected_data = "drained before sealing";
+            native_request.set_data(expected_data);
+            native_request.set_length(expected_data.size());
+            native_request.set_crc32c_le(encode(expected_data));
+            native_request.set_migration_proof(proof, proof_size);
+            target->native(&native_request, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+            check(reply.state() == -ESTALE, "migrated repair cannot resurrect a tombstone", reply.state());
+            native_request.set_chunk_id(1);
+            native_request.set_migration_proof(std::string(32, 'x'));
+            target->native(&native_request, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+            check(reply.state() == -ESTALE, "migrated repair rejects different activation proof", reply.state());
+            native_request.set_migration_proof(proof, proof_size);
+            native_request.set_epoch(1);
+            target->native(&native_request, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+            check(reply.state() == -EAGAIN, "migrated repair rejects stale epoch", reply.state());
+            native_request.set_epoch(2);
+            native_reply.Clear();
+            return target->native(&native_request, &native_reply, google::protobuf::NewCallback(
+                +[](fixture* self, std::shared_ptr<immutable::pg>) {
+                    check(!self->native_reply.state(), "migrated repair durably rewrites verified bytes", self->native_reply.state());
+                    std::_Exit(42);
+                }, this, target), nullptr);
+        }
         native_request.Clear();
         native_request.set_operation(operation::READ);
         native_request.set_epoch(2);
@@ -1587,7 +1617,7 @@ void start_restore_test(fixture& test) {
                                             test.payload_pool, &staged, 2);
                 check(!result, "reopen durable target after completed replay", result);
                 if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_ACTIVATION"))
-                    return test.verify_activated_target(std::move(staged));
+                    return test.verify_activated_target(std::move(staged), state->staged_config);
                 test.require_staging(staged);
                 return test.verify_staged_restore(std::move(staged));
             }
