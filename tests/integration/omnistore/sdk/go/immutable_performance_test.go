@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	omnistore "omnistorage/sdk/go"
 )
 
@@ -136,6 +137,14 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 	cfg := omnistore.Config{Monitors: immutableMonitors(), DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20,
 		BackupRead: omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
+	var registry *prometheus.Registry
+	if os.Getenv("OMNISTORE_IMMUTABLE_PERF_TCP_WIRE") == "1" {
+		if cfg.DataTransport != "tcp" || hedgeBudget != 0 {
+			t.Fatal("TCP_WIRE requires explicit TCP and disabled Backup Read (no outstanding speculative replies at measurement boundaries)")
+		}
+		registry = prometheus.NewRegistry()
+		cfg.MetricsRegisterer = registry
+	}
 	client, err := omnistore.NewNative(cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -205,11 +214,55 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 					if warmup > 0 {
 						run(warmup, false)
 					}
+					wireOperation := "native_read"
+					if workload.write {
+						wireOperation = "native_put"
+					}
+					beforeSent, beforeReceived := perfTCPWire(t, registry, wireOperation)
 					run(duration, true)
+					if registry != nil {
+						afterSent, afterReceived := perfTCPWire(t, registry, wireOperation)
+						t.Logf("tcp_data_rpc_request_bytes=%.0f tcp_data_rpc_response_bytes=%.0f",
+							afterSent-beforeSent, afterReceived-beforeReceived)
+					}
 				})
 			}
 		}
 	}
+}
+
+func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) (sent, received float64) {
+	t.Helper()
+	if registry == nil {
+		return 0, 0
+	}
+	families, err := registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, family := range families {
+		if family.GetName() != "omnistore_sdk_tcp_wire_bytes_total" {
+			continue
+		}
+		for _, metric := range family.Metric {
+			var matches bool
+			var direction string
+			for _, label := range metric.Label {
+				switch label.GetName() {
+				case "operation":
+					matches = label.GetValue() == operation
+				case "direction":
+					direction = label.GetValue()
+				}
+			}
+			if matches && direction == "request" {
+				sent = metric.GetCounter().GetValue()
+			} else if matches && direction == "response" {
+				received = metric.GetCounter().GetValue()
+			}
+		}
+	}
+	return sent, received
 }
 
 func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,

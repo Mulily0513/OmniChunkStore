@@ -118,6 +118,9 @@ func newClient(cfg Config) (*client, error) {
 		}
 	}
 	if tcp != nil {
+		if metrics != nil {
+			tcp.SetWireObserver(metrics.observeTCPWire)
+		}
 		tcp.SetStageObserver(func(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {
 			if metrics != nil {
 				metrics.observeStageDuration(operation, "transport_"+stage, elapsed, err)

@@ -118,6 +118,7 @@ type Client struct {
 	closed      bool
 	poolSize    int
 	observe     StageObserver
+	observeWire func(operation string, sent, received int64)
 	wireBuffers chan *gogoproto.Buffer
 }
 
@@ -145,6 +146,10 @@ func (c *Client) SetStageObserver(observer StageObserver) {
 	if c != nil {
 		c.observe = observer
 	}
+}
+
+func (c *Client) SetWireObserver(observer func(operation string, sent, received int64)) {
+	c.observeWire = observer
 }
 
 func (c *Client) observeStage(operation, stage string, objectBytes uint64, elapsed time.Duration, err error) {

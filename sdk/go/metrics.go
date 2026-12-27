@@ -30,6 +30,7 @@ type sdkMetrics struct {
 	stageDuration       *prometheus.HistogramVec
 	objectStageDuration *prometheus.HistogramVec
 	bytes               *prometheus.CounterVec
+	tcpWireBytes        *prometheus.CounterVec
 	requestSize         *prometheus.HistogramVec
 	retries             *prometheus.CounterVec
 	backupLaunched      prometheus.Counter
@@ -111,7 +112,13 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 			Namespace: "omnistore",
 			Subsystem: "sdk",
 			Name:      "bytes_total",
-			Help:      "Bytes transferred by OmniStore SDK operations.",
+			Help:      "Logical request and response bytes at the OmniStore SDK operation boundary.",
+		}, []string{"operation", "direction"}),
+		tcpWireBytes: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "omnistore",
+			Subsystem: "sdk",
+			Name:      "tcp_wire_bytes_total",
+			Help:      "Data RPC frame bytes written to or read from TCP sockets, including partial I/O; excludes TCP/IP headers and retransmissions.",
 		}, []string{"operation", "direction"}),
 		requestSize: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Namespace: "omnistore",
@@ -145,12 +152,21 @@ func newSDKMetrics(registerer prometheus.Registerer) (*sdkMetrics, error) {
 	}, []string{"event"})
 	m.backupLaunched = backup.WithLabelValues("launched")
 	m.backupWon = backup.WithLabelValues("won")
-	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.requestSize, m.retries, backup} {
+	for _, collector := range []prometheus.Collector{payloadOps, payloadBytes, m.requests, m.duration, m.stageDuration, m.objectStageDuration, m.bytes, m.tcpWireBytes, m.requestSize, m.retries, backup} {
 		if err := registerer.Register(collector); err != nil {
 			return nil, fmt.Errorf("register SDK metric: %w", err)
 		}
 	}
 	return m, nil
+}
+
+func (m *sdkMetrics) observeTCPWire(operation string, sent, received int64) {
+	if sent > 0 {
+		m.tcpWireBytes.WithLabelValues(operation, "request").Add(float64(sent))
+	}
+	if received > 0 {
+		m.tcpWireBytes.WithLabelValues(operation, "response").Add(float64(received))
+	}
 }
 
 func (m *sdkMetrics) observePayloadPath(stage int, bytes int) {

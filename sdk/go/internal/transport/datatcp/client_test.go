@@ -256,6 +256,53 @@ func TestCallProtoRoundTripWithChunkServerFrame(t *testing.T) {
 	}
 }
 
+func TestNativeWireBytesIncludePartialResponse(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverDone := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		defer conn.Close()
+		seq, _, _, _, err := readProtoFrameForTest(conn)
+		if err != nil {
+			serverDone <- err
+			return
+		}
+		var frame bytes.Buffer
+		err = writeProtoFrameForTest(&frame, seq, &datapb.NativeChunkReply{Data: []byte("reply")})
+		if err == nil {
+			_, err = conn.Write(frame.Bytes()[:protobufRPCHeaderSize+2])
+		}
+		serverDone <- err
+	}()
+	client := New(time.Second, time.Second, 1)
+	defer client.Close()
+	const service, method = "osd.rpc_service_osd", "process_native_chunk"
+	request := &datapb.NativeChunkRequest{Operation: datapb.NativeChunkRequest_READ, Length: 4096}
+	wantSent := int64(protobufRPCHeaderSize + len(service) + len(method) + gogoproto.Size(request))
+	observed := 0
+	client.SetWireObserver(func(operation string, sent, received int64) {
+		observed++
+		if operation != "native_read" || sent != wantSent || received != protobufRPCHeaderSize+2 {
+			t.Errorf("wire observation: operation=%s sent=%d (want %d) received=%d", operation, sent, wantSent, received)
+		}
+	})
+	err = client.CallProto(context.Background(), listener.Addr().String(), service, method, request, &datapb.NativeChunkReply{})
+	if !errors.Is(err, transport.ErrUnknownOutcome) || !errors.Is(err, io.ErrUnexpectedEOF) || observed != 1 {
+		t.Fatalf("partial response must produce one observation and an ambiguous error: observed=%d err=%v", observed, err)
+	}
+	if err := <-serverDone; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestRPCMetricOperationIsBounded(t *testing.T) {
 	for method, want := range map[string]string{
 		"process_read": "read", "process_write": "write",
@@ -430,7 +477,7 @@ func readProtoFrameForTest(conn net.Conn) (uint64, string, string, []byte, error
 	return seq, string(service), string(method), body, nil
 }
 
-func writeProtoFrameForTest(conn net.Conn, seq uint64, message gogoproto.Message) error {
+func writeProtoFrameForTest(conn io.Writer, seq uint64, message gogoproto.Message) error {
 	body, err := gogoproto.Marshal(message)
 	if err != nil {
 		return err

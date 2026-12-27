@@ -11,6 +11,7 @@ import (
 
 	gogoproto "github.com/gogo/protobuf/proto"
 
+	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/transport"
 )
 
@@ -69,6 +70,26 @@ func rpcObjectBytes(method string, request gogoproto.Message) uint64 {
 		}
 	}
 	return 0
+}
+
+func wireOperation(method string, request gogoproto.Message) string {
+	if method != "process_native_chunk" {
+		return rpcOperation(method)
+	}
+	native, ok := request.(*datapb.NativeChunkRequest)
+	if !ok {
+		return "other"
+	}
+	switch native.GetOperation() {
+	case datapb.NativeChunkRequest_READ:
+		return "native_read"
+	case datapb.NativeChunkRequest_PUT, datapb.NativeChunkRequest_OWNED_PUT,
+		datapb.NativeChunkRequest_PREPARE, datapb.NativeChunkRequest_OWNED_PREPARE,
+		datapb.NativeChunkRequest_COMMIT, datapb.NativeChunkRequest_OWNED_COMMIT:
+		return "native_put"
+	default:
+		return "native_control"
+	}
 }
 
 func (e *ProtoRPCError) Error() string {
@@ -168,14 +189,21 @@ func (c *Client) CallProto(
 	// the large protobuf body into another contiguous buffer.
 	frame := net.Buffers{header, []byte(service), []byte(method), body}
 	reusable = false
-	if _, err := frame.WriteTo(conn); err != nil {
+	sent, err := frame.WriteTo(conn)
+	var received int64
+	if observe := c.observeWire; observe != nil {
+		defer func() { observe(wireOperation(method, request), sent, received) }()
+	}
+	if err != nil {
 		c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), err)
 		return &transport.UnknownOutcomeError{Cause: err}
 	}
 	c.observeStage(operation, "request_write", objectBytes, time.Since(requestWriteStarted), nil)
 
 	responseReadStarted := time.Now()
-	if _, err := io.ReadFull(conn, header); err != nil {
+	headerBytes, err := io.ReadFull(conn, header)
+	received = int64(headerBytes)
+	if err != nil {
 		if err == io.EOF {
 			pool.discardIdle()
 		}
@@ -206,7 +234,9 @@ func (c *Client) CallProto(
 	}
 	buffer.SetBuf(responseBody)
 	bodyReadStarted := time.Now()
-	if _, err := io.ReadFull(conn, responseBody); err != nil {
+	bodyBytes, err := io.ReadFull(conn, responseBody)
+	received += int64(bodyBytes)
+	if err != nil {
 		c.observeStage(operation, "response_body_read", objectBytes, time.Since(bodyReadStarted), err)
 		c.observeStage(operation, "response_read", objectBytes, time.Since(responseReadStarted), err)
 		return &transport.UnknownOutcomeError{Cause: err}

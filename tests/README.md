@@ -242,6 +242,23 @@ go test -mod=readonly -count=1 -tags integration -v \
 `OMNISTORE_IMMUTABLE_PERF_OSD_PIDS` 仅在同一 PID 命名空间统计 OSD CPU 时间。
 P99.9 至少需要每个子测试 10,000 个有效样本；短跑只用于检查矩阵和量级。
 
+显式 TCP 且关闭 Backup Read 时，可追加 `OMNISTORE_IMMUTABLE_PERF_TCP_WIRE=1`。
+它使用 `omnistore_sdk_tcp_wire_bytes_total` 的前后差值，记录实际进出 SDK TCP
+socket 的数据 RPC 帧字节数（包含 Protobuf、帧头及已发生的部分 I/O）。读统计
+`native_read`，写统计 `native_put`（包括 PREPARE/COMMIT），不计删数据的清理、
+其他控制 RPC、SDK 之外的后台修复、TCP/IP 头或重传；不是网卡流量或磁盘放大。
+逻辑分母为成功操作数乘以单次逻辑字节数。指标启用会产生观测开销，应与默认
+未启用指标的吞吐结果分开看。
+
+WSL 三副本 3/3、TCP + SPDK io_uring 短跑（`tcp-wire.qPikfx/run.log`），每项
+128 次、并发 1，按（请求帧 + 响应帧）除以逻辑字节数：
+
+| 操作 | 逻辑字节 | TCP 请求帧字节 | TCP 响应帧字节 | 帧放大 |
+| --- | ---: | ---: | ---: | ---: |
+| 4 KiB 随机读 | 524288 | 12354 | 528768 | 1.03211× |
+| 4 MiB 顺序读 | 536870912 | 12032 | 536875648 | 1.00003× |
+| 4 MiB Write Once | 536870912 | 1610846574 | 12288 | 3.00053× |
+
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
 并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：

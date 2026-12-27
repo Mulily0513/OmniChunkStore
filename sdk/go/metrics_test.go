@@ -74,6 +74,7 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 	metrics.observe("write", time.Now().Add(-time.Millisecond), 2048, 0, 0, errors.New("write failed"))
 	metrics.observeStage("read", "placement", time.Now().Add(-time.Millisecond), nil)
 	metrics.observeStageDuration("read", "transport_pool_wait", 10*time.Microsecond, nil)
+	metrics.observeTCPWire("native_read", 78, 4128)
 
 	families, err := registry.Gather()
 	if err != nil {
@@ -85,11 +86,17 @@ func TestSDKMetricsAreOptionalAndBounded(t *testing.T) {
 		"omnistore_sdk_request_size_bytes":       false,
 		"omnistore_sdk_stage_duration_seconds":   false,
 		"omnistore_sdk_bytes_total":              false,
+		"omnistore_sdk_tcp_wire_bytes_total":     false,
 		"omnistore_sdk_retries_total":            false,
 	}
 	for _, family := range families {
 		if _, ok := want[family.GetName()]; ok {
 			want[family.GetName()] = true
+		}
+		if family.GetName() == "omnistore_sdk_tcp_wire_bytes_total" {
+			if len(family.Metric) != 2 || family.Metric[0].GetCounter().GetValue() != 78 || family.Metric[1].GetCounter().GetValue() != 4128 {
+				t.Errorf("unexpected TCP wire byte counters: %v", family.Metric)
+			}
 		}
 		if family.GetName() == "omnistore_sdk_request_size_bytes" {
 			for _, metric := range family.Metric {
