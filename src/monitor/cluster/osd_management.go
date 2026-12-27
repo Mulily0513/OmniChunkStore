@@ -125,7 +125,20 @@ func (c *Cluster) DesiredOSDState(ctx context.Context, config *settings.Manager,
 			pool := c.pools.pools[PoolID(poolID)]
 			for _, info := range layout.Pi {
 				pg := pool.PoolPgMap.PgMap[strconv.FormatInt(int64(info.Pgid), 10)]
-				info.SealSource = pg.ImmutableTransition != nil && listContain(pg.OsdList, int(id))
+				transition := pg.ImmutableTransition
+				info.SealSource = transition != nil && listContain(pg.OsdList, int(id))
+				if transition == nil || len(transition.Permit) != migrationPermitSize ||
+					(!info.SealSource && !listContain(transition.Targets, int(id))) {
+					continue
+				}
+				work := &msg.ImmutableMigrationWork{
+					TargetEpoch: info.PlacementEpoch + 1,
+					Permit:      append([]byte(nil), transition.Permit...),
+				}
+				for _, member := range transition.Targets {
+					work.TargetMembers = append(work.TargetMembers, int32(member))
+				}
+				info.MigrationWork = work
 			}
 		}
 		c.pools.RwMutex.RUnlock()

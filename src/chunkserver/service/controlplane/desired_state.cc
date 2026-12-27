@@ -229,6 +229,24 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
         return;
     }
     const bool current_member = has_member(info.osdid(), _id);
+    if (info.has_migration_work()) {
+        const auto& work = info.migration_work();
+        const auto& targets = work.target_members();
+        const auto epoch = info.placement_epoch();
+        if (!immutable || !epoch || work.target_epoch() <= epoch || work.target_epoch() - epoch != 1 ||
+            work.permit().size() != 32 || targets.size() != info.osdid_size() ||
+            std::any_of(targets.begin(), targets.end(), [](int id) { return id <= 0; }) ||
+            std::set<int>(targets.begin(), targets.end()).size() != static_cast<size_t>(targets.size()) ||
+            std::equal(targets.begin(), targets.end(), info.osdid().begin(), info.osdid().end()) ||
+            (current_member ? !info.seal_source() : !has_member(targets, _id))) {
+            _pools.at(pool).failed = true;
+            return;
+        }
+        if (!current_member) {
+            _pools.at(pool).failed = true;
+            return;
+        }
+    }
     if (info.seal_source()) {
         if (!immutable || !current_member) {
             _pools.at(pool).failed = true;
@@ -317,10 +335,16 @@ void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_
         _pools.at(pool).failed = true;
         return;
     }
-    if (_observed_pgs.at({pool, pg}).sealed_epoch == epoch) return;
+    if (!info.has_migration_work() && _observed_pgs.at({pool, pg}).sealed_epoch == epoch) return;
+    std::optional<::pg::migration_grant> grant;
+    if (info.has_migration_work()) {
+        const auto& work = info.migration_work();
+        grant = ::pg::migration_grant{work.target_epoch(), {work.target_members().begin(), work.target_members().end()},
+                                       work.permit()};
+    }
     ++_pools.at(pool).pending;
     ++_pg_operations;
-    _pm->seal_immutable(pool, pg, shard, epoch, {info.osdid().begin(), info.osdid().end()},
+    _pm->seal_immutable(pool, pg, shard, epoch, {info.osdid().begin(), info.osdid().end()}, std::move(grant),
       [this, pool, pg, epoch, shard](void*, int rc) {
         post([this, pool, pg, epoch, shard, rc] {
             if (!rc) {

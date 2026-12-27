@@ -114,6 +114,12 @@ message ShardCore{
     repeated ShardEndpoint endpoints = 4;
 }
 
+message ImmutableMigrationWork {
+    uint64 target_epoch = 1;
+    repeated int32 target_members = 2;
+    bytes permit = 3;
+}
+
 message PGInfo {
     int32 pgid = 1;
     int64 version = 2;
@@ -129,6 +135,7 @@ message PGInfo {
     uint64 observed_leader_term = 12;
     uint64 placement_epoch = 13;
     bool seal_source = 14;
+    ImmutableMigrationWork migration_work = 15;
 }
 
 message PGInfos {

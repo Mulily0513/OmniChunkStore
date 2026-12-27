@@ -287,9 +287,16 @@ replay rather than silently skipping an entry. A target restarts with a new
 replay ID if a response is lost after the source advanced. The permit and
 cursor are not persisted with blob data; a restarted source must receive
 the management authorization again. The RPC and target adapter are tested
-with a local Protobuf channel that drops a successful scan reply. Issuing
-the permit via the fenced Monitor control plane, scheduling real peer I/O,
-and publishing after a durable activation barrier are not yet wired.
+with a local Protobuf channel that drops a successful scan reply.
+
+The Monitor generates the permit in the fenced etcd transaction that records
+the last source seal. A successor Monitor reloads the same permit instead of
+issuing a new one. Only participating OSDs receive migration work through
+the management desired-state envelope; public PG maps keep the active
+membership and omit the permit. A source only installs the grant after the
+local durable seal operation succeeds. The target scheduling path and
+durable activation barrier are not yet wired; receipt of migration work is
+not evidence that the target has installed data.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

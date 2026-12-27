@@ -2,12 +2,14 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"monitor/config/settings"
 	"monitor/metadata"
 	msg "monitor/transport/protocol/generated"
 	"net/url"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -235,8 +237,12 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	}
 	for _, id := range []int32{3, 4} {
 		desired, err := state.DesiredOSDState(ctx, settings.New(fenced), id)
-		if err != nil || desired.GetPgMap().GetPgs()[2].GetPi()[0].GetSealSource() != (id == 3) {
-			t.Fatalf("unexpected seal direction for OSD %d: %v, %v", id, desired, err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := desired.GetPgMap().GetPgs()[2].GetPi()[0]
+		if info.GetSealSource() != (id == 3) || info.GetMigrationWork() != nil {
+			t.Fatalf("unexpected seal direction or premature permit for OSD %d", id)
 		}
 	}
 	public, err := state.ProcessGetPgMapMessage(ctx, nil, false)
@@ -279,6 +285,9 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if !sameOrderedMembers(state.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources, []int{3}) {
 		t.Fatal("failed metadata write mutated published progress")
 	}
+	if len(state.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.Permit) != 0 {
+		t.Fatal("partial or rejected seals made a permit durable")
+	}
 	newLease, err := client.Grant(ctx, 15)
 	if err != nil {
 		t.Fatal(err)
@@ -306,17 +315,49 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if err := final.LoadPoolConfig(ctx); err != nil {
 		t.Fatal(err)
 	}
+	for id, osd := range state.osds.Osdinfo {
+		final.osds.Osdinfo[id] = osd
+	}
 	pool := final.pools.pools[2]
 	pg := pool.PoolPgMap.PgMap["0"]
 	transition := pg.ImmutableTransition
 	if transition == nil || !sameOrderedMembers(transition.SealedSources, []int{1, 2, 3}) ||
 		!sameOrderedMembers(transition.Targets, []int{4, 1, 2}) || !sameOrderedMembers(pg.OsdList, sources) ||
-		pool.PoolPgMap.Version != 2 || publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
-		t.Fatalf("unexpected durable state after all source seals: %+v, transition=%+v", pg, transition)
+		len(transition.Permit) != migrationPermitSize || pool.PoolPgMap.Version != 3 ||
+		publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatal("all source seals did not publish exactly one durable migration permit without changing active placement")
+	}
+	for _, id := range []int32{1, 3, 4, 5} {
+		desired, err := final.DesiredOSDState(ctx, settings.New(client), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		info := desired.GetPgMap().GetPgs()[2].GetPi()[0]
+		work := info.GetMigrationWork()
+		if id == 5 {
+			if work != nil {
+				t.Fatal("unrelated OSD received a migration permit")
+			}
+			continue
+		}
+		if !bytes.Equal(work.GetPermit(), transition.Permit) || work.GetTargetEpoch() != 2 ||
+			!reflect.DeepEqual(work.GetTargetMembers(), []int32{4, 1, 2}) || info.GetSealSource() != (id != 4) {
+			t.Fatalf("incorrect migration work after restart for OSD %d", id)
+		}
+	}
+	public, err = final.ProcessGetPgMapMessage(ctx, nil, false)
+	if err != nil || public.GetPgs()[2].GetPi()[0].GetMigrationWork() != nil {
+		t.Fatal("migration permit leaked into the public PG map")
 	}
 	for _, edit := range []func(*PGConfig){
 		func(next *PGConfig) { next.ImmutableTransition = nil },
 		func(next *PGConfig) { next.ImmutableTransition = &immutableTransition{Targets: transition.Targets} },
+		func(next *PGConfig) {
+			changed := *transition
+			changed.Permit = append([]byte(nil), transition.Permit...)
+			changed.Permit[0] ^= 1
+			next.ImmutableTransition = &changed
+		},
 		func(next *PGConfig) { next.OsdList = transition.Targets; next.PlacementEpoch = 2 },
 	} {
 		next := clonePool(pool)

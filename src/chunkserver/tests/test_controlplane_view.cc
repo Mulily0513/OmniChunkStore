@@ -302,6 +302,18 @@ struct controlplane_test {
             require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
                     placement._observed_pgs.empty() && placement._creating.empty(),
                     "missing seal source was created or treated as durably sealed");
+            placement._id = 7;
+            pg->set_seal_source(false);
+            auto* work = pg->mutable_migration_work();
+            work->set_target_epoch(2);
+            work->add_target_members(7);
+            work->add_target_members(2);
+            work->add_target_members(3);
+            work->set_permit(std::string(32, 'p'));
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
+                    placement._observed_pgs.empty() && placement._creating.empty(),
+                    "target-only work was falsely acknowledged or exposed through the active registry");
         }
             controlplane control;
         control._id = 7;

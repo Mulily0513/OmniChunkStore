@@ -1,7 +1,9 @@
 package cluster
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"fmt"
 	"math"
 	"sort"
@@ -11,9 +13,12 @@ import (
 )
 
 type immutableTransition struct {
-	Targets       []int `json:"targets"`
-	SealedSources []int `json:"sealed_sources,omitempty"`
+	Targets       []int  `json:"targets"`
+	SealedSources []int  `json:"sealed_sources,omitempty"`
+	Permit        []byte `json:"permit,omitempty"`
 }
+
+const migrationPermitSize = 32
 
 func (pg PGConfig) validateImmutableTransition(width int) error {
 	transition := pg.ImmutableTransition
@@ -32,6 +37,10 @@ func (pg PGConfig) validateImmutableTransition(width int) error {
 		}
 		last = source
 	}
+	if len(transition.Permit) != 0 && (len(transition.Permit) != migrationPermitSize ||
+		len(transition.SealedSources) != width || pg.PlacementEpoch == math.MaxUint64) {
+		return fmt.Errorf("migration permit requires every source to be sealed")
+	}
 	return nil
 }
 
@@ -48,13 +57,16 @@ func validImmutableMembers(members []int) bool {
 
 func validateImmutableTransitionAdvance(old, next *immutableTransition) error {
 	if old == nil {
-		if next != nil && len(next.SealedSources) != 0 {
+		if next != nil && (len(next.SealedSources) != 0 || len(next.Permit) != 0) {
 			return fmt.Errorf("seal evidence requires a persisted transition")
 		}
 		return nil
 	}
 	if next == nil || !sameOrderedMembers(old.Targets, next.Targets) {
 		return fmt.Errorf("cannot cancel or replace a started transition")
+	}
+	if len(old.Permit) != 0 && !bytes.Equal(old.Permit, next.Permit) {
+		return fmt.Errorf("cannot replace a durable migration permit")
 	}
 	for _, source := range old.SealedSources {
 		if !listContain(next.SealedSources, source) {
@@ -86,7 +98,7 @@ func (c *Cluster) stageImmutableTransition(ctx context.Context, poolID PoolID, p
 	if err != nil {
 		return err
 	}
-	if epoch != publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) {
+	if epoch == math.MaxUint64 || epoch != publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) {
 		return fmt.Errorf("stale source epoch %d", epoch)
 	}
 	if pg.ImmutableTransition != nil {
@@ -161,14 +173,24 @@ func (c *Cluster) observeImmutableSeal(ctx context.Context, poolID PoolID, pgID 
 		!sameOrderedMembers(pg.OsdList, members) || !listContain(pg.OsdList, reporter) {
 		return fmt.Errorf("seal does not match the persisted source layout")
 	}
-	if listContain(current.SealedSources, reporter) {
+	alreadySealed := listContain(current.SealedSources, reporter)
+	if alreadySealed && (len(current.SealedSources) != len(pg.OsdList) || len(current.Permit) != 0) {
 		return nil
 	}
 	transition := *current
-	transition.SealedSources = append(append([]int(nil), current.SealedSources...), reporter)
-	sort.Ints(transition.SealedSources)
+	if !alreadySealed {
+		transition.SealedSources = append(append([]int(nil), current.SealedSources...), reporter)
+		sort.Ints(transition.SealedSources)
+	}
+	ready := len(transition.SealedSources) == len(pg.OsdList) && len(transition.Permit) == 0
+	if ready {
+		transition.Permit = make([]byte, migrationPermitSize)
+		if _, err := rand.Read(transition.Permit); err != nil {
+			return fmt.Errorf("create immutable migration permit: %w", err)
+		}
+	}
 	pg.ImmutableTransition = &transition
-	return c.commitImmutableTransition(ctx, pool, key, pg, false)
+	return c.commitImmutableTransition(ctx, pool, key, pg, ready)
 }
 
 func (c *Cluster) ObserveImmutableSeal(ctx context.Context, reporter int32, proof *msg.OSDObservedPG) error {

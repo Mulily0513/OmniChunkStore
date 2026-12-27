@@ -41,6 +41,12 @@ inline constexpr storage_policy ec_policy(uint32_t data, uint32_t parity) {
 
 inline constexpr uint64_t fixed_placement_epoch = 1;
 inline constexpr uint32_t default_repair_interval_ms = 100;
+struct migration_grant {
+    uint64_t target_epoch;
+    std::vector<int32_t> targets;
+    std::string permit;
+};
+
 struct object_list_entry {
     std::string object_name;
     uint32_t size{0};

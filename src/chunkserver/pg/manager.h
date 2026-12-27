@@ -84,7 +84,7 @@ private:
     void delete_pg(uint64_t pool, uint64_t pg, uint64_t generation, pm_complete, void*, bool& irreversible);
     void active_pg(uint64_t pool, uint64_t pg, routed_shard target, pm_complete, void*);
     void seal_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch,
-                        const std::vector<int32_t>& members, pm_complete done);
+                        const std::vector<int32_t>& members, std::optional<pg::migration_grant>, pm_complete done);
     int refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t pg, const std::vector<pg::osd_info_t>&,
                                pg::storage_policy);
     void change_membership(routed_shard target, uint64_t pool, uint64_t pg,
