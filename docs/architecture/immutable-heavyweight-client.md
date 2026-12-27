@@ -64,8 +64,13 @@ existing write/delete retry limit. An earlier caller deadline takes precedence.
 
 Verified in personal WSL: Go SDK race suite, TCP socket test for a late losing
 reply and immediate destination reuse, and RDMA-enabled SDK build/unit tests.
-The delayed DMA test uses synthetic leases; a live RDMA slow-peer fault run is
-still required. The feature does not change the Pool durability policy.
+The delayed DMA unit test uses synthetic leases. A separate three-OSD live
+test used a 200 ms process pause on the primary. On both TCP and Soft-RoCE,
+one backup won each of three reads, returning the original 4 MiB payload and
+leaving the caller's reused buffer intact after the primary resumed. See the
+live Backup Read evidence in [tests/README.md](../../tests/README.md). This
+controlled fault is not a production latency distribution and does not change
+the Pool durability policy.
 
 ## Versioned all-ACK replication (P1)
 
@@ -92,6 +97,33 @@ direct payload readback from every member, stale epoch rejection, SDK read,
 delete and absence. The matching JuiceFS journal and storage package tests
 passed. The same public-API checks also passed on a three-OSD Soft-RoCE cluster.
 Both runs used file-backed SPDK io_uring; neither was a physical NVMe test.
+
+```mermaid
+sequenceDiagram
+    participant Upper as JuiceFS or native caller
+    participant SDK as Native SDK
+    participant Monitor
+    participant OSD as Legal replicas
+    Upper->>SDK: Put a new ChunkID with intent
+    SDK->>Monitor: Get placement on cache miss
+    Monitor-->>SDK: N/N policy and membership
+    SDK->>Upper: Register write attempt before send
+    SDK->>OSD: Send the same payload to N distinct replicas
+    OSD-->>SDK: ACK after local data and metadata are durable
+    SDK-->>Upper: Return reference only after all N ACKs
+    Upper->>SDK: Read a published reference
+    SDK->>OSD: Read from the best eligible replica
+    alt Failed or invalid reply
+        SDK->>OSD: Try another legal replica
+    end
+    OSD-->>SDK: Checksum-verified bytes from a valid replica
+    SDK-->>Upper: Return bytes or transfer a read lease
+```
+
+An all-ACK pool has no distributed publish record. Individual replicas may
+contain a readable copy before the logical Put succeeds. JuiceFS metadata,
+not SDK replica selection, decides which reference is visible to filesystem
+readers.
 
 ## Versioned quorum replication (P1)
 
@@ -193,6 +225,31 @@ originally absent OSD, and reads the original bytes directly from all three
 before testing delete. TCP and Soft-RoCE were tested with file-backed SPDK
 io_uring in WSL. These runs do not establish physical NVMe behavior, corrupt
 COMMITTED repair, or a safe live membership transition.
+
+```mermaid
+sequenceDiagram
+    participant SDK as Native SDK
+    participant Ready as Two selected replicas
+    participant Lag as Remaining replica
+    participant Shard as Surviving source Shard
+    par Send PREPARE to all configured replicas
+        SDK->>Ready: PREPARE payload
+        Ready-->>SDK: Two durable PREPARE ACKs
+    and Third replica may be slow or offline
+        SDK->>Lag: PREPARE payload
+    end
+    Note over SDK: Drain foreground payload borrowers
+    SDK->>Ready: COMMIT matching content and ACK member IDs
+    Ready-->>SDK: Two durable COMMIT ACKs
+    Note over SDK,Ready: Put may return before the third replica catches up
+    Ready->>Shard: COMMITTED index rebuilt from disk after restart
+    Shard->>Lag: Probe for the committed ChunkID
+    alt Peer reports absence
+        Shard->>Lag: REPAIR with verified payload and evidence
+        Note over Lag: Validate placement and reject local tombstone
+        Lag-->>Shard: ACK after durable installation
+    end
+```
 
 ## EC layout v1
 
