@@ -254,6 +254,20 @@ P99.9 至少需要每个子测试 10,000 个有效样本；短跑只用于检查
 磁盘字节、分配量或 P99.9。WSL 原始日志保存在仓库同级的
 `.cache/heavy-client-v2.8AvhiK/perf-tcp.qdBcQd/`。
 
+慢节点对照另用 `sdk/go` 中的 `TestLiveBackupReadWithPausedPrimary`。仅在可暂停
+进程的专用单 PG `3/3` 集群运行，传入 `OMNISTORE_IMMUTABLE_TEST_MONITOR`、
+`OMNISTORE_IMMUTABLE_TEST_POOL`、`OMNISTORE_IMMUTABLE_TEST_TRANSPORT`、
+`OMNISTORE_BACKUP_TEST_OSD` 及同一 PID 命名空间的
+`OMNISTORE_BACKUP_TEST_PEER_PID`，后两项须指向同一个专用 OSD。测试让该节点
+成为首选，暂停进程，校验完整 4 MiB 读回；恢复后检查迟到响应没有覆盖调用方
+Buffer。每次开启备读时要求恰好发出一个备读且该备读获胜。
+
+在 WSL + file-backed SPDK io_uring 中各重复三次，关闭备读时在 200 ms 放行
+主请求；开启备读时，主节点一直暂停到备读完成，使用 5 ms 阈值和 1 个预算。
+TCP 分别为 203–205 ms 和 10–11 ms；Soft-RoCE 为 206–208 ms 和 11–17 ms。
+这是受控暂停场景，不是延迟分布或常态负载的收益。日志：仓库同级的
+`.cache/heavy-client-v2.8AvhiK/backup-slow.RBPFIc/`。
+
 ### JuiceFS 后端对比
 
 在同一台 AMD64 主机执行 `make performance`，或用 `SUITE=jfs-omni` 和
