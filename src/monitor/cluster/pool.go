@@ -51,16 +51,17 @@ type PoolPGsConfig struct {
 // TODO: use OSDID, not string. It requires parse change.
 // type PGConfig []int
 type PGConfig struct {
-	ObservedLeaderID         int32   `json:"observed_leader_id,omitempty"`
-	ConfirmedMembershipIndex uint64  `json:"confirmed_membership_index,omitempty"`
-	ObservedLeaderTerm       uint64  `json:"observed_leader_term,omitempty"`
-	Version                  int64   `json:"version,omitempty"`
-	PlacementEpoch           uint64  `json:"placement_epoch,omitempty"`
-	PgState                  PGSTATE `json:"pgstate,omitempty"`
-	CoreIndex                uint32  `json:"coreindex,omitempty"`
-	OsdList                  []int   `json:"osdlist,omitempty"`
-	NewCoreIndex             uint32  `json:"newcoreindex,omitempty"`
-	NewOsdList               []int   `json:"newosdlist,omitempty"`
+	ObservedLeaderID         int32                `json:"observed_leader_id,omitempty"`
+	ConfirmedMembershipIndex uint64               `json:"confirmed_membership_index,omitempty"`
+	ObservedLeaderTerm       uint64               `json:"observed_leader_term,omitempty"`
+	Version                  int64                `json:"version,omitempty"`
+	PlacementEpoch           uint64               `json:"placement_epoch,omitempty"`
+	ImmutableTransition      *immutableTransition `json:"immutable_transition,omitempty"`
+	PgState                  PGSTATE              `json:"pgstate,omitempty"`
+	CoreIndex                uint32               `json:"coreindex,omitempty"`
+	OsdList                  []int                `json:"osdlist,omitempty"`
+	NewCoreIndex             uint32               `json:"newcoreindex,omitempty"`
+	NewOsdList               []int                `json:"newosdlist,omitempty"`
 }
 
 // PoolID defines pool ID.
@@ -447,12 +448,20 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		return fmt.Errorf("pool %d: cannot change pool mode", next.Poolid)
 	}
 	if next.Mode != msg.PoolMode_IMMUTABLE {
+		for _, pg := range next.PoolPgMap.PgMap {
+			if pg.ImmutableTransition != nil {
+				return fmt.Errorf("mutable pool %d: unexpected immutable transition", next.Poolid)
+			}
+		}
 		return nil
 	}
 	if previous != nil && len(previous.PoolPgMap.PgMap) != len(next.PoolPgMap.PgMap) {
 		return fmt.Errorf("immutable pool %d: cannot add or remove PGs", next.Poolid)
 	}
 	for id, pg := range next.PoolPgMap.PgMap {
+		if err := pg.validateImmutableTransition(next.PGSize); err != nil {
+			return fmt.Errorf("immutable pool %d PG %s: %w", next.Poolid, id, err)
+		}
 		if pg.PlacementEpoch > initialPlacementEpoch {
 			return fmt.Errorf("immutable pool %d PG %s: placement epoch requires a durably retired configuration", next.Poolid, id)
 		}
@@ -465,6 +474,9 @@ func validateFixedPlacement(previous, next *PoolConfig) error {
 		old, exists := previous.PoolPgMap.PgMap[id]
 		if !exists || old.CoreIndex != pg.CoreIndex || !sameOrderedMembers(old.OsdList, pg.OsdList) {
 			return fmt.Errorf("immutable pool %d PG %s: cannot change ordered placement", next.Poolid, id)
+		}
+		if err := validateImmutableTransitionAdvance(old.ImmutableTransition, pg.ImmutableTransition); err != nil {
+			return fmt.Errorf("immutable pool %d PG %s: %w", next.Poolid, id, err)
 		}
 	}
 	return nil

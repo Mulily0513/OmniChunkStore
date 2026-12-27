@@ -210,6 +210,15 @@ seal and leaves the running PG fenced while the same seal is retried. The
 seal is not exposed through the control plane yet and neither transfers
 records nor advances the placement epoch.
 
+The Monitor stores an immutable transition candidate in the same fenced
+etcd transaction as the PG configuration. It validates target width,
+shard availability and failure domains before staging. The source is the
+unchanged active layout, and each seal acknowledgement must match its
+epoch, shard, ordered members and reporting OSD. Progress is monotonic and
+survives Monitor leader replacement. Seal evidence by itself cannot publish
+the target layout. The transition methods do not yet command live OSDs or
+consume their management reports.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the

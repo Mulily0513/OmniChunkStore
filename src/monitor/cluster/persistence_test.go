@@ -177,3 +177,132 @@ func TestRejectedMutationsKeepPublishedState(t *testing.T) {
 		t.Fatal("rejected delete removed the published pool")
 	}
 }
+
+func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cfg := embed.NewConfig()
+	cfg.Dir = t.TempDir()
+	cfg.LCUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	cfg.LPUrls = []url.URL{{Scheme: "http", Host: "127.0.0.1:0"}}
+	server, err := embed.StartEtcd(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	select {
+	case <-server.Server.ReadyNotify():
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	client, err := metadata.NewEtcdClient([]string{server.Clients[0].Addr().String()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	lease, err := client.Grant(ctx, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision, err := client.AcquireLeaseKey(ctx, "/test/transition-leader", "leader", lease)
+	if err != nil || revision == 0 {
+		t.Fatalf("acquire leader: revision %d, error %v", revision, err)
+	}
+	fenced := client.WithFence("/test/transition-leader", revision)
+	state := New(fenced, nil)
+	sources := []int{3, 1, 2}
+	initial := &PoolConfig{Poolid: 2, Name: "immutable", PGSize: 3, PGCount: 1, FailureDomain: "host", Mode: msg.PoolMode_IMMUTABLE,
+		PoolPgMap: PoolPGsConfig{Version: 1, PgMap: map[string]PGConfig{"0": {Version: 1, PgState: PgActive, OsdList: sources}}},
+	}
+	if err := state.commitPool(ctx, initial); err != nil {
+		t.Fatal(err)
+	}
+	for id, host := range map[int]string{1: "one", 2: "two", 3: "three", 4: "four", 5: "one"} {
+		state.osds.Osdinfo[OSDID(id)] = &OSDInfo{Osdid: id, Host: host, IsIn: true, IsUp: true, CoreNum: 1, Size: 1024}
+	}
+	if err := state.stageImmutableTransition(ctx, 2, 0, 1, []int{5, 1, 2}); !errors.Is(err, EFailureDomainNeedNotSatisfied) {
+		t.Fatalf("same failure domain accepted: %v", err)
+	}
+	state.osds.Osdinfo[3].IsUp = false
+	if err := state.stageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err == nil {
+		t.Fatal("offline source accepted for planned seal")
+	}
+	state.osds.Osdinfo[3].IsUp = true
+	targets := []int{4, 1, 2}
+	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err != nil {
+		t.Fatal(err)
+	}
+	targets[0] = 5
+	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err == nil {
+		t.Fatal("transition target could be changed after scheduling")
+	}
+	if err := state.observeImmutableSeal(ctx, 2, 0, 4, 0, 1, sources); err == nil {
+		t.Fatal("target acknowledged on behalf of a source")
+	}
+	if err := state.observeImmutableSeal(ctx, 2, 0, 3, 0, 2, sources); err == nil {
+		t.Fatal("wrong source epoch counted as seal evidence")
+	}
+	if err := state.observeImmutableSeal(ctx, 2, 0, 3, 0, 1, []int{1, 2, 3}); err == nil {
+		t.Fatal("wrong ordered layout counted as seal evidence")
+	}
+	if err := state.observeImmutableSeal(ctx, 2, 0, 3, 0, 1, sources); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Revoke(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.observeImmutableSeal(ctx, 2, 0, 1, 0, 1, sources); !errors.Is(err, metadata.ErrFenceLost) {
+		t.Fatalf("stale leader persisted proof: %v", err)
+	}
+	if !sameOrderedMembers(state.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources, []int{3}) {
+		t.Fatal("failed metadata write mutated published progress")
+	}
+	newLease, err := client.Grant(ctx, 15)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newRevision, err := client.AcquireLeaseKey(ctx, "/test/transition-leader", "new leader", newLease)
+	if err != nil || newRevision <= revision {
+		t.Fatalf("acquire successor leader: revision %d, error %v", newRevision, err)
+	}
+	restarted := New(client.WithFence("/test/transition-leader", newRevision), nil)
+	if err := restarted.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !sameOrderedMembers(restarted.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources, []int{3}) {
+		t.Fatal("successor leader did not recover the exact acknowledged progress")
+	}
+	if err := restarted.stageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err != nil {
+		t.Fatalf("retrying exact transition after reload: %v", err)
+	}
+	for _, source := range []int{3, 1, 1, 2} {
+		if err := restarted.observeImmutableSeal(ctx, 2, 0, source, 0, 1, sources); err != nil {
+			t.Fatal(err)
+		}
+	}
+	final := New(client, nil)
+	if err := final.LoadPoolConfig(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool := final.pools.pools[2]
+	pg := pool.PoolPgMap.PgMap["0"]
+	transition := pg.ImmutableTransition
+	if transition == nil || !sameOrderedMembers(transition.SealedSources, []int{1, 2, 3}) ||
+		!sameOrderedMembers(transition.Targets, []int{4, 1, 2}) || !sameOrderedMembers(pg.OsdList, sources) ||
+		pool.PoolPgMap.Version != 2 || publishedPlacementEpoch(pool.Mode, pg.PlacementEpoch) != 1 {
+		t.Fatalf("unexpected durable state after all source seals: %+v, transition=%+v", pg, transition)
+	}
+	for _, edit := range []func(*PGConfig){
+		func(next *PGConfig) { next.ImmutableTransition = nil },
+		func(next *PGConfig) { next.ImmutableTransition = &immutableTransition{Targets: transition.Targets} },
+		func(next *PGConfig) { next.OsdList = transition.Targets; next.PlacementEpoch = 2 },
+	} {
+		next := clonePool(pool)
+		edit(&pg)
+		next.PoolPgMap.PgMap["0"] = pg
+		if err := restarted.commitPool(ctx, next); err == nil {
+			t.Fatal("unfenced transition change published")
+		}
+		pg = pool.PoolPgMap.PgMap["0"]
+	}
+}
