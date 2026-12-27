@@ -16,6 +16,7 @@ import (
 	"omnistorage/sdk/go/internal/immutable"
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/status"
 	"omnistorage/sdk/go/internal/transport"
 )
 
@@ -184,10 +185,34 @@ func TestNativeWriteOnceLostTCPAck(t *testing.T) {
 	second, retries, err := immutable.WriteOnce(ctx, pool, payload, 2, client.ids.Next,
 		func(ctx context.Context, id uint64) ([]routing.Target, error) {
 			targets, err := client.place(ctx, NativeChunkRef{PoolID: pool, ChunkID: ChunkID(id)}, "native_put")
+			if err != nil {
+				t.Fatalf("resolve placement before fault injection: %v", err)
+			}
+			if len(targets) != 3 || targets[0].ImmutableWriteAcks != 3 {
+				t.Fatalf("lost ACK test requires three durable replicas: %+v", targets)
+			}
+			for _, target := range targets {
+				request := immutable.NativeRequest(target, id, datapb.NativeChunkRequest_STAT)
+				for {
+					err = client.call(ctx, target, request, &datapb.NativeChunkReply{}, "native_stat", "stat")
+					var state *status.StatusError
+					if errors.As(err, &state) && state.Status == status.StatusNotFound {
+						break
+					}
+					if !errors.As(err, &state) || state.Status != status.StatusRetryLater {
+						t.Fatalf("expected a fresh ID on OSD %d before fault injection: %v", target.OSDID, err)
+					}
+					select {
+					case <-ctx.Done():
+						t.Fatalf("OSD %d did not become ready before fault injection: %v", target.OSDID, ctx.Err())
+					case <-time.After(100 * time.Millisecond):
+					}
+				}
+			}
 			if first == 0 {
 				first, firstTargets = id, targets
 			}
-			return targets, err
+			return targets, nil
 		}, nil, write, func(checksum func()) { checksum() }, func(value immutable.AbandonedID) { abandoned = append(abandoned, value) }, nil)
 	if len(abandoned) != 1 || abandoned[0].PoolID != pool || abandoned[0].ChunkID != first ||
 		!abandoned[0].MayHaveData || abandoned[0].IDConflict || !errors.Is(abandoned[0].Err, transport.ErrUnknownOutcome) {

@@ -22,6 +22,14 @@ success only after durable registration. If registration fails or its outcome is
 unknown, that call stops without submitting the attempt or allocating another ID.
 The returned reference still requires the configured durable write protocol.
 
+`TestNativeWriteOnceLostTCPAck` passed on an isolated 3/3 TCP/SPDK io_uring
+cluster in WSL. After confirming readiness on each OSD, the fixture dropped
+one reply after the server started sending it. The SDK reported the original
+ID as having uncertain data and retried under a fresh ID. The test confirmed
+the original bytes directly on all three replicas and read back the retry
+through the SDK. This is a TCP PUT response-loss test, not an RDMA or COMMIT
+response-loss test. Evidence is in `lost-ack-tcp.bP0iy8/run.log`.
+
 Each registered attempt carries a random 128-bit identity before fanout.
 `ReclaimChunkAttempt` rejects records without it and compares the journaled
 pool, PG, epoch and exact placement before sending RECLAIM to all members.
