@@ -368,6 +368,17 @@ message AllocateChunkIDRangeResponse {
     fixed64 end_id = 2;
 }
 
+message StageImmutableTransitionRequest {
+    int32 pool_id = 1;
+    uint64 pg_id = 2;
+    uint64 source_epoch = 3;
+    repeated int32 target_members = 4;
+}
+
+message StageImmutableTransitionResponse {
+    uint64 target_epoch = 1;
+}
+
 message Request {
     reserved 1, 2, 3, 6, 15, 16, 22;
     reserved "boot_request", "osd_stop_request", "heartbeat_request",
@@ -390,6 +401,7 @@ message Request {
         ConfigRequest config_request = 25;
         RegisterOSDManagementRequest register_osd_management = 26;
         AllocateChunkIDRangeRequest allocate_chunk_id_range = 27;
+        StageImmutableTransitionRequest stage_immutable_transition = 28;
     }
 }
 
@@ -415,6 +427,7 @@ message Response {
         ConfigResponse config_response = 25;
         OSDManagementRegistration osd_management_registration = 26;
         AllocateChunkIDRangeResponse chunk_id_range = 27;
+        StageImmutableTransitionResponse stage_immutable_transition = 28;
     }
 }
 

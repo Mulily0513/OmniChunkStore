@@ -98,6 +98,8 @@ func requestOperation(request *msg.Request) string {
 		return "allocate_chunk_id_range"
 	case *msg.Request_CreatePoolRequest:
 		return "create_pool"
+	case *msg.Request_StageImmutableTransition:
+		return "stage_immutable_transition"
 	case *msg.Request_DeletePoolRequest:
 		return "delete_pool"
 	case *msg.Request_ListPoolsRequest:

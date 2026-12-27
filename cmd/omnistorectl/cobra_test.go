@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"reflect"
 	"testing"
 
 	msg "monitor/transport/protocol/generated"
@@ -68,6 +69,29 @@ func TestOSDListJSONFailsOver(t *testing.T) {
 	if got.GetOsdid() != 2 || got.GetAddress() != "127.0.0.1" || !got.GetIsup() || !got.GetIsin() ||
 		got.GetShardedPorts()[0].GetPort() != 4000 {
 		t.Fatalf("unexpected OSD details: %v", got)
+	}
+}
+
+func TestPGMigratePreservesOrderAndSourceEpoch(t *testing.T) {
+	endpoint := serveMonitor(t, testMonitor{handle: func(request *msg.Request) (*msg.Response, error) {
+		transition := request.GetStageImmutableTransition()
+		if transition.GetPoolId() != 2 || transition.GetPgId() != 0 || transition.GetSourceEpoch() != 9 ||
+			!reflect.DeepEqual(transition.GetTargetMembers(), []int32{4, 1, 2}) {
+			return nil, status.Error(codes.InvalidArgument, "unexpected migration request")
+		}
+		return &msg.Response{Union: &msg.Response_StageImmutableTransition{
+			StageImmutableTransition: &msg.StageImmutableTransitionResponse{TargetEpoch: 10},
+		}}, nil
+	}})
+	cmd := newRootCommand()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetArgs([]string{"--monitor", endpoint, "pg", "migrate", "2", "0", "9", "4", "1", "2"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(output.Bytes(), []byte("epoch 10; not yet published")) {
+		t.Fatalf("unexpected output: %s", output.String())
 	}
 }
 

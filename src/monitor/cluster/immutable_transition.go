@@ -130,7 +130,7 @@ func (c *Cluster) immutableTransitionPG(poolID PoolID, pgID string) (*PoolConfig
 	return pool, pg, nil
 }
 
-func (c *Cluster) stageImmutableTransition(ctx context.Context, poolID PoolID, pgID uint64, epoch uint64, targets []int) error {
+func (c *Cluster) StageImmutableTransition(ctx context.Context, poolID PoolID, pgID uint64, epoch uint64, targets []int) error {
 	c.mutation.Lock()
 	defer c.mutation.Unlock()
 	key := strconv.FormatUint(pgID, 10)

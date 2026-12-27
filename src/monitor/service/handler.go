@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"monitor/cluster"
 	"monitor/config/settings"
+	"monitor/metadata"
 	"monitor/observability"
 	"monitor/transport/protocol/generated"
 
@@ -46,6 +47,25 @@ func HandleRequest(request *msg.Request, ctx context.Context, managed *settings.
 		}}, nil
 	case *msg.Request_ConfigRequest:
 		return handleConfig(ctx, managed, payload.ConfigRequest)
+	case *msg.Request_StageImmutableTransition:
+		transition := payload.StageImmutableTransition
+		if transition.GetPoolId() <= 0 || transition.GetSourceEpoch() == 0 || len(transition.GetTargetMembers()) == 0 {
+			return nil, status.Error(codes.InvalidArgument, "pool ID, source epoch and ordered target members are required")
+		}
+		members := make([]int, 0, len(transition.GetTargetMembers()))
+		for _, member := range transition.GetTargetMembers() {
+			members = append(members, int(member))
+		}
+		err := state.StageImmutableTransition(ctx, cluster.PoolID(transition.GetPoolId()), transition.GetPgId(), transition.GetSourceEpoch(), members)
+		if errors.Is(err, metadata.ErrFenceLost) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, status.Error(codes.Unavailable, err.Error())
+		}
+		if err != nil {
+			return nil, status.Error(codes.FailedPrecondition, err.Error())
+		}
+		return &msg.Response{Union: &msg.Response_StageImmutableTransition{
+			StageImmutableTransition: &msg.StageImmutableTransitionResponse{TargetEpoch: transition.GetSourceEpoch() + 1},
+		}}, nil
 	case *msg.Request_CreatePoolRequest:
 		// Access the fields of the CreatePoolRequest
 		observability.Info(ctx, "Received CreatePoolRequest")

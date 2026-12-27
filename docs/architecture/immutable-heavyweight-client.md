@@ -347,6 +347,24 @@ same selection after restart. The final target activation acknowledgement
 atomically advances the epoch and ordered layout in fenced etcd, updates
 the PG and pool map versions, and removes the completed transition. A stale
 Monitor cannot publish; a retry after failover resumes from durable evidence.
+
+An operator stages a planned transition with:
+
+```sh
+omnistorectl --monitor MONITOR pg migrate POOL_ID PG_ID SOURCE_EPOCH TARGET_OSD [TARGET_OSD...]
+```
+
+Read the current members and `placement_epoch` with `pg list --output json`
+first. Target order is significant, especially for EC fragment slots. The
+Monitor rejects a stale source epoch, a conflicting in-flight transition,
+and a placement that cannot satisfy source sealing or the pool's failure
+domains. A successful command only acknowledges staging. Check the published
+epoch and ordered membership with `pg list` before treating it as complete.
+An identical request can be retried while it is staged; if the epoch has
+already advanced, verify the published placement rather than retrying the
+old request. Use the same trusted control-plane network as other Monitor
+administrative commands. This is not a lost-disk replacement command.
+
 Activated PGs index migrated data for the existing bounded repair scan. A
 replica verifies the local payload before sending it; EC repair reconstructs
 and checks the whole-chunk identity before writing the destination slot.
@@ -371,6 +389,12 @@ Replication(3,2), including a down but still in OSD recorded in the Monitor
 map before restart. A separate 3/3 run moved `[1,2,3]` to `[1,2,4]` and back
 to `[1,2,3]` at epochs 1, 2 and 3. The same SDK checked the bytes, tombstone
 and new writes and deletes after each publication and after all OSDs restarted.
+The production CLI repeated this test over TCP and SPDK `io_uring`, rejected
+an incorrect source epoch, and verified data and tombstones with the same SDK
+after restarting the Monitor and all four OSDs. With those same Monitor, CLI
+and OSD binaries, a separate three-OSD run passed the Mutable full and
+cross-BlobStore unaligned read/modify/write checks, plus Immutable concurrent
+Write Once and byte-for-byte reads before and after restarting all three OSDs.
 
 The same planned replacement and corruption check passed for EC(4,2) with
 seven test OSDs and EC(8,2) with eleven on WSL TCP + SPDK `io_uring`. The

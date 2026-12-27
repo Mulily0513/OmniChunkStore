@@ -244,6 +244,17 @@ func (c *monitorClient) pgMap(ctx context.Context) (*msg.GetPgMapResponse, error
 	return nil, unexpectedResponse(response, "PG map")
 }
 
+func (c *monitorClient) stageImmutableTransition(ctx context.Context, transition *msg.StageImmutableTransitionRequest) (*msg.StageImmutableTransitionResponse, error) {
+	response, err := c.request(ctx, &msg.Request{Union: &msg.Request_StageImmutableTransition{StageImmutableTransition: transition}})
+	if err != nil {
+		return nil, err
+	}
+	if payload := response.GetStageImmutableTransition(); payload != nil && payload.GetTargetEpoch() == transition.GetSourceEpoch()+1 {
+		return payload, nil
+	}
+	return nil, unexpectedResponse(response, "staged immutable transition")
+}
+
 func (c *monitorClient) createPool(ctx context.Context, name string, pgCount, pgSize int32, failureDomain string, mode msg.PoolMode, replication *msg.ReplicationPolicy) (*msg.CreatePoolResponse, error) {
 	response, err := c.request(ctx, &msg.Request{
 		Union: &msg.Request_CreatePoolRequest{

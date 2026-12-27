@@ -268,16 +268,16 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	for id, host := range map[int]string{1: "one", 2: "two", 3: "three", 4: "four", 5: "one"} {
 		state.osds.Osdinfo[OSDID(id)] = &OSDInfo{Osdid: id, Host: host, IsIn: true, IsUp: true, CoreNum: 1, Size: 1024}
 	}
-	if err := state.stageImmutableTransition(ctx, 2, 0, 1, []int{5, 1, 2}); !errors.Is(err, EFailureDomainNeedNotSatisfied) {
+	if err := state.StageImmutableTransition(ctx, 2, 0, 1, []int{5, 1, 2}); !errors.Is(err, EFailureDomainNeedNotSatisfied) {
 		t.Fatalf("same failure domain accepted: %v", err)
 	}
 	state.osds.Osdinfo[3].IsUp = false
-	if err := state.stageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err == nil {
+	if err := state.StageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err == nil {
 		t.Fatal("offline source accepted for planned seal")
 	}
 	state.osds.Osdinfo[3].IsUp = true
 	targets := []int{4, 1, 2}
-	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err != nil {
+	if err := state.StageImmutableTransition(ctx, 2, 0, 1, targets); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []int32{3, 4} {
@@ -295,7 +295,7 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 		t.Fatalf("management command leaked into the public PG map: %v, %v", public, err)
 	}
 	targets[0] = 5
-	if err := state.stageImmutableTransition(ctx, 2, 0, 1, targets); err == nil {
+	if err := state.StageImmutableTransition(ctx, 2, 0, 1, targets); err == nil {
 		t.Fatal("transition target could be changed after scheduling")
 	}
 	if err := state.observeImmutableSeal(ctx, 2, 0, 4, 0, 1, sources); err == nil {
@@ -357,7 +357,7 @@ func TestImmutableTransitionResumesWithDurableSealEvidence(t *testing.T) {
 	if !sameOrderedMembers(restarted.pools.pools[2].PoolPgMap.PgMap["0"].ImmutableTransition.SealedSources, []int{3}) {
 		t.Fatal("successor leader did not recover the exact acknowledged progress")
 	}
-	if err := restarted.stageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err != nil {
+	if err := restarted.StageImmutableTransition(ctx, 2, 0, 1, []int{4, 1, 2}); err != nil {
 		t.Fatalf("retrying exact transition after reload: %v", err)
 	}
 	for _, source := range []int{3, 1, 1, 2} {

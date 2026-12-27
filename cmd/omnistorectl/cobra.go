@@ -323,7 +323,7 @@ func newOSDStateCommand(opts *cliOptions, name, short string, in bool) *cobra.Co
 }
 
 func newPGCommand(opts *cliOptions) *cobra.Command {
-	pg := &cobra.Command{Use: "pg", Short: "Inspect placement groups"}
+	pg := &cobra.Command{Use: "pg", Short: "Manage placement groups"}
 	pg.AddCommand(watchable(&cobra.Command{
 		Use:   "list",
 		Short: "List placement groups and replicas",
@@ -339,8 +339,49 @@ func newPGCommand(opts *cliOptions) *cobra.Command {
 			}
 			return opts.print(cmd, response, func() { printCLIPGs(cmd.OutOrStdout(), response) })
 		},
-	}, 5*time.Second), newPGReplicasCommand(opts))
+	}, 5*time.Second), newPGReplicasCommand(opts), newPGMigrateCommand(opts))
 	return pg
+}
+
+func newPGMigrateCommand(opts *cliOptions) *cobra.Command {
+	return &cobra.Command{
+		Use:   "migrate POOL_ID PG_ID SOURCE_EPOCH TARGET_OSD [TARGET_OSD...]",
+		Short: "Stage a planned Immutable PG migration (target order is significant)",
+		Args:  cobra.MinimumNArgs(4),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			pool, err := strconv.ParseInt(args[0], 10, 32)
+			if err != nil || pool <= 0 {
+				return fmt.Errorf("expected a positive pool ID")
+			}
+			pg, err := strconv.ParseUint(args[1], 10, 64)
+			if err != nil {
+				return fmt.Errorf("expected a nonnegative PG ID")
+			}
+			epoch, err := strconv.ParseUint(args[2], 10, 64)
+			if err != nil || epoch == 0 || epoch == ^uint64(0) {
+				return fmt.Errorf("expected a positive source epoch with a valid successor")
+			}
+			transition := &msg.StageImmutableTransitionRequest{PoolId: int32(pool), PgId: pg, SourceEpoch: epoch}
+			for _, arg := range args[3:] {
+				member, err := strconv.ParseInt(arg, 10, 32)
+				if err != nil || member <= 0 {
+					return fmt.Errorf("invalid target OSD ID %q", arg)
+				}
+				transition.TargetMembers = append(transition.TargetMembers, int32(member))
+			}
+			client, err := clientFromOptions(opts)
+			if err != nil {
+				return err
+			}
+			response, err := client.stageImmutableTransition(cmd.Context(), transition)
+			if err != nil {
+				return err
+			}
+			return opts.print(cmd, response, func() {
+				fmt.Fprintf(cmd.OutOrStdout(), "Staged immutable PG %d.%d for epoch %d; not yet published\n", pool, pg, response.GetTargetEpoch())
+			})
+		},
+	}
 }
 
 func newTUICommand(opts *cliOptions) *cobra.Command {
