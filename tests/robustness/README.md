@@ -121,6 +121,26 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveRDMAReadAfterOSDRestar
 4. 使用相同配置、磁盘、地址和端口重启 OSD 1，不运行 `mkfs`。确认节点重新注册后，创建 `peer-restarted`。
 5. 以测试实际运行且 `PASS` 为准。测试会拒绝端点变化，直接从重启的 OSD 比对完整 payload，然后删除测试 Chunk。
 
+### 可选：RDMA 3/3 写入中断与回收
+
+在独占的三 OSD Immutable 3/3 单 PG 集群中，配置
+`OMNISTORE_IMMUTABLE_TEST_MONITOR`、`OMNISTORE_IMMUTABLE_TEST_POOL` 和
+`OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma`，并创建全新的共享同步目录，导出为
+`OMNISTORE_RDMA_WRITE_TEST_BARRIERS`。在 `sdk/go` 运行：
+
+```bash
+go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveRDMAWriteInterruptedByOSDExit$' -timeout 75s
+```
+
+1. 等待 `client-ready`，确认是本次实验的 OSD ID 1。暂停它，确认进程处于停止态后创建 `peer-paused`。
+2. 等待 `survivors-persisted`：同一写入仍在进行，两个存活副本已分别直接读回完整 4 MiB。立即强停暂停的进程，确认退出后创建 `peer-killed`。
+3. 等待 `failure-observed`：SDK 返回结果未知，未返回 Chunk 引用。原盘重启 OSD 1，不运行 `mkfs`，注册后创建 `peer-restarted`。
+4. 同一 SDK 必须用新 ChunkID 和写意图完成写入，回收旧尝试并验证三个 OSD 均拒绝旧请求重放，再逐副本读回新数据并删除。
+
+本流程在 WSL Soft-RoCE + file-backed SPDK io_uring 通过，原生客户端实际收到
+`RDMA_CM_EVENT_DISCONNECTED`（`rdma-write-interrupt.GpT2UN/run.log`）。这是对端
+进程退出造成的真实连接中断，不代表已验证成功 COMMIT 的精确链路层响应丢失。
+
 ### 可选：RDMA 3/2 COMMIT 响应丢失
 
 在独立的三 OSD Immutable 3/2 Pool 中，使用当前源码重新构建的

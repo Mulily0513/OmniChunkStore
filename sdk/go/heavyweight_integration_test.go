@@ -803,11 +803,14 @@ func verifyLiveReclaimFence(t *testing.T, ctx context.Context, sdk *nativeClient
 			if op != datapb.NativeChunkRequest_OWNED_COMMIT {
 				request.Data = body
 			}
-			if len(body) > 32*1024 {
-				t.Fatal("test payload must fit one checksum block")
+			const checksumBlock = 32 * 1024
+			for offset := 0; offset < len(body); offset += checksumBlock {
+				end := offset + checksumBlock
+				if end > len(body) {
+					end = len(body)
+				}
+				request.Crc32CLe = binary.LittleEndian.AppendUint32(request.Crc32CLe, crc32.Checksum(body[offset:end], crcTable))
 			}
-			request.Crc32CLe = make([]byte, 4)
-			binary.LittleEndian.PutUint32(request.Crc32CLe, crc32.Checksum(body, crcTable))
 			if op == datapb.NativeChunkRequest_OWNED_COMMIT || op == datapb.NativeChunkRequest_OWNED_REPAIR {
 				request.Length = uint64(len(body))
 				certificateSize := int(target.ImmutableWriteAcks)
