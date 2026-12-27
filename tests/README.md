@@ -355,7 +355,29 @@ io_uring，16 MiB 种子集、并发 1/8、每例 128 次、每批 8 次，不�
 RXE 仍只记录内核端口包计数，不从包数换算实际网络带宽或放大。CPU、分配量、
 RSS、IOPS、P50/P95/P99 及原始指标见仓库同级 `.cache/heavy-client-v2.8AvhiK/`
 中的 `rxe-repl-full-11.UKq9k2/run.log`、`rxe-repl-full-32.t7RV3N/run.log` 和
-`rxe-repl-full-33.ihGxqY/run.log`。不是物理 RDMA/NVMe 性能，也未测 RDMA 下的 EC(4,2)/EC(8,2)。
+`rxe-repl-full-33.ihGxqY/run.log`。不是物理 RDMA/NVMe 性能。
+
+#### Soft-RoCE 宽条带 EC
+
+在同一 WSL 主机串行运行六 OSD 的 EC(4,2) 和十 OSD 的 EC(8,2)，使用
+Soft-RoCE、file-backed SPDK io_uring 和独占临时盘。两组均先用 `4daf9a19`
+SDK 验证首个数据槽位 OSD 被 SIGKILL 后的降级全量/范围读、拒绝新写入成功、
+原盘重启后逐槽核对分片和删除。随后在单独的四 PG Pool 复用上节性能矩阵
+二进制：16 MiB 种子集、并发 1/8、每例 128 次、每批 8 次、无备读。
+两组各 16 个子测试通过。并发 8 的 4 MiB 逻辑吞吐如下（MiB/s）：
+
+| 策略 | 顺序读 | 随机读 | 单 Chunk 热读 | 写入 | 写 P99 | bdev 写放大 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| EC(4,2) | 733.7 | 765.8 | 772.0 | 585.1 | 58.24 ms | 1.51838× |
+| EC(8,2) | 445.2 | 421.0 | 449.4 | 390.2 | 147.71 ms | 1.28041× |
+
+写吞吐不含 Delete；EC(4,2) 并发 8 写入子测试记录了两条 RDMA receive context
+错误，随后完成，含清理仅 19.6 IOPS。EC(8,2) 测试通过后，WSL 在集群退出期
+触发 OOM 并杀掉一台实验 OSD。结果不能证明无重试、稳定尾延迟或十 OSD 长期容量。
+种子未验证均匀覆盖四 PG；不报告 P99.9，不用 RXE 端口包数推算实际网络字节，
+也不与下方不同数据集及拓扑的 TCP 短跑直接比较。原始日志、二进制摘要和测试脚本
+在仓库同级 `.cache/heavy-client-v2.8AvhiK/rxe-wide-ec.MpWiPy/`，成功日志分别为
+`ec-4-2-mem2048/run.log` 和 `ec-8-2-mem2048/run.log`。
 
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，

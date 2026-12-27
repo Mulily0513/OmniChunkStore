@@ -365,9 +365,11 @@ holding the first data slot, verifies degraded reads and rejects a successful
 write without the missing slot, then restarts that OSD and checks persisted
 fragment bytes and deletion. This is not a physical RDMA or NVMe measurement,
 and restarting an intact disk does not prove repair of a lost fragment.
-The same durability checks passed over TCP with six OSDs for EC(4,2) and
-ten OSDs for EC(8,2). Each live run removed one slot; tests of every
-tolerated loss pattern are codec tests, not multi-OSD experiments. An
+The same durability checks passed over TCP and Soft-RoCE with six OSDs for
+EC(4,2) and ten OSDs for EC(8,2). The wider Soft-RoCE runs used the `4daf9a19`
+SDK and file-backed SPDK io_uring; the three phases passed for each layout.
+Each live run removed one slot; tests of every tolerated loss pattern are
+codec tests, not multi-OSD experiments. An
 additional EC(2,1) TCP run stopped the first data-slot OSD, found the unique
 encoded fragment on its private lab disk and flipped one payload byte without
 touching the metadata. After restart, the SDK verified the independently
