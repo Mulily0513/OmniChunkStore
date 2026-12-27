@@ -264,6 +264,28 @@ struct controlplane_test {
         test_management_observation_pages();
         test_stalled_shard_observation();
         test_membership_acknowledgement();
+        {
+            controlplane placement;
+            placement._id = 7;
+            msg::GetPgMapResponse map;
+            (*map.mutable_errorcode())[1] = msg::GetPgMapErrorCode::pgMapGetOk;
+            (*map.mutable_poolid_pgmapversion())[1] = 1;
+            auto* pg = (*map.mutable_pgs())[1].add_pi();
+            pg->set_mode(msg::IMMUTABLE);
+            pg->add_osdid(1);
+            pg->add_osdid(2);
+            pg->add_osdid(3);
+            pg->add_newosdid(7);
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == -1, "immutable pending members acknowledged without the remap bit");
+            pg->clear_newosdid();
+            pg->set_confirmed_membership_index(2);
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == -1, "immutable Raft membership proof acknowledged");
+            pg->clear_confirmed_membership_index();
+            placement.process_pg_map(map);
+            require(placement._pools.at(1).applied == 1, "valid fixed map not applied after rejecting remap");
+        }
             controlplane control;
         control._id = 7;
         msg::GetOsdMapResponse osds;

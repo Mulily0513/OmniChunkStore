@@ -81,9 +81,28 @@ func TestMonitorClusterMapRequestAndResponse(t *testing.T) {
 		t.Fatal("accepted W < N using the all-ACK policy version")
 	}
 	replica := pgInfo.GetPi()[0]
+	for _, test := range []struct {
+		name string
+		edit func(*monitorpb.PGInfo)
+	}{
+		{"remapped bit", func(pg *monitorpb.PGInfo) { pg.State |= 1 << 4 }},
+		{"pending members", func(pg *monitorpb.PGInfo) { pg.Newosdid = []int32{1, 2, 4} }},
+		{"raft proof", func(pg *monitorpb.PGInfo) { pg.ConfirmedMembershipIndex = 7 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 1, Replicas: 1, WriteAcks: 1}
+			candidate := *replica
+			test.edit(&candidate)
+			pgInfo.Pi[0] = &candidate
+			defer func() { pgInfo.Pi[0] = replica }()
+			if _, err := DecodeGetClusterMapResponse(response, 7); err == nil {
+				t.Fatal("routed an unsupported Immutable remap")
+			}
+		})
+	}
+	pgInfo.Replication = &monitorpb.ReplicationPolicy{Version: 2, Replicas: 3, WriteAcks: 2}
 	savedReplicas := replica.Osdid
 	replica.Osdid = []int32{1, 2, 3}
-	pgInfo.Replication.Version = 2
 	clusterMap, err = DecodeGetClusterMapResponse(response, 7)
 	if err != nil || clusterMap.PGs[0].ImmutableCopies != 3 || clusterMap.PGs[0].ImmutableWriteAcks != 2 {
 		t.Fatalf("quorum policy not preserved: %+v, %v", clusterMap, err)

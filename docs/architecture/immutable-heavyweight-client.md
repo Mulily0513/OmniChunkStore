@@ -172,6 +172,32 @@ version. Under the existing trusted SDK and unique-ID assumptions:
    transfer of commit evidence and tombstones have their own verified barrier.
    Remapping cannot silently substitute a node in existing commit evidence.
 
+The fixed-placement guard runs at the Monitor's durable PG-map update. It
+rejects changes to the ordered members, shard or PG IDs; OSD availability
+still updates the PG health and map revision. The Monitor rejects Mutable
+remap metadata on reload, and both SDK and OSD reject it on receipt even if
+the remap bit is absent. This is a safety gate, not a membership-change
+implementation. The Monitor module, SDK module and C++ control-plane
+regression tests cover these rejection paths and valid health-map handling.
+
+A migration protocol must use a placement epoch separate from the health-map
+revision. A safe planned replacement needs these durable steps before the
+fixed-placement guard can allow an exception:
+
+1. Record a transition in the Monitor with the old and proposed ordered
+   layouts and a new epoch. Fence mutations and repair on the old layout and
+   drain in-flight work. A Monitor restart must resume the recorded phase.
+2. Transfer and reconcile checksummed data or slot-correct fragments,
+   commit evidence, DELETE tombstones and per-attempt reclaim fences. A
+   COMMITTED record alone does not prove JuiceFS published the ChunkID;
+   a replayed old intent must still be fenced after the change.
+3. Require durable acknowledgements for the transferred state and a durable
+   retirement barrier for the old configuration before publishing the new
+   epoch. Old SDK requests must then fail without modifying either layout.
+   A missing member cannot be treated as retired merely because its OSD is
+   marked OUT. Permanent loss needs a separate recovery proof that covers
+   tombstones and reclaimed attempts, not just reconstructable payloads.
+
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost
 response can leave a committed but unpublished orphan. JuiceFS remains the

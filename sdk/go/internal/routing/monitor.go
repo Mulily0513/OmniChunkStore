@@ -152,6 +152,11 @@ func DecodeGetClusterMapResponse(response *monitorpb.Response, poolID uint64) (C
 		if mode != monitorpb.PoolMode_MUTABLE && mode != monitorpb.PoolMode_IMMUTABLE {
 			return ClusterMap{}, fmt.Errorf("pool %d PG %d has unsupported mode %d", poolKey, info.GetPgid(), mode)
 		}
+		const pgRemapped = 1 << 4
+		if mode == monitorpb.PoolMode_IMMUTABLE && (info.GetState()&pgRemapped != 0 ||
+			len(info.GetNewosdid()) != 0 || info.GetConfirmedMembershipIndex() != 0) {
+			return ClusterMap{}, fmt.Errorf("immutable pool %d PG %d has an unsupported remap", poolKey, info.GetPgid())
+		}
 		replicas := append([]int32(nil), info.GetOsdid()...)
 		if scheme.Supported() {
 			if mode != monitorpb.PoolMode_IMMUTABLE || len(replicas) != scheme.Data+scheme.Parity {

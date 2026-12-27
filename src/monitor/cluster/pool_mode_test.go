@@ -154,6 +154,44 @@ func TestImmutableRejectsMemberChangeCompletion(t *testing.T) {
 	}
 }
 
+func TestImmutablePoolCommitRejectsUnfencedPlacementChanges(t *testing.T) {
+	ctx := context.Background()
+	state := New(nil, nil)
+	initial := &PoolConfig{Poolid: 2, Mode: msg.PoolMode_IMMUTABLE, PoolPgMap: PoolPGsConfig{
+		Version: 1, PgMap: map[string]PGConfig{"0": {Version: 1, OsdList: []int{1, 2, 3}}},
+	}}
+	state.pools.pools[2] = initial
+	for _, test := range []struct {
+		name string
+		edit func(*PGConfig)
+	}{
+		{"replace member", func(pg *PGConfig) { pg.OsdList = []int{1, 2, 4} }},
+		{"reorder slots", func(pg *PGConfig) { pg.OsdList = []int{2, 1, 3} }},
+		{"move shard", func(pg *PGConfig) { pg.CoreIndex = 1 }},
+		{"stage replacement", func(pg *PGConfig) { pg.NewOsdList = []int{1, 2, 4} }},
+		{"set remap bit", func(pg *PGConfig) { pg.SetPgState(PgRemapped) }},
+		{"publish mutable proof", func(pg *PGConfig) { pg.ConfirmedMembershipIndex = 2 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			next := clonePool(initial)
+			pg := next.PoolPgMap.PgMap["0"]
+			test.edit(&pg)
+			next.PoolPgMap.PgMap["0"] = pg
+			if err := state.commitPool(ctx, next); err == nil || state.pools.pools[2] != initial {
+				t.Fatalf("unfenced placement bypassed the durable commit guard: %v", err)
+			}
+		})
+	}
+	health := clonePool(initial)
+	pg := health.PoolPgMap.PgMap["0"]
+	pg.SetPgState(PgUndersize)
+	pg.Version++
+	health.PoolPgMap.PgMap["0"] = pg
+	if err := validateFixedPlacement(initial, health); err != nil {
+		t.Fatalf("health-only map change rejected: %v", err)
+	}
+}
+
 func TestImmutableRejectsLeaderElectionDuringRemap(t *testing.T) {
 	c := New(nil, nil)
 	pg := PGConfig{Version: 1, OsdList: []int{1, 2, 3}, NewOsdList: []int{1, 2, 4}, CoreIndex: 1, NewCoreIndex: 2}

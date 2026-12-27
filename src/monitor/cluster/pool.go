@@ -299,6 +299,9 @@ func (c *Cluster) LoadPoolConfig(ctx context.Context) (err error) {
 		if err := validateReplication(poolConfig.Mode, poolConfig.PGSize, poolConfig.Replication); err != nil {
 			return fmt.Errorf("pool %d: %w", poolID, err)
 		}
+		if err := validateFixedPlacement(nil, &poolConfig); err != nil {
+			return err
+		}
 
 		c.pools.RwMutex.Lock()
 		c.pools.pools[PoolID(poolID)] = &poolConfig
@@ -418,6 +421,12 @@ func clonePool(pool *PoolConfig) *PoolConfig {
 // commitPool is called with mutation held. A failed commit leaves the
 // published Pool and its PG versions unchanged.
 func (c *Cluster) commitPool(ctx context.Context, pool *PoolConfig) error {
+	c.pools.RwMutex.RLock()
+	previous := c.pools.pools[PoolID(pool.Poolid)]
+	c.pools.RwMutex.RUnlock()
+	if err := validateFixedPlacement(previous, pool); err != nil {
+		return err
+	}
 	data, err := json.Marshal(pool)
 	if err == nil {
 		err = c.metadata.Put(ctx, fmt.Sprintf("%s%d", ConfigPoolsKeyPrefix, pool.Poolid), string(data))
@@ -430,6 +439,43 @@ func (c *Cluster) commitPool(ctx context.Context, pool *PoolConfig) error {
 	c.pools.pools[PoolID(pool.Poolid)] = pool
 	c.pools.RwMutex.Unlock()
 	return nil
+}
+
+func validateFixedPlacement(previous, next *PoolConfig) error {
+	if previous != nil && previous.Mode != next.Mode {
+		return fmt.Errorf("pool %d: cannot change pool mode", next.Poolid)
+	}
+	if next.Mode != msg.PoolMode_IMMUTABLE {
+		return nil
+	}
+	if previous != nil && len(previous.PoolPgMap.PgMap) != len(next.PoolPgMap.PgMap) {
+		return fmt.Errorf("immutable pool %d: cannot add or remove PGs", next.Poolid)
+	}
+	for id, pg := range next.PoolPgMap.PgMap {
+		if pg.PgInState(PgRemapped) || len(pg.NewOsdList) != 0 || pg.ConfirmedMembershipIndex != 0 {
+			return fmt.Errorf("immutable pool %d PG %s: cannot use a Mutable remap", next.Poolid, id)
+		}
+		if previous == nil {
+			continue
+		}
+		old, exists := previous.PoolPgMap.PgMap[id]
+		if !exists || old.CoreIndex != pg.CoreIndex || !sameOrderedMembers(old.OsdList, pg.OsdList) {
+			return fmt.Errorf("immutable pool %d PG %s: cannot change ordered placement", next.Poolid, id)
+		}
+	}
+	return nil
+}
+
+func sameOrderedMembers(first, second []int) bool {
+	if len(first) != len(second) {
+		return false
+	}
+	for slot, member := range first {
+		if member != second[slot] {
+			return false
+		}
+	}
+	return true
 }
 
 func (c *Cluster) ObservePGLeader(ctx context.Context, id int32, report *msg.OSDObservedPG) error {
