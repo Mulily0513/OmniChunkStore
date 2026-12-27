@@ -239,9 +239,8 @@ new layout. Prepared records alone cannot become committed. A compatible
 prepared EC fragment may help reconstruct a committed chunk, but the result
 must match the original logical digest before it can be installed. The
 merged result borrows the verified source evidence; it does not mint a
-target-epoch certificate or count an installation acknowledgement. The
-receiver still has to persist the result and prove completion before the
-new layout can become visible.
+target-epoch certificate or count an installation acknowledgement. Only a
+complete verified transfer can make the new layout visible.
 
 An OSD that belongs to both placements keeps the sealed source and staged
 target in separate durable partitions. The source retains the existing
@@ -252,6 +251,20 @@ The owner shard restores staged partitions outside the serving PG registry;
 they cannot accept native requests, run ordinary repair, or act as sealed
 sources. A staged config is not evidence that any Chunk has been installed
 or that the target is safe to publish.
+
+The local target receiver installs one ChunkID at a time on its owner shard.
+It reruns the merge over the sealed source evidence, checks the predecessor
+epoch and layout, and requires the corresponding attempt fences to be staged
+before applying the merged decision. It flushes data before the checksummed
+installation record, which carries the unchanged source witness and CRCs of
+the target bytes. EC installs the fragment for the target's ordered slot
+only after verifying the source logical digest. Tombstones and attempt
+fences are durable before releasing data clusters. A failed metadata sync or
+flush does not allow readback of the unconfirmed record, and the same
+installation can retry and synchronize it. After restart a bounded replay
+can verify local bytes and re-acknowledge the same installation. None of
+these per-Chunk acknowledgements prove source scan completeness or activate
+the PG; the cross-OSD transfer and activation barrier are still required.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

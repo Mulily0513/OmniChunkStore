@@ -1,5 +1,6 @@
 #include "pg.h"
 #include "erasure.h"
+#include "migration.h"
 #include "localstore/storage_manager.h"
 #include "pg/blob_types.h"
 #include "runtime/utils.h"
@@ -22,8 +23,8 @@ std::string native_key(ChunkID id) {
 
 constexpr uint32_t owned_record_format_offset = 3;
 
-std::string attempt_key(const std::string& name, const std::string& owner) {
-    return name + owner;
+std::string attempt_key(const std::string& name, std::string_view owner) {
+    return std::string(name).append(owner);
 }
 
 bool valid_certificate(const google::protobuf::RepeatedField<int32_t>& prepared,
@@ -39,6 +40,19 @@ bool valid_certificate(const google::protobuf::RepeatedField<int32_t>& prepared,
 bool same_fragment(const osd::ec_fragment& left, const osd::ec_fragment& right) {
     return left.layout_version() == right.layout_version() && left.slot() == right.slot() &&
         left.original_size() == right.original_size() && left.content_id() == right.content_id();
+}
+
+constexpr auto staged_record_key = "immutable_migration_v1";
+
+void append_word(std::string& output, uint32_t word) {
+    word = htole32(word);
+    output.append(reinterpret_cast<const char*>(&word), sizeof(word));
+}
+
+uint32_t read_word(std::string_view input) {
+    uint32_t word;
+    std::memcpy(&word, input.data(), sizeof(word));
+    return le32toh(word);
 }
 }
 
@@ -359,6 +373,152 @@ void pg::mutate(const std::string& name, completion done, Mutation&& run) {
         self->finish_stop();
     };
     run(name, std::move(finish));
+}
+
+int pg::staged_record(const std::string& name, ChunkID id, osd::immutable_record& source,
+                      std::string_view& crc) const {
+    std::string_view encoded;
+    if (const auto rc = _objects.get_xattr(name, staged_record_key, encoded)) return rc;
+    if (encoded.size() < 2 * sizeof(uint32_t) || encoded.size() > 4096) return -EILSEQ;
+    const auto expected = read_word(encoded.substr(encoded.size() - sizeof(uint32_t)));
+    encoded.remove_suffix(sizeof(uint32_t));
+    if (checksum::crc32c(encoded) != expected) return -EILSEQ;
+    const auto witness_size = read_word(encoded);
+    encoded.remove_prefix(sizeof(uint32_t));
+    if (!witness_size || witness_size > encoded.size() ||
+        !source.ParseFromArray(encoded.data(), witness_size) ||
+        validate_native_record(source, _config.epoch() - 1, id, record_format()) ||
+        source.state() == osd::immutable_record::PREPARED) return -EILSEQ;
+    crc = encoded.substr(witness_size);
+    if (crc.size() != checksum::encoded_size(source.size()) ||
+        (!erasure() && crc != source.crc32c_le())) return -EILSEQ;
+    if (source.state() != osd::immutable_record::DELETED) {
+        uint32_t size{};
+        if (!_objects.stat_size(name, &size) || size != std::max<uint32_t>(source.size(), 1)) return -EILSEQ;
+    }
+    return 0;
+}
+
+void pg::persist_staged_xattr(const std::string& name, const char* key, std::string_view value, completion done) {
+    _staging_unflushed = name;
+    _objects.persist_xattr(name, key, value, [self = shared_from_this(), done = std::move(done)](int rc) mutable {
+        if (!rc) self->_staging_unflushed.reset();
+        done(rc);
+    });
+}
+
+void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
+                              std::span<const migration::source_record> records,
+                              std::span<const std::string_view> attempts, completion done) {
+    if (!staging() || _frozen) return done(-EAGAIN);
+    if (source.epoch() != _config.epoch() - 1 || !(source.format() & sealed_config_bit) ||
+        (source.format() & ~sealed_config_bit) != (_config.format() & ~staging_config_bit) ||
+        source.members_size() != _config.members_size() ||
+        (erasure() && (source.erasure().data() != _config.erasure().data() ||
+                       source.erasure().parity() != _config.erasure().parity()))) return done(-ESTALE);
+    const auto key = native_key(id);
+    if (!_mutations.empty() || (_staging_unflushed && *_staging_unflushed != key)) return done(-EBUSY);
+    migration::merged_chunk chunk;
+    if (const auto rc = migration::merge(source, id, records, attempts, chunk)) return done(rc);
+    mutate(key, std::move(done), [&](const auto& name, completion finish) {
+        for (auto attempt : attempts) {
+            const auto rc = reclaim_fence(attempt_key(name, attempt));
+            if (rc) return finish(rc == -ENOENT || rc == -ENODATA ? -EAGAIN : rc);
+        }
+        using action = migration::merged_chunk::action;
+        osd::immutable_record existing;
+        std::string_view stored_crc;
+        const auto state = staged_record(name, id, existing, stored_crc);
+        if (state && state != -ENOENT && state != -ENODATA) return finish(state);
+        if (chunk.result == action::discard) return finish(!state || _staging_unflushed ? -EEXIST : 0);
+        const bool deleted = chunk.result == action::tombstone;
+        if (!state && existing.state() == osd::immutable_record::DELETED && !deleted) return finish(-ESTALE);
+        if (!deleted && !chunk.witness->attempt_id().empty()) {
+            const auto rc = reclaim_fence(attempt_key(name, chunk.witness->attempt_id()));
+            if (rc != -ENOENT) return finish(rc == 0 || rc == -ENODATA ? -ESTALE : rc);
+        }
+
+        auto bytes = chunk.replicated_payload;
+        dma_buffer payload;
+        if (!deleted && erasure()) {
+            payload = _payload_pool->allocate(std::max<uint32_t>(chunk.witness->size(), 1));
+            if (!payload) return finish(-EBUSY);
+            const std::span<char> fragment(payload.data(), chunk.witness->size());
+            if (const auto rc = migration::materialize_fragment(_config.erasure(), chunk, _fragment_slot, fragment))
+                return finish(rc);
+            bytes = {fragment.data(), fragment.size()};
+        }
+        const auto witness = chunk.witness->SerializeAsString();
+        const auto crc = checksum::encode(bytes);
+        if (!state && !deleted && (stored_crc != crc || existing.SerializeAsString() != witness))
+            return finish(-EEXIST);
+        std::string encoded;
+        append_word(encoded, witness.size());
+        encoded.append(witness).append(crc);
+        append_word(encoded, checksum::crc32c(encoded));
+        if (encoded.size() > 4096) return finish(-E2BIG);
+        auto persist = [self = shared_from_this(), name, deleted, encoded = std::move(encoded),
+                        finish = std::move(finish)](int rc) mutable {
+            if (rc) return finish(rc);
+            self->persist_staged_xattr(name, staged_record_key, encoded,
+              [self, name, deleted, finish = std::move(finish)](int rc) mutable {
+                  if (rc || !deleted) return finish(rc);
+                  self->_objects.release_payload(name, std::move(finish));
+              });
+        };
+        if (deleted && state != -ENOENT) return persist(0);
+        write_payload(name, bytes, std::move(persist), std::move(payload));
+    });
+}
+
+void pg::install_staged_reclaim(ChunkID id, std::string_view attempt, completion done) {
+    if (!staging() || _frozen) return done(-EAGAIN);
+    if (!id || attempt.size() != attempt_id_size) return done(-EINVAL);
+    auto name = native_key(id);
+    const auto key = attempt_key(name, attempt);
+    if (!_mutations.empty() || (_staging_unflushed && *_staging_unflushed != key)) return done(-EBUSY);
+    mutate(name, std::move(done), [&](const auto& name, completion finish) {
+        osd::immutable_record existing;
+        std::string_view crc;
+        const auto state = staged_record(name, id, existing, crc);
+        if (!state && existing.attempt_id() == attempt) return finish(-EEXIST);
+        if (state && state != -ENOENT && state != -ENODATA) return finish(state);
+        const auto fence = reclaim_fence(key);
+        if (fence && fence != -ENOENT && fence != -ENODATA) return finish(fence);
+        auto persist = [self = shared_from_this(), key, finish = std::move(finish)](int rc) mutable {
+            if (rc) return finish(rc);
+            self->persist_staged_xattr(key, "immutable_reclaimed", "1",
+              [self, key, finish = std::move(finish)](int rc) mutable {
+                  if (rc) return finish(rc);
+                  self->_objects.release_payload(key, std::move(finish));
+              });
+        };
+        if (fence != -ENOENT) return persist(0);
+        write_payload(key, {}, std::move(persist));
+    });
+}
+
+void pg::read_staged_chunk(ChunkID id, std::function<void(int, osd::immutable_record, dma_buffer)> done) {
+    if (!staging() || _frozen) return done(-EAGAIN, {}, {});
+    if (!id) return done(-EINVAL, {}, {});
+    const auto name = native_key(id);
+    if (_mutations.contains(name) || _staging_unflushed == name) return done(-EBUSY, {}, {});
+    osd::immutable_record source;
+    std::string_view crc;
+    if (const auto rc = staged_record(name, id, source, crc)) return done(rc, {}, {});
+    if (source.state() == osd::immutable_record::DELETED) return done(0, std::move(source), {});
+    osd::immutable_record verification;
+    verification.set_crc32c_le(crc.data(), crc.size());
+    const auto range = checksum::cover(source.size(), 0, source.size());
+    ++_readers[name];
+    read_verified(name, std::move(verification), range,
+      [self = shared_from_this(), name, source = std::move(source), done = std::move(done)](int rc, dma_buffer data) mutable {
+          const auto entry = self->_readers.find(name);
+          if (!--entry->second) self->_readers.erase(entry);
+          if (rc) done(rc, {}, {});
+          else done(0, std::move(source), std::move(data));
+          self->finish_stop();
+      });
 }
 
 int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_record* value, ChunkID id) const {

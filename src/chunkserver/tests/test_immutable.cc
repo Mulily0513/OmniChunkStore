@@ -46,6 +46,7 @@ void check(bool condition, const char* message, int rc = 0) {
 enum class metadata_fault { none, sync, flush };
 metadata_fault live_metadata_fault = metadata_fault::none;
 metadata_fault seal_metadata_fault = metadata_fault::none;
+metadata_fault staging_metadata_fault = metadata_fault::none;
 char* metadata_flush_bdev = nullptr;
 char* expected_dma_write = nullptr;
 size_t expected_dma_write_bytes = 0;
@@ -94,6 +95,10 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
         spdk_blob_get_xattr_value(blob, "immutable_config", &value, &size) == 0) {
         fault = &seal_metadata_fault;
         key = "immutable_config";
+    } else if (staging_metadata_fault != metadata_fault::none &&
+               spdk_blob_get_xattr_value(blob, "immutable_migration_v1", &value, &size) == 0) {
+        fault = &staging_metadata_fault;
+        key = "immutable_migration_v1";
     }
     if (*fault == metadata_fault::none || spdk_blob_get_xattr_value(blob, key, &value, &size) != 0) {
         return __real_spdk_blob_sync_md(blob, complete, arg);
@@ -645,12 +650,132 @@ struct fixture {
           [this](int rc, std::shared_ptr<immutable::pg> staged) {
               check(!rc, "create target alongside the sealed source", rc);
               require_staging(staged);
-              if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
-              staged->stop([this, staged](int rc) {
-                  check(!rc, "close target staging replica", rc);
-                  stop();
-              });
+              install_staging(staged, 0);
           }, false, {}, 2);
+    }
+
+    void install_sample(const std::shared_ptr<immutable::pg>& staged, uint64_t id,
+                        std::string_view bytes, std::string_view attempt, immutable::completion done) {
+        osd::immutable_config source;
+        source.set_epoch(1);
+        source.set_format(immutable::variable_config_format | immutable::sealed_config_bit);
+        source.add_members(1);
+        osd::immutable_record record;
+        record.set_epoch(1);
+        record.set_chunk_id(id);
+        record.set_format(immutable::native_record_format + (attempt.empty() ? 0 : 3));
+        record.set_state(id == 2 && bytes.empty() ? osd::immutable_record::DELETED : osd::immutable_record::LIVE);
+        record.set_attempt_id(std::string(attempt));
+        record.set_size(bytes.size());
+        record.set_crc32c_le(encode(bytes));
+        const std::array records{immutable::migration::source_record{1, &record, bytes}};
+        staged->install_staged_chunk(source, id, records, {}, std::move(done));
+    }
+
+    void install_staging(std::shared_ptr<immutable::pg> staged, unsigned step) {
+        if (step == 0) inject(SPDK_BDEV_IO_TYPE_WRITE, 1);
+        if (step == 1) staging_metadata_fault = metadata_fault::sync;
+        if (step == 2) staging_metadata_fault = metadata_fault::flush;
+        if (step < 4) {
+            return install_sample(staged, 1, "drained before sealing", {}, [this, staged, step](int rc) {
+                check(rc == (step < 3 ? -EIO : 0), "install waits for writes, metadata sync and Flush", rc);
+                if (step == 1 || step == 2) {
+                    check(staging_metadata_fault == metadata_fault::none, "staging metadata fault was injected");
+                    staged->read_staged_chunk(1, [](int rc, osd::immutable_record, immutable::dma_buffer data) {
+                        check(rc == -EBUSY && !data, "unflushed record is not verified install evidence", rc);
+                    });
+                }
+                install_staging(staged, step + 1);
+            });
+        }
+        install_sample(staged, 1, "conflicting bytes", {}, [](int rc) {
+            check(rc == -EEXIST, "staging rejects different data for the same ID", rc);
+        });
+        install_sample(staged, 2, "", {}, [this, staged](int rc) {
+            check(!rc, "install source tombstone", rc);
+            install_sample(staged, 2, "late source data", {}, [](int rc) {
+                check(rc == -ESTALE, "staged tombstone rejects stale data", rc);
+            });
+            staged->install_staged_reclaim(3, std::string(16, 'r'), [this, staged](int rc) {
+                check(!rc, "install source attempt fence", rc);
+                install_ec_staging(staged);
+            });
+        });
+    }
+
+    void install_ec_staging(std::shared_ptr<immutable::pg> replicated) {
+        osd::ec_layout layout;
+        layout.set_version(1);
+        layout.set_data(2);
+        layout.set_parity(1);
+        immutable::create(1, 0, 1, 5, {{.node_id = 4}, {.node_id = 1}, {.node_id = 2}}, payload_pool,
+          [this, replicated, layout](int rc, std::shared_ptr<immutable::pg> staged) {
+            check(!rc, "create EC target with changed membership", rc);
+            using state = osd::immutable_record;
+            osd::immutable_config source;
+            source.set_epoch(1);
+            source.set_format(immutable::erasure_config_format | immutable::sealed_config_bit);
+            for (int node : {3, 1, 2}) source.add_members(node);
+            *source.mutable_erasure() = layout;
+            auto fragment = [](state::State status, uint32_t slot, std::string_view data) {
+                state record;
+                record.set_epoch(1);
+                record.set_chunk_id(23);
+                record.set_format(immutable::erasure_record_format);
+                record.set_state(status);
+                record.set_size(data.size());
+                record.set_crc32c_le(encode(data));
+                auto* info = record.mutable_fragment();
+                info->set_slot(slot);
+                info->set_layout_version(1);
+                info->set_original_size(3);
+                info->set_content_id(sample_identity.data(), sample_identity.size());
+                if (status == state::COMMITTED) for (int node : {1, 2, 3}) record.add_prepared_osds(node);
+                return record;
+            };
+            const auto data = fragment(state::COMMITTED, 0, "\x01\x02");
+            const auto corrupt = fragment(state::PREPARED, 2, "\x8f\x02");
+            const auto parity = fragment(state::PREPARED, 2, "\x8f\x01");
+            using entry = immutable::migration::source_record;
+            std::array records{entry{3, &data, "\x01\x02"}, entry{1, nullptr, {}}, entry{2, &corrupt, "\x8f\x02"}};
+            staged->install_staged_chunk(source, 23, records, {}, [](int rc) {
+                check(rc == -EILSEQ, "EC install rejects checksum-valid data with wrong logical digest", rc);
+            });
+            records[2] = {2, &parity, "\x8f\x01"};
+            staged->install_staged_chunk(source, 23, records, {}, [this, replicated, staged](int rc) {
+                check(!rc, "persist reconstructed target EC slot", rc);
+                if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL")) std::_Exit(42);
+                staged->stop([this, replicated, staged](int rc) {
+                    check(!rc, "close EC target", rc);
+                    replicated->stop([this, replicated](int rc) {
+                        check(!rc, "close target staging replica", rc);
+                        stop();
+                    });
+                });
+            });
+          }, false, layout, 2);
+    }
+
+    void verify_staged_restore(std::shared_ptr<immutable::pg> staged) {
+        staged->read_staged_chunk(1, [this, staged](int rc, osd::immutable_record witness, immutable::dma_buffer data) {
+            check(!rc && data && witness.epoch() == 1 && witness.state() == osd::immutable_record::LIVE &&
+                  std::string_view(data.data(), witness.size()) == "drained before sealing", "recover target payload and source evidence", rc);
+            staged->read_staged_chunk(2, [](int rc, osd::immutable_record witness, immutable::dma_buffer data) {
+                check(!rc && !data && witness.epoch() == 1 && witness.state() == osd::immutable_record::DELETED,
+                      "recover staged tombstone without payload", rc);
+            });
+            install_sample(staged, 3, "late reclaimed attempt", std::string(16, 'r'), [](int rc) {
+                check(rc == -ESTALE, "recovered staged fence prevents resurrection", rc);
+            });
+            data = {};
+            install_sample(staged, 1, "drained before sealing", {}, [this, staged](int rc) {
+                check(!rc, "replay target payload after abrupt exit", rc);
+                staged->stop([this, staged](int rc) {
+                    check(!rc, "close restored target", rc);
+                    verify_sealed_export();
+                });
+            });
+        });
     }
 
     void start_seal() {
@@ -1185,6 +1310,7 @@ void start_restore_test(fixture& test) {
         spdk_blob* ec_config{};
         spdk_blob* sealed_config{};
         spdk_blob* staged_config{};
+        spdk_blob* staged_ec_config{};
         std::string uuid;
     };
     auto state = std::make_shared<recovery_state>();
@@ -1197,6 +1323,7 @@ void start_restore_test(fixture& test) {
         if (attrs->pg == "1.5") state->ec_config = blob;
         if (attrs->pg == "1.13") state->sealed_config = blob;
         if (attrs->pg == "1.13.epoch.2") state->staged_config = blob;
+        if (attrs->pg == "1.5.epoch.2") state->staged_ec_config = blob;
         return 0;
     }});
     blobstore_load(test.bdev, [&test, state](void*, int rc) {
@@ -1251,12 +1378,30 @@ void start_restore_test(fixture& test) {
                             check(rc == -EILSEQ && !staged, "staging cannot recover as an active partition", rc);
                             rc = immutable::restore(1, 0, 1, 13, state->staged_config, {}, test.payload_pool, &staged, 3);
                             check(rc == -EILSEQ && !staged, "staging cannot recover under another epoch", rc);
-                            rc = immutable::restore(1, 0, 1, 13, state->staged_config, {}, test.payload_pool, &staged, 2);
+                            auto staged_objects = state->objects[0].extract("1.13.epoch.2.native");
+                            check(!staged_objects.empty() && staged_objects.mapped().size() == 3,
+                                  "target payload, tombstone and fence use the target epoch namespace");
+                            rc = immutable::restore(1, 0, 1, 13, state->staged_config,
+                                                    std::move(staged_objects.mapped()), test.payload_pool, &staged, 2);
                             check(!rc && staged, "recover target beside sealed source", rc);
                             test.require_staging(staged);
-                            staged->stop([&test, staged](int rc) {
-                                check(!rc, "close restored target", rc);
-                                test.verify_sealed_export();
+                            auto ec_objects = state->objects[0].extract("1.5.epoch.2.native");
+                            check(state->staged_ec_config && !ec_objects.empty(), "recover EC staging namespace");
+                            std::shared_ptr<immutable::pg> staged_ec;
+                            rc = immutable::restore(1, 0, 1, 5, state->staged_ec_config, std::move(ec_objects.mapped()),
+                                                    test.payload_pool, &staged_ec, 2);
+                            check(!rc && staged_ec && staged_ec->erasure(), "restore staged EC target", rc);
+                            staged_ec->read_staged_chunk(23, [&test, staged, staged_ec](int rc, osd::immutable_record evidence,
+                                                                                      immutable::dma_buffer payload) {
+                                check(!rc && payload && std::string_view(payload.data(), evidence.size()) == std::string_view("\x03\0", 2) &&
+                                      evidence.epoch() == 1 && evidence.fragment().slot() == 0 &&
+                                      evidence.prepared_osds_size() == 3 && evidence.prepared_osds(2) == 3,
+                                      "target slot survives restart without rewriting source commit evidence", rc);
+                                payload = {};
+                                staged_ec->stop([&test, staged, staged_ec](int rc) {
+                                    check(!rc, "close restored EC target", rc);
+                                    test.verify_staged_restore(staged);
+                                });
                             });
                           });
                         });
