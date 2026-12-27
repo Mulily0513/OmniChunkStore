@@ -3,8 +3,12 @@ package omnistore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"strconv"
 	"syscall"
@@ -430,11 +434,30 @@ func TestLiveReclaimWriteAttempt(t *testing.T) {
 	}
 	var recorded NativeWriteAttempt
 	payload := bytes.Repeat([]byte("owned attempt"), 1025)
+	journalPath := os.Getenv("OMNISTORE_RECLAIM_TEST_JOURNAL")
+	if os.Getenv("OMNISTORE_RECLAIM_TEST_RESTARTED") == "1" {
+		data, err := os.ReadFile(journalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(data, &recorded); err != nil || recorded.Ref.PoolID != pool {
+			t.Fatalf("unexpected recovered journal: pool=%d, err=%v", recorded.Ref.PoolID, err)
+		}
+		verifyLiveReclaimFence(t, ctx, sdk, recorded, payload)
+		return
+	}
 	ref, err := client.PutChunkWithIntent(ctx, pool, payload, func(_ context.Context, attempt NativeWriteAttempt) error {
 		if attempt.AttemptID == ([16]byte{}) {
 			return errors.New("registered attempt has no identity")
 		}
 		recorded = attempt
+		if journalPath != "" {
+			data, err := json.Marshal(attempt)
+			if err != nil {
+				return err
+			}
+			return os.WriteFile(journalPath, data, 0600)
+		}
 		return nil
 	})
 	if err != nil || ref != recorded.Ref {
@@ -461,6 +484,72 @@ func TestLiveReclaimWriteAttempt(t *testing.T) {
 	}
 	if _, err := client.StatChunk(ctx, ref); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("owned data remained visible after reclaim: %v", err)
+	}
+}
+
+func verifyLiveReclaimFence(t *testing.T, ctx context.Context, sdk *nativeClient, attempt NativeWriteAttempt, payload []byte) {
+	t.Helper()
+	targets, err := sdk.place(ctx, attempt.Ref, "native_stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := attempt.checkPlacement(targets); err != nil {
+		t.Fatal(err)
+	}
+	content := sha256.Sum256(payload)
+	crcTable := crc32.MakeTable(crc32.Castagnoli)
+	for slot, target := range targets {
+		chunkID := uint64(attempt.Ref.ChunkID)
+		stat := immutable.NativeRequest(target, chunkID, datapb.NativeChunkRequest_STAT)
+		var reply datapb.NativeChunkReply
+		if err := sdk.call(ctx, target, stat, &reply, "native_stat", "stat"); reply.GetState() != -int32(syscall.ENOENT) {
+			t.Fatalf("OSD %d: expected NotFound after reclaim, state=%d, err=%v", target.OSDID, reply.GetState(), err)
+		}
+		ops := []datapb.NativeChunkRequest_Operation{datapb.NativeChunkRequest_OWNED_PUT}
+		if target.Erasure.Supported() || target.ImmutableWriteAcks < target.ImmutableCopies {
+			ops = []datapb.NativeChunkRequest_Operation{datapb.NativeChunkRequest_OWNED_PREPARE,
+				datapb.NativeChunkRequest_OWNED_COMMIT, datapb.NativeChunkRequest_OWNED_REPAIR}
+		}
+		for _, op := range ops {
+			request := immutable.NativeRequest(target, chunkID, op)
+			request.AttemptId = attempt.AttemptID[:]
+			body := payload
+			if target.Erasure.Supported() {
+				layout, err := ec.NewLayout(target.Erasure, len(payload))
+				if err != nil {
+					t.Fatal(err)
+				}
+				fragments, err := layout.Encode(payload)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body = fragments[slot]
+				request.Fragment = &datapb.EcFragment{LayoutVersion: ec.LayoutVersion, Slot: uint32(slot),
+					OriginalSize: uint32(len(payload)), ContentId: content[:]}
+			}
+			if op != datapb.NativeChunkRequest_OWNED_COMMIT {
+				request.Data = body
+			}
+			if len(body) > 32*1024 {
+				t.Fatal("test payload must fit one checksum block")
+			}
+			request.Crc32CLe = make([]byte, 4)
+			binary.LittleEndian.PutUint32(request.Crc32CLe, crc32.Checksum(body, crcTable))
+			if op == datapb.NativeChunkRequest_OWNED_COMMIT || op == datapb.NativeChunkRequest_OWNED_REPAIR {
+				request.Length = uint64(len(body))
+				certificateSize := int(target.ImmutableWriteAcks)
+				if target.Erasure.Supported() {
+					certificateSize = len(targets)
+				}
+				for _, member := range targets[:certificateSize] {
+					request.PreparedOsds = append(request.PreparedOsds, member.OSDID)
+				}
+			}
+			reply.Reset()
+			if err := sdk.call(ctx, target, request, &reply, "native_put", "put"); !errors.Is(err, ErrDeleted) {
+				t.Fatalf("OSD %d did not fence replayed %v after restart: %v", target.OSDID, op, err)
+			}
+		}
 	}
 }
 

@@ -20,7 +20,6 @@ std::string native_key(ChunkID id) {
     return std::string(reinterpret_cast<const char*>(&id), sizeof(id));
 }
 
-constexpr size_t attempt_id_size = 16;
 constexpr uint32_t owned_record_format_offset = 3;
 
 std::string attempt_key(const std::string& name, const std::string& owner) {

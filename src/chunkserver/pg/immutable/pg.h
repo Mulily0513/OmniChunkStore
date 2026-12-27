@@ -25,6 +25,8 @@ inline constexpr uint32_t erasure_record_format = 5;
 using completion = std::function<void(int)>;
 using dma_buffer = runtime::memory::dma_buffer;
 using ChunkID = uint64_t;
+inline constexpr size_t attempt_id_size = 16;
+inline constexpr size_t reclaim_key_size = sizeof(ChunkID) + attempt_id_size;
 
 bool valid_config(const osd::immutable_config&, int node);
 int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*,

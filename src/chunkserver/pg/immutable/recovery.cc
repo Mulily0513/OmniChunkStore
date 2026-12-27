@@ -104,7 +104,8 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
         length > 4096 || !config.ParseFromArray(value, length) || !valid_config(config, node))
         return -EILSEQ;
     for (const auto& [key, object] : objects) {
-        if (key.size() != sizeof(ChunkID) || key == std::string_view("\0\0\0\0\0\0\0\0", sizeof(ChunkID)) ||
+        if ((key.size() != sizeof(ChunkID) && key.size() != reclaim_key_size) ||
+            std::string_view(key).substr(0, sizeof(ChunkID)) == std::string_view("\0\0\0\0\0\0\0\0", sizeof(ChunkID)) ||
             !object.origin.blob || object.recover.blob || !object.snap_list.empty()) return -EILSEQ;
     }
     take_recovered_blob(shard, config_blob);

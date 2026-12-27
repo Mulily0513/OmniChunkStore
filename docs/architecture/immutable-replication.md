@@ -49,8 +49,12 @@ same-ID payload and an injected payload I/O failure before the final record.
 `TestLiveReclaimWriteAttempt` passed against three OSDs with 3/3, 3/2 and EC(2,1)
 over TCP and file-backed SPDK io_uring in WSL. The live test rejects an unowned
 journal entry, reads the data after a foreign reclaim, and verifies NotFound
-after two reclaims of the correct attempt. It does not restart the OSDs or
-inject faults during a reclaim.
+after two reclaims of the correct attempt. A second test phase reloads the
+original journal after all three OSD processes were killed after reclaim ACK
+and the Monitor was restarted. The original disks start without reformatting;
+each slot returns NotFound and rejects replayed owned mutations. This exercises
+crash after acknowledgement, not power loss or a crash between fence
+persistence and payload release.
 
 A linearizable etcd read supplies the current watermark's value and revision;
 the 65,536-ID reservation commits only if both that revision and the Monitor
