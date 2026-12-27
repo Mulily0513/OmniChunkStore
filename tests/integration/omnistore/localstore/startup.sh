@@ -136,6 +136,10 @@ status=0
 OMNI_IMMUTABLE_TEST_RESTORE=1 OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION=1 OMNI_IMMUTABLE_TEST_CRASH_AFTER_RETIREMENT=1 \
     run_immutable > "$result_dir/immutable-migration-restore.log" 2>&1 || status=$?
 [[ "$status" == 42 ]]
+status=0
 OMNI_IMMUTABLE_TEST_RESTORE=1 OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION=1 OMNI_IMMUTABLE_TEST_RESTORE_RETIREMENT=1 \
-    run_immutable > "$result_dir/immutable-retirement-restore.log" 2>&1
-echo "[localstore] Immutable Write Once, placement seal, migration completion and source retirement crash recovery passed"
+    run_immutable > "$result_dir/immutable-retirement-restore.log" 2>&1 || status=$?
+[[ "$status" == 42 ]]
+OMNI_IMMUTABLE_TEST_RESTORE=1 OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION=1 OMNI_IMMUTABLE_TEST_RESTORE_ACTIVATION=1 \
+    run_immutable > "$result_dir/immutable-activation-restore.log" 2>&1
+echo "[localstore] Immutable Write Once and placement migration crash recovery through target activation passed"

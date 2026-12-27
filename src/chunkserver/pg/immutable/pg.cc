@@ -64,7 +64,7 @@ pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_b
     _objects(storage_manager::open_object_store(shard)),
     _payload_pool(std::move(payload_pool)), _config_sync(config_durable ? config_sync::durable : config_sync::pending),
     _migration_proof(std::move(migration_proof)), _retirement_proof(std::move(retirement_proof)) {
-    const auto name = partition_name(pool, id, staging() ? _config.epoch() : 0);
+    const auto name = partition_name(pool, id, staging() || activated() ? _config.epoch() : 0);
     _objects.set_pg(name + ::pg::native_object_namespace_suffix);
     _objects.load(std::move(objects));
     if (erasure())
@@ -148,7 +148,8 @@ int validate_native_record(const osd::immutable_record& record, uint64_t epoch, 
     } else if (!prepared.empty()) return -EILSEQ;
     if (deleted)
         return !record.size() && record.crc32c_le().empty() ? 0 : -EILSEQ;
-    const bool valid_state = (format == native_record_format && record.state() == osd::immutable_record::LIVE) ||
+    const bool valid_state = record.state() == osd::immutable_record::MIGRATED ||
+        (format == native_record_format && record.state() == osd::immutable_record::LIVE) ||
         (format != native_record_format && (record.state() == osd::immutable_record::PREPARED || committed));
     return valid_state && record.size() <= checksum::max_size &&
         record.crc32c_le().size() == checksum::encoded_size(record.size()) ? 0 : -EILSEQ;
@@ -157,9 +158,25 @@ int validate_native_record(const osd::immutable_record& record, uint64_t epoch, 
 int pg::record(const std::string& name, osd::immutable_record* out, ChunkID id) const {
     std::string_view value;
     const auto rc = _objects.get_xattr(name, "immutable_record", value);
+    if (rc == -ENODATA && activated()) {
+        std::string_view crc;
+        if (const auto status = staged_record(name, id, *out, crc)) return status;
+        out->set_epoch(_config.epoch());
+        if (out->state() != osd::immutable_record::DELETED) {
+            out->set_state(osd::immutable_record::MIGRATED);
+            out->clear_prepared_osds();
+            out->set_crc32c_le(crc.data(), crc.size());
+            if (erasure()) {
+                out->mutable_fragment()->set_slot(_fragment_slot);
+                if (!accepts_fragment(out->fragment(), out->size())) return -EILSEQ;
+            }
+        }
+        return 0;
+    }
     if (rc) return rc;
     const auto result = decode_native_record(value, _config.epoch(), id, out, record_format());
     if (result) return result;
+    if (out->state() == osd::immutable_record::MIGRATED) return -EILSEQ;
     if (out->state() == osd::immutable_record::COMMITTED &&
         !valid_certificate(out->prepared_osds(), members(), certificate_size())) return -EILSEQ;
     if (erasure() && out->state() != osd::immutable_record::DELETED &&
@@ -251,6 +268,7 @@ void pg::put_native(const std::string& name, const osd::native_chunk_request& re
             (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
         if (!checksum::verify(bytes, request.crc32c_le())) return done(-EINVAL);
         if (!repair) return done(0);
+        if (value.state() == osd::immutable_record::MIGRATED) return done(-ENOTSUP);
         if (!erasure()) return commit_native(name, request, std::move(done));
     } else if (rc == -ENODATA) {
         std::string_view owner;
@@ -289,7 +307,7 @@ void pg::commit_native(const std::string& name, const osd::native_chunk_request&
     if (value.state() == osd::immutable_record::DELETED) return done(-ESTALE);
     if (value.attempt_id() != request.attempt_id() || value.size() != request.length() || value.crc32c_le() != request.crc32c_le() ||
         (erasure() && !same_fragment(value.fragment(), request.fragment()))) return done(-EEXIST);
-    if (value.state() == osd::immutable_record::COMMITTED) return done(0);
+    if (value.state() == osd::immutable_record::COMMITTED || value.state() == osd::immutable_record::MIGRATED) return done(0);
     value.set_state(osd::immutable_record::COMMITTED);
     *value.mutable_prepared_osds() = prepared;
     std::sort(value.mutable_prepared_osds()->begin(), value.mutable_prepared_osds()->end());
@@ -390,7 +408,8 @@ int pg::staged_record(const std::string& name, ChunkID id, osd::immutable_record
     if (!witness_size || witness_size > encoded.size() ||
         !source.ParseFromArray(encoded.data(), witness_size) ||
         validate_native_record(source, _config.epoch() - 1, id, record_format()) ||
-        source.state() == osd::immutable_record::PREPARED) return -EILSEQ;
+        source.state() == osd::immutable_record::PREPARED ||
+        (source.state() == osd::immutable_record::MIGRATED && source.epoch() <= ::pg::fixed_placement_epoch)) return -EILSEQ;
     crc = encoded.substr(witness_size);
     if (crc.size() != checksum::encoded_size(source.size()) ||
         (!erasure() && crc != source.crc32c_le())) return -EILSEQ;
@@ -412,8 +431,9 @@ void pg::persist_staged_xattr(const std::string& name, const char* key, std::str
 int pg::staging_status(const osd::immutable_config& source) const {
     if (!staging_ready()) return -EAGAIN;
     if (source.epoch() != _config.epoch() - 1 || !(source.format() & sealed_config_bit) ||
-        (source.format() & ~sealed_config_bit) != (_config.format() & ~staging_config_bit) ||
+        (source.format() & ~config_state_bits) != (_config.format() & ~config_state_bits) ||
         source.members_size() != _config.members_size() ||
+        !valid_config(source, source.members(0)) ||
         (erasure() && (source.erasure().data() != _config.erasure().data() ||
                        source.erasure().parity() != _config.erasure().parity()))) return -ESTALE;
     return 0;
@@ -543,7 +563,8 @@ int pg::live_record(const std::string& name, uint64_t epoch, osd::immutable_reco
         if (fenced != -ENOENT) return fenced == 0 || fenced == -ENODATA ? -ENOENT : fenced;
     }
     if (rc == -ENODATA || (!rc && value->state() != osd::immutable_record::LIVE &&
-                                  value->state() != osd::immutable_record::COMMITTED)) return -ENOENT;
+                                  value->state() != osd::immutable_record::COMMITTED &&
+                                  value->state() != osd::immutable_record::MIGRATED)) return -ENOENT;
     return rc;
 }
 

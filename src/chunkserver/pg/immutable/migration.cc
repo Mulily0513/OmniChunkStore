@@ -14,6 +14,7 @@ int verify(const osd::immutable_config& source, ChunkID id, uint32_t format, uin
     if (!item.record) return item.payload.empty() ? 0 : -EILSEQ;
     const auto& record = *item.record;
     if (const auto rc = validate_native_record(record, source.epoch(), id, format)) return rc;
+    if (record.state() == state::MIGRATED && !(source.format() & activated_config_bit)) return -EILSEQ;
     if (record.size() != item.payload.size() || !checksum::verify(item.payload, record.crc32c_le())) return -EILSEQ;
     if (record.state() == state::DELETED) return record.attempt_id().empty() ? 0 : -EILSEQ;
     if (record.state() == state::COMMITTED) {
@@ -43,7 +44,7 @@ int merge(const osd::immutable_config& source, ChunkID id, std::span<const sourc
     if (std::any_of(reclaimed_attempts.begin(), reclaimed_attempts.end(), [](auto attempt) {
         return attempt.size() != attempt_id_size;
     })) return -EILSEQ;
-    const auto config_format = source.format() & ~sealed_config_bit;
+    const auto config_format = source.format() & ~config_state_bits;
     const auto format = source.has_erasure() ? erasure_record_format :
         config_format == quorum_config_format ? quorum_record_format : native_record_format;
     merged_chunk candidate;

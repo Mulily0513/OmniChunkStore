@@ -22,7 +22,8 @@ inline constexpr uint32_t quorum_config_format = 3;
 inline constexpr uint32_t erasure_config_format = 4;
 inline constexpr uint32_t sealed_config_bit = 1U << 31;
 inline constexpr uint32_t staging_config_bit = 1U << 30;
-inline constexpr uint32_t config_state_bits = sealed_config_bit | staging_config_bit;
+inline constexpr uint32_t activated_config_bit = 1U << 29;
+inline constexpr uint32_t config_state_bits = sealed_config_bit | staging_config_bit | activated_config_bit;
 inline constexpr std::string_view staging_epoch_prefix = ".epoch.";
 inline constexpr uint32_t native_record_format = 3;
 inline constexpr uint32_t quorum_record_format = 4;
@@ -77,6 +78,7 @@ public:
     void migration_read(const osd::migration_read_request&, osd::migration_read_reply&, completion);
     void confirm_staging_config(completion);
     int migration_completion(const osd::immutable_config& source, std::string_view permit) const;
+    void activate_staged(const osd::immutable_config& source, std::string_view permit, completion);
     std::optional<osd::immutable_config> migration_source(uint64_t target_epoch,
         std::span<const int32_t> sources, std::span<const int32_t> targets, ::pg::storage_policy) const;
     void install_staged_chunk(const osd::immutable_config& source, ChunkID,
@@ -144,6 +146,7 @@ private:
     void sync_config_blob(completion);
     bool sealed() const { return (_config.format() & sealed_config_bit) != 0; }
     bool staging() const { return (_config.format() & staging_config_bit) != 0; }
+    bool activated() const { return (_config.format() & activated_config_bit) != 0; }
     bool staging_ready() const { return staging() && !_frozen && _config_sync == config_sync::durable; }
     bool fenced() const { return _frozen || _seal_requested || sealed() || staging(); }
 

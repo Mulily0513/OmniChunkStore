@@ -809,9 +809,10 @@ struct fixture {
                 staged->install_staged_reclaim(1, std::string(16, 'r'), [](int rc) {
                     check(rc == -EROFS, "completed staging rejects further replay mutations", rc);
                 });
+                if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_RETIREMENT"))
+                    return verify_retired_source([this, staged] { activate_target(staged); });
                 return staged->stop([this, staged](int rc) {
                     check(!rc, "close target with restored completion", rc);
-                    if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_RETIREMENT")) return verify_retired_source();
                     verify_sealed_export();
                 });
             }
@@ -1040,7 +1041,7 @@ struct fixture {
         });
     }
 
-    void verify_retired_source() {
+    void verify_retired_source(std::function<void()> done) {
         require_sealed();
         const std::array<int32_t, 1> targets{1};
         const std::string permit(32, 'p');
@@ -1050,10 +1051,61 @@ struct fixture {
         pg->retire_source(1, 2, targets, std::string(32, 'x'), [](int rc) {
             check(rc == -ESTALE, "recovered retirement rejects a different successor grant", rc);
         });
-        pg->retire_source(1, 2, targets, permit, [this](int rc) {
+        pg->retire_source(1, 2, targets, permit, [done = std::move(done)](int rc) {
             check(!rc, "recovered retirement acknowledges the same successor", rc);
-            stop();
+            done();
         });
+    }
+
+    void activate_target(std::shared_ptr<immutable::pg> staged) {
+        const std::array<int32_t, 1> members{1};
+        auto config = staged->migration_source(2, members, members, ::pg::storage_policy::immutable_all);
+        check(config.has_value(), "activate only the proven predecessor layout");
+        const auto source = *config;
+        staged->activate_staged(source, std::string(32, 'x'), [](int rc) {
+            check(rc == -ESTALE, "wrong grant cannot activate target", rc);
+        });
+        metadata_flush_bdev = bdev.data();
+        seal_metadata_fault = metadata_fault::flush;
+        staged->activate_staged(source, std::string(32, 'p'), [staged, source](int rc) {
+            check(rc == -EIO && staged->status(2) == -EAGAIN && seal_metadata_fault == metadata_fault::none,
+                  "failed activation flush does not open the target", rc);
+            staged->activate_staged(source, std::string(32, 'p'), [staged](int rc) {
+                check(!rc && !staged->status(2) && staged->status(1) == -EAGAIN,
+                      "durable activation accepts the target epoch only", rc);
+                std::_Exit(42);
+            });
+        });
+    }
+
+    void verify_activated_target(std::shared_ptr<immutable::pg> target) {
+        using operation = osd::native_chunk_request;
+        check(!target->status(2) && target->status(1) == -EAGAIN, "recovered target serves only its activated epoch");
+        operation stat;
+        stat.set_operation(operation::STAT);
+        stat.set_target_osd(1);
+        stat.set_epoch(2);
+        stat.set_chunk_id(2);
+        osd::native_chunk_reply reply;
+        target->native(&stat, &reply, google::protobuf::NewCallback(+[] {}), nullptr);
+        check(reply.state() == -ENOENT, "migrated tombstone is not readable after activation", reply.state());
+        native_request.Clear();
+        native_request.set_operation(operation::READ);
+        native_request.set_epoch(2);
+        native_request.set_target_osd(1);
+        native_request.set_chunk_id(1);
+        native_request.set_offset(8);
+        native_request.set_length(6);
+        native_reply.Clear();
+        target->native(&native_request, &native_reply, google::protobuf::NewCallback(
+          +[](fixture* self, std::shared_ptr<immutable::pg> replica) {
+              check(!self->native_reply.state() && self->native_reply.data() == "before",
+                    "read migrated bytes after activation and crash", self->native_reply.state());
+              replica->stop([self, replica](int rc) {
+                  check(!rc, "close activated target", rc);
+                  self->stop();
+              });
+          }, this, target), nullptr);
     }
 
     void verify_ec_export(std::function<void()> done) {
@@ -1517,6 +1569,8 @@ void start_restore_test(fixture& test) {
                 result = immutable::restore(1, 0, 1, 13, state->staged_config, std::move(target_objects.mapped()),
                                             test.payload_pool, &staged, 2);
                 check(!result, "reopen durable target after completed replay", result);
+                if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_ACTIVATION"))
+                    return test.verify_activated_target(std::move(staged));
                 test.require_staging(staged);
                 return test.verify_staged_restore(std::move(staged));
             }
@@ -1638,10 +1692,10 @@ static void migration_merge_tests() {
     using state = osd::immutable_record;
     using action = merged_chunk::action;
     constexpr uint64_t chunk = 42;
-    constexpr uint64_t epoch = 7;
+    constexpr uint64_t epoch = ::pg::fixed_placement_epoch;
     osd::immutable_config source;
     source.set_epoch(epoch);
-    source.set_format(immutable::quorum_config_format);
+    source.set_format(immutable::quorum_config_format | immutable::sealed_config_bit);
     for (const auto osd : {3, 1, 2}) source.add_members(osd);
     auto make_record = [&](state::State status, uint32_t format, std::string_view bytes, std::string_view attempt = {}) {
         state record;
@@ -1722,6 +1776,29 @@ static void migration_merge_tests() {
     records[2] = {2, nullptr, {}};
     check(merge(source, chunk, records, {}, result) == -ENODATA,
           "committed EC chunk with fewer than K fragments blocks migration");
+
+    auto migrated = fragment(state::MIGRATED, 0, "\x01\x02");
+    records = {source_record{3, &migrated, "\x01\x02"}, source_record{1, nullptr, {}},
+               source_record{2, &parity, "\x8f\x01"}};
+    check(merge(source, chunk, records, {}, result) == -EILSEQ,
+          "initial placement cannot export a migrated record");
+    source.set_epoch(epoch + 1);
+    source.set_format(immutable::erasure_config_format | immutable::activated_config_bit | immutable::sealed_config_bit);
+    migrated.set_epoch(source.epoch());
+    auto current_parity = parity;
+    current_parity.set_epoch(source.epoch());
+    records[2].record = &current_parity;
+    check(!merge(source, chunk, records, {}, result) && result.witness == &migrated && result.fragment_count == 2,
+          "activated placement exports migrated EC evidence without a prepare certificate");
+    migrated.mutable_fragment()->set_slot(1);
+    check(merge(source, chunk, records, {}, result) == -EILSEQ,
+          "activated placement must export the current EC slot");
+    migrated.mutable_fragment()->set_slot(0);
+    auto current_deleted = make_record(state::DELETED, immutable::erasure_record_format, {});
+    current_deleted.set_epoch(source.epoch());
+    records[1].record = &current_deleted;
+    check(!merge(source, chunk, records, {}, result) && result.result == action::tombstone,
+          "native tombstone wins over migrated EC evidence");
 }
 
 int main(int argc, char** argv) {

@@ -30,7 +30,7 @@ message immutable_config {
 }
 
 message immutable_record {
-    enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; PREPARED = 3; COMMITTED = 4; }
+    enum State { UNKNOWN = 0; LIVE = 1; DELETED = 2; PREPARED = 3; COMMITTED = 4; MIGRATED = 5; }
     State state = 1;
     reserved 2, 7;
     reserved "sha256", "content_sha256";

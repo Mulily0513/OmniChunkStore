@@ -45,8 +45,9 @@ bool valid_config(const osd::immutable_config& config, int node) {
     const auto format = config.format() & ~config_state_bits;
     const auto replica_format = count == 3 ? legacy_config_format : variable_config_format;
     if (!config.epoch()) return false;
-    if ((config.format() & staging_config_bit) &&
-        (config.epoch() <= ::pg::fixed_placement_epoch || (config.format() & sealed_config_bit))) return false;
+    const auto state = config.format() & config_state_bits;
+    if ((config.epoch() > ::pg::fixed_placement_epoch) != bool(state & (staging_config_bit | activated_config_bit)) ||
+        ((state & staging_config_bit) && state != staging_config_bit)) return false;
     if (format == erasure_config_format) {
         const auto& layout = config.erasure();
         const auto data = layout.data(), parity = layout.parity();
@@ -67,7 +68,8 @@ std::optional<osd::immutable_config> pg::migration_source(uint64_t target_epoch,
         return {};
     auto source = _config;
     source.set_epoch(target_epoch - 1);
-    source.set_format((source.format() & ~staging_config_bit) | sealed_config_bit);
+    source.set_format((source.format() & ~config_state_bits) | sealed_config_bit |
+                      (source.epoch() > ::pg::fixed_placement_epoch ? activated_config_bit : 0));
     source.clear_members();
     for (const auto member : sources) source.add_members(member);
     if (!valid_config(source, sources.front())) return {};
@@ -92,6 +94,29 @@ int pg::migration_completion(const osd::immutable_config& source, std::string_vi
     if (_migration_proof.empty()) return -ENOENT;
     const auto proof = migration_digest(source, _config, permit);
     return proof.empty() ? -EIO : (_migration_proof == proof ? 0 : -ESTALE);
+}
+
+void pg::activate_staged(const osd::immutable_config& source, std::string_view permit, completion done) {
+    if (_frozen || sealed()) return done(-EAGAIN);
+    auto next = _config;
+    if (activated()) {
+        next.set_format((next.format() & ~config_state_bits) | staging_config_bit);
+        const auto proof = permit.size() == 32 ? migration_digest(source, next, permit) : std::string{};
+        return done(!proof.empty() && proof == _migration_proof ? 0 : -ESTALE);
+    }
+    if (const auto rc = migration_completion(source, permit)) return done(rc);
+    if (!_mutations.empty() || !_readers.empty()) return done(-EBUSY);
+    next.set_format((next.format() & ~config_state_bits) | activated_config_bit);
+    const auto value = next.SerializeAsString();
+    const auto rc = spdk_blob_set_xattr(_config_blob, "immutable_config", value.data(), value.size());
+    if (rc) return done(rc);
+    _config_sync = config_sync::flushing;
+    sync_config_blob([self = shared_from_this(), next = std::move(next), done = std::move(done)](int rc) mutable {
+        if (!rc) self->_config = std::move(next);
+        self->_config_sync = config_sync::durable;
+        done(rc ? rc : (self->_frozen ? -ESHUTDOWN : 0));
+        self->finish_stop();
+    });
 }
 
 void pg::persist_migration_completion(const osd::immutable_config& source, std::string_view permit, completion done) {
@@ -130,7 +155,7 @@ void pg::retire_source(uint64_t epoch, uint64_t target_epoch, std::span<const in
         targets.size() != static_cast<size_t>(members().size())) return done(-EINVAL);
     auto target = _config;
     target.set_epoch(target_epoch);
-    target.set_format((target.format() & ~sealed_config_bit) | staging_config_bit);
+    target.set_format((target.format() & ~config_state_bits) | staging_config_bit);
     target.clear_members();
     for (const auto member : targets) target.add_members(member);
     if (!valid_config(target, targets.front())) return done(-EINVAL);
@@ -246,10 +271,11 @@ int restore(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* con
         return -EILSEQ;
     const auto attrs = log_xattr::parse_xattr(config_blob);
     if (!attrs || attrs->shard_id != shard || attrs->pg != partition_name(pool, id, staging_epoch) ||
-        static_cast<bool>(config.format() & staging_config_bit) != (staging_epoch != 0) ||
+        static_cast<bool>(config.format() & (staging_config_bit | activated_config_bit)) != (staging_epoch != 0) ||
         (staging_epoch && config.epoch() != staging_epoch)) return -EILSEQ;
     std::string proof, retirement;
     if (const auto rc = read_migration_proof(config_blob, migration_proof_key, staging_epoch != 0, proof)) return rc;
+    if ((config.format() & activated_config_bit) && proof.empty()) return -EILSEQ;
     if (const auto rc = read_migration_proof(config_blob, retirement_proof_key, config.format() & sealed_config_bit,
                                              retirement)) return rc;
     for (const auto& [key, object] : objects) {
