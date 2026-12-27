@@ -309,11 +309,11 @@ struct controlplane_test {
             work->add_target_members(7);
             work->add_target_members(2);
             work->add_target_members(3);
-            work->set_permit(std::string(32, 'p'));
+            work->set_permit(std::string(31, 'p'));
             placement.process_pg_map(map);
             require(placement._pools.at(1).applied == 1 && placement._pools.at(1).failed &&
                     placement._observed_pgs.empty() && placement._creating.empty(),
-                    "target-only work was falsely acknowledged or exposed through the active registry");
+                    "target-only work with a malformed permit was acknowledged or exposed");
         }
             controlplane control;
         control._id = 7;

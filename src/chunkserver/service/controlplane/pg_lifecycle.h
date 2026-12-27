@@ -34,6 +34,8 @@ public:
     int active_partition(uint64_t pool_id, uint64_t pg_id, pm_complete&& cb_fn, void *arg);
     void seal_immutable(uint64_t pool, uint64_t pg, uint32_t shard, uint64_t epoch,
                         std::vector<int32_t> members, std::optional<pg::migration_grant>, pm_complete done);
+    void stage_migration(uint64_t pool, uint64_t pg, uint32_t shard, std::vector<int32_t> sources,
+                         pg::migration_grant, pg::storage_policy, pm_complete done);
     int refresh_pg_peer_endpoints(
       uint64_t pool_id,
       uint64_t pg_id,

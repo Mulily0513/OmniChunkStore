@@ -807,10 +807,16 @@ struct fixture {
     using migration_transfer = immutable::migration::transfer;
 
     void start_transfer_replay(std::shared_ptr<immutable::pg> staged, bool interrupt) {
-        osd::immutable_config config;
-        config.set_epoch(1);
-        config.set_format(immutable::variable_config_format | immutable::sealed_config_bit);
-        config.add_members(1);
+        const std::array<int32_t, 1> targets{1};
+        const std::array<int32_t, 1> wrong_targets{2};
+        constexpr auto policy = ::pg::storage_policy::immutable_all;
+        check(!staged->migration_source(3, targets, targets, policy) &&
+              !staged->migration_source(2, targets, wrong_targets, policy),
+              "reject migration work for another target layout");
+        auto config = staged->migration_source(2, targets, targets, policy);
+        check(config && config->epoch() == 1 && config->format() ==
+              (immutable::variable_config_format | immutable::sealed_config_bit),
+              "derive sealed predecessor from recovered target layout");
         osd::migration_read_request route;
         route.set_pool_id(1);
         route.set_pg_id(13);
@@ -825,7 +831,6 @@ struct fixture {
         if (interrupt) pg->migration_read(route, reply, [](int rc) {
             check(rc == -EACCES, "sealed PG cannot export without a transition permit", rc);
         });
-        const std::array<int32_t, 1> targets{1};
         check(!pg->authorize_export(1, 2, targets, route.permit()), "authorize only the declared migration target");
         route.set_target_osd(2);
         pg->migration_read(route, reply, [](int rc) { check(rc == -EACCES, "undeclared target rejected", rc); });
@@ -834,7 +839,7 @@ struct fixture {
         pg->migration_read(route, reply, [](int rc) { check(rc == -ESTALE, "cannot resume a missing cursor", rc); });
         route.clear_ordinal();
         auto source = immutable::migration::remote_source(std::make_shared<migration_channel>(pg, interrupt), std::move(route));
-        auto replay = std::make_shared<migration_transfer>(std::move(config),
+        auto replay = std::make_shared<migration_transfer>(std::move(*config),
             std::vector<migration_transfer::source>{std::move(source)}, staged);
         pump_transfer(std::move(staged), std::move(replay), interrupt, 0);
     }

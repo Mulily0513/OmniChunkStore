@@ -42,4 +42,7 @@ private:
 };
 
 transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel>, osd::migration_read_request route);
+using migration_send = std::function<void(osd::migration_read_request,
+    std::function<void(int, osd::migration_read_reply&)>)>;
+transfer::source peer_source(migration_send, osd::migration_read_request route);
 }

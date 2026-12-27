@@ -14,12 +14,15 @@
 #include "pg/mutable/pg.h"
 #include "pg/mutable/raftgroup/raft.h"
 #include "pg/immutable/pg.h"
+#include "pg/immutable/transfer.h"
+#include "transport/rpc/connect_cache.h"
 #include "runtime/observability/io_metrics.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <string_view>
 #include <type_traits>
+#include <openssl/rand.h>
 #include "spdk/env.h"
 #include "spdk/log.h"
 #include "localstore/core/blob_manager.h"
@@ -112,6 +115,129 @@ void pg_manager::collect_recovered(recovery_map& pools) {
                 .policy = (*pg)->storage_policy()});
         }
     }
+}
+
+void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
+                                 ::pg::migration_grant grant, ::pg::storage_policy policy, pm_complete done) {
+    if (!on_owner() || grant.permit.size() != 32 || grant.target_epoch <= ::pg::fixed_placement_epoch ||
+        std::find(grant.targets.begin(), grant.targets.end(), _node_id) == grant.targets.end()) return done(nullptr, -EINVAL);
+    const staging_key key{{pool, pg}, grant.target_epoch};
+    auto [it, inserted] = _staging.try_emplace(key);
+    if (!inserted && !it->second.replica) return done(nullptr, -EBUSY);
+    std::vector<::pg::osd_info_t> members;
+    if (inserted) {
+        members.reserve(grant.targets.size());
+        for (const auto target : grant.targets) members.push_back({.node_id = target});
+    }
+    auto ready = [this, key, sources = std::move(sources), grant = std::move(grant), policy,
+                  done = std::move(done)](int rc, std::shared_ptr<immutable::pg> replica) mutable {
+        auto& entry = _staging.at(key);
+        if (!replica) {
+            _staging.erase(key);
+            return done(nullptr, rc ? rc : -EBUSY);
+        }
+        entry.replica = std::move(replica);
+        if (rc) return done(nullptr, rc);
+        auto source = entry.replica->migration_source(key.second, sources, grant.targets, policy);
+        if (!source || (entry.source && (entry.permit != grant.permit ||
+            entry.source->SerializeAsString() != source->SerializeAsString()))) return done(nullptr, -ESTALE);
+        if (!entry.source) {
+            entry.source = std::move(source);
+            entry.permit = std::move(grant.permit);
+        }
+        if (!_migration_polling) {
+            _migration_poller.register_poller([](void* opaque) {
+                return static_cast<pg_manager*>(opaque)->poll_migration();
+            }, this, 1000, "immutable_migration");
+            _migration_polling = true;
+        }
+        done(nullptr, 0);
+    };
+    if (!inserted) {
+        auto replica = it->second.replica;
+        return replica->confirm_staging_config([replica, ready = std::move(ready)](int rc) mutable {
+            ready(rc, replica);
+        });
+    }
+    immutable::create(_node_id, _shard_id, pool, pg, members, _payload_pool, std::move(ready),
+                      policy == ::pg::storage_policy::immutable_quorum, erasure_layout(policy), key.second);
+}
+
+std::shared_ptr<immutable::migration::transfer> pg_manager::make_transfer(const staging_key& key, const staged_entry& entry) {
+    using namespace immutable::migration;
+    std::string replay(16, '\0');
+    if (RAND_bytes(reinterpret_cast<unsigned char*>(replay.data()), replay.size()) != 1) return {};
+    std::vector<transfer::source> sources;
+    for (const auto peer : entry.source->members()) {
+        osd::migration_read_request route;
+        route.set_pool_id(key.first.first);
+        route.set_pg_id(key.first.second);
+        route.set_shard_id(_shard_id);
+        route.set_source_epoch(entry.source->epoch());
+        route.set_target_epoch(key.second);
+        route.set_source_osd(peer);
+        route.set_target_osd(_node_id);
+        route.set_permit(entry.permit);
+        route.set_replay(replay);
+        if (peer == _node_id) {
+            sources.push_back(peer_source([this](osd::migration_read_request input, auto done) {
+                auto reply = std::make_shared<osd::migration_read_reply>();
+                read_migration(input, *reply, [reply, done = std::move(done)](int rc) { done(rc, *reply); });
+            }, std::move(route)));
+        } else {
+            if (!_connections) return {};
+            auto channel = _connections->get_connect(_shard_id, peer);
+            if (!channel) return {};
+            sources.push_back(remote_source(std::move(channel), std::move(route)));
+        }
+    }
+    return std::make_shared<transfer>(*entry.source, std::move(sources), entry.replica);
+}
+
+int pg_manager::poll_migration() {
+    if (_migration_busy) return SPDK_POLLER_IDLE;
+    if (!_migration) {
+        auto it = _migration_cursor ? _staging.upper_bound(*_migration_cursor) : _staging.begin();
+        const auto now = std::chrono::steady_clock::now();
+        for (unsigned inspected = 0; inspected < 16 && it != _staging.end(); ++inspected, ++it) {
+            auto& [key, entry] = *it;
+            _migration_cursor = key;
+            if (!entry.source || entry.complete || entry.retry > now) continue;
+            _migration = make_transfer(key, entry);
+            if (_migration) break;
+            entry.retry = now + std::chrono::seconds(1);
+        }
+        if (!_migration) {
+            if (it == _staging.end()) _migration_cursor.reset();
+            return SPDK_POLLER_IDLE;
+        }
+    }
+    _migration_busy = true;
+    auto job = _migration;
+    job->step([this](int rc, bool complete) {
+        _migration_busy = false;
+        if (_drain_migration) {
+            _migration.reset();
+            return std::exchange(_drain_migration, {})();
+        }
+        if (!rc && !complete) return;
+        auto& entry = _staging.at(*_migration_cursor);
+        entry.complete = !rc && complete;
+        entry.retry = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        _migration.reset();
+    });
+    return SPDK_POLLER_BUSY;
+}
+
+void pg_manager::stop_migrations(std::function<void()> done) {
+    _migration_poller.unregister_poller();
+    _migration_polling = false;
+    if (_migration_busy) {
+        _drain_migration = std::move(done);
+        return;
+    }
+    _migration.reset();
+    done();
 }
 
 void pg_manager::observe_freeze(immutable::pg& pg, uint64_t pool, uint64_t id) {
@@ -226,7 +352,7 @@ void pg_manager::stop_instances(utils::complete_fun fun, void* arg) {
     batch->pgs.reserve(registry.size() + _staging.size());
     for (auto& [_, entry] : registry) batch->pgs.push_back(std::move(entry.pg));
     registry.clear();
-    for (auto& [_, staged] : _staging) batch->pgs.push_back(std::move(staged));
+    for (auto& [_, staged] : _staging) batch->pgs.push_back(std::move(staged.replica));
     _staging.clear();
     batch->remaining = batch->pgs.size();
 
@@ -248,7 +374,7 @@ int pg_manager::load_staging(uint64_t pool, uint64_t pg, uint64_t epoch, recover
     std::shared_ptr<immutable::pg> instance;
     const auto rc = immutable::restore(_node_id, _shard_id, pool, pg, blob, std::move(objects),
                                        _payload_pool, &instance, epoch);
-    if (!rc) _staging.emplace(key, std::move(instance));
+    if (!rc) _staging[key].replica = std::move(instance);
     return rc;
 }
 
@@ -527,15 +653,19 @@ void pg_manager::process(const osd::native_chunk_request* request, osd::native_c
 
 void pg_manager::process(const osd::migration_read_request* request, osd::migration_read_reply* response,
                          google::protobuf::Closure* done) {
-    auto finish = [response, done](int rc) { response->set_state(rc); done->Run(); };
-    if (!on_owner() || request->shard_id() != _shard_id || request->source_osd() != _node_id)
-        return finish(-ESTALE);
-    const auto entry = _registry.find({request->pool_id(), request->pg_id()});
-    if (entry == _registry.end() || entry->second.deleting) return finish(-ESTALE);
+    read_migration(*request, *response, [response, done](int rc) { response->set_state(rc); done->Run(); });
+}
+
+void pg_manager::read_migration(const osd::migration_read_request& request, osd::migration_read_reply& response,
+                                std::function<void(int)> done) {
+    if (!on_owner() || request.shard_id() != _shard_id || request.source_osd() != _node_id)
+        return done(-ESTALE);
+    const auto entry = _registry.find({request.pool_id(), request.pg_id()});
+    if (entry == _registry.end() || entry->second.deleting) return done(-ESTALE);
     const auto* local = std::get_if<std::shared_ptr<immutable::pg>>(&entry->second.pg);
-    if (!local || !*local) return finish(-ENOTSUP);
+    if (!local || !*local) return done(-ENOTSUP);
     auto replica = *local;
-    replica->migration_read(*request, *response, std::move(finish));
+    replica->migration_read(request, response, std::move(done));
 }
 
 namespace {

@@ -40,15 +40,22 @@ bool empty_end(const reply& response) {
 }
 
 transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel> channel, request route) {
-    if (!channel || route.replay().size() != 16 || route.permit().size() != 32) return {};
+    if (!channel) return {};
+    return peer_source([channel = std::move(channel)](request input, migration_rpc::complete done) {
+        (new migration_rpc(channel, std::move(input), std::move(done)))->start();
+    }, std::move(route));
+}
+
+transfer::source peer_source(migration_send send, request route) {
+    if (!send || route.replay().size() != 16 || route.permit().size() != 32) return {};
     return {
-        .key = [channel, route](transfer::sweep pass, uint64_t ordinal, transfer::source::key_complete done) {
+        .key = [send, route](transfer::sweep pass, uint64_t ordinal, transfer::source::key_complete done) {
             if (pass == transfer::sweep::complete) return done(-EINVAL, {});
             auto input = route;
             input.set_operation(pass == transfer::sweep::fences ? request::FENCES : request::KEYS);
             input.set_ordinal(ordinal);
             input.clear_chunk_id();
-            (new migration_rpc(channel, std::move(input), [done = std::move(done)](int rc, reply& output) {
+            send(std::move(input), [done = std::move(done)](int rc, reply& output) {
                 if (rc || empty_end(output)) return done(rc, {});
                 if (output.has_record() || !output.payload().empty()) return done(-EILSEQ, {});
                 using kind = pg::export_key::kind;
@@ -60,14 +67,14 @@ transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel> cha
                 default: return done(-EILSEQ, {});
                 }
                 done(0, std::move(entry));
-            }))->start();
+            });
         },
-        .read = [channel, route](ChunkID id, transfer::source::read_complete done) {
+        .read = [send = std::move(send), route = std::move(route)](ChunkID id, transfer::source::read_complete done) {
             auto input = route;
             input.set_operation(request::CHUNK);
             input.set_chunk_id(id);
             input.clear_ordinal();
-            (new migration_rpc(channel, std::move(input), [id, done = std::move(done)](int rc, reply& output) {
+            send(std::move(input), [id, done = std::move(done)](int rc, reply& output) {
                 if (rc || empty_end(output)) return done(rc, {});
                 if (output.kind() != reply::RECORD || output.chunk_id() != id || !output.has_record() ||
                     !output.reclaimed_attempt().empty()) return done(-EILSEQ, {});
@@ -75,7 +82,7 @@ transfer::source remote_source(std::shared_ptr<google::protobuf::RpcChannel> cha
                 result.record.Swap(output.mutable_record());
                 result.payload = std::move(*output.mutable_payload());
                 done(0, std::move(result));
-            }))->start();
+            });
         },
     };
 }

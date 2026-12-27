@@ -243,7 +243,16 @@ void controlplane::reconcile_pg(int pool, const msg::PGInfo& info, pg::storage_p
             return;
         }
         if (!current_member) {
-            _pools.at(pool).failed = true;
+            ++_pools.at(pool).pending;
+            ++_pg_operations;
+            _pm->stage_migration(pool, pg, info.coreindex(), {info.osdid().begin(), info.osdid().end()},
+              {work.target_epoch(), {targets.begin(), targets.end()}, work.permit()}, policy,
+              [this, pool](void*, int rc) {
+                post([this, pool, rc] {
+                    --_pg_operations;
+                    finish_pool(pool, rc);
+                });
+              });
             return;
         }
     }
@@ -342,19 +351,32 @@ void controlplane::seal_pg(int pool, const msg::PGInfo& info, const pg::pg_info_
         grant = ::pg::migration_grant{work.target_epoch(), {work.target_members().begin(), work.target_members().end()},
                                        work.permit()};
     }
+    std::optional<::pg::migration_grant> stage;
+    if (grant && std::find(grant->targets.begin(), grant->targets.end(), _id) != grant->targets.end()) stage = grant;
+    std::vector<int32_t> sources{info.osdid().begin(), info.osdid().end()};
     ++_pools.at(pool).pending;
     ++_pg_operations;
-    _pm->seal_immutable(pool, pg, shard, epoch, {info.osdid().begin(), info.osdid().end()}, std::move(grant),
-      [this, pool, pg, epoch, shard](void*, int rc) {
-        post([this, pool, pg, epoch, shard, rc] {
+    const auto finish = [this, pool](int rc) {
+        --_pg_operations;
+        finish_pool(pool, rc);
+    };
+    _pm->seal_immutable(pool, pg, shard, epoch, sources, std::move(grant),
+      [this, pool, pg, epoch, shard, policy = local->policy, sources,
+       stage = std::move(stage), finish](void*, int rc) mutable {
+        post([this, pool, pg, epoch, shard, policy, sources = std::move(sources),
+              stage = std::move(stage), finish, rc]() mutable {
             if (!rc) {
                 auto& observed = _observed_pgs.at({pool, pg});
                 observed.sealed_epoch = epoch;
                 observed.frozen_shard = shard;
                 ++_observation_generation;
             }
-            --_pg_operations;
-            finish_pool(pool, rc);
+            if (rc || !stage) return finish(rc);
+            if (_quiescing) return finish(-ESHUTDOWN);
+            _pm->stage_migration(pool, pg, shard, std::move(sources), std::move(*stage), policy,
+              [this, finish](void*, int stage_rc) {
+                post([finish, stage_rc] { finish(stage_rc); });
+              });
         });
       });
 }

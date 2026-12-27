@@ -294,9 +294,15 @@ the last source seal. A successor Monitor reloads the same permit instead of
 issuing a new one. Only participating OSDs receive migration work through
 the management desired-state envelope; public PG maps keep the active
 membership and omit the permit. A source only installs the grant after the
-local durable seal operation succeeds. The target scheduling path and
-durable activation barrier are not yet wired; receipt of migration work is
-not evidence that the target has installed data.
+local durable seal operation succeeds. The control plane stages target-only
+placements directly and stages retained members after their seal and grant.
+An uncertain target configuration flush is retried on the same open blob
+before scheduling any replay. The owner shard runs one transfer step at a
+time using its existing peer connections and local export for a retained
+member. A failed replay starts both sweeps again with a fresh cursor token.
+Desired-state acknowledgement means staging was scheduled, not that it
+finished. Replay completion is currently in memory; the durable activation
+barrier and placement publication are not yet wired.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

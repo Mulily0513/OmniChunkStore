@@ -18,6 +18,7 @@
 #include "runtime/utils.h"
 #include "runtime/simple_poller.h"
 #include <functional>
+#include <chrono>
 #include <optional>
 #include <map>
 #include <memory>
@@ -32,7 +33,7 @@ class mutable_pg;
 class mutable_runtime;
 class raft_server_t;
 class connect_cache;
-namespace immutable { class pg; }
+namespace immutable { class pg; namespace migration { class transfer; } }
 using pm_complete = std::function<void(void*, int)>;
 class pg_manager {
 public:
@@ -85,6 +86,11 @@ private:
     void active_pg(uint64_t pool, uint64_t pg, routed_shard target, pm_complete, void*);
     void seal_immutable(routed_shard target, uint64_t pool, uint64_t pg, uint64_t epoch,
                         const std::vector<int32_t>& members, std::optional<pg::migration_grant>, pm_complete done);
+    void stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t> sources,
+                         pg::migration_grant, pg::storage_policy, pm_complete);
+    int poll_migration();
+    void stop_migrations(std::function<void()>);
+    void read_migration(const osd::migration_read_request&, osd::migration_read_reply&, std::function<void(int)>);
     int refresh_peer_endpoints(routed_shard target, uint64_t pool, uint64_t pg, const std::vector<pg::osd_info_t>&,
                                pg::storage_policy);
     void change_membership(routed_shard target, uint64_t pool, uint64_t pg,
@@ -114,7 +120,22 @@ private:
     std::shared_ptr<runtime::memory::dma_buffer_pool> _payload_pool;
     using pg_key = std::pair<uint64_t, uint64_t>;
     std::map<pg_key, registry_entry> _registry;
-    std::map<std::pair<pg_key, uint64_t>, std::shared_ptr<immutable::pg>> _staging;
+    using staging_key = std::pair<pg_key, uint64_t>;
+    struct staged_entry {
+        std::shared_ptr<immutable::pg> replica;
+        std::optional<osd::immutable_config> source;
+        std::string permit;
+        std::chrono::steady_clock::time_point retry;
+        bool complete{};
+    };
+    std::shared_ptr<immutable::migration::transfer> make_transfer(const staging_key&, const staged_entry&);
+    std::map<staging_key, staged_entry> _staging;
+    std::optional<staging_key> _migration_cursor;
+    std::shared_ptr<immutable::migration::transfer> _migration;
+    std::function<void()> _drain_migration;
+    bool _migration_busy{};
+    bool _migration_polling{};
+    utils::simple_poller _migration_poller{_owner};
     std::shared_ptr<connect_cache> _connections;
     uint32_t _repair_interval_ms;
     utils::simple_poller _repair_poller;

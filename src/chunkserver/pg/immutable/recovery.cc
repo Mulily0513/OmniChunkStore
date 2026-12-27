@@ -35,6 +35,32 @@ bool valid_config(const osd::immutable_config& config, int node) {
     return seen.contains(node);
 }
 
+std::optional<osd::immutable_config> pg::migration_source(uint64_t target_epoch,
+    std::span<const int32_t> sources, std::span<const int32_t> targets, ::pg::storage_policy policy) const {
+    if (!staging_ready() || target_epoch != _config.epoch() || policy != storage_policy() || sources.empty() ||
+        sources.size() != targets.size() || !std::equal(targets.begin(), targets.end(), members().begin(), members().end()))
+        return {};
+    auto source = _config;
+    source.set_epoch(target_epoch - 1);
+    source.set_format((source.format() & ~staging_config_bit) | sealed_config_bit);
+    source.clear_members();
+    for (const auto member : sources) source.add_members(member);
+    if (!valid_config(source, sources.front())) return {};
+    return source;
+}
+
+void pg::confirm_staging_config(completion done) {
+    if (!staging() || _frozen) return done(-EAGAIN);
+    if (_config_sync == config_sync::durable) return done(0);
+    if (_config_sync == config_sync::flushing) return done(-EBUSY);
+    _config_sync = config_sync::flushing;
+    storage_flush(_shard, [self = shared_from_this(), done = std::move(done)](int rc) {
+        self->_config_sync = rc ? config_sync::pending : config_sync::durable;
+        done(rc ? rc : (self->_frozen ? -ESHUTDOWN : 0));
+        self->finish_stop();
+    });
+}
+
 namespace {
 struct create_context {
     int node;
@@ -93,8 +119,8 @@ void create(int node, uint32_t shard, uint64_t pool, uint64_t id,
         ctx->blob = blob;
         storage_flush(ctx->shard, [ctx](int rc) {
             auto instance = std::make_shared<pg>(ctx->node, ctx->shard, ctx->pool, ctx->id,
-                ctx->blob, ctx->config, object_store::container{}, ctx->payload_pool);
-            if (rc) instance->freeze();
+                ctx->blob, ctx->config, object_store::container{}, ctx->payload_pool, !rc);
+            if (rc && !(ctx->config.format() & staging_config_bit)) instance->freeze();
             ctx->complete(rc, std::move(instance));
             delete ctx;
         });
