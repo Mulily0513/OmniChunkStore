@@ -48,6 +48,7 @@ enum class metadata_fault { none, sync, flush };
 metadata_fault live_metadata_fault = metadata_fault::none;
 metadata_fault seal_metadata_fault = metadata_fault::none;
 metadata_fault staging_metadata_fault = metadata_fault::none;
+metadata_fault migration_proof_fault = metadata_fault::none;
 char* metadata_flush_bdev = nullptr;
 char* expected_dma_write = nullptr;
 size_t expected_dma_write_bytes = 0;
@@ -92,7 +93,11 @@ extern "C" void __wrap_spdk_blob_sync_md(spdk_blob* blob, spdk_blob_op_complete 
     size_t size = 0;
     auto* fault = &live_metadata_fault;
     auto* key = "immutable_record";
-    if (seal_metadata_fault != metadata_fault::none &&
+    if (migration_proof_fault != metadata_fault::none &&
+        spdk_blob_get_xattr_value(blob, "immutable_migration_complete_v1", &value, &size) == 0) {
+        fault = &migration_proof_fault;
+        key = "immutable_migration_complete_v1";
+    } else if (seal_metadata_fault != metadata_fault::none &&
         spdk_blob_get_xattr_value(blob, "immutable_config", &value, &size) == 0) {
         fault = &seal_metadata_fault;
         key = "immutable_config";
@@ -793,20 +798,41 @@ struct fixture {
                 check(!rc && !data && witness.epoch() == 1 && witness.state() == osd::immutable_record::DELETED,
                       "recover staged tombstone without payload", rc);
             });
+            data = {};
+            if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION")) {
+                verify_migration_proof(*staged, true);
+                staged->install_staged_reclaim(1, std::string(16, 'r'), [](int rc) {
+                    check(rc == -EROFS, "completed staging rejects further replay mutations", rc);
+                });
+                return staged->stop([this, staged](int rc) {
+                    check(!rc, "close target with restored completion", rc);
+                    verify_sealed_export();
+                });
+            }
             install_sample(staged, 3, "late reclaimed attempt", std::string(16, 'r'), [staged](int rc) {
                 check(!rc, "recovered staged fence discards matching attempt", rc);
                 staged->read_staged_chunk(3, [](int rc, osd::immutable_record, immutable::dma_buffer data) {
                     check(rc == -ENOENT && !data, "recovered staged fence prevents resurrection", rc);
                 });
             });
-            data = {};
-            start_transfer_replay(staged, true);
+            verify_migration_proof(*staged, false);
+            start_transfer_replay(staged, 'i');
         });
     }
 
     using migration_transfer = immutable::migration::transfer;
 
-    void start_transfer_replay(std::shared_ptr<immutable::pg> staged, bool interrupt) {
+    void verify_migration_proof(const immutable::pg& staged, bool complete) {
+        const std::array<int32_t, 1> members{1};
+        auto config = staged.migration_source(2, members, members, ::pg::storage_policy::immutable_all);
+        check(config.has_value(), "completion requires a valid staged layout");
+        check(staged.migration_completion(*config, std::string(32, 'p')) == (complete ? 0 : -ENOENT),
+              "only durable completion can attest replay");
+        if (complete) check(staged.migration_completion(*config, std::string(32, 'x')) == -ESTALE,
+                            "the same target cannot attest a different permit");
+    }
+
+    void start_transfer_replay(std::shared_ptr<immutable::pg> staged, char attempt) {
         const std::array<int32_t, 1> targets{1};
         const std::array<int32_t, 1> wrong_targets{2};
         constexpr auto policy = ::pg::storage_policy::immutable_all;
@@ -824,11 +850,12 @@ struct fixture {
         route.set_target_osd(1);
         route.set_source_epoch(1);
         route.set_target_epoch(2);
-        route.set_permit(std::string(32, 'p'));
-        route.set_replay(std::string(16, interrupt ? 'i' : 'r'));
+        const std::string permit(32, 'p');
+        route.set_permit(permit);
+        route.set_replay(std::string(16, attempt));
         route.set_operation(osd::migration_read_request::FENCES);
         osd::migration_read_reply reply;
-        if (interrupt) pg->migration_read(route, reply, [](int rc) {
+        if (attempt == 'i') pg->migration_read(route, reply, [](int rc) {
             check(rc == -EACCES, "sealed PG cannot export without a transition permit", rc);
         });
         check(!pg->authorize_export(1, 2, targets, route.permit()), "authorize only the declared migration target");
@@ -838,30 +865,38 @@ struct fixture {
         route.set_ordinal(4);
         pg->migration_read(route, reply, [](int rc) { check(rc == -ESTALE, "cannot resume a missing cursor", rc); });
         route.clear_ordinal();
-        auto source = immutable::migration::remote_source(std::make_shared<migration_channel>(pg, interrupt), std::move(route));
+        if (attempt == 'f') {
+            metadata_flush_bdev = bdev.data();
+            migration_proof_fault = metadata_fault::flush;
+        }
+        auto source = immutable::migration::remote_source(std::make_shared<migration_channel>(pg, attempt == 'i'), std::move(route));
         auto replay = std::make_shared<migration_transfer>(std::move(*config),
-            std::vector<migration_transfer::source>{std::move(source)}, staged);
-        pump_transfer(std::move(staged), std::move(replay), interrupt, 0);
+            std::vector<migration_transfer::source>{std::move(source)}, staged, permit);
+        pump_transfer(std::move(staged), std::move(replay), attempt, 0);
     }
 
     void pump_transfer(std::shared_ptr<immutable::pg> staged, std::shared_ptr<migration_transfer> replay,
-                       bool interrupt, unsigned steps) {
+                       char attempt, unsigned steps) {
         check(steps < 20, "fixture replay consumes bounded steps");
-        replay->step([this, staged, replay, interrupt, steps](int rc, bool complete) {
+        replay->step([this, staged, replay, attempt, steps](int rc, bool complete) {
             if (rc) {
-                check(interrupt && rc == -EIO && !complete, "lost source reply cannot attest transfer completion", rc);
+                check(attempt != 'r' && rc == -EIO && !complete, "failed replay cannot attest transfer completion", rc);
+                check(migration_proof_fault == metadata_fault::none, "injected failure reached the completion flush");
+                verify_migration_proof(*staged, false);
                 replay->step([](int rc, bool complete) {
                     check(rc == -EIO && !complete, "failed replay cannot continue a possibly advanced cursor", rc);
                 });
-                return start_transfer_replay(staged, false);
+                return start_transfer_replay(staged, attempt == 'i' ? 'f' : 'r');
             }
             if (complete) {
-                check(!interrupt, "only complete replay attests both sweeps");
+                check(attempt == 'r', "only complete replay attests both sweeps");
+                verify_migration_proof(*staged, true);
+                if (std::getenv("OMNI_IMMUTABLE_TEST_CRASH_AFTER_MIGRATION")) std::_Exit(42);
                 staged->stop([this, staged](int rc) {
                     check(!rc, "close restored target", rc);
                     verify_sealed_export();
                 });
-            } else pump_transfer(staged, replay, interrupt, steps + 1);
+            } else pump_transfer(staged, replay, attempt, steps + 1);
         });
     }
 
@@ -1420,6 +1455,21 @@ void start_restore_test(fixture& test) {
             test.payload_pool = std::make_shared<pool_type>(pool_type::config{
                 .block_size = object_store::blob_size, .block_count = 2, .name = "immutable-restore"});
             check(test.payload_pool->init(), "initialize restore DMA pool");
+            if (std::getenv("OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION")) {
+                check(state->sealed_config && state->staged_config, "recover both migration configurations");
+                auto source_objects = state->objects[0].extract("1.13.native");
+                auto target_objects = state->objects[0].extract("1.13.epoch.2.native");
+                check(!source_objects.empty() && !target_objects.empty(), "recover both migration object namespaces");
+                auto result = immutable::restore(1, 0, 1, 13, state->sealed_config, std::move(source_objects.mapped()),
+                                                  test.payload_pool, &test.pg);
+                check(!result, "reopen sealed source after completed replay", result);
+                std::shared_ptr<immutable::pg> staged;
+                result = immutable::restore(1, 0, 1, 13, state->staged_config, std::move(target_objects.mapped()),
+                                            test.payload_pool, &staged, 2);
+                check(!result, "reopen durable target after completed replay", result);
+                test.require_staging(staged);
+                return test.verify_staged_restore(std::move(staged));
+            }
             check(state->config != nullptr, "recover quorum config blob");
             auto objects = state->objects[0].extract("1.3.native");
             check(!objects.empty(), "recover quorum object blobs");

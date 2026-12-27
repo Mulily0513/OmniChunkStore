@@ -128,5 +128,10 @@ run_immutable() {
 status=0
 OMNI_IMMUTABLE_TEST_CRASH_AFTER_SEAL=1 run_immutable > "$result_dir/immutable-write-once.log" 2>&1 || status=$?
 [[ "$status" == 42 ]]
-OMNI_IMMUTABLE_TEST_RESTORE=1 run_immutable > "$result_dir/immutable-restore.log" 2>&1
-echo "[localstore] Immutable Write Once durability and placement seal crash recovery passed"
+status=0
+OMNI_IMMUTABLE_TEST_RESTORE=1 OMNI_IMMUTABLE_TEST_CRASH_AFTER_MIGRATION=1 run_immutable \
+    > "$result_dir/immutable-restore.log" 2>&1 || status=$?
+[[ "$status" == 42 ]]
+OMNI_IMMUTABLE_TEST_RESTORE=1 OMNI_IMMUTABLE_TEST_RESTORE_MIGRATION=1 run_immutable \
+    > "$result_dir/immutable-migration-restore.log" 2>&1
+echo "[localstore] Immutable Write Once, placement seal and migration completion crash recovery passed"

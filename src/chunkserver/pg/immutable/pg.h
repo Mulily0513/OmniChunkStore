@@ -45,7 +45,7 @@ public:
     pg(int node, uint32_t shard, uint64_t pool, uint64_t id,
        spdk_blob* config_blob, osd::immutable_config config,
        object_store::container objects, std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool,
-       bool config_durable = true);
+       bool config_durable = true, std::string migration_proof = {});
     int status(uint64_t epoch) const;
     void seal(uint64_t epoch, completion done);
     struct export_key {
@@ -74,6 +74,7 @@ public:
                          std::span<const int32_t> targets, std::string_view permit);
     void migration_read(const osd::migration_read_request&, osd::migration_read_reply&, completion);
     void confirm_staging_config(completion);
+    int migration_completion(const osd::immutable_config& source, std::string_view permit) const;
     std::optional<osd::immutable_config> migration_source(uint64_t target_epoch,
         std::span<const int32_t> sources, std::span<const int32_t> targets, ::pg::storage_policy) const;
     void install_staged_chunk(const osd::immutable_config& source, ChunkID,
@@ -113,6 +114,7 @@ private:
     int record(const std::string&, osd::immutable_record*, ChunkID) const;
     int staged_record(const std::string&, ChunkID, osd::immutable_record&, std::string_view& crc) const;
     int staging_status(const osd::immutable_config& source) const;
+    void persist_migration_completion(const osd::immutable_config& source, std::string_view permit, completion);
     void persist_staged_xattr(const std::string&, const char*, std::string_view, completion);
     int live_record(const std::string&, uint64_t epoch, osd::immutable_record*, ChunkID) const;
     void persist(const std::string&, const osd::immutable_record&, completion);
@@ -161,6 +163,8 @@ private:
     bool _export_active{};
     enum class config_sync { durable, pending, flushing };
     config_sync _config_sync;
+    std::string _migration_proof;
+    bool _persisting_migration{};
     struct export_replay {
         std::string token;
         uint64_t ordinal{};

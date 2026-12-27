@@ -301,8 +301,13 @@ before scheduling any replay. The owner shard runs one transfer step at a
 time using its existing peer connections and local export for a retained
 member. A failed replay starts both sweeps again with a fresh cursor token.
 Desired-state acknowledgement means staging was scheduled, not that it
-finished. Replay completion is currently in memory; the durable activation
-barrier and placement publication are not yet wired.
+finished. After both sweeps and all installation acknowledgements, the target
+syncs and flushes a versioned completion marker on its configuration blob.
+The marker holds a digest of the ordered predecessor and target configurations
+and the permit, not the permit itself. Recovery accepts it only for the same
+authorized transition and can skip replay without reaching the sources. A
+failed flush does not publish completion in memory. The marker is not yet
+reported to Monitor and does not activate the target or publish placement.
 
 This adds a durability round trip but avoids placing every Chunk on the Monitor
 hot path. Prepare and COMMIT both need idempotent outcome handling; a lost

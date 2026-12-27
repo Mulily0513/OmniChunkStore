@@ -141,11 +141,14 @@ void pg_manager::stage_migration(uint64_t pool, uint64_t pg, std::vector<int32_t
         auto source = entry.replica->migration_source(key.second, sources, grant.targets, policy);
         if (!source || (entry.source && (entry.permit != grant.permit ||
             entry.source->SerializeAsString() != source->SerializeAsString()))) return done(nullptr, -ESTALE);
+        const int proof = entry.replica->migration_completion(*source, grant.permit);
+        if (proof && proof != -ENOENT) return done(nullptr, proof);
         if (!entry.source) {
             entry.source = std::move(source);
             entry.permit = std::move(grant.permit);
         }
-        if (!_migration_polling) {
+        entry.complete = !proof;
+        if (!entry.complete && !_migration_polling) {
             _migration_poller.register_poller([](void* opaque) {
                 return static_cast<pg_manager*>(opaque)->poll_migration();
             }, this, 1000, "immutable_migration");
@@ -191,7 +194,7 @@ std::shared_ptr<immutable::migration::transfer> pg_manager::make_transfer(const 
             sources.push_back(remote_source(std::move(channel), std::move(route)));
         }
     }
-    return std::make_shared<transfer>(*entry.source, std::move(sources), entry.replica);
+    return std::make_shared<transfer>(*entry.source, std::move(sources), entry.replica, entry.permit);
 }
 
 int pg_manager::poll_migration() {

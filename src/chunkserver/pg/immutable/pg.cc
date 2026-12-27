@@ -58,10 +58,11 @@ uint32_t read_word(std::string_view input) {
 
 pg::pg(int node, uint32_t shard, uint64_t pool, uint64_t id, spdk_blob* config_blob,
        osd::immutable_config config, object_store::container objects,
-       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, bool config_durable)
+       std::shared_ptr<runtime::memory::dma_buffer_pool> payload_pool, bool config_durable, std::string migration_proof)
   : _node(node), _shard(shard), _config_blob(config_blob), _config(std::move(config)),
     _objects(storage_manager::open_object_store(shard)),
-    _payload_pool(std::move(payload_pool)), _config_sync(config_durable ? config_sync::durable : config_sync::pending) {
+    _payload_pool(std::move(payload_pool)), _config_sync(config_durable ? config_sync::durable : config_sync::pending),
+    _migration_proof(std::move(migration_proof)) {
     const auto name = partition_name(pool, id, staging() ? _config.epoch() : 0);
     _objects.set_pg(name + ::pg::native_object_namespace_suffix);
     _objects.load(std::move(objects));
@@ -420,6 +421,8 @@ int pg::staging_status(const osd::immutable_config& source) const {
 void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
                               std::span<const migration::source_record> records, completion done) {
     if (const auto rc = staging_status(source)) return done(rc);
+    if (!_migration_proof.empty()) return done(-EROFS);
+    if (_persisting_migration) return done(-EBUSY);
     const auto key = native_key(id);
     if (!_mutations.empty() || (_staging_unflushed && *_staging_unflushed != key)) return done(-EBUSY);
     std::array<std::string_view, erasure::max_slots> attempts;
@@ -480,6 +483,8 @@ void pg::install_staged_chunk(const osd::immutable_config& source, ChunkID id,
 
 void pg::install_staged_reclaim(ChunkID id, std::string_view attempt, completion done) {
     if (!staging_ready()) return done(-EAGAIN);
+    if (!_migration_proof.empty()) return done(-EROFS);
+    if (_persisting_migration) return done(-EBUSY);
     if (!id || attempt.size() != attempt_id_size) return done(-EINVAL);
     auto name = native_key(id);
     const auto key = attempt_key(name, attempt);
@@ -712,7 +717,7 @@ void pg::finish_stop() {
     finish_seal();
     if (_seal) return;
     if (!_stop || !_mutations.empty() || !_readers.empty() || _repair_active || _export_active ||
-        _config_sync == config_sync::flushing) return;
+        _config_sync == config_sync::flushing || _persisting_migration) return;
     _objects.stop([self = shared_from_this(), done = std::exchange(_stop, {})](void*, int rc) mutable {
         if (rc) return done(rc);
         spdk_blob_close(self->_config_blob, [](void* arg, int result) {

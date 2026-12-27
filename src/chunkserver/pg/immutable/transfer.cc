@@ -87,14 +87,18 @@ transfer::source peer_source(migration_send send, request route) {
     };
 }
 
-transfer::transfer(osd::immutable_config config, std::vector<source> sources, std::shared_ptr<pg> target)
-  : _config(std::move(config)), _sources(std::move(sources)), _target(std::move(target)) {
+transfer::transfer(osd::immutable_config config, std::vector<source> sources, std::shared_ptr<pg> target, std::string permit)
+  : _config(std::move(config)), _sources(std::move(sources)), _target(std::move(target)), _permit(std::move(permit)) {
     if (!_target || _sources.empty() || _sources.size() > _pieces.size() ||
         _sources.size() != static_cast<size_t>(_config.members_size()) ||
         !(_config.format() & sealed_config_bit) || !valid_config(_config, _config.members(0)) ||
         std::any_of(_sources.begin(), _sources.end(), [](const auto& peer) { return !peer.key || !peer.read; }))
         _error = -EINVAL;
-    else _error = _target->staging_status(_config);
+    else {
+        const auto result = _target->migration_completion(_config, _permit);
+        if (!result) _sweep = sweep::complete;
+        else if (result != -ENOENT) _error = result;
+    }
 }
 
 void transfer::step(step_complete done) {
@@ -115,10 +119,11 @@ void transfer::scan(step_complete done) {
             if (++self->_scan_source == self->_sources.size()) {
                 self->_scan_source = 0;
                 if (self->_sweep == sweep::records) {
-                    if (const auto rc = self->_target->staging_status(self->_config))
-                        return self->finish(rc, std::move(done));
-                    if (self->_target->_staging_unflushed) return self->finish(-EBUSY, std::move(done));
-                    self->_sweep = sweep::complete;
+                    return self->_target->persist_migration_completion(self->_config, self->_permit,
+                      [self, done = std::move(done)](int rc) mutable {
+                          if (!rc) self->_sweep = sweep::complete;
+                          self->finish(rc, std::move(done));
+                      });
                 } else self->_sweep = sweep::records;
             }
             return self->finish(0, std::move(done));

@@ -19,7 +19,7 @@ public:
     };
     using step_complete = std::function<void(int, bool complete)>;
 
-    transfer(osd::immutable_config, std::vector<source>, std::shared_ptr<pg> target);
+    transfer(osd::immutable_config, std::vector<source>, std::shared_ptr<pg> target, std::string permit);
     void step(step_complete);
 
 private:
@@ -31,6 +31,7 @@ private:
     osd::immutable_config _config;
     std::vector<source> _sources;
     std::shared_ptr<pg> _target;
+    std::string _permit;
     std::array<std::optional<piece>, erasure::max_slots> _pieces;
     sweep _sweep{sweep::fences};
     size_t _scan_source{};
