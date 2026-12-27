@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -99,6 +100,49 @@ func perfOSDCPU(t *testing.T) time.Duration {
 type perfBdevBytes struct {
 	Read  uint64 `json:"bytes_read"`
 	Write uint64 `json:"bytes_written"`
+}
+
+type perfBatchOptions struct {
+	bdevSockets []string
+	rdmaPort    perfRDMAPort
+	memory      bool
+	pageReader  omnistore.NativePageLeaseClient
+}
+
+type perfBatchCounters struct {
+	bdev                         perfBdevBytes
+	rdma                         perfRDMACounts
+	allocations, allocBytes      uint64
+	sdkRSSHighKiB                uint64
+	nativeLeases, fallbackLeases int
+	slotUnavailable              int
+}
+
+func (totals *perfBatchCounters) sampleRSS(t *testing.T) {
+	if current := perfRSS(t); current > totals.sdkRSSHighKiB {
+		totals.sdkRSSHighKiB = current
+	}
+}
+
+func perfRSS(t *testing.T) uint64 {
+	t.Helper()
+	status, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(string(status), "\n") {
+		if strings.HasPrefix(line, "VmRSS:") {
+			fields := strings.Fields(line)
+			if len(fields) == 3 && fields[2] == "kB" {
+				if kib, err := strconv.ParseUint(fields[1], 10, 64); err == nil {
+					return kib
+				}
+			}
+			break
+		}
+	}
+	t.Fatal("missing SDK VmRSS in /proc/self/status")
+	return 0
 }
 
 type perfRDMAPort struct {
@@ -270,7 +314,8 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 	}
 	cfg := omnistore.Config{Monitors: immutableMonitors(), DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second, MaxRetries: 20,
-		BackupRead: omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
+		NativePayloadSlots: perfInt(t, "NATIVE_PAYLOAD_SLOTS", 0, 2, 32),
+		BackupRead:         omnistore.BackupReadConfig{Inflight: int32(hedgeBudget), Delay: hedgeDelay}}
 	var registry *prometheus.Registry
 	rdmaPortPath := os.Getenv("OMNISTORE_IMMUTABLE_PERF_RDMA_PORT")
 	if rdmaPortPath != "" && cfg.DataTransport != "rdma" {
@@ -300,6 +345,21 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	var pageReader omnistore.NativePageLeaseClient
+	if os.Getenv("OMNISTORE_IMMUTABLE_PERF_PAGE_LEASE") == "1" {
+		var ok bool
+		if pageReader, ok = client.(omnistore.NativePageLeaseClient); !ok {
+			t.Fatal("SDK does not expose NativePageLeaseClient")
+		}
+		if cfg.DataTransport == "rdma" {
+			for _, workers := range concurrency {
+				if slots := pageReader.SharedReadLeaseSlots(); workers > slots {
+					t.Fatalf("page-lease concurrency %d exceeds shared slot budget %d; set NATIVE_PAYLOAD_SLOTS identically in both comparison runs", workers, slots)
+				}
+			}
+		}
+	}
+	measureMemory := os.Getenv("OMNISTORE_IMMUTABLE_PERF_MEMORY") == "1"
 	random := rand.New(rand.NewSource(45852))
 	payload := make([]byte, perfChunkSize)
 	if _, err := random.Read(payload); err != nil {
@@ -320,8 +380,8 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 		}
 		seed = append(seed, ref)
 	}
-	t.Logf("pool=%d transport=%s hedge_inflight=%d hedge_delay=%s dataset=%d MiB batch=%d op_cap=%d warmup=%s duration=%s repeats=%d",
-		pool, cfg.DataTransport, hedgeBudget, hedgeDelay, dataset, batchSize, operations, warmup, duration, repeats)
+	t.Logf("pool=%d transport=%s hedge_inflight=%d hedge_delay=%s native_payload_slots=%d dataset=%d MiB batch=%d op_cap=%d warmup=%s duration=%s repeats=%d",
+		pool, cfg.DataTransport, hedgeBudget, hedgeDelay, cfg.NativePayloadSlots, dataset, batchSize, operations, warmup, duration, repeats)
 	for _, workload := range []perfWorkload{
 		{"read-4KiB-random", 4 << 10, false, true},
 		{"read-32KiB-random", 32 << 10, false, true},
@@ -343,13 +403,12 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 					run := func(limit time.Duration, report bool) {
 						var samples []time.Duration
 						var elapsed, cleanup, sdkCPU, osdCPU time.Duration
-						var bdevTotal perfBdevBytes
-						var rdmaTotal perfRDMACounts
-						var port perfRDMAPort
-						var sockets []string
+						var totals perfBatchCounters
+						options := perfBatchOptions{pageReader: pageReader}
 						if report {
-							sockets = bdevSockets
-							port = rdmaPort
+							options.bdevSockets = bdevSockets
+							options.rdmaPort = rdmaPort
+							options.memory = measureMemory
 						}
 						for count := 0; count < operations && (count == 0 || limit == 0 || elapsed < limit); {
 							size := batchSize
@@ -357,7 +416,7 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 								size = remaining
 							}
 							batch, active, removed, sdkUsed, osdUsed := runPerfBatch(t, ctx, client, pool, payload, targets, workload,
-								random, count, size, workers, sockets, &bdevTotal, port, &rdmaTotal)
+								random, count, size, workers, options, &totals)
 							if report {
 								samples = append(samples, batch...)
 							}
@@ -367,14 +426,22 @@ func TestImmutablePerformanceMatrix(t *testing.T) {
 						}
 						if report {
 							reportPerf(t, workload, samples, elapsed, cleanup, sdkCPU, osdCPU)
-							if port.unit != "" {
-								t.Logf("rdma_port_unit=%s rdma_port_tx=%d rdma_port_rx=%d", port.unit, rdmaTotal.tx, rdmaTotal.rx)
+							if options.rdmaPort.unit != "" {
+								t.Logf("rdma_port_unit=%s rdma_port_tx=%d rdma_port_rx=%d", options.rdmaPort.unit, totals.rdma.tx, totals.rdma.rx)
 							}
-							if len(sockets) > 0 {
+							if len(options.bdevSockets) > 0 {
 								logicalBytes := uint64(len(samples)) * uint64(workload.size)
 								t.Logf("spdk_bdev_read_bytes=%d spdk_bdev_write_bytes=%d logical_bytes=%d spdk_read_amp=%.5f spdk_write_amp=%.5f",
-									bdevTotal.Read, bdevTotal.Write, logicalBytes,
-									float64(bdevTotal.Read)/float64(logicalBytes), float64(bdevTotal.Write)/float64(logicalBytes))
+									totals.bdev.Read, totals.bdev.Write, logicalBytes,
+									float64(totals.bdev.Read)/float64(logicalBytes), float64(totals.bdev.Write)/float64(logicalBytes))
+							}
+							if options.memory {
+								t.Logf("go_allocations_per_op=%.2f go_alloc_bytes_per_op=%.2f sdk_max_sampled_rss_KiB=%d",
+									float64(totals.allocations)/float64(len(samples)), float64(totals.allocBytes)/float64(len(samples)), totals.sdkRSSHighKiB)
+							}
+							if options.pageReader != nil && !workload.write {
+								t.Logf("native_page_leases=%d fallback_page_leases=%d native_slot_unavailable=%d",
+									totals.nativeLeases, totals.fallbackLeases, totals.slotUnavailable)
 							}
 						}
 					}
@@ -433,13 +500,17 @@ func perfTCPWire(t *testing.T, registry *prometheus.Registry, operation string) 
 }
 
 func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClient, pool uint64, payload []byte, seed []omnistore.NativeChunkRef, workload perfWorkload,
-	random *rand.Rand, base, size, workers int, bdevSockets []string, bdevTotal *perfBdevBytes,
-	rdmaPort perfRDMAPort, rdmaTotal *perfRDMACounts) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
+	random *rand.Rand, base, size, workers int, options perfBatchOptions, totals *perfBatchCounters) ([]time.Duration, time.Duration, time.Duration, time.Duration, time.Duration) {
 	t.Helper()
 	references := make([]omnistore.NativeChunkRef, size)
 	offsets := make([]uint32, size)
 	samples := make([]time.Duration, size)
 	errs := make([]error, size)
+	type leaseCounts struct{ native, fallback, unavailable int }
+	var leases []leaseCounts
+	if options.pageReader != nil && !workload.write {
+		leases = make([]leaseCounts, workers)
+	}
 	if !workload.write {
 		for index := range references {
 			logical := base + index
@@ -460,7 +531,7 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 		go func(worker int) {
 			defer complete.Done()
 			var buffer []byte
-			if !workload.write {
+			if !workload.write && options.pageReader == nil {
 				buffer = make([]byte, workload.size)
 			}
 			ready.Done()
@@ -469,6 +540,33 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 				started := time.Now()
 				if workload.write {
 					references[index], errs[index] = client.PutChunk(ctx, pool, payload)
+				} else if options.pageReader != nil {
+					lease, err := options.pageReader.ReadPageLease(ctx, references[index], offsets[index], uint32(workload.size))
+					if lease != nil {
+						if lease.NativeBacked() {
+							leases[worker].native++
+						} else {
+							leases[worker].fallback++
+						}
+						if lease.NativeSlotUnavailable() {
+							leases[worker].unavailable++
+						}
+						if err == nil {
+							err = lease.WithBytes(func(data []byte) error {
+								if len(data) != workload.size {
+									return fmt.Errorf("short lease read: %d", len(data))
+								}
+								if index+workers >= size && !bytes.Equal(data, payload[int(offsets[index]):int(offsets[index])+len(data)]) {
+									return fmt.Errorf("lease content mismatch at offset %d", offsets[index])
+								}
+								return nil
+							})
+						}
+						lease.Close()
+					} else if err == nil {
+						err = fmt.Errorf("successful page read returned no lease")
+					}
+					errs[index] = err
 				} else {
 					count, err := client.ReadAt(ctx, references[index], offsets[index], buffer)
 					errs[index] = err
@@ -478,7 +576,7 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 				}
 				samples[index] = time.Since(started)
 			}
-			if !workload.write && worker < size {
+			if buffer != nil && worker < size {
 				last := worker + ((size-1-worker)/workers)*workers
 				offset := int(offsets[last])
 				if errs[last] == nil && !bytes.Equal(buffer, payload[offset:offset+len(buffer)]) {
@@ -488,8 +586,13 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 		}(worker)
 	}
 	ready.Wait()
-	bdevStart := perfBdevSnapshot(t, bdevSockets)
-	rdmaStart := rdmaPort.snapshot(t)
+	bdevStart := perfBdevSnapshot(t, options.bdevSockets)
+	rdmaStart := options.rdmaPort.snapshot(t)
+	var memStart runtime.MemStats
+	if options.memory {
+		totals.sampleRSS(t)
+		runtime.ReadMemStats(&memStart)
+	}
 	osdStart := perfOSDCPU(t)
 	cpuStart := perfCPU(t)
 	started := time.Now()
@@ -498,19 +601,31 @@ func runPerfBatch(t *testing.T, ctx context.Context, client omnistore.NativeClie
 	elapsed := time.Since(started)
 	cpu := perfCPU(t) - cpuStart
 	osdCPU := perfOSDCPU(t) - osdStart
-	rdmaEnd := rdmaPort.snapshot(t)
+	if options.memory {
+		var memEnd runtime.MemStats
+		runtime.ReadMemStats(&memEnd)
+		totals.allocations += memEnd.Mallocs - memStart.Mallocs
+		totals.allocBytes += memEnd.TotalAlloc - memStart.TotalAlloc
+		totals.sampleRSS(t)
+	}
+	for _, counts := range leases {
+		totals.nativeLeases += counts.native
+		totals.fallbackLeases += counts.fallback
+		totals.slotUnavailable += counts.unavailable
+	}
+	rdmaEnd := options.rdmaPort.snapshot(t)
 	if rdmaEnd.tx < rdmaStart.tx || rdmaEnd.rx < rdmaStart.rx {
 		t.Fatal("RDMA port counters reset during workload")
 	}
-	rdmaTotal.tx += (rdmaEnd.tx - rdmaStart.tx) * rdmaPort.scale
-	rdmaTotal.rx += (rdmaEnd.rx - rdmaStart.rx) * rdmaPort.scale
-	for index, after := range perfBdevSnapshot(t, bdevSockets) {
+	totals.rdma.tx += (rdmaEnd.tx - rdmaStart.tx) * options.rdmaPort.scale
+	totals.rdma.rx += (rdmaEnd.rx - rdmaStart.rx) * options.rdmaPort.scale
+	for index, after := range perfBdevSnapshot(t, options.bdevSockets) {
 		before := bdevStart[index]
 		if after.Read < before.Read || after.Write < before.Write {
-			t.Fatalf("SPDK counters reset on %s: before=%+v after=%+v", bdevSockets[index], before, after)
+			t.Fatalf("SPDK counters reset on %s: before=%+v after=%+v", options.bdevSockets[index], before, after)
 		}
-		bdevTotal.Read += after.Read - before.Read
-		bdevTotal.Write += after.Write - before.Write
+		totals.bdev.Read += after.Read - before.Read
+		totals.bdev.Write += after.Write - before.Write
 	}
 	var cleanup time.Duration
 	if workload.write {

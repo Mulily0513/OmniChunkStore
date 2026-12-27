@@ -300,6 +300,40 @@ WSL 三副本 3/3、强制 Soft-RoCE + file-backed SPDK io_uring 的矩阵通过
 | 4 MiB 顺序读 | 659.6 | 525184 / 525184 | 读 1.00000× |
 | 4 MiB Write Once | 289.5 | 1575552 / 1575552 | 写 3.00643× |
 
+`OMNISTORE_IMMUTABLE_PERF_MEMORY=1` 对每批活跃窗口记录 SDK 测试进程的 Go
+`Mallocs`、`TotalAlloc` 差值和批次边界最大采样 RSS。Go 分配不含 native 分配，
+不计预先创建的工作缓冲区、种子集和清理；RSS 包含进程驻留的 native 内存，
+是采样值而非持续峰值，也不含 OSD 内存。
+`OMNISTORE_IMMUTABLE_PERF_PAGE_LEASE=1` 将读取切到 `ReadPageLease`，报告实际
+native-backed／fallback lease 数及槽位不可用次数，读完立即释放。默认 `ReadAt`
+表示调用方自带缓冲区的路径。这两种模式的计数不能直接视为端到端零拷贝率：
+native-backed 只说明 SDK 交付了 native buffer，不能排除传输或服务端的其他复制。
+强制 RDMA 时，压测并发必须不超过 SDK 报告的 `SharedReadLeaseSlots`；高并发对照
+可以给两种模式设置同一个 `OMNISTORE_IMMUTABLE_PERF_NATIVE_PAYLOAD_SLOTS`，
+不通过重试掩盖 SDK 背压。
+
+WSL Soft-RoCE + file-backed SPDK io_uring，3/3、16 MiB 热种子集、4 MiB
+顺序读、并发 1：每种模式 10,000 个有效样本（`rxe-lease-tail.u4FDRr/run.log`）。
+
+| SDK 读取方式 | 逻辑 MiB/s | P99.9 | Go allocs/op | Go B/op | SDK 采样 RSS MiB | native-backed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ReadAt | 672.9 | 9.063 ms | 45.57 | 3675.82 | 167.0 | 不适用 |
+| ReadPageLease | 710.3 | 8.323 ms | 49.49 | 3897.24 | 156.0 | 10000 / 10000 |
+
+同一次测试的默认槽位未允许并发 8 的 page lease，返回 `ErrUnavailable`；
+不能把它与通过的 `ReadAt` 并发 8 数据放在同配置的对照结论中。
+两种模式都使用 16 个 native payload 槽位后，重跑并发 8，各 10,000 次
+（`rxe-lease-c8.HKNA1L/run.log`），没有 page lease 槽位不足或 fallback。
+
+| SDK 读取方式 | 逻辑 MiB/s | P99.9 | 总 SDK CPU | Go allocs/op | Go B/op | SDK 采样 RSS MiB | native-backed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| ReadAt | 2158.4 | 24.791 ms | 11.594 s | 44.95 | 3486.12 | 254.8 | 不适用 |
+| ReadPageLease | 2171.7 | 24.556 ms | 4.928 s | 48.86 | 3709.41 | 188.8 | 10000 / 10000 |
+
+这是单轮同机对照：page lease 减少了 SDK CPU 与采样 RSS，但 Go 分配略有增加。
+不能用此数据推断物理 RDMA/NVMe 性能、JuiceFS 缓存长期持有 lease 的成本或
+其他 Pool 策略的 P99.9。
+
 在 WSL 上，`e9c05b28` 的数据路径通过了 TCP + file-backed SPDK io_uring 短跑：
 10 个同机 OSD，每个 Pool 16 PG，种子集 256 MiB，每例 128 次 4 MiB 操作，
 并发度 1 和 8，未启用 Backup Read，无慢节点注入。并发 8 的逻辑吞吐如下（MiB/s）：
