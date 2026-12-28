@@ -2,6 +2,10 @@
 
 2026-10-12 完成切换与首轮验证，2026-10-13 核对结果。
 
+下文保留当时的参数和命令用于复盘。当前这个基准由
+[JuiceFS 仓库](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/tests/performance/omnistore)
+维护，从该仓库运行 `make benchmark.rados`。当前基准的架构和 Ceph 版本以其 Compose 文件为准。
+
 ## 已实现
 
 - RADOS 使用官方 Ceph Tentacle 20.2.4 原生 ARM64 镜像，固定 ARM64

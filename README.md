@@ -145,23 +145,8 @@ docker compose -f deploy/docker/compose/runtime.yml down
 
 ### JuiceFS Demo
 
-当前已经支持通过 JuiceFS 访问 OmniChunkStore。想快速体验基于
-OmniChunkStore 的 JuiceFS 文件系统，可以直接执行：
-
-```bash
-make juicefs
-```
-
-该命令会启动三节点 Monitor、三节点 OSD、Redis 和 JuiceFS 客户端，自动创建
-默认 Pool 和文件系统。按照命令输出进入 `juicefs-client` 容器后，在
-`/mnt/juicefs` 下读写文件。这个 Demo 用于本地体验，不是生产部署方案；停止
-环境但保留数据可执行：
-
-```bash
-docker compose -p omnichunkstore-juicefs-demo \
-  -f deploy/docker/compose/runtime.yml \
-  -f deploy/docker/compose/juicefs.yml down
-```
+JuiceFS Demo 由 [JuiceFS 仓库](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)
+维护，从该仓库运行 `make omnistore.demo`；它复用本仓库的存储集群部署。
 
 ## 测试
 

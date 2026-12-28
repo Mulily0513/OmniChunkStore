@@ -58,26 +58,9 @@ docker compose -f deploy/docker/compose/runtime.yml down
 
 ## 启动 JuiceFS Demo
 
-根目录提供了一个面向用户体验的本地 Demo：
-
-```bash
-make juicefs
-```
-
-它会启动三节点 Monitor、三节点 OSD、Redis 元数据服务和 JuiceFS 客户端，
-并自动创建默认 Pool 和 JuiceFS volume。启动成功后，按照命令输出进入
-`juicefs-client` 容器，在 `/mnt/juicefs` 下读写文件。Demo 数据保存在 Docker
-volume 中，停止基础环境不会自动删除数据。
-
-这个入口用于快速体验 OmniChunkStore，不属于集成测试，也不代表生产部署方案。
-
-默认不删除数据卷。确认不再需要本地数据后，才使用：
-
-```bash
-docker compose -p omnichunkstore-juicefs-demo \
-  -f deploy/docker/compose/runtime.yml \
-  -f deploy/docker/compose/juicefs.yml down -v
-```
+从 [JuiceFS 仓库](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)
+运行 `make omnistore.demo`，复用这里的 `compose/runtime.yml`。停止和保留测试卷的
+方式见该入口的输出。
 
 ## 配置和硬件边界
 

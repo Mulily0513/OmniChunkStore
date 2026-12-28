@@ -144,24 +144,9 @@ docker compose -f deploy/docker/compose/runtime.yml down
 
 ### JuiceFS Demo
 
-JuiceFS access backed by OmniChunkStore is currently supported. To quickly
-try the filesystem demo, run:
-
-```bash
-make juicefs
-```
-
-This starts three Monitor nodes, three OSDs, Redis, and a JuiceFS client,
-then creates the default pool and filesystem. Enter the `juicefs-client`
-container using the command printed by the script and use `/mnt/juicefs` for
-file I/O. This is a local demo, not a production deployment; stop it while
-keeping its data with:
-
-```bash
-docker compose -p omnichunkstore-juicefs-demo \
-  -f deploy/docker/compose/runtime.yml \
-  -f deploy/docker/compose/juicefs.yml down
-```
+The [JuiceFS repository](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)
+owns the filesystem demo. Run `make omnistore.demo` there to reuse this
+repository's storage-cluster deployment.
 
 ## Testing
 

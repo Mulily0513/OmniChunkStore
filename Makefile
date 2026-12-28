@@ -2,13 +2,10 @@ SHELL := /bin/bash
 
 TESTS_DIR := $(CURDIR)/tests
 
-.PHONY: build juicefs unit integration robustness performance
+.PHONY: build unit integration robustness performance
 
 build:
 	@$(MAKE) -C $(TESTS_DIR) build
-
-juicefs:
-	@$(CURDIR)/deploy/docker/juicefs/start.sh
 
 unit integration robustness performance:
 	@$(MAKE) -C $(TESTS_DIR) $@
