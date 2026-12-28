@@ -13,6 +13,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -57,6 +58,86 @@ func multiPGPayload(key string) []byte {
 		copy(payload[offset:], block[:])
 	}
 	return payload
+}
+
+func putMultiPGBatch(t *testing.T, ctx context.Context, clients []*nativeClient, pool uint64, first int) []multiPGRecord {
+	t.Helper()
+	const batchSize = 8
+	var records [batchSize]multiPGRecord
+	var failures [batchSize]error
+	start := make(chan struct{})
+	var ready, workers sync.WaitGroup
+	ready.Add(batchSize)
+	workers.Add(batchSize)
+	for index := range records {
+		go func(index int) {
+			defer workers.Done()
+			key := fmt.Sprintf("multi-pg-%d", first+index)
+			payload := multiPGPayload(key)
+			client := clients[index%len(clients)]
+			ready.Done()
+			<-start
+			ref, err := client.PutChunk(ctx, pool, payload)
+			if err != nil || !validNativeRef(ref) || ref.PoolID != pool {
+				failures[index] = fmt.Errorf("PutChunk %s returned %+v: %v", key, ref, err)
+				return
+			}
+			placement, err := client.base.routing.PlaceChunk(ctx, pool, uint64(ref.ChunkID))
+			targets := placement.Replicas()
+			if err != nil || !placement.Immutable() || len(targets) != 3 {
+				failures[index] = fmt.Errorf("placement for %+v: %v, %v", ref, targets, err)
+				return
+			}
+			records[index] = multiPGRecord{PG: targets[0].PGID, Key: key, Native: ref, Digest: sha256.Sum256(payload)}
+		}(index)
+	}
+	ready.Wait()
+	close(start)
+	workers.Wait()
+	for _, err := range failures {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return records[:]
+}
+
+func collectImmutableMultiPG(t *testing.T, ctx context.Context, clients []*nativeClient, pool uint64, wanted map[uint64]int) []multiPGRecord {
+	t.Helper()
+	var records []multiPGRecord
+	seen := make(map[ChunkID]bool)
+	counts := make(map[uint64]int)
+	shards := make(map[int]bool)
+	for _, shard := range wanted {
+		shards[shard] = true
+	}
+	covered := 0
+	sameShard, differentShards := false, len(shards) == 1
+	for len(records) < 512 && (covered < len(wanted) || !sameShard || !differentShards) {
+		batch := putMultiPGBatch(t, ctx, clients, pool, len(records))
+		batchPGs, batchShards := make(map[uint64]bool), make(map[int]bool)
+		for _, record := range batch {
+			shard, found := wanted[record.PG]
+			if !found || seen[record.Native.ChunkID] {
+				t.Fatalf("unexpected PG or reused Chunk ID: %+v", record)
+			}
+			seen[record.Native.ChunkID] = true
+			batchPGs[record.PG], batchShards[shard] = true, true
+			counts[record.PG]++
+			record.Deleted = counts[record.PG] == 2
+			if record.Deleted {
+				covered++
+			}
+			records = append(records, record)
+		}
+		sameShard = sameShard || len(batchPGs) > len(batchShards)
+		differentShards = differentShards || len(batchShards) > 1
+		t.Logf("Immutable concurrent Put: requests=%d distinct_pgs=%d distinct_shards=%d sdk_clients=%d", len(batch), len(batchPGs), len(batchShards), len(clients))
+	}
+	if covered != len(wanted) || !sameShard || !differentShards {
+		t.Fatalf("Immutable concurrent Put coverage: paired_pgs=%d/%d same_shard=%v cross_shard=%v", covered, len(wanted), sameShard, differentShards)
+	}
+	return records
 }
 
 func TestLiveMultiPG(t *testing.T) {
@@ -129,48 +210,34 @@ func TestLiveMultiPG(t *testing.T) {
 	}
 
 	var records []multiPGRecord
-	if phase == "baseline" {
+	if phase == "reopen" {
+		readMultiPGJSON(t, manifest, &records)
+	} else if topology.Mode == 1 {
+		records = collectImmutableMultiPG(t, ctx, nativeClients, topology.PoolID, wanted)
+	} else {
 		counts := make(map[uint64]int)
-		seen := make(map[ChunkID]bool)
 		for attempt, covered := 0, 0; attempt < 512 && covered < len(wanted); attempt++ {
 			key := fmt.Sprintf("multi-pg-%d", attempt)
-			payload := multiPGPayload(key)
-			record := multiPGRecord{Key: key, Digest: sha256.Sum256(payload)}
-			if topology.Mode == 0 {
-				placement, err := mutableClients[0].routing.Place(ctx, topology.PoolID, key)
-				if err != nil || placement.Immutable() || len(placement.Replicas()) != 3 {
-					t.Fatalf("placement for %s: %v, %v", key, placement.Replicas(), err)
-				}
-				record.PG = placement.Replicas()[0].PGID
-				if counts[record.PG] == 2 {
-					continue
-				}
-			} else {
-				client := nativeClients[attempt%len(nativeClients)]
-				ref, err := client.PutChunk(ctx, topology.PoolID, payload)
-				if err != nil || !validNativeRef(ref) || ref.PoolID != topology.PoolID || seen[ref.ChunkID] {
-					t.Fatalf("PutChunk %s returned invalid or repeated reference %+v: %v", key, ref, err)
-				}
-				seen[ref.ChunkID] = true
-				record.Native = ref
-				placement, err := client.base.routing.PlaceChunk(ctx, topology.PoolID, uint64(ref.ChunkID))
-				if err != nil || !placement.Immutable() || len(placement.Replicas()) != 3 {
-					t.Fatalf("placement for %+v: %v, %v", ref, placement.Replicas(), err)
-				}
-				record.PG = placement.Replicas()[0].PGID
+			placement, err := mutableClients[0].routing.Place(ctx, topology.PoolID, key)
+			targets := placement.Replicas()
+			if err != nil || placement.Immutable() || len(targets) != 3 {
+				t.Fatalf("placement for %s: %v, %v", key, targets, err)
 			}
+			record := multiPGRecord{PG: targets[0].PGID, Key: key}
 			if _, found := wanted[record.PG]; !found {
 				t.Fatalf("unexpected PG %d", record.PG)
+			}
+			if counts[record.PG] == 2 {
+				continue
 			}
 			counts[record.PG]++
 			record.Deleted = counts[record.PG] == 2
 			if record.Deleted {
 				covered++
 			}
+			record.Digest = sha256.Sum256(multiPGPayload(key))
 			records = append(records, record)
 		}
-	} else {
-		readMultiPGJSON(t, manifest, &records)
 	}
 	byPG := make(map[uint64][]multiPGRecord)
 	for _, record := range records {
