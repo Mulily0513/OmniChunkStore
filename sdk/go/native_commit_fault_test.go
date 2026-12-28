@@ -100,7 +100,7 @@ func TestLiveRequiredReplicaLostRDMAWriteACK(t *testing.T) {
 	if os.Getenv("OMNISTORE_REQUIRED_TEST_DROP_WRITE_ACK") != "1" {
 		t.Skip("requires an isolated RDMA Immutable 3/3 cluster")
 	}
-	testLiveLostRDMAWriteACK(t, 3, datapb.NativeChunkRequest_OWNED_PUT, "")
+	testLiveLostRDMAWriteACK(t, 3, datapb.NativeChunkRequest_OWNED_PUT, os.Getenv("OMNISTORE_REQUIRED_TEST_WRITE_ACK_MARKERS"))
 }
 
 func testLiveLostRDMAWriteACK(t *testing.T, writeAcks int, operation datapb.NativeChunkRequest_Operation, armDir string) {
@@ -167,7 +167,7 @@ func testLiveLostRDMAWriteACK(t *testing.T, writeAcks int, operation datapb.Nati
 			})
 			expectedReplies := int32(writeAcks)
 			if armDir != "" {
-				expectedReplies = 1
+				expectedReplies--
 			}
 			if len(attempts) != retries+1 || fault.commits.Load() != expectedReplies || len(fault.dropped) != 1 {
 				t.Fatalf("expected %d durable replies, one lost ACK and %d intents: replies=%d lost=%d intents=%d write=%v",
@@ -206,6 +206,7 @@ func testLiveLostRDMAWriteACK(t *testing.T, writeAcks int, operation datapb.Nati
 						if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil || !bytes.Equal(reply.Data, payload) {
 							t.Fatalf("OSD %d with suppressed ACK did not serve committed bytes: %v", target.OSDID, err)
 						}
+						t.Logf("verified durable bytes for suppressed ACK chunk=%d osd=%d", first.Ref.ChunkID, target.OSDID)
 						verified = true
 					}
 				}

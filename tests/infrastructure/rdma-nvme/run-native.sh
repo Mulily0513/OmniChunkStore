@@ -24,6 +24,14 @@ fi
 lab="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$lab/../../.." && pwd)"
 work_dir="${OMNISTORE_NVME_WORK_DIR:-}"
+server_ack_failpoint=${OMNISTORE_NVME_SERVER_ACK_FAILPOINT:-0}
+if [[ "$server_ack_failpoint" == 1 ]]; then
+    if [[ "$scenario" != write-interrupt || -z "$work_dir" ]] ||
+        ! grep -aqF TEST_OMNI_RDMA_DROP_WRITE_ACK "$work_dir/payload/bin/chunkserver"; then
+        echo 'server ACK fault requires write-interrupt with a dedicated, patched NVMe payload' >&2
+        exit 2
+    fi
+fi
 if [[ -z "$work_dir" ]]; then
     results="${OMNISTORE_TEST_RESULTS_DIR:-$repo/tests/results}"
     mkdir -p "$results"
@@ -102,6 +110,9 @@ if [[ -n "$scenario" ]]; then
         if [[ "$scenario" == capacity ]]; then
             printf 'export OMNISTORE_TEST_NVME_CAPACITY=1\n'
         fi
+        if [[ "$server_ack_failpoint" == 1 ]]; then
+            printf 'export OMNISTORE_NVME_SERVER_ACK_FAILPOINT=1\n'
+        fi
         duration=${OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION:-90s}
         [[ "$duration" =~ ^[0-9]+(ms|s|m)$ ]]
         printf 'export OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION=%s\n' "$duration"
@@ -127,6 +138,9 @@ if [[ -n "$scenario" ]]; then
         exit
     fi
     if [[ "$scenario" == write-interrupt ]]; then
+        if [[ "$server_ack_failpoint" == 1 ]]; then
+            grep -xF RDMA_WRITE_SERVER_ACK_LOSS_PASS "$work_dir/guest-results.log"
+        fi
         grep -xF RDMA_WRITE_INTERRUPT_PASS "$work_dir/guest-results.log"
         exit
     fi

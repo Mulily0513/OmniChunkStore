@@ -72,8 +72,22 @@ grep -E '^--- PASS: TestLiveRDMAWriteInterruptedByOSDExit \(' "$verify_log"
 echo RDMA_WRITE_CLIENT_EXIT_PASS
 
 ack_log=/lab/rdma-write-ack-loss.log
+markers=
+if [[ "${OMNISTORE_NVME_SERVER_ACK_FAILPOINT:-0}" == 1 ]]; then
+    markers=/lab/markers
+    mkdir "$markers"
+fi
 OMNISTORE_REQUIRED_TEST_DROP_WRITE_ACK=1 \
+    OMNISTORE_REQUIRED_TEST_WRITE_ACK_MARKERS="$markers" \
     /lab/bin/replica-contents-test -test.v -test.run '^TestLiveRequiredReplicaLostRDMAWriteACK$' \
     -test.timeout 90s | tee "$ack_log"
 grep -E '^--- PASS: TestLiveRequiredReplicaLostRDMAWriteACK \(' "$ack_log"
+if [[ -n "$markers" ]]; then
+    sed -nE 's/.*verified durable bytes for suppressed ACK (chunk=[0-9]+ osd=[0-9]+).*/\1/p' "$ack_log" > /lab/ack-verified.txt
+    grep -hF TEST_OMNI_RDMA_DROP_WRITE_ACK /lab/osd-*.log |
+        sed -nE 's/.*TEST_OMNI_RDMA_DROP_WRITE_ACK (chunk=[0-9]+ osd=[0-9]+).*/\1/p' > /lab/ack-dropped.txt
+    test "$(wc -l < /lab/ack-verified.txt)" -eq 2
+    diff -u <(sort /lab/ack-dropped.txt) <(sort /lab/ack-verified.txt)
+    echo RDMA_WRITE_SERVER_ACK_LOSS_PASS
+fi
 echo RDMA_WRITE_INTERRUPT_PASS
