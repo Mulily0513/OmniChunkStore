@@ -27,23 +27,14 @@ tests/
 │   ├── cluster-control.sh                   # noout、Pool、PG 和容量检查
 │   └── diagnostics.sh             # 日志、磁盘检查和清理
 ├── integration/
-│   ├── omnistore/
-│   │   ├── run.sh              # OmniStore 集成测试入口
-│   │   ├── execute.sh          # OmniStore 集成测试执行器
-│   │   ├── cluster/
-│   │   ├── sdk/
-│   │   ├── localstore/
-│   │   └── config/
-│   └── juicefs/
-│       ├── run.sh              # JuiceFS 集成测试入口
-│       └── execute.sh          # JuiceFS 集成测试执行器
+│   ├── run.sh                  # TCP 原生集成
+│   ├── run-nvme.sh             # Soft-RoCE + SPDK NVMe 原生集成
+│   ├── execute.sh
+│   ├── cluster/
+│   ├── sdk/
+│   └── localstore/
 ├── performance/
-│   ├── juicefs/
-│   │   ├── run.sh              # OmniStore 后端性能测试入口
-│   │   └── execute.sh          # JuiceFS benchmark 执行器
-│   └── rados/
-│       ├── run.sh              # RADOS 后端性能测试入口
-│       └── cluster.sh          # Ceph/Redis 测试集群生命周期
+│   └── immutable/              # 原生 SDK 基准
 ├── robustness/
 │   ├── mutable/                # Mutable 流量、模型和验证
 │   ├── immutable/              # Immutable 流量、模型和验证
@@ -54,23 +45,8 @@ tests/
 │   ├── run.sh                  # 选择类型或顺序运行两种
 │   └── execute.sh              # 故障场景生命周期
 ├── infrastructure/
-│   ├── common/
-│   │   ├── compose/
-│   │   │   ├── build-cache.yml
-│   │   │   ├── juicefs-runtime.yml
-│   │   │   └── omnistore-test-cluster.yml
-│   │   └── config/omnistore-test-cluster/
-│   ├── integration/
-│   │   ├── compose/juicefs-integration-services.yml
-│   │   └── dockerfiles/juicefs-integration-test.Dockerfile
-│   └── performance/
-│       ├── compose/
-│       │   ├── juicefs-performance-services.yml
-│       │   ├── rados-cluster.yml
-│       │   └── rados-performance-services.yml
-│       └── dockerfiles/
-│           ├── juicefs-performance-test.Dockerfile
-│           └── juicefs-rados-performance-test.Dockerfile
+│   ├── common/                 # Compose 集群、构建缓存及配置
+│   └── rdma-nvme/              # QEMU/KVM、VFIO 和 Soft-RoCE 共享环境
 └── results/
 ```
 
@@ -163,34 +139,11 @@ fi
 tests/infrastructure/common/
 ├── compose/
 │   ├── build-cache.yml       # 构建和依赖缓存
-│   ├── juicefs-runtime.yml   # Redis 元数据服务
 │   └── omnistore-test-cluster.yml # Monitor、OSD 和网络覆盖
 └── config/omnistore-test-cluster/ # 测试集群配置
 ```
 
-集成测试专属基础设施位于：
-
-```text
-tests/infrastructure/integration/
-├── compose/juicefs-integration-services.yml
-└── dockerfiles/juicefs-integration-test.Dockerfile
-```
-
-性能测试专属基础设施位于：
-
-```text
-tests/infrastructure/performance/
-├── compose/
-│   ├── juicefs-performance-services.yml
-│   ├── rados-cluster.yml
-│   └── rados-performance-services.yml
-└── dockerfiles/
-    ├── juicefs-performance-test.Dockerfile
-    └── juicefs-rados-performance-test.Dockerfile
-```
-
-每个测试类别只加载自己的 Compose 和 Dockerfile；公共集群和 JuiceFS Redis
-运行时由 `common/` 提供。这些镜像只提供测试运行环境，不属于 OmniStore 基础部署镜像。
+`tests/infrastructure/rdma-nvme/` 提供可由原生 SDK 测试和 JuiceFS 复用的来宾环境。消费方提供场景回调、测试客户端和它自己的依赖，例如 FUSE、S3 客户端和 Redis。
 
 具体测试入口先设置场景参数，再调用 `tests/lib/orchestrate.sh`。编排器完成集群
 启动、就绪检查和 Pool/PG 初始化后，调用同目录下的 `execute.sh` 执行实际测试。
@@ -204,7 +157,7 @@ tests/infrastructure/performance/
 策略重复以下命令；测试会写入数据并在结束时删除自己创建的 Chunk：
 
 ```sh
-cd tests/integration/omnistore/sdk/go
+cd tests/integration/sdk/go
 OMNISTORE_E2E_MONITORS=127.0.0.1:3333 OMNISTORE_E2E_DATA_TRANSPORT=tcp \
 OMNISTORE_IMMUTABLE_PERF=1 OMNISTORE_IMMUTABLE_PERF_POOL_ID=1 \
 OMNISTORE_IMMUTABLE_PERF_CONCURRENCY=1,8 OMNISTORE_IMMUTABLE_PERF_DATASET_MIB=256 \
@@ -449,7 +402,7 @@ OMNISTORE_PERF_BIG_FILE_SIZE=256M \
 
 性能结果和 Compose 日志默认写入 `tests/results/`，该目录不提交 Git。
 
-`make performance SUITE=jfs-rados` 使用固定版本的原生 AMD64 Ceph Umbrella 21.2.0 镜像启动三节点 RADOS 对照集群：
+JuiceFS 仓库中的 `make benchmark.rados` 使用固定版本的原生 AMD64 Ceph Umbrella 21.2.0 镜像启动三节点 RADOS 对照集群：
 独立运行 3 个 Monitor 容器和 3 个文件型 OSD 容器，数据副本数为 3、PG 数为 8。
 它与 OmniStore 的三 Monitor、三 OSD 测试拓扑保持一致，用于 Docker Desktop 上的相对性能
 对比；RADOS benchmark 不额外启动 Manager，避免引入 OmniStore 没有的常驻数据路径组件，

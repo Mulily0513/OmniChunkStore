@@ -93,13 +93,8 @@ OSD 配置中的 `bdev_type` 只接受 `uring` 或 `nvme`，不使用或回退�
 ```text
 tests/infrastructure/common/compose/build-cache.yml
 tests/infrastructure/common/compose/omnistore-test-cluster.yml
-tests/infrastructure/common/compose/juicefs-runtime.yml
-tests/infrastructure/integration/compose/juicefs-integration-services.yml
-tests/infrastructure/performance/compose/juicefs-performance-services.yml
 ```
 
-其中 `common/` 提供所有跨进程测试共用的集群和运行时，`integration/`、
-`performance/` 分别提供自己的测试容器。这样 Deploy 只描述“如何运行 OmniStore”，
-测试目录描述“如何验证 OmniStore”。
+`common/` 提供跨进程测试共用的集群和运行时。JuiceFS 的测试容器和 Redis 由 JuiceFS 仓库的覆盖文件提供，不是原生存储部署的依赖。
 
 Compose 的每个 ChunkServer 容器使用原有单 OSD 配置，让 OSD 前台运行并随容器接收停止信号。多盘部署时，为每个容器分配独立设备、状态目录和 CPU。若容器位于同一物理机，用相同的 `osd_host` 保持 Monitor 的主机故障域一致。宿主机节点配置的启动方式见 [部署文档](../README.md)。
