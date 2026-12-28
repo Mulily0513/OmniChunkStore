@@ -24,10 +24,46 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 - Healthy TCP SDK execution selects the two explicit test names, forces TCP,
   binds the current run's results directory and verifies both tests actually passed.
 - The required-replica/crash reference scenario provisions a dedicated Immutable
-  pool under `robustness/immutable/required-replica.sh`.
+  pool under `robustness/immutable/required-replica-scenario.sh` (TCP and RDMA).
 - `integration/sdk/go/capacity.sh` moves to `robustness/immutable/capacity.sh`;
   `integration/localstore/startup.sh` moves to `robustness/fault/localstore-recovery.sh`.
   The Go and C++ scenario bodies stay where their modules share helpers.
-- Both pool modes on both backends, strict post-fault and per-replica oracles,
-  remaining cluster fault classification, and CI matrix verification are subsequent
-  acceptance gates. Do not treat the baseline RDMA Write Once pass as full coverage.
+- Monitor config failover and the stalled-reactor fixture move from
+  `integration/cluster/` to `robustness/fault/`; the Node Launcher selects
+  healthy and fault cases explicitly. QEMU host and guest lifecycle live together
+  in `infrastructure/rdma-nvme/` rather than under Integration.
+
+## Coverage and evidence
+
+| Scenario | TCP + io_uring path | Soft-RoCE + emulated NVMe path |
+| --- | --- | --- |
+| Healthy Mutable SDK I/O | Compose, explicit TCP; standard SDK case passed (0.06 s), before the concurrent overwrite expansion | Guest, explicit RDMA; standard SDK case passed (0.22 s), before the concurrent overwrite expansion |
+| Healthy Immutable Write Once / size / lease / intent / reclaim | SDK passed (0.13 s); independent target verification passed (0.02 s) | SDK passed (1.56 s); independent target verification passed (0.12 s) |
+| Mutable Leader SIGKILL and restart | Shared scenario, Compose lifecycle | Passed: different leader and higher term, committed bytes during outage and after restart, then new I/O |
+| Immutable required replica unavailable and all-OSD restart | Smoke passed, including independent reads of all three replicas and tombstone checks before/after recovery | Passed: missing required replica rejects new Put success; all three independent replicas verify 4 MiB payload and tombstone before/after same-disk restart |
+| Concurrent traffic through process fault | Compose process kill/stop/restart and network disconnect | Process kill passed: 23,044 Mutable / 1,478 Immutable validated operations; zero mismatches, acknowledged writes before and after outage |
+| RDMA request/lease lifecycle | Not applicable | Deadline/resume (0.36 s), Close while paused (2.83 s), and prepared payload cancellation (2.13 s) passed |
+| Interrupted Immutable write with two durable replicas | Not applicable | Deterministic barrier test passed (16.52 s): kill paused third OSD, require unknown outcome with no ref, restart same disk, retry with new ID, reclaim abandoned attempt |
+| ENOSPC, LocalStore recovery and Monitor failover | Moved to full Robustness | No equivalent guest fixture yet |
+
+Results above are from individual WSL runs, not a single green final matrix.
+The RDMA path validates Soft-RoCE, VFIO and SPDK against virtual PCIe NVMe, not
+physical hardware performance. After the first TCP run stopped at the unchanged
+8 GiB guard, a historical lab disk was archived and tests ran on real Compose
+clusters. The TCP `all` entry subsequently ran both SDK suites; the standalone
+launcher and LocalStore cases stopped during a build with incompatible cached
+Abseil headers and libraries. The initial TCP Mutable smoke used 30–60 s Raft
+elections with a 30 s observation window; the fixture now uses the same default
+Raft timers as the guest, without changing the assertion or deadline.
+Hosted CI has not been verified.
+
+The Immutable oracle checks Placement and each target OSD independently through
+replica RPC, not SDK fallback. Mutable smoke checks Raft leader/term and client
+data across recovery; it does not independently inspect follower contents or
+prove arbitrary concurrent overwrite histories. Workload tests validate history
+and explicitly require traffic during the observed outage. The phase view omits
+payload bytes; raw history remains available to replay the validator.
+
+Remaining coverage includes deterministic client exit and ACK-loss injection,
+delete/repair race and device faults in the guest, and broader QP/slot exhaustion.
+The existing isolated RDMA fault fixtures are not removed or counted as CI passes.

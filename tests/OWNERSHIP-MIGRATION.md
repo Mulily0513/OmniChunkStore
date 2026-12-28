@@ -25,7 +25,7 @@ TCP integration overlays are resolved relative to the first Compose file, not th
 | --- | --- |
 | Omni `tests/integration/omnistore/` | Omni `tests/integration/{cluster,localstore,sdk}/` plus `run.sh` and `execute.sh` |
 | Omni `tests/integration/juicefs/` and JuiceFS integration Docker/Redis overlays | JuiceFS `integration/omnistore/{run,execute,smoke,extended,physical-gc}.sh`, `Dockerfile` and Compose overlays |
-| Omni `.github/juicefs-nvme/` and the old NVMe launcher | Omni `tests/infrastructure/rdma-nvme/` owns the lab; Omni `tests/integration/run-nvme.sh` and JuiceFS `integration/omnistore/run-nvme.sh` own scenarios |
+| Omni `.github/juicefs-nvme/` and the old NVMe launcher | Omni `tests/infrastructure/rdma-nvme/` owns the lab and its `run-native.sh` entry; JuiceFS `integration/omnistore/run-nvme.sh` owns downstream scenarios |
 | Omni `tests/performance/juicefs/` and `tests/performance/rados/` | JuiceFS `tests/performance/omnistore/`, including Ceph, Redis, the client image and FUSE/S3 workloads |
 | Omni `make juicefs` and `deploy/docker/juicefs/` | JuiceFS `make omnistore.demo` and `integration/omnistore/demo/`, using Omni's base runtime Compose |
 | Omni CI fetching JuiceFS | Omni `.github/workflows/ci.yml` builds and tests native storage; JuiceFS `.github/workflows/omnistore.yml` checks out the selected Omni revision |

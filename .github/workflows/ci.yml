@@ -2,12 +2,32 @@ name: OmniChunkStore CI
 
 on:
   workflow_dispatch:
+    inputs:
+      backend:
+        type: choice
+        options: [all, tcp-uring, rdma-nvme]
+        default: all
+      suite:
+        type: choice
+        options: [all, mutable, immutable]
+        default: all
+      profile:
+        type: choice
+        options: [smoke, full]
+        default: smoke
+      fault:
+        description: 'network-isolate: tcp-uring; rdma-lifecycle: RDMA Mutable; write-interrupt: RDMA Immutable'
+        type: choice
+        options: [all, replica-smoke, process-kill, process-stop, storage-restart, network-isolate, rdma-lifecycle, write-interrupt]
+        default: all
   push:
     branches: [main, master]
   pull_request:
+  schedule:
+    - cron: '25 18 * * *'
 
 concurrency:
-  group: omnichunkstore-ci-${{ github.workflow }}-${{ github.ref }}
+  group: omnichunkstore-ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -18,8 +38,9 @@ env:
   GOPROXY: https://proxy.golang.org,direct
 
 jobs:
-  native-tcp:
-    name: Build, unit tests and native TCP integration
+  unit:
+    name: Unit and Protocol Check
+    if: github.event_name != 'schedule' && (inputs.fault == '' || inputs.fault == 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -27,41 +48,68 @@ jobs:
         with:
           path: OmniChunkStore
           persist-credentials: false
-      - name: Build and run Protocol Check, C++ and Go unit tests
-        run: make -C OmniChunkStore unit
-      - name: Run native cluster, SDK and LocalStore integration
-        env:
-          OMNISTORE_TEST_BUILD: '0'
-        run: make -C OmniChunkStore integration BACKEND=tcp-uring
+      - name: Run Unit and Protocol Check
+        shell: bash
+        run: |
+          mkdir -p OmniChunkStore/tests/results
+          make -C OmniChunkStore unit 2>&1 | tee OmniChunkStore/tests/results/unit.log
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-tcp-diagnostics
-          path: OmniChunkStore/tests/results/
+          name: unit-diagnostics
+          path: OmniChunkStore/tests/results/unit.log
           retention-days: 7
 
-  native-rdma-nvme:
-    name: Native SDK integration (Soft-RoCE + SPDK NVMe)
+  cluster:
+    name: ${{ matrix.check }} (${{ matrix.backend }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 115
+    strategy:
+      fail-fast: false
+      matrix:
+        check: ${{ fromJSON(inputs.fault != '' && inputs.fault != 'all' && '["robustness"]' || '["integration","robustness"]') }}
+        backend: ${{ fromJSON(inputs.backend == 'tcp-uring' && '["tcp-uring"]' || inputs.backend == 'rdma-nvme' && '["rdma-nvme"]' || '["tcp-uring","rdma-nvme"]') }}
     steps:
       - uses: actions/checkout@v4
         with:
           path: OmniChunkStore
           persist-credentials: false
+      - name: Record environment
+        run: |
+          mkdir -p OmniChunkStore/tests/results
+          { git -C OmniChunkStore rev-parse HEAD; uname -a; df -h; } \
+            > OmniChunkStore/tests/results/environment.log
+      - name: Build TCP test binaries once
+        if: matrix.backend == 'tcp-uring'
+        run: make -C OmniChunkStore build
       - name: Prepare virtual NVMe and Soft-RoCE guest
+        if: matrix.backend == 'rdma-nvme'
         run: |
           test -c /dev/kvm
-          printf "OMNISTORE_TEST_RESULTS_DIR=%s/omnistore-rdma-nvme\n" "$RUNNER_TEMP" >> "$GITHUB_ENV"
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-      - name: Run Mutable and native Immutable SDK integration
-        run: make -C OmniChunkStore integration BACKEND=rdma-nvme
+      - name: Run selected tests
+        env:
+          TEST_CHECK: ${{ matrix.check }}
+          TEST_BACKEND: ${{ matrix.backend }}
+          TEST_SUITE: ${{ inputs.suite || 'all' }}
+          TEST_PROFILE: ${{ github.event_name == 'schedule' && 'full' || inputs.profile || 'smoke' }}
+          TEST_FAULT: ${{ inputs.fault }}
+          OMNISTORE_TEST_BUILD: '0'
+          OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION: ${{ github.event_name == 'schedule' && '5m' || '90s' }}
+        run: |
+          if [[ "$TEST_FAULT" == all ]]; then TEST_FAULT=; fi
+          make -C OmniChunkStore "$TEST_CHECK" BACKEND="$TEST_BACKEND" SUITE="$TEST_SUITE" \
+            PROFILE="$TEST_PROFILE" FAULT="$TEST_FAULT"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-rdma-nvme-diagnostics
+          name: ${{ matrix.check }}-${{ matrix.backend }}-diagnostics
           path: |
-            ${{ runner.temp }}/omnistore-rdma-nvme/**/versions.txt
-            ${{ runner.temp }}/omnistore-rdma-nvme/**/*.log
+            OmniChunkStore/tests/results/**/*.log
+            OmniChunkStore/tests/results/**/*.json
+            OmniChunkStore/tests/results/**/*.jsonl
+            OmniChunkStore/tests/results/**/*.txt
+            !OmniChunkStore/tests/results/**/native-refs.json
+            !OmniChunkStore/tests/results/**/capacity-acks.json
           retention-days: 7

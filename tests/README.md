@@ -29,7 +29,6 @@ tests/
 │   └── diagnostics.sh             # 日志、磁盘检查和清理
 ├── integration/
 │   ├── run.sh                  # TCP 原生集成
-│   ├── run-nvme.sh             # Soft-RoCE + SPDK NVMe 原生集成
 │   ├── execute.sh
 │   ├── cluster/
 │   ├── sdk/
@@ -43,6 +42,7 @@ tests/
 │   ├── traffic/                # 共用执行器和流量调度
 │   ├── fault/                  # 共用故障注入
 │   ├── report/
+│   ├── run-matrix.sh           # 按 Backend、Pool、Profile 分发
 │   ├── run.sh                  # 选择类型或顺序运行两种
 │   └── execute.sh              # 故障场景生命周期
 ├── infrastructure/
@@ -69,16 +69,21 @@ make performance
 | 入口 | `SUITE` 可选值 | 默认覆盖 |
 | --- | --- | --- |
 | `unit` | `protocol`、`go`、`runtime`、`transport`、`localstore`、`pg`、`service` | 协议与模块边界检查、C++ 和 Go 单测 |
-| `integration` | `omnistore`、`node-launcher`、`localstore-spdk`、`rdma-nvme` | 原生 SDK、节点启动、LocalStore 和 RDMA/NVMe 集成 |
-| `robustness` | `mutable`、`immutable` | 两个池的故障恢复，各用独立测试集群 |
+| `integration` | `mutable`、`immutable`、`node-launcher`、`localstore-spdk` | 双后端原生 SDK；节点启动和 LocalStore 是 TCP 专属夹具 |
+| `robustness` | `mutable`、`immutable` | 双后端故障恢复，各用独立测试集群 |
 | `performance` | `immutable` | 原生 Immutable SDK 压测；默认启动 TCP + SPDK `io_uring` 集群 |
 
-默认 [GitHub Actions](../.github/workflows/ci.yml) 分别运行 TCP 原生构建、协议检查、C++ / Go 单测及原生集成，以及 Soft-RoCE + SPDK NVMe 的原生 SDK 测试。不需要 JuiceFS 源码或二进制。
+[GitHub Actions](../.github/workflows/ci.yml) 在 PR 和分支推送上运行 Unit（含 Protocol Check）、
+双后端 Integration、双后端 Robustness Smoke；定时任务改用 `PROFILE=full`，
+延长并发流量阶段。各检查独立上传日志，不需要 JuiceFS 源码或二进制。
 
-集成测试默认验证两条数据路径和两个 Pool。用 `BACKEND` 选择后端和
-`SUITE` 选择 Pool；RDMA 额外验证 Native DMA Lease。单测使用模块自己的夹具。
-完整健壮性套件使用 TCP/`io_uring`，尚未接入 QEMU
-实验环境。压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
+Integration 和 Robustness 默认 `BACKEND=all SUITE=all`；可选择 `tcp-uring` 或
+`rdma-nvme`。Integration 只走正常生命周期，RDMA 额外验证 Native DMA Lease。
+Robustness 默认 `PROFILE=full`；`smoke` 只跑两池的副本故障与恢复。
+`FAULT` 可单独指定场景；`network-isolate` 仅限 TCP，`rdma-lifecycle` 仅限 RDMA
+Mutable，`write-interrupt` 仅限 RDMA Immutable（两者均支持 `SUITE=all`）。
+当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
+压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
 
@@ -87,7 +92,10 @@ make unit SUITE=localstore
 make integration BACKEND=tcp-uring
 make integration BACKEND=rdma-nvme
 make integration SUITE=immutable BACKEND=rdma-nvme
-make robustness SUITE=immutable
+make robustness BACKEND=tcp-uring PROFILE=smoke
+make robustness SUITE=immutable BACKEND=rdma-nvme PROFILE=full
+make robustness SUITE=mutable BACKEND=rdma-nvme FAULT=rdma-lifecycle
+make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=write-interrupt
 make performance SUITE=immutable
 ```
 
