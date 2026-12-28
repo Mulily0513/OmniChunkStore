@@ -96,6 +96,7 @@ make robustness BACKEND=tcp-uring PROFILE=smoke
 make robustness SUITE=immutable BACKEND=rdma-nvme PROFILE=full
 make robustness SUITE=mutable BACKEND=rdma-nvme FAULT=rdma-lifecycle
 make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=write-interrupt
+make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=pause-resume
 make performance SUITE=immutable
 ```
 

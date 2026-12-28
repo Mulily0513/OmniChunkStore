@@ -17,6 +17,7 @@ cleanup() {
             [[ ! -f "$log" ]] || { echo "=== $log ==="; tail -50 "$log"; }
         done
     fi
+    kill -CONT "${osd_pids[@]}" 2>/dev/null || true
     kill -TERM "${osd_pids[@]}" "$monitor_pid" 2>/dev/null || true
     wait || true
 }

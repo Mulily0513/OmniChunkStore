@@ -18,7 +18,7 @@ on:
       fault:
         description: 'network-isolate: tcp-uring; rdma-lifecycle: RDMA Mutable; write-interrupt: RDMA Immutable'
         type: choice
-        options: [all, replica-smoke, process-kill, process-stop, storage-restart, network-isolate, rdma-lifecycle, write-interrupt]
+        options: [all, replica-smoke, process-kill, process-stop, pause-resume, storage-restart, network-isolate, rdma-lifecycle, write-interrupt]
         default: all
   push:
     branches: [main, master]

@@ -39,7 +39,7 @@ container_history=/test-results/history.jsonl
 workload_pid=""
 
 case "$fault_kind" in
-    process-kill|process-stop|network-isolate|storage-restart) ;;
+    process-kill|process-stop|pause-resume|network-isolate|storage-restart) ;;
     *) echo "[robustness] unknown fault kind: $fault_kind" >&2; exit 2 ;;
 esac
 
@@ -131,6 +131,7 @@ else
     case "$fault_kind" in
         process-kill) fault_process_restart "$fault_service" SIGKILL ;;
         process-stop) fault_process_restart "$fault_service" SIGTERM ;;
+        pause-resume) fault_process_pause "$fault_service" ;;
         network-isolate) fault_network_isolate "$fault_service" "${OMNISTORE_ROBUSTNESS_NETWORK_DURATION:-10}" ;;
         storage-restart) fault_storage_restart "$fault_service" ;;
     esac

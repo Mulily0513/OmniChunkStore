@@ -52,6 +52,15 @@ guest_restart_during_workload() {
     case "$fault" in
         process-kill) kill -KILL "$pid" ;;
         process-stop|storage-restart) kill -TERM "$pid" ;;
+        pause-resume)
+            kill -STOP "$pid"
+            timeout 3 bash -c 'until awk '\''$1 == "State:" && $2 == "T" { stopped=1 } END { exit !stopped }'\'' "/proc/$1/status"; do sleep 0.05; done' verify-peer "$pid"
+            mark_phase fault-active
+            sleep "${OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC:-3}"
+            mark_phase restart-started
+            kill -CONT "$pid"
+            kill -0 "$pid"
+            return 0 ;;
         *) echo "unsupported RDMA workload fault: $fault" >&2; return 2 ;;
     esac
     wait "$pid" || wait_status=$?

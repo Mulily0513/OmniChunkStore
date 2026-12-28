@@ -10,7 +10,7 @@ esac
 scenario=${2:-}
 fault=${3:-}
 case "$scenario:$fault" in
-    :|replica-smoke:|rdma-lifecycle:|write-interrupt:|workload:process-kill|workload:process-stop|workload:storage-restart) ;;
+    :|replica-smoke:|rdma-lifecycle:|write-interrupt:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
     *) echo "unsupported RDMA lab combination: $pool_mode:$scenario" >&2; exit 2 ;;
 esac
 if [[ "$scenario" == rdma-lifecycle && "$pool_mode" != mutable ]]; then
