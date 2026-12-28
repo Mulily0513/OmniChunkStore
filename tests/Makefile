@@ -50,7 +50,7 @@ unit:
 integration:
 	@build_project() { $(build_project); }; \
 	case "$$SUITE" in \
-	    all|omnistore|node-launcher|localstore-spdk|juicefs|juicefs-extended) ;; \
+	    all|omnistore|node-launcher|localstore-spdk|rdma-nvme|juicefs|juicefs-extended) ;; \
 	    *) echo "Unknown integration SUITE: $$SUITE" >&2; exit 2 ;; \
 	esac; \
 	if [[ "$$SUITE" == all || "$$SUITE" == juicefs ]]; then \
@@ -62,6 +62,7 @@ integration:
 	run_suite() { \
 	    case "$$1" in \
 	        omnistore) ./integration/omnistore/run.sh ;; \
+            rdma-nvme) bash ./integration/omnistore/run-nvme.sh ;;
 	        node-launcher|localstore-spdk) \
 	            if [[ -z "$${build_status+x}" ]]; then \
 	                build_status=0; build_project || build_status=$$?; \
@@ -85,7 +86,7 @@ integration:
 	if [[ "$$SUITE" == juicefs ]]; then \
 	    run_suites all "$${juicefs_suites[@]}"; \
 	else \
-	    run_suites "$$SUITE" omnistore node-launcher localstore-spdk "$${juicefs_suites[@]}" juicefs-extended; \
+	    run_suites "$$SUITE" omnistore node-launcher localstore-spdk rdma-nvme "$${juicefs_suites[@]}" juicefs-extended; \
 	fi
 
 robustness:

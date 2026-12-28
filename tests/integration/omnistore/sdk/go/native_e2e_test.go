@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -32,6 +33,13 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
+	poolID := uint64(2)
+	if configured := os.Getenv("OMNISTORE_NATIVE_E2E_POOL_ID"); configured != "" {
+		poolID, err = strconv.ParseUint(configured, 10, 64)
+		if err != nil || poolID == 0 {
+			t.Fatalf("invalid native E2E pool ID %q: %v", configured, err)
+		}
+	}
 	payload := immutableLargeData()
 	var refs struct{ Live, Deleted omnistore.NativeChunkRef }
 	restart := os.Getenv("OMNISTORE_NATIVE_E2E_RESTART") == "1"
@@ -44,11 +52,11 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 			t.Fatal(err)
 		}
 	} else {
-		refs.Live, err = client.PutChunk(ctx, 2, payload)
+		refs.Live, err = client.PutChunk(ctx, poolID, payload)
 		if err != nil || refs.Live.ChunkID == 0 {
 			t.Fatalf("native Put: %+v %v", refs.Live, err)
 		}
-		refs.Deleted, err = client.PutChunk(ctx, 2, nil)
+		refs.Deleted, err = client.PutChunk(ctx, poolID, nil)
 		if err != nil || refs.Deleted.ChunkID == 0 || refs.Deleted == refs.Live {
 			t.Fatalf("native empty Put: %+v %v", refs.Deleted, err)
 		}
@@ -58,7 +66,7 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		if err := client.DeleteChunk(ctx, refs.Deleted); err != nil {
 			t.Fatalf("idempotent Delete: %v", err)
 		}
-		checkConcurrentImmutableWrites(t, ctx, cfg)
+		checkConcurrentImmutableWrites(t, ctx, cfg, poolID)
 		encoded, err := json.Marshal(refs)
 		if err != nil {
 			t.Fatal(err)
@@ -76,7 +84,7 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 	checkImmutableRead(t, ctx, client, refs.Live, payload)
 	checkImmutableReadLeases(t, ctx, cfg, refs.Live, payload)
 	if !restart && os.Getenv("OMNISTORE_E2E_REQUIRE_SPLIT") == "1" {
-		checkImmutableWriteLease(t, ctx, cfg, payload)
+		checkImmutableWriteLease(t, ctx, cfg, poolID, payload)
 		checkPageLeaseReservations(t, ctx, cfg, refs.Live, payload)
 	}
 	if restart {
@@ -283,7 +291,7 @@ func checkImmutableReadLeases(t *testing.T, ctx context.Context, cfg omnistore.C
 	}
 }
 
-func checkImmutableWriteLease(t *testing.T, ctx context.Context, cfg omnistore.Config, payload []byte) {
+func checkImmutableWriteLease(t *testing.T, ctx context.Context, cfg omnistore.Config, poolID uint64, payload []byte) {
 	t.Helper()
 	registry := prometheus.NewRegistry()
 	cfg.MetricsRegisterer = registry
@@ -303,7 +311,7 @@ func checkImmutableWriteLease(t *testing.T, ctx context.Context, cfg omnistore.C
 		t.Fatal(err)
 	}
 	var registered omnistore.NativeChunkRef
-	ref, err := writer.PutChunkLeaseWithIntent(ctx, 2, lease, uint32(len(payload)-19), func(_ context.Context, attempt omnistore.NativeWriteAttempt) error {
+	ref, err := writer.PutChunkLeaseWithIntent(ctx, poolID, lease, uint32(len(payload)-19), func(_ context.Context, attempt omnistore.NativeWriteAttempt) error {
 		registered = attempt.Ref
 		if attempt.OSDIDs[0] == attempt.OSDIDs[1] || attempt.OSDIDs[1] == attempt.OSDIDs[2] || attempt.OSDIDs[0] == attempt.OSDIDs[2] {
 			t.Errorf("duplicate replica in intent: %+v", attempt)
@@ -342,7 +350,7 @@ func checkImmutableWriteLease(t *testing.T, ctx context.Context, cfg omnistore.C
 	}
 }
 
-func checkConcurrentImmutableWrites(t *testing.T, ctx context.Context, cfg omnistore.Config) {
+func checkConcurrentImmutableWrites(t *testing.T, ctx context.Context, cfg omnistore.Config, poolID uint64) {
 	t.Helper()
 	var group sync.WaitGroup
 	var refs [8]omnistore.NativeChunkRef
@@ -358,7 +366,7 @@ func checkConcurrentImmutableWrites(t *testing.T, ctx context.Context, cfg omnis
 			go func() {
 				defer group.Done()
 				payload := []byte{byte(index)}
-				ref, err := client.PutChunk(ctx, 2, payload)
+				ref, err := client.PutChunk(ctx, poolID, payload)
 				if err != nil || ref.ChunkID == 0 {
 					t.Errorf("concurrent put: %+v, %v", ref, err)
 					return
