@@ -28,6 +28,6 @@ require (
 	google.golang.org/protobuf v1.30.0 // indirect
 )
 
-replace omnistorage/sdk/go => ../../../../../sdk/go
+replace omnistorage/sdk/go => ../../../../sdk/go
 
 replace google.golang.org/grpc => github.com/grpc/grpc-go v1.26.0

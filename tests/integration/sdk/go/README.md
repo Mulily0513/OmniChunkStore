@@ -20,11 +20,11 @@ RPC，C++ 端可以选择 TCP 或 RDMA；SDK 内部 Fake Monitor/Fake OSD 测试
 默认运行会跳过，不影响现有基线：
 
 ```bash
-./tests/integration/omnistore/sdk/go/run.sh
+./tests/integration/sdk/go/run.sh
 ```
 
 使用下面的命令显式执行：
 
 ```bash
-OMNISTORE_GO_SDK_E2E=1 ./tests/integration/omnistore/sdk/go/run.sh
+OMNISTORE_GO_SDK_E2E=1 ./tests/integration/sdk/go/run.sh
 ```

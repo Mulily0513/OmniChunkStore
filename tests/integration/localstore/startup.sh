@@ -4,7 +4,7 @@
 set -Eeuo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/../../../.." && pwd)"
+repo_root="$(cd "$script_dir/../../.." && pwd)"
 if [[ "${OMNISTORE_STARTUP_EXECUTE:-0}" != 1 ]]; then
     project="omnistorage-startup-$(date +%Y%m%d-%H%M%S)-$$"
     result_dir="$repo_root/tests/results/$project"
@@ -21,7 +21,7 @@ if [[ "${OMNISTORE_STARTUP_EXECUTE:-0}" != 1 ]]; then
         -e "OMNISTORE_STARTUP_OCF=${OMNISTORE_STARTUP_OCF:-0}" \
         -e "OMNISTORE_STARTUP_BINARY=${OMNISTORE_STARTUP_BINARY:-/workspace/OmniChunkStore/build/bin/chunkserver}" \
         -e "OMNISTORE_STARTUP_RESULT_DIR=/workspace/OmniChunkStore/tests/results/$project" \
-        build bash /workspace/OmniChunkStore/tests/integration/omnistore/localstore/startup.sh
+        build bash /workspace/OmniChunkStore/tests/integration/localstore/startup.sh
     exit
 fi
 

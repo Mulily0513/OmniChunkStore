@@ -65,7 +65,7 @@ log open through completion.
 From the repository root, verify selected names on a running TCP OSD:
 
 ```sh
-python3 tests/integration/omnistore/cluster/check-poller-names.py \
+python3 tests/integration/cluster/check-poller-names.py \
   /path/to/osd.sock monitor_rpc_poller cluster_map_poller tcp_server_io_poller
 ```
 

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Run in an isolated Linux environment with two free CPU cores and free port 3333.
 set -euo pipefail
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 bin="${OMNISTORE_TEST_BIN_DIR:-$repo/build/bin}"
 osd="${OMNISTORE_TEST_OSD:-$bin/chunkserver}"
 lab="$(mktemp -d "${TMPDIR:-/tmp}/omnistore-node.XXXXXX")"
@@ -61,7 +61,7 @@ start_monitor
 ctl() { "$bin/omnistorectl" -m 127.0.0.1 "$@"; }
 
 run_io() {
-    (cd "$repo/tests/integration/omnistore/sdk/go"
+    (cd "$repo/tests/integration/sdk/go"
      OMNISTORE_NODE_TEST_PHASE="$1" OMNISTORE_NODE_TEST_POOL="${2:-1}" \
         go test -tags integration -run '^TestNodeLauncherPersistence$' -count=1 -v)
 }
@@ -210,7 +210,7 @@ wait_config 45000 "$initial_revision"
 if [[ "${OMNISTORE_NODE_TEST_STALL_SHARD:-0}" == 1 ]]; then
     [[ "$shards_per_osd" == 2 ]]
     (cd "$repo/src/monitor" && OMNISTORE_OSD_STALLED_SHARD_ENDPOINT=127.0.0.1:19301 \
-        python3 "$repo/tests/integration/omnistore/cluster/with-stalled-reactor.py" "$p1" "${core1#*,}" \
+        python3 "$repo/tests/integration/cluster/with-stalled-reactor.py" "$p1" "${core1#*,}" \
         go test -count=1 -run '^TestLiveStalledShard$' -v ./service)
     (cd "$repo/src/monitor" && OMNISTORE_OSD_MANAGEMENT_ENDPOINT=127.0.0.1:19301 \
         go test -count=1 -run '^TestLiveOSDManagementInventory$' -v ./service)

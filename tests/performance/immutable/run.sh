@@ -120,7 +120,7 @@ capture() {
         cat "/proc/${osd_pids[id-1]}/stat" >"$lab/proc-$label-$id.txt"
     done
 }
-cd "$repo/tests/integration/omnistore/sdk/go"
+cd "$repo/tests/integration/sdk/go"
 if [[ ${OMNISTORE_PERF_SKIP_MATRIX:-0} != 1 ]]; then
     OMNISTORE_IMMUTABLE_PERF_OSD_PIDS=$(IFS=,; echo "${osd_pids[*]}")
     OMNISTORE_IMMUTABLE_PERF_CLK_TCK=$(getconf CLK_TCK)

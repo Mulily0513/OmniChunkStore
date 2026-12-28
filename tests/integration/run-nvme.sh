@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 lab="$repo/tests/infrastructure/rdma-nvme"
 work_dir="${OMNISTORE_NVME_WORK_DIR:-}"
 if [[ -z "$work_dir" ]]; then
@@ -23,7 +23,7 @@ if [[ -z "$work_dir" ]]; then
             git config --global --add safe.directory /workspace/OmniChunkStore
             cd /workspace/OmniChunkStore
             bash tests/infrastructure/rdma-nvme/build.sh
-            cd tests/integration/omnistore/sdk/go
+            cd tests/integration/sdk/go
             CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib LD_LIBRARY_PATH=/output/lib \
                 go test -mod=readonly -c -tags "integration omnistore_rdma" -o /output/bin/native-sdk-test .
         ' >"$work_dir/build.log" 2>&1 || { tail -100 "$work_dir/build.log"; exit 1; }

@@ -37,7 +37,7 @@ sdk/go/
   client.go
   internal/routing/
   internal/transport/{data_rpc.go,datatcp/,datardma/,monitorgrpc/}
-tests/integration/omnistore/sdk/go/
+tests/integration/sdk/go/
 ```
 
 ## Immutable RDMA payloads
@@ -175,7 +175,7 @@ For JuiceFS using the OmniStore object backend, set
 Without the setting, JuiceFS continues to use TCP.
 
 The SDK integration tests can be built with `-tags integration,omnistore_rdma`
-from `tests/integration/omnistore/sdk/go`. Against a test cluster with Mutable
+from `tests/integration/sdk/go`. Against a test cluster with Mutable
 pool 1 and Immutable pool 2, set `OMNISTORE_GO_SDK_E2E=1`,
 `OMNISTORE_E2E_MONITORS` to the Monitor address and
 `OMNISTORE_E2E_DATA_TRANSPORT=rdma` to disallow TCP fallback. The WSL runs

@@ -23,7 +23,7 @@ OSD3 在 SPDK BlobStore load 时报告 iobuf 大缓冲池耗尽，随后退出 1
 - SPDK 已销毁的 device 不再保留在 manager 中；卸载成功后也清空指针。
 - Docker/test 和 no-huge 缺省池调整为 small=2048 / large=256，用于当前
   一／双 Reactor 的小型部署。不是任意核数的自动容量保证；显式配置仍优先。
-- 新增真实 SPDK 测试 `tests/integration/omnistore/localstore/startup.sh`，
+- 新增真实 SPDK 测试 `tests/integration/localstore/startup.sh`，
   接入 `integration-omnistore`。独立容器、临时稀疏设备，不启动第二套集群，
   禁止 core dump，测试完成清理自有临时资源。
 

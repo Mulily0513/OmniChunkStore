@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 project="omnistore-config-failover-$$"
 logs="$(mktemp -d)"
 echo "Monitor failover logs: $logs"

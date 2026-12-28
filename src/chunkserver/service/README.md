@@ -57,7 +57,7 @@ Raft 客户端按目标 OSD 的同编号 Shard 建连。投票、日志复制、
 
 Mutable PG 扩容时，Monitor 下发包含旧、新成员列表的期望状态。目标 OSD 在对应 Shard 创建副本，使用旧成员配置启动，因此新副本追赶前不是投票成员。Leader 通过已有的批量心跳探测新副本，不发送建 PG RPC；副本尚未创建时继续探测，不视为复制成功。日志或快照追赶与联合共识仍由 Raft 完成，Monitor 通过 `GetStatus` 获取已提交配置，再发布新的成员列表及确认索引。
 
-在具备 io_uring 和至少六个可用核心的隔离 Linux 环境中，可用 `OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/omnistore/cluster/run-node-launcher.sh` 验证 Monitor 补副本、非零 Shard 的成员确认及变更后数据读回。
+在具备 io_uring 和至少六个可用核心的隔离 Linux 环境中，可用 `OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/cluster/run-node-launcher.sh` 验证 Monitor 补副本、非零 Shard 的成员确认及变更后数据读回。
 
 ## OSD 存储配置
 

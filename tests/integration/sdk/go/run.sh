@@ -2,7 +2,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/../../../../../" && pwd)"
+repo_root="$(cd "$script_dir/../../../../" && pwd)"
 compose_file="$repo_root/deploy/docker/compose/runtime.yml"
 compose_project="${OMNISTORE_COMPOSE_PROJECT:-omnistorage}"
 compose_args=(-p "$compose_project" -f "$compose_file")
@@ -29,14 +29,14 @@ env_args+=(-e "OMNISTORE_NATIVE_E2E_REFERENCES=/workspace/OmniChunkStore/tests/r
 docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" \
   omnistore-build \
-  bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration ./...'
+  bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/sdk/go; go test -v -count=1 -tags=integration ./...'
 
 survivors=(omnistore-osd-1 omnistore-osd-2)
 echo "[go-sdk] stop required replica OSD 3: no Put may report success"
 docker compose "${compose_args[@]}" kill -s SIGKILL omnistore-osd-3
 if docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" -e OMNISTORE_IMMUTABLE_UNAVAILABLE_CHECK=1 \
-  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableUnavailable$' ./..."; then
+  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/sdk/go; go test -v -count=1 -tags=integration -run '^TestDockerImmutableUnavailable$' ./..."; then
   :
 else
   test_rc=$?
@@ -50,4 +50,4 @@ docker compose "${compose_args[@]}" kill -s SIGKILL "${survivors[@]}"
 docker compose "${compose_args[@]}" start omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
 docker compose "${compose_args[@]}" run --rm --no-deps \
   "${env_args[@]}" -e OMNISTORE_NATIVE_E2E_RESTART=1 \
-  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run '^TestNativeWriteOnceCluster$' ./..."
+  omnistore-build bash -lc "cd /workspace/OmniChunkStore/tests/integration/sdk/go; go test -v -count=1 -tags=integration -run '^TestNativeWriteOnceCluster$' ./..."

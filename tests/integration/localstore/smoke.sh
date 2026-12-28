@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 set -euo pipefail
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 cd "$repo"
 build_dir="${BUILD_DIR:-build}"
 cmake --build "$build_dir" --target localstore_smoke

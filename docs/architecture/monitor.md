@@ -85,7 +85,7 @@ membership index in the PG map.
 
 The old native OSD management service is removed as well. Test PG creation
 and Raft membership through the Monitor-driven fixture
-`OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/omnistore/cluster/run-node-launcher.sh`.
+`OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/cluster/run-node-launcher.sh`.
 The same fixture disconnects only the third OSD's management link. It checks
 that Monitor marks that OSD Down but In, existing Mutable data remains
 readable, and the same OSD process goes Up and applies a configuration
@@ -107,7 +107,7 @@ Cluster applies the plans and decides PG state and version changes. Immutable
 V1 only uses initial placement and health reconciliation for its fixed members.
 
 Run Monitor Go tests with `go test -race -count=1 ./...` from `src/monitor`.
-The manual `tests/integration/omnistore/cluster/config-monitor-failover.sh`
+The manual `tests/integration/cluster/config-monitor-failover.sh`
 script verifies leader failover and config revisions. Set
 `OMNISTORE_TEST_PAUSE_LEADER=1` to test lease expiry, resume the old Monitor
 and verify a subsequent election.

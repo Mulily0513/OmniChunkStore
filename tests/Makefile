@@ -61,16 +61,16 @@ integration:
 	fi; \
 	run_suite() { \
 	    case "$$1" in \
-	        omnistore) ./integration/omnistore/run.sh ;; \
-            rdma-nvme) bash ./integration/omnistore/run-nvme.sh ;; \
+	        omnistore) ./integration/run.sh ;; \
+            rdma-nvme) bash ./integration/run-nvme.sh ;; \
 	        node-launcher|localstore-spdk) \
 	            if [[ -z "$${build_status+x}" ]]; then \
 	                build_status=0; build_project || build_status=$$?; \
 	            fi; \
 	            if (( build_status )); then return "$$build_status"; fi; \
 	            case "$$1" in \
-	                node-launcher) script=integration/omnistore/cluster/run-node-launcher.sh ;; \
-	                localstore-spdk) script=integration/omnistore/localstore/smoke.sh ;; \
+	                node-launcher) script=integration/cluster/run-node-launcher.sh ;; \
+	                localstore-spdk) script=integration/localstore/smoke.sh ;; \
 	            esac; \
 	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
 	                bash "/workspace/OmniChunkStore/tests/$$script" ;; \

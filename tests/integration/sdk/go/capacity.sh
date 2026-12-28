@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/../../../../../" && pwd)"
+repo_root="$(cd "$script_dir/../../../../" && pwd)"
 
 if [[ "${OMNISTORE_IMMUTABLE_CAPACITY_EXECUTE:-0}" != "1" ]]; then
     export OMNISTORE_IMMUTABLE_CAPACITY_EXECUTE=1
@@ -32,7 +32,7 @@ run_phase() {
         -e "OMNISTORE_IMMUTABLE_CAPACITY_HISTORY=$history" \
         -e "OMNISTORE_SDK_CONNECTIONS_PER_OSD=${OMNISTORE_SDK_CONNECTIONS_PER_OSD:-}" \
         omnistore-client -lc \
-        'cd /workspace/OmniChunkStore/tests/integration/omnistore/sdk/go; go test -v -count=1 -tags=integration -run "^TestDockerImmutableCapacity" ./...'
+        'cd /workspace/OmniChunkStore/tests/integration/sdk/go; go test -v -count=1 -tags=integration -run "^TestDockerImmutableCapacity" ./...'
 }
 run_phase fill | tee "$result_dir/capacity-fill.log"
 "${compose[@]}" logs --no-color omnistore-osd-1 omnistore-osd-2 omnistore-osd-3 >"$result_dir/capacity-osd.log"

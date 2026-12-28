@@ -4,7 +4,7 @@
 set -euo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/../../../.." && pwd)"
+repo_root="$(cd "$script_dir/../../.." && pwd)"
 compose_file="${OMNISTORE_COMPOSE_FILE:-$repo_root/deploy/docker/compose/runtime.yml}"
 client_service="${OMNISTORE_CLIENT_SERVICE:-omnistore-client}"
 client_config="${OMNISTORE_CLIENT_CONFIG:-/workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json}"

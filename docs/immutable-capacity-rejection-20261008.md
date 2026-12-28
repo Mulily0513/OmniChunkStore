@@ -52,7 +52,7 @@ Chunk 成功读分别 3048/2813，成功 Delete 764/701。故障期 unknown 分�
 
 ```sh
 OMNISTORE_TEST_BUILD=0 OMNISTORE_TEST_BUILD_IMAGES=0 \
-  tests/integration/omnistore/sdk/go/capacity.sh
+  tests/integration/sdk/go/capacity.sh
 ```
 
 `make integration-omnistore` 也会在原有集成场景完成并清理临时集群后，

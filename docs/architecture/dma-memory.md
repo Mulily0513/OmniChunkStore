@@ -320,7 +320,7 @@ The final `BUILD_DIR=<portable-build> bash tests/unit.sh` passed all 23 listed
 C++ targets, protobuf generation check, module boundaries and Go CLI,
 Monitor and SDK unit tests. From `sdk/go`, `go test -count=1 -tags omnistore_rdma ./...`
 also passed against the rebuilt Native library. The live suite was compiled
-from `tests/integration/omnistore/sdk/go` with `-tags 'integration omnistore_rdma'`;
+from `tests/integration/sdk/go` with `-tags 'integration omnistore_rdma'`;
 its performance harness is in the WSL experiment directory below.
 
 ### Comparable software experiment

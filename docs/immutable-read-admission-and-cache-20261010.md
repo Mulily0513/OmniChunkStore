@@ -51,7 +51,7 @@ mkfs 中 buffer pool 创建失败，但 `buffer_pool_init()` 只记录日志并�
 修复：初始化返回 bool，失败时停止已创建的 shard threads，再以 ENOMEM
 结束启动，禁止进入 mkfs/load。没有降低已有 buffer pool 大小来隐藏资源错误。
 新增 `test_buffer_pool` 覆盖分配失败、重试成功、取还和重复清理。
-真实 SPDK 负例在 `tests/integration/omnistore/localstore/startup.sh` 通过
+真实 SPDK 负例在 `tests/integration/localstore/startup.sh` 通过
 `OMNISTORE_STARTUP_OCF=1` 启用；低内存缓存启动必须退出 244（-ENOMEM），
 同一临时设备关闭缓存后可以正常格式化。core 符号化证据保存在
 `tests/results/ocf-cache/core-backtrace-symbolized.txt`；分析后删除约 2.05 GiB core。

@@ -22,7 +22,7 @@ export OMNISTORE_IMMUTABLE_PERF_CONCURRENCY=${OMNISTORE_IMMUTABLE_PERF_CONCURREN
 export OMNISTORE_IMMUTABLE_PERF_WARMUP=${OMNISTORE_IMMUTABLE_PERF_WARMUP:-2s}
 
 repo=$(cd "$(dirname "$0")/../../.." && pwd)
-cd "$repo/tests/integration/omnistore/sdk/go"
+cd "$repo/tests/integration/sdk/go"
 exec go test -mod=readonly -count=1 -tags 'integration omnistore_rdma' -v \
     -timeout "${OMNISTORE_IMMUTABLE_PERF_TIMEOUT:-30m}" \
     -run '^TestImmutablePerformanceMatrix$/^(read-4MiB-(sequential|random|hot-chunk)|write-4MiB-sequential-write-once)$' .
