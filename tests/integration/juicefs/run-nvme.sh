@@ -37,53 +37,11 @@ if [[ -z "$work_dir" ]]; then
         ' >"$work_dir/build.log" 2>&1 || { tail -100 "$work_dir/build.log"; exit 1; }
 fi
 
-cd "$work_dir"
-df -h .
+payload="$work_dir/payload"
 aws --version
-cp -a "$(dirname "$(readlink -f "$(command -v aws)")")" payload/aws-cli-v2
-install -m 644 "$repo"/.github/juicefs-nvme/{guest,juicefs-cluster,juicefs-smoke}.sh payload/
-genisoimage -quiet -R -V JUICEFS_LAB -o lab.iso payload
-
-image=noble-server-cloudimg-amd64.img
-images=https://cloud-images.ubuntu.com/noble/current
-curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
-awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
-qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
-disks=()
-for node in 0 1 2; do
-  disk="nvme-$node.raw"
-  truncate -s 8G "$disk"
-  disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
-done
-
-cat > user-data <<'CLOUD'
-#cloud-config
-write_files:
-  - path: /usr/local/bin/run-juicefs-lab
-    permissions: '0755'
-    content: |
-      #!/usr/bin/env bash
-      set -euo pipefail
-      ulimit -c 0
-      exec >/dev/console 2>&1
-      trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
-      mkdir /mnt/payload /lab
-      mount -o ro /dev/disk/by-label/JUICEFS_LAB /mnt/payload
-      cp -a /mnt/payload/. /lab/
-      bash /lab/guest.sh
-      echo JUICEFS_RDMA_NVME_E2E_PASS
-runcmd:
-  - [/usr/local/bin/run-juicefs-lab]
-CLOUD
-printf 'instance-id: juicefs-rdma-nvme\nlocal-hostname: juicefs-rdma-nvme\n' > meta-data
-cloud-localds seed.img user-data meta-data
-"${qemu_prefix[@]}" timeout 1000 qemu-system-x86_64 \
-  -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
-  -drive file=guest.qcow2,if=virtio,format=qcow2 \
-  -drive file=seed.img,if=virtio,format=raw,readonly=on \
-  -drive file=lab.iso,if=virtio,format=raw,readonly=on \
-  -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log
-tr -d '\r' < guest-console.log > guest-results.log
-grep -xF '[juicefs] FUSE passed' guest-results.log
-grep -xF '[juicefs] Gateway passed' guest-results.log
-grep -xF JUICEFS_RDMA_NVME_E2E_PASS guest-results.log
+cp -a "$(dirname "$(readlink -f "$(command -v aws)")")" "$payload/aws-cli-v2"
+install -m 644 "$repo"/.github/juicefs-nvme/{guest,juicefs-guest,juicefs-smoke}.sh "$payload/"
+install -m 644 "$repo"/tests/infrastructure/rdma-nvme/{prepare-guest,cluster,with-cluster}.sh "$payload/"
+bash "$repo/tests/infrastructure/rdma-nvme/run.sh" "$work_dir"
+grep -xF '[juicefs] FUSE passed' "$work_dir/guest-results.log"
+grep -xF '[juicefs] Gateway passed' "$work_dir/guest-results.log"

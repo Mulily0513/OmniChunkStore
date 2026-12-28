@@ -24,7 +24,7 @@ x-build-service: &build-service
     GOPROXY: ${GOPROXY:-https://goproxy.cn|https://goproxy.io|direct}
     GOMODCACHE: /go/pkg/mod
   volumes:
-    - ../../../../:/workspace
+    - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
     - omnistore-deps:/workspace/.cache/omnistore-deps
     - go-build-cache:/root/.cache/go-build
     - go-mod-cache:/go/pkg/mod
@@ -72,7 +72,7 @@ services:
       - -id=monitor1
       - -max-core=1
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - go-build-cache:/root/.cache/go-build
       - go-mod-cache:/go/pkg/mod
@@ -94,7 +94,7 @@ services:
       - -id=monitor2
       - -max-core=1
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - go-build-cache:/root/.cache/go-build
       - go-mod-cache:/go/pkg/mod
@@ -116,7 +116,7 @@ services:
       - -id=monitor3
       - -max-core=1
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - go-build-cache:/root/.cache/go-build
       - go-mod-cache:/go/pkg/mod
@@ -151,7 +151,7 @@ services:
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-1.json
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - omnistore-osd-1-data:/var/lib/omnistore
 
@@ -175,7 +175,7 @@ services:
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-2.json
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - omnistore-osd-2-data:/var/lib/omnistore
 
@@ -199,7 +199,7 @@ services:
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-osd-3.json
       - /workspace/OmniChunkStore/deploy/docker/config/examples/docker/omnistore-client.json
     volumes:
-      - ../../../../:/workspace
+      - ${OMNISTORE_SOURCE_DIR:-../../..}:/workspace/OmniChunkStore
       - omnistore-deps:/workspace/.cache/omnistore-deps
       - omnistore-osd-3-data:/var/lib/omnistore
 

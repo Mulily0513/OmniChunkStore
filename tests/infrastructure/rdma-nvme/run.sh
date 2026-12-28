@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+work_dir="${1:?usage: run.sh WORK_DIR}"
+[[ $# == 1 && -s "$work_dir/payload/guest.sh" ]]
+
+for tool in curl qemu-system-x86_64 qemu-img cloud-localds genisoimage; do
+    command -v "$tool" >/dev/null || { echo "[rdma-nvme] missing host tool: $tool" >&2; exit 1; }
+done
+[[ -c /dev/kvm ]] || { echo "[rdma-nvme] /dev/kvm is required" >&2; exit 1; }
+qemu_prefix=()
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    sudo -n test -w /dev/kvm || { echo "[rdma-nvme] KVM access is required" >&2; exit 1; }
+    qemu_prefix=(sudo -n)
+fi
+
+cd "$work_dir"
+df -h .
+genisoimage -quiet -R -V OMNISTORE_LAB -o lab.iso payload
+
+image=noble-server-cloudimg-amd64.img
+images=https://cloud-images.ubuntu.com/noble/current
+curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
+awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
+qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
+disks=()
+for node in 0 1 2; do
+  disk="nvme-$node.raw"
+  truncate -s 8G "$disk"
+  disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
+done
+
+cat > user-data <<'CLOUD'
+#cloud-config
+write_files:
+  - path: /usr/local/bin/run-omnistore-lab
+    permissions: '0755'
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      ulimit -c 0
+      exec >/dev/console 2>&1
+      trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
+      mkdir /mnt/payload /lab
+      mount -o ro /dev/disk/by-label/OMNISTORE_LAB /mnt/payload
+      cp -a /mnt/payload/. /lab/
+      bash /lab/guest.sh
+      echo OMNISTORE_RDMA_NVME_GUEST_PASS
+runcmd:
+  - [/usr/local/bin/run-omnistore-lab]
+CLOUD
+printf 'instance-id: omnistore-rdma-nvme\nlocal-hostname: omnistore-rdma-nvme\n' > meta-data
+cloud-localds seed.img user-data meta-data
+"${qemu_prefix[@]}" timeout 1000 qemu-system-x86_64 \
+  -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
+  -drive file=guest.qcow2,if=virtio,format=qcow2 \
+  -drive file=seed.img,if=virtio,format=raw,readonly=on \
+  -drive file=lab.iso,if=virtio,format=raw,readonly=on \
+  -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log
+tr -d '\r' < guest-console.log > guest-results.log
+grep -xF OMNISTORE_RDMA_NVME_GUEST_PASS guest-results.log
