@@ -109,14 +109,14 @@ func TestDockerClusterGoSDK(t *testing.T) {
 		start := make(chan struct{})
 		results := make(chan error, 2)
 		for index, writer := range []omnistore.Client{client, other} {
-			go func() {
+			go func(index int, writer omnistore.Client) {
 				<-start
 				count, err := writer.WriteAt(ctx, ref, offsets[index], payloads[index])
 				if err == nil && count != len(payloads[index]) {
 					err = fmt.Errorf("writer %d: short write (%d bytes)", index, count)
 				}
 				results <- err
-			}()
+			}(index, writer)
 		}
 		close(start)
 		for range payloads {

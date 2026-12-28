@@ -14,6 +14,9 @@ if [[ -z "${OMNISTORE_REPLICA_SMOKE_EXECUTE:-}" ]]; then
     export OMNISTORE_TEST_EXECUTE_SCRIPT="${BASH_SOURCE[0]}"
     export OMNISTORE_TEST_POOL_MODE="$pool_mode" OMNISTORE_TEST_PG_COUNT=2 OMNISTORE_TEST_PG_SIZE=3
     export OMNISTORE_TEST_OSD_REQUIRE_TCP=1
+    if [[ "$pool_mode" == mutable ]]; then
+        export OMNISTORE_TEST_RAFT_DEFAULT_TIMERS=1
+    fi
     exec "$repo_root/tests/lib/orchestrate.sh"
 fi
 

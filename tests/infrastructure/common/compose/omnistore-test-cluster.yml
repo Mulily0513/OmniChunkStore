@@ -38,6 +38,8 @@ services:
   omnistore-osd-1:
     security_opt: &uring-seccomp
       - seccomp=${OMNISTORE_TEST_URING_SECCOMP:-builtin}
+    environment: &test-raft-environment
+      OMNISTORE_TEST_RAFT_DEFAULT_TIMERS: ${OMNISTORE_TEST_RAFT_DEFAULT_TIMERS:-0}
     command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '1']
     networks:
       omnistore-net:
@@ -45,6 +47,7 @@ services:
 
   omnistore-osd-2:
     security_opt: *uring-seccomp
+    environment: *test-raft-environment
     command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '2']
     networks:
       omnistore-net:
@@ -52,6 +55,7 @@ services:
 
   omnistore-osd-3:
     security_opt: *uring-seccomp
+    environment: *test-raft-environment
     command: [bash, /workspace/OmniChunkStore/tests/lib/start-osd.sh, '3']
     networks:
       omnistore-net:
