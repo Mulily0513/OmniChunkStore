@@ -57,6 +57,10 @@ run_sdk() {
       go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveMultiPG$" .
     if [[ "$1" == TestNativeWriteOnceCluster ]]; then
       go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveImmutableReplicaContents$" .
+    elif [[ "$phase" == reopen ]]; then
+      isolation_pool=$(create_integration_isolation_pool /test-results/isolation-pg-map.json "${ctl[@]}")
+      OMNISTORE_TEST_ISOLATION_POOL_ID="$isolation_pool" \
+        go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveMixedPoolIsolation$" .
     fi
   ' \
   integration "$test_name" "$OMNISTORE_TEST_POOL_MODE" "$phase" \
@@ -67,6 +71,8 @@ run_sdk() {
   grep -E '^--- PASS: TestLiveMultiPG \(' "$result_dir/sdk-$phase.log"
   if [[ "$test_name" == TestNativeWriteOnceCluster ]]; then
     grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$result_dir/sdk-$phase.log"
+  elif [[ "$phase" == reopen ]]; then
+    grep -E '^--- PASS: TestLiveMixedPoolIsolation \(' "$result_dir/sdk-$phase.log"
   fi
 }
 

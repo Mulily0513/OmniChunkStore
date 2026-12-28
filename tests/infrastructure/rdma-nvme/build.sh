@@ -7,7 +7,8 @@ mkdir -p /output/{bin,lib}
 printf 'OmniChunkStore %s\n' "$(git rev-parse HEAD)" >/output/versions.txt
 deps_dir="${OMNISTORE_DEPS_INSTALL_DIR:-$PWD/build/deps_install}"
 make deps DEPS_BUILD_DIR=build OMNISTORE_DEPS_INSTALL_DIR="$deps_dir"
-cmake -S . -B build -U "pkgcfg_lib_spdk_*" -U "spdk_*" -DDEPS_INSTALL_DIR="$deps_dir" -DCMAKE_BUILD_TYPE=Release -DOMNISTORE_BUILD_GO=OFF \
+cmake -S . -B build -U "pkgcfg_lib_spdk_*" -U "spdk_*" -U absl_DIR \
+    -DCMAKE_PREFIX_PATH="$deps_dir" -DDEPS_INSTALL_DIR="$deps_dir" -DCMAKE_BUILD_TYPE=Release -DOMNISTORE_BUILD_GO=OFF \
     -DOMNISTORE_DEPS_ONLY=OFF -DOMNISTORE_DEPS_SKIP_BUILD=ON
 cmake --build build --target omnistore-chunkserver omnistore_rdma_native
 export LD_LIBRARY_PATH="$deps_dir/lib:$deps_dir/lib64"

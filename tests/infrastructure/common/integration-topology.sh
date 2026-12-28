@@ -32,3 +32,25 @@ verify_integration_topology() {
               osds: ($osds | map({id: .osdid, shards: .sharded_ports}))}
         else error("unexpected live PG/OSD topology") end'
 }
+
+create_integration_isolation_pool() {
+    local pg_map=$1 attempt pool
+    shift
+    "$@" pool create --name mixed-isolation --mode immutable --failure-domain osd \
+        --pg-count "$integration_pgs" --pg-size "$integration_replicas" >&2 || return
+    for attempt in {1..40}; do
+        if "$@" pg list --output json >"$pg_map" && pool=$(jq -er \
+            --argjson count "$integration_pgs" --argjson replicas "$integration_replicas" '
+              (.pools | to_entries | map(select(.value == "mixed-isolation"))) as $matches |
+              select(($matches | length) == 1) | $matches[0].key as $id | .pgs[$id] as $map |
+              select($map.replication.replicas == $replicas and $map.replication.write_acks == $replicas and
+                     ($map.pi | length) == $count and all($map.pi[]; .mode == 1 and .state == 2)) | $id
+            ' "$pg_map"); then
+            printf '%s\n' "$pool"
+            return 0
+        fi
+        sleep 1
+    done
+    cat "$pg_map" >&2
+    return 1
+}

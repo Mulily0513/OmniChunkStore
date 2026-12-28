@@ -42,5 +42,7 @@ if [[ $pool_mode == immutable ]]; then
     OMNISTORE_NATIVE_E2E_RESTART=1 run_sdk native-sdk-test "$OMNISTORE_NVME_TEST_NAME" reopen
 else
     OMNISTORE_NODE_TEST_PHASE=read run_sdk native-sdk-test TestNodeLauncherPersistence reopen
+    isolation_pool=$(create_integration_isolation_pool /lab/isolation-pg-map.json "${ctl[@]}")
+    OMNISTORE_TEST_ISOLATION_POOL_ID="$isolation_pool" run_sdk replica-contents-test TestLiveMixedPoolIsolation reopen
 fi
 echo RDMA_NVME_CLEAN_REOPEN_PASS

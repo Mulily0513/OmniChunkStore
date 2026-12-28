@@ -106,6 +106,8 @@ RDMA guest 默认使用六个 vCPU。拓扑断言读取实际 PG/OSD Map，核�
 1 GiB Raft 日志 Blob 及存储元数据；TCP 文件创建为稀疏文件。
 `TestLiveMultiPG` 记录逐 PG 实际读写和逐 OSD 的直接 RPC，检查 Wrong-Shard 拒绝、
 Immutable 三副本内容及删除状态。两个后端均正常停止 OSD，并用原盘重开复核数据。
+Mutable 夹具在重开后加一个 Immutable 池，在同一组 OSD 上验证两个池的相同二进制对象键
+可以独立写入、读取、删除。
 场景不主动注入故障；Robustness 的 guest 配置保持原样。
 
 ```bash
