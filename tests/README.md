@@ -82,8 +82,9 @@ Integration 和 Robustness 默认 `BACKEND=all SUITE=all`；可选择 `tcp-uring
 Robustness 默认 `PROFILE=full`；`smoke` 只跑两池的副本故障与恢复。
 `FAULT` 可单独指定场景；`network-isolate` 仅限 TCP，`rdma-lifecycle` 仅限 RDMA
 Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutable，
-`capacity`、`localstore-recovery` 仅限 TCP Immutable。`SUITE=all` 选择适用池，
-但后端专属故障需要显式选择相应 `BACKEND`。
+`capacity` 支持两种后端的 Immutable 池，`localstore-recovery` 仅限 TCP Immutable。
+`SUITE=all` 选择适用池，但后端专属故障需要显式选择相应 `BACKEND`。
+容量用例使用独立的 1 GiB 测试盘，要求 OSD 记录真实 ENOSPC，随后在原盘上重启并校验已确认写入。
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
@@ -100,7 +101,7 @@ make robustness SUITE=mutable BACKEND=rdma-nvme FAULT=rdma-lifecycle
 make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=write-interrupt
 make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=pause-resume
 make robustness SUITE=mutable FAULT=majority-loss
-make robustness SUITE=immutable BACKEND=tcp-uring FAULT=capacity
+make robustness SUITE=immutable BACKEND=all FAULT=capacity
 make performance SUITE=immutable
 ```
 

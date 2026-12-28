@@ -26,7 +26,11 @@ case "$fault" in
         fi ;;
     network-isolate)
         [[ "$backend" == tcp-uring ]] || { echo 'network-isolate requires BACKEND=tcp-uring' >&2; exit 2; } ;;
-    capacity|localstore-recovery)
+    capacity)
+        if [[ "$suite" == mutable ]]; then
+            echo 'capacity requires SUITE=immutable or all' >&2; exit 2
+        fi ;;
+    localstore-recovery)
         if [[ "$backend" != tcp-uring || "$suite" == mutable ]]; then
             echo "$fault requires BACKEND=tcp-uring and SUITE=immutable or all" >&2; exit 2
         fi ;;
@@ -79,6 +83,8 @@ for pool in mutable immutable; do
             if [[ "$pool" == mutable ]]; then run rdma-nvme/majority-loss bash "$nvme_runner" mutable majority-loss; fi
         elif [[ "$fault" == write-interrupt ]]; then
             if [[ "$pool" == immutable ]]; then run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt; fi
+        elif [[ "$fault" == capacity ]]; then
+            if [[ "$pool" == immutable ]]; then run rdma-nvme/immutable/capacity bash "$nvme_runner" immutable capacity; fi
         elif [[ -n "$fault" && "$fault" != replica-smoke ]]; then
             run "rdma-nvme/$pool/$fault" bash "$nvme_runner" "$pool" workload "$fault"
         elif [[ -z "$fault" && "$profile" == full ]]; then
@@ -87,7 +93,10 @@ for pool in mutable immutable; do
             done
             if [[ "$pool" == mutable ]]; then run rdma-nvme/rdma-lifecycle bash "$nvme_runner" mutable rdma-lifecycle; fi
             if [[ "$pool" == mutable ]]; then run rdma-nvme/majority-loss bash "$nvme_runner" mutable majority-loss; fi
-            if [[ "$pool" == immutable ]]; then run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt; fi
+            if [[ "$pool" == immutable ]]; then
+                run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt
+                run rdma-nvme/immutable/capacity bash "$nvme_runner" immutable capacity
+            fi
         fi
     fi
 done

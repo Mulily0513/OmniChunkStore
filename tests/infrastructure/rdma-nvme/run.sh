@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-work_dir="${1:?usage: run.sh WORK_DIR}"
-[[ $# == 1 && -s "$work_dir/payload/guest.sh" ]]
+work_dir="${1:?usage: run.sh WORK_DIR [1G|8G]}"
+disk_size=${2:-8G}
+[[ $# -le 2 && -s "$work_dir/payload/guest.sh" ]]
+case "$disk_size" in
+    1G|8G) ;;
+    *) echo "invalid RDMA lab disk size: $disk_size" >&2; exit 2 ;;
+esac
 
 for tool in curl qemu-system-x86_64 qemu-img cloud-localds genisoimage; do
     command -v "$tool" >/dev/null || { echo "[rdma-nvme] missing host tool: $tool" >&2; exit 1; }
@@ -32,7 +37,7 @@ qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
 disks=()
 for node in 0 1 2; do
   disk="nvme-$node.raw"
-  truncate -s 8G "$disk"
+  truncate -s "$disk_size" "$disk"
   disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
 done
 

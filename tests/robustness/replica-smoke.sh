@@ -46,15 +46,18 @@ run_case() {
     grep -E "^--- PASS: ${test_name} \\(" "$log"
 }
 
-verify_replica_contents() {
-    local log="$result_dir/replica-contents-$1.log"
+run_replica_case() {
+    local test_name=$1
+    local log="$result_dir/$test_name-$2.log"
     "${compose[@]}" run --rm -T --no-deps -v "$result_dir:/test-results" \
         -e OMNISTORE_NATIVE_E2E_REFERENCES=/test-results/native-refs.json \
+        -e "OMNISTORE_TEST_PARTIAL_DELETE_PHASE=${OMNISTORE_TEST_PARTIAL_DELETE_PHASE:-}" \
+        -e OMNISTORE_TEST_PARTIAL_DELETE_REF=/test-results/partial-delete-ref.json \
         -e "OMNISTORE_E2E_MONITORS=$monitors" -e OMNISTORE_E2E_DATA_TRANSPORT=tcp \
         -e GOMODCACHE=/go/pkg/mod omnistore-build bash -lc \
-        'cd /workspace/OmniChunkStore/sdk/go && go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveImmutableReplicaContents$" .' \
-        | tee "$log"
-    grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$log"
+        'cd /workspace/OmniChunkStore/sdk/go && go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .' \
+        robustness "$test_name" | tee "$log"
+    grep -E "^--- PASS: ${test_name} \\(" "$log"
 }
 
 kill_replicas() {

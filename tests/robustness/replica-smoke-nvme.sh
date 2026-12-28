@@ -12,10 +12,12 @@ run_case() {
     grep -E "^--- PASS: ${test_name} \\(" "$log"
 }
 
-verify_replica_contents() {
-    local log="$result_dir/replica-contents-$1.log"
-    /lab/bin/replica-contents-test -test.v -test.run '^TestLiveImmutableReplicaContents$' -test.timeout 45s | tee "$log"
-    grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$log"
+run_replica_case() {
+    local test_name=$1
+    local log="$result_dir/$test_name-$2.log"
+    OMNISTORE_TEST_PARTIAL_DELETE_REF=/lab/partial-delete-ref.json \
+        /lab/bin/replica-contents-test -test.v -test.run "^$test_name$" -test.timeout 45s | tee "$log"
+    grep -E "^--- PASS: ${test_name} \\(" "$log"
 }
 
 kill_replicas() {
@@ -88,6 +90,24 @@ if [[ -n "${OMNISTORE_ROBUSTNESS_GUEST_FAULT:-}" ]]; then
     export OMNISTORE_ROBUSTNESS_FAULT="$OMNISTORE_ROBUSTNESS_GUEST_FAULT"
     source /lab/robustness/execute.sh
     echo RDMA_ROBUSTNESS_WORKLOAD_PASS
+    return 0
+fi
+
+if [[ "${OMNISTORE_TEST_NVME_CAPACITY:-0}" == 1 ]]; then
+    [[ "$pool_mode" == immutable && "$pool_id" == 1 ]]
+    jq -e --arg pool "$pool_id" '.pgs[$pool].replication | .replicas == 3 and .write_acks == 3' /lab/pg.json >/dev/null
+    export OMNISTORE_IMMUTABLE_CAPACITY_HISTORY=/lab/capacity-acks.json
+    run_replica_case TestLiveNVMeCapacityReplicasReady before-fill
+    OMNISTORE_IMMUTABLE_CAPACITY_PHASE=fill run_case TestDockerImmutableCapacityFill fill
+    if ! grep -Eq 'Unknown error -28|No space left on device' /lab/osd-{0,1,2}-initial.log; then
+        echo '[capacity] failed: no real NVMe OSD ENOSPC evidence' >&2
+        return 1
+    fi
+    kill_replicas 1 2 3
+    restart_replicas 1 2 3
+    run_replica_case TestLiveNVMeCapacityReplicasReady after-restart
+    OMNISTORE_IMMUTABLE_CAPACITY_PHASE=restart run_case TestDockerImmutableCapacityRestart restart
+    echo RDMA_CAPACITY_PASS
     return 0
 fi
 

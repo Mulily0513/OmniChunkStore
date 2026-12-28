@@ -10,15 +10,15 @@ esac
 scenario=${2:-}
 fault=${3:-}
 case "$scenario:$fault" in
-    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
+    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|capacity:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
     *) echo "unsupported RDMA lab combination: $pool_mode:$scenario" >&2; exit 2 ;;
 esac
 if [[ ( "$scenario" == rdma-lifecycle || "$scenario" == majority-loss ) && "$pool_mode" != mutable ]]; then
     echo "$scenario uses the Mutable probe fixture" >&2
     exit 2
 fi
-if [[ "$scenario" == write-interrupt && "$pool_mode" != immutable ]]; then
-    echo 'RDMA write interruption requires Immutable Replication(3,3)' >&2
+if [[ ( "$scenario" == write-interrupt || "$scenario" == capacity ) && "$pool_mode" != immutable ]]; then
+    echo "$scenario requires Immutable Replication(3,3)" >&2
     exit 2
 fi
 lab="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -99,6 +99,9 @@ if [[ -n "$scenario" ]]; then
         if [[ "$scenario" == majority-loss ]]; then
             printf 'export OMNISTORE_TEST_MUTABLE_MAJORITY_LOSS=1\n'
         fi
+        if [[ "$scenario" == capacity ]]; then
+            printf 'export OMNISTORE_TEST_NVME_CAPACITY=1\n'
+        fi
         duration=${OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION:-90s}
         [[ "$duration" =~ ^[0-9]+(ms|s|m)$ ]]
         printf 'export OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION=%s\n' "$duration"
@@ -109,6 +112,11 @@ if [[ -n "$scenario" ]]; then
             printf 'bash /lab/cluster.sh replica-smoke\n'
         fi
     } >"$work_dir/payload/guest.sh"
+    if [[ "$scenario" == capacity ]]; then
+        bash "$lab/run.sh" "$work_dir" 1G
+        grep -xF RDMA_CAPACITY_PASS "$work_dir/guest-results.log"
+        exit
+    fi
     bash "$lab/run.sh" "$work_dir"
     if [[ "$scenario" == workload ]]; then
         grep -xF RDMA_ROBUSTNESS_WORKLOAD_PASS "$work_dir/guest-results.log"
