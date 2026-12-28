@@ -71,6 +71,12 @@ and recovery fixtures. For hosted status, see the
 [successful five-job push run at `14111bb0`](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52249929904).
 That run selected Robustness `smoke`, not the full Nightly matrix. The newer
 client-exit, partial-delete and NVMe capacity checks were not in that run.
+The [manual Full run at `14111bb0`](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52249978769)
+passed Unit, both Integration jobs and RDMA Robustness. TCP Robustness failed:
+both process-stop cases checked for exit before graceful shutdown had finished,
+and the capacity script could not inspect the OSD evidence because `rg` was not
+installed on the runner. TCP process-stop now waits for and records the real exit
+status, and capacity uses `grep -E` with the same ENOSPC evidence requirement.
 
 The Immutable oracle checks Placement and each target OSD independently through
 replica RPC, not SDK fallback. Mutable smoke checks Raft leader/term and client

@@ -4,15 +4,24 @@ set -Eeuo pipefail
 fault_process_restart() {
     local service="${1:-omnistore-osd-1}"
     local signal="${2:-SIGKILL}"
+    local container exit_code
+    container=$("${compose[@]}" ps -q "$service")
+    [[ -n "$container" ]]
     echo "[robustness] ${signal} ${service} and restart it with the same data volume"
-    "${compose[@]}" kill -s "$signal" "$service"
-    local running
-    running=$("${compose[@]}" ps -q --status running "$service")
-    [[ -z "$running" ]]
+    docker kill -s "$signal" "$container"
+    exit_code=$(timeout 30s docker wait "$container") || {
+        echo "[robustness] $service did not exit after $signal" >&2
+        return 1
+    }
+    case "$signal:$exit_code" in
+        SIGKILL:137|SIGTERM:0|SIGTERM:143) ;;
+        *) echo "[robustness] $service exited with $exit_code after $signal" >&2; return 1 ;;
+    esac
+    echo "[robustness] $service exited with $exit_code after $signal"
     mark_phase fault-active
     sleep "${OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC:-3}"
     mark_phase restart-started
-    "${compose[@]}" up -d "$service"
+    docker start "$container"
 }
 
 fault_process_pause() (

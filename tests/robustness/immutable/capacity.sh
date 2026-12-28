@@ -45,7 +45,7 @@ run_phase() {
 }
 run_phase fill
 "${compose[@]}" logs --no-color omnistore-osd-1 omnistore-osd-2 omnistore-osd-3 >"$result_dir/capacity-osd.log"
-if ! rg -q 'Unknown error -28|No space left on device' "$result_dir/capacity-osd.log"; then
+if ! grep -Eq 'Unknown error -28|No space left on device' "$result_dir/capacity-osd.log"; then
     echo '[capacity] failed: no real OSD ENOSPC evidence' >&2
     exit 1
 fi
