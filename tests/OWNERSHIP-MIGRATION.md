@@ -44,6 +44,7 @@ The RDMA/NVMe lab uses software RoCE and QEMU PCIe NVMe devices; results verify 
 - JuiceFS + RADOS runtime smoke did not reach the benchmark: Ceph monitors rejected the data filesystem with 1% free (11 GiB), then exited with code 28. See `juicefs/tests/results/20261228-124001-978249/compose.log`. No disk-safety threshold was changed.
 - Native `make performance` passed the Immutable matrix smoke with concurrency 1, two operations per case and a 4 MiB dataset (`.cache/omnistore-migration-native-perf.log`). This validates the entry point, not throughput or latency; the workload defaults are unchanged.
 - JuiceFS `make benchmark.omnistore` passed both FUSE `bench` and Gateway `objbench` with one thread, 8 MiB large files/objects and five small files/objects (`.cache/juicefs-migration-omni-smoke.log`). The production workload defaults remain unchanged.
+- With the robustness module's SDK dependency checksums restored, the default `process-kill` and same-volume restart passed on the TCP cluster for Mutable (20,256 operations validated) and Immutable (1,466). See `.cache/omnistore-migration-robustness-{mutable,immutable}-fixed.log`. This does not cover the optional fault modes or the RDMA lab.
 
 ## Retirement status
 
