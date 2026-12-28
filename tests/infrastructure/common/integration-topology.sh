@@ -19,7 +19,7 @@ verify_integration_topology() {
         if ($ids | length) == $replicas and ($ids | unique | length) == $replicas and
            all($osds[]; .isup and .isin and
                (.sharded_ports | keys | map(tonumber) | sort) == $shardIDs and
-               ([.sharded_ports[].coreid // 0] | unique | length) == $shards and
+               ([.sharded_ports[] | (.coreid // 0)] | unique | length) == $shards and
                all(.sharded_ports[]; [.endpoints[].transport] == [$transport] and
                    all(.endpoints[]; (.address | length) > 0 and .port > 0))) and
            ($pgs | map(.pgid // 0) | sort) == [range(0; $count)] and

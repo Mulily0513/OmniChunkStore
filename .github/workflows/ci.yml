@@ -3,6 +3,10 @@ name: OmniChunkStore CI
 on:
   workflow_dispatch:
     inputs:
+      integration_only:
+        description: Run only the Integration jobs
+        type: boolean
+        default: false
       backend:
         type: choice
         options: [all, tcp-uring, rdma-nvme]
@@ -40,7 +44,7 @@ env:
 jobs:
   unit:
     name: Unit and Protocol Check
-    if: github.event_name != 'schedule' && (inputs.fault == '' || inputs.fault == 'all')
+    if: github.event_name != 'schedule' && !inputs.integration_only && (inputs.fault == '' || inputs.fault == 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -67,7 +71,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(inputs.fault != '' && inputs.fault != 'all' && '["robustness"]' || '["integration","robustness"]') }}
+        check: ${{ fromJSON(inputs.integration_only && '["integration"]' || (inputs.fault != '' && inputs.fault != 'all' && '["robustness"]') || '["integration","robustness"]') }}
         backend: ${{ fromJSON(inputs.backend == 'tcp-uring' && '["tcp-uring"]' || inputs.backend == 'rdma-nvme' && '["rdma-nvme"]' || '["tcp-uring","rdma-nvme"]') }}
     steps:
       - uses: actions/checkout@v4

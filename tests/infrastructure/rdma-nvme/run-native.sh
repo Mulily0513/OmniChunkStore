@@ -64,7 +64,7 @@ if [[ -z "$work_dir" ]]; then
             cd tests/integration/sdk/go
             CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib LD_LIBRARY_PATH=/output/lib \
                 go test -mod=readonly -c -tags "integration omnistore_rdma" -o /output/bin/native-sdk-test .
-            if [[ "$OMNISTORE_NVME_POOL_MODE" == immutable && "$OMNISTORE_NVME_SCENARIO" != workload ]]; then
+            if [[ -z "$OMNISTORE_NVME_SCENARIO" || ( "$OMNISTORE_NVME_POOL_MODE" == immutable && "$OMNISTORE_NVME_SCENARIO" != workload ) ]]; then
                 cd /workspace/OmniChunkStore/sdk/go
                 CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib LD_LIBRARY_PATH=/output/lib \
                     go test -mod=readonly -c -tags "integration omnistore_rdma" -o /output/bin/replica-contents-test .
@@ -83,7 +83,7 @@ if [[ -z "$work_dir" ]]; then
 fi
 
 test -x "$work_dir/payload/bin/native-sdk-test"
-if [[ "$pool_mode" == immutable && "$scenario" != workload ]]; then
+if [[ -z "$scenario" || ( "$pool_mode" == immutable && "$scenario" != workload ) ]]; then
     test -x "$work_dir/payload/bin/replica-contents-test"
 fi
 install -m 644 "$lab"/{prepare-guest,cluster,integration}.sh "$work_dir/payload/"

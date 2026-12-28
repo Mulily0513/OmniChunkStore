@@ -23,7 +23,10 @@ case "${OMNISTORE_TEST_POOL_MODE:?}" in
   immutable) test_name=TestNativeWriteOnceCluster ;;
   *) echo "unexpected integration pool mode: $OMNISTORE_TEST_POOL_MODE" >&2; exit 2 ;;
 esac
-docker compose "${compose_args[@]}" run --rm -T --no-deps \
+compose=(docker compose "${compose_args[@]}")
+run_sdk() {
+  local phase=$1
+  "${compose[@]}" run --rm -T --no-deps \
   -v "$result_dir:/test-results" \
   -e OMNISTORE_GO_SDK_E2E=1 -e GOMODCACHE=/go/pkg/mod \
   -e "OMNISTORE_E2E_MONITORS=$monitors" -e OMNISTORE_E2E_DATA_TRANSPORT=tcp \
@@ -35,22 +38,60 @@ docker compose "${compose_args[@]}" run --rm -T --no-deps \
     cd /workspace/OmniChunkStore
     source tests/infrastructure/common/integration-topology.sh
     ctl=(build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS")
-    "${ctl[@]}" pg list --output json > /test-results/integration-pg-map.json
-    "${ctl[@]}" osd list --output json > /test-results/integration-osd-map.json
-    pool=$(jq -er '\''[.pools | to_entries[] | select(.value == "fb") | .key] | if length == 1 then .[0] else error("expected one fb pool") end'\'' /test-results/integration-pg-map.json)
-    verify_integration_topology "$pool" "$2" 1 /test-results/integration-pg-map.json /test-results/integration-osd-map.json \
-      | tee /test-results/integration-topology.json
+    phase=$3
+    pg_map=/test-results/integration-pg-map-$phase.json
+    osd_map=/test-results/integration-osd-map-$phase.json
+    topology=/test-results/integration-topology-$phase.json
+    "${ctl[@]}" pg list --output json > "$pg_map"
+    "${ctl[@]}" osd list --output json > "$osd_map"
+    pool=$(jq -er '\''[.pools | to_entries[] | select(.value == "fb") | .key] | if length == 1 then .[0] else error("expected one fb pool") end'\'' "$pg_map")
+    verify_integration_topology "$pool" "$2" 1 "$pg_map" "$osd_map" | tee "$topology"
     export OMNISTORE_NATIVE_E2E_POOL_ID="$pool" OMNISTORE_E2E_POOL_ID="$pool"
-    cd /workspace/OmniChunkStore/tests/integration/sdk/go
-    go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .
+    if [[ "$phase" == baseline ]]; then
+      cd /workspace/OmniChunkStore/tests/integration/sdk/go
+      go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .
+    fi
+    cd /workspace/OmniChunkStore/sdk/go
+    OMNISTORE_MULTI_PG_MANIFEST=/test-results/multi-pg.json \
+      OMNISTORE_MULTI_PG_TOPOLOGY="$topology" OMNISTORE_MULTI_PG_PHASE="$phase" \
+      go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveMultiPG$" .
     if [[ "$1" == TestNativeWriteOnceCluster ]]; then
-      cd /workspace/OmniChunkStore/sdk/go
       go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveImmutableReplicaContents$" .
     fi
   ' \
-  integration "$test_name" "$OMNISTORE_TEST_POOL_MODE" \
-  | tee "$result_dir/sdk.log"
-grep -E "^--- PASS: ${test_name} \\(" "$result_dir/sdk.log"
-if [[ "$test_name" == TestNativeWriteOnceCluster ]]; then
-  grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$result_dir/sdk.log"
-fi
+  integration "$test_name" "$OMNISTORE_TEST_POOL_MODE" "$phase" \
+  | tee "$result_dir/sdk-$phase.log"
+  if [[ "$phase" == baseline ]]; then
+    grep -E "^--- PASS: ${test_name} \\(" "$result_dir/sdk-$phase.log"
+  fi
+  grep -E '^--- PASS: TestLiveMultiPG \(' "$result_dir/sdk-$phase.log"
+  if [[ "$test_name" == TestNativeWriteOnceCluster ]]; then
+    grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$result_dir/sdk-$phase.log"
+  fi
+}
+
+run_sdk baseline
+source "$repo_root/tests/lib/readiness.sh"
+services=(omnistore-osd-{1,2,3})
+containers=()
+for service in "${services[@]}"; do
+  container=$("${compose[@]}" ps -q "$service")
+  [[ -n "$container" ]]
+  containers+=("$container")
+done
+docker kill --signal=TERM "${containers[@]}"
+for container in "${containers[@]}"; do
+  exit_status=$(timeout 60s docker wait "$container")
+  if [[ "$exit_status" != 0 ]]; then
+    echo "[integration] OSD container $container did not exit cleanly: $exit_status" >&2
+    exit 1
+  fi
+done
+"${compose[@]}" start "${services[@]}"
+for index in "${!services[@]}"; do
+  [[ "$("${compose[@]}" ps -q "${services[$index]}")" == "${containers[$index]}" ]]
+done
+wait_for_osd_ready
+wait_for_active_pg
+run_sdk reopen
+echo TCP_URING_CLEAN_REOPEN_PASS

@@ -2,6 +2,7 @@ export OMNISTORE_E2E_MONITORS=127.0.0.1:3333 OMNISTORE_E2E_DATA_TRANSPORT=rdma
 export OMNISTORE_GO_SDK_E2E=1 OMNISTORE_E2E_POOL_ID="$(cat /lab/pool-id)"
 export OMNISTORE_NODE_TEST_POOL="$OMNISTORE_E2E_POOL_ID" OMNISTORE_NATIVE_E2E_POOL_ID="$OMNISTORE_E2E_POOL_ID"
 export OMNISTORE_NATIVE_E2E_REFERENCES=/lab/native-refs.json OMNISTORE_E2E_REQUIRE_SPLIT=1
+export OMNISTORE_MULTI_PG_MANIFEST=/lab/multi-pg.json
 
 verify_shards() {
     verify_integration_topology "$OMNISTORE_E2E_POOL_ID" "$pool_mode" 2 /lab/pg.json /lab/osds.log | tee "/lab/integration-topology-$1.json"
@@ -14,6 +15,8 @@ run_sdk() {
 }
 
 verify_shards baseline
+OMNISTORE_MULTI_PG_PHASE=baseline OMNISTORE_MULTI_PG_TOPOLOGY=/lab/integration-topology-baseline.json \
+    run_sdk replica-contents-test TestLiveMultiPG baseline
 cp /lab/osds.log /lab/osds-before-reopen.json
 run_sdk native-sdk-test "$OMNISTORE_NVME_TEST_NAME" baseline
 if [[ $pool_mode == immutable ]]; then
@@ -30,6 +33,8 @@ done
 for node in 0 1 2; do start_osd "$node" reopen; done
 wait_for_pool
 verify_shards reopen
+OMNISTORE_MULTI_PG_PHASE=reopen OMNISTORE_MULTI_PG_TOPOLOGY=/lab/integration-topology-reopen.json \
+    run_sdk replica-contents-test TestLiveMultiPG reopen
 jq -es 'map(.osds | sort_by(.osdid) | map([.osdid, .sharded_ports])) | .[0] == .[1]' \
     /lab/osds-before-reopen.json /lab/osds.log >/dev/null
 if [[ $pool_mode == immutable ]]; then

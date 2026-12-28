@@ -76,11 +76,12 @@ make performance
 [GitHub Actions](../.github/workflows/ci.yml) 在 PR 和分支推送上运行 Unit（含 Protocol Check）、
 双后端 Integration、双后端 Robustness Smoke；定时任务改用 `PROFILE=full`，
 延长并发流量阶段。各检查独立上传日志，不需要 JuiceFS 源码或二进制。
+手动触发时可选 `integration_only` 单独运行集成测试，不改变常规 CI。
 
 Integration 和 Robustness 默认 `BACKEND=all SUITE=all`；可选择 `tcp-uring` 或
 `rdma-nvme`。Integration 只走正常生命周期，RDMA 额外验证 Native DMA Lease。
-TCP CI 的 Node Launcher 每个 OSD 启用两个 Shard，验证正常重开和端点隔离。
-本地可用 `OMNISTORE_NODE_TEST_SHARDS=2` 运行相同夹具，需要至少四个可用 CPU。
+TCP Node Launcher 是独立的小型夹具，本地和 CI 均默认每 OSD 两个 Shard，需至少四个可用 CPU。
+可用 `OMNISTORE_NODE_TEST_SHARDS` 显式覆盖；单 Shard 时不具备 Wrong-Shard 验证条件。
 注入过期 Shard 路由的场景只在 TCP Robustness Full 的 Launcher 故障运行中执行。
 Robustness 默认 `PROFILE=full`；`smoke` 只跑两池的副本故障与恢复。
 `FAULT` 可单独指定场景；`network-isolate` 仅限 TCP，`rdma-lifecycle` 仅限 RDMA
@@ -99,9 +100,13 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
-RDMA Integration 使用 6 个 guest vCPU，每个 OSD 两个 Shard；两个 PG 分属不同 Shard。
-正常关闭后在原盘、原端点重开，再验证 Mutable 数据和 Immutable 逐副本数据及删除状态。
-该场景不注入异常；Robustness 的 guest 仍使用 4 个 vCPU。
+双后端的 SDK Integration 默认使用三个 OSD、每 OSD 两个 Shard、每池八个 PG 和三副本。
+RDMA guest 默认使用六个 vCPU。拓扑断言读取实际 PG/OSD Map，核对各 Shard 至少管理两个 PG、
+各 PG 均可用且拥有正确的副本和后端端点。Mutable 使用 12 GiB 逻辑测试盘，容纳每 PG 的
+1 GiB Raft 日志 Blob 及存储元数据；TCP 文件创建为稀疏文件。
+`TestLiveMultiPG` 记录逐 PG 实际读写和逐 OSD 的直接 RPC，检查 Wrong-Shard 拒绝、
+Immutable 三副本内容及删除状态。两个后端均正常停止 OSD，并用原盘重开复核数据。
+场景不主动注入故障；Robustness 的 guest 配置保持原样。
 
 ```bash
 make unit SUITE=localstore

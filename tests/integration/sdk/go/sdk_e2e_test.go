@@ -67,6 +67,11 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	if err != nil || info.Size != offset+uint32(len(payload)) {
 		t.Fatalf("Stat = %+v, %v", info, err)
 	}
+	hole := make([]byte, offset)
+	if count, err := client.ReadAt(ctx, ref, 0, hole); err != nil || count != len(hole) || !bytes.Equal(hole, make([]byte, offset)) {
+		t.Fatalf("sparse prefix read = %d, %v", count, err)
+	}
+	checkMutableBoundaries(t, ctx, client, ref)
 
 	// The BlobStore read helper is shared with Mutable, including unaligned
 	// write read/modify/write. Exercise disjoint buffers across three cluster
@@ -136,6 +141,39 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	}
 	if _, err := client.Stat(ctx, ref); !errors.Is(err, omnistore.ErrNotFound) {
 		t.Fatalf("Stat after Delete = %v, want ErrNotFound", err)
+	}
+}
+
+func checkMutableBoundaries(t *testing.T, ctx context.Context, client omnistore.Client, base omnistore.ChunkRef) {
+	t.Helper()
+	ref := omnistore.ChunkRef{PoolID: base.PoolID, ChunkID: base.ChunkID + "-bounds"}
+	if _, err := client.ReadAt(ctx, ref, 0, make([]byte, 1)); !errors.Is(err, omnistore.ErrNotFound) {
+		t.Fatalf("read nonexistent chunk: %v", err)
+	}
+	for _, size := range []int{0, 1, 4096, 32768, 128 << 10, 1 << 20} {
+		payload := bytes.Repeat([]byte{byte(size >> 12), byte(size), 0xa7}, (size+2)/3)[:size]
+		if count, err := client.WriteAt(ctx, ref, 0, payload); err != nil || count != size {
+			t.Fatalf("WriteAt size=%d: %d, %v", size, count, err)
+		}
+		got := make([]byte, size)
+		if count, err := client.ReadAt(ctx, ref, 0, got); err != nil || count != size || !bytes.Equal(got, payload) {
+			t.Fatalf("ReadAt size=%d: %d, %v, equal=%v", size, count, err, bytes.Equal(got, payload))
+		}
+	}
+	if _, err := client.WriteAt(ctx, ref, omnistore.MaxChunkSize+1, nil); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("invalid write offset: %v", err)
+	}
+	if _, err := client.WriteAt(ctx, ref, omnistore.MaxChunkSize-1, []byte{1, 2}); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("cross-chunk write: %v", err)
+	}
+	if _, err := client.ReadChunk(ctx, ref, 0, omnistore.MaxChunkSize+1); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("invalid read length: %v", err)
+	}
+	if _, err := client.ReadChunk(ctx, ref, omnistore.MaxChunkSize-1, 2); !errors.Is(err, omnistore.ErrOutOfRange) {
+		t.Fatalf("cross-chunk read: %v", err)
+	}
+	if err := client.Delete(ctx, ref); err != nil {
+		t.Fatal(err)
 	}
 }
 
