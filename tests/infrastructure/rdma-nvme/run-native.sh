@@ -161,15 +161,22 @@ if [[ -n "$scenario" ]]; then
     esac
     exit 0
 fi
+source "$repo/tests/infrastructure/common/integration-topology.sh"
+disk_args=()
+if [[ "$pool_mode" == mutable ]]; then
+    disk_args=("$integration_mutable_disk_size")
+fi
 {
     printf '#!/usr/bin/env bash\nset -euo pipefail\nexport OMNISTORE_NVME_POOL_MODE=%s\n' "$pool_mode"
     printf 'export OMNISTORE_NVME_TEST_NAME=%s\n' "$test_name"
+    printf 'export OMNISTORE_NODE_TEST_SHARDS=%s\n' "$integration_shards"
     cat <<'GUEST'
 source /lab/prepare-guest.sh
 bash /lab/cluster.sh integration
 GUEST
 } >"$work_dir/payload/guest.sh"
-OMNISTORE_NVME_GUEST_CPUS=6 bash "$lab/run.sh" "$work_dir"
+install -m 644 "$repo/tests/infrastructure/common/integration-topology.sh" "$work_dir/payload/"
+OMNISTORE_NVME_GUEST_CPUS="$((integration_replicas * integration_shards))" bash "$lab/run.sh" "$work_dir" "${disk_args[@]}"
 grep -xF RDMA_NVME_CLEAN_REOPEN_PASS "$work_dir/guest-results.log"
 grep -E -- "^--- PASS: $test_name \\(" "$work_dir/guest-results.log"
 if [[ "$pool_mode" == immutable ]]; then

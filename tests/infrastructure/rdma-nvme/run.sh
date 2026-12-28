@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-work_dir="${1:?usage: run.sh WORK_DIR [1G|8G]}"
+work_dir="${1:?usage: run.sh WORK_DIR [1G|8G|12G]}"
 disk_size=${2:-8G}
 guest_cpus=${OMNISTORE_NVME_GUEST_CPUS:-4}
-[[ "$guest_cpus" == 4 || "$guest_cpus" == 6 ]]
+[[ "$guest_cpus" =~ ^[1-9][0-9]*$ ]]
 [[ $# -le 2 && -s "$work_dir/payload/guest.sh" ]]
 case "$disk_size" in
-    1G|8G) ;;
+    1G|8G|12G) ;;
     *) echo "invalid RDMA lab disk size: $disk_size" >&2; exit 2 ;;
 esac
 

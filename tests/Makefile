@@ -81,7 +81,7 @@ integration:
 	                localstore-spdk) script=integration/localstore/smoke.sh ;; \
 	            esac; \
 	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps \
-	                -e "OMNISTORE_NODE_TEST_SHARDS=$${OMNISTORE_NODE_TEST_SHARDS:-1}" build \
+	                -e OMNISTORE_NODE_TEST_SHARDS build \
 	                bash "/workspace/OmniChunkStore/tests/$$script" ;; \
 	    esac; \
 	}; \

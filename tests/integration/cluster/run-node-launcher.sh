@@ -40,7 +40,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-shards_per_osd=${OMNISTORE_NODE_TEST_SHARDS:-1}
+source "$repo/tests/infrastructure/common/integration-topology.sh"
+shards_per_osd=$integration_shards
 membership=${OMNISTORE_NODE_TEST_MEMBERSHIP:-0}
 if [[ "$scenario" == healthy && ( "$membership" != 0 || "${OMNISTORE_NODE_TEST_STALL_SHARD:-0}" != 0 ) ]]; then
     echo 'Membership recovery and stalled reactors belong to Robustness' >&2

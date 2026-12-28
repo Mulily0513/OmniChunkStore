@@ -4,7 +4,14 @@ cd /lab
 ulimit -c 0
 pool_mode=${OMNISTORE_NVME_POOL_MODE:-immutable}
 shards=1
-if [[ ${1:-} == integration ]]; then shards=2; fi
+pg_count=2
+if [[ ${1:-} == integration ]]; then
+    source /lab/integration-topology.sh
+    shards=$integration_shards
+    pg_count=$integration_pgs
+    printf '[integration] backend=rdma-nvme transport=rdma storage=nvme pool=%s osds=3 shards_per_osd=%s pgs=%s replicas=%s\n' \
+        "$pool_mode" "$shards" "$pg_count" "$integration_replicas"
+fi
 case "$pool_mode" in
     mutable) pool_mode_id=0 ;;
     immutable) pool_mode_id=1 ;;
@@ -73,14 +80,14 @@ for attempt in {1..40}; do
 done
 jq -e '[.osds[] | select(.isup and .isin)] | length == 3' osds.log >/dev/null
 
-"${ctl[@]}" pool create --name rxe-nvme --mode "$pool_mode" --failure-domain osd --pg-count 2 --pg-size 3
-pg_check='(.pools | to_entries) as $pools | (.pgs[$pools[0].key].pi // []) as $pgs | ($pools | length) == 1 and $pools[0].value == "rxe-nvme" and ($pgs | length) == 2 and all($pgs[]; (.mode // 0) == $mode and .state == 2 and (.osdid|sort) == [1,2,3])'
+"${ctl[@]}" pool create --name rxe-nvme --mode "$pool_mode" --failure-domain osd --pg-count "$pg_count" --pg-size 3
+pg_check='(.pools | to_entries) as $pools | (.pgs[$pools[0].key].pi // []) as $pgs | ($pools | length) == 1 and $pools[0].value == "rxe-nvme" and ($pgs | length) == $count and all($pgs[]; (.mode // 0) == $mode and .state == 2 and (.osdid|sort) == [1,2,3])'
 wait_for_pool() {
     local attempt
     for attempt in {1..60}; do
         if "${ctl[@]}" pg list --output json >pg.json &&
             "${ctl[@]}" osd list --output json >osds.log &&
-            jq -e --argjson mode "$pool_mode_id" "$pg_check" pg.json >/dev/null &&
+            jq -e --argjson mode "$pool_mode_id" --argjson count "$pg_count" "$pg_check" pg.json >/dev/null &&
             jq -e '[.osds[] | select(.isup and .isin) | .osdid] | sort == [1,2,3]' osds.log >/dev/null; then
             cat pg.json osds.log
             return 0

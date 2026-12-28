@@ -27,11 +27,20 @@ docker compose "${compose_args[@]}" run --rm -T --no-deps \
   -v "$result_dir:/test-results" \
   -e OMNISTORE_GO_SDK_E2E=1 -e GOMODCACHE=/go/pkg/mod \
   -e "OMNISTORE_E2E_MONITORS=$monitors" -e OMNISTORE_E2E_DATA_TRANSPORT=tcp \
+  -e OMNISTORE_NODE_TEST_SHARDS \
   -e OMNISTORE_NATIVE_E2E_REFERENCES=/test-results/native-refs.json \
-  -e OMNISTORE_NATIVE_E2E_POOL_ID=1 -e OMNISTORE_E2E_POOL_ID=1 \
   omnistore-build \
   bash -lc '
     set -euo pipefail
+    cd /workspace/OmniChunkStore
+    source tests/infrastructure/common/integration-topology.sh
+    ctl=(build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS")
+    "${ctl[@]}" pg list --output json > /test-results/integration-pg-map.json
+    "${ctl[@]}" osd list --output json > /test-results/integration-osd-map.json
+    pool=$(jq -er '\''[.pools | to_entries[] | select(.value == "fb") | .key] | if length == 1 then .[0] else error("expected one fb pool") end'\'' /test-results/integration-pg-map.json)
+    verify_integration_topology "$pool" "$2" 1 /test-results/integration-pg-map.json /test-results/integration-osd-map.json \
+      | tee /test-results/integration-topology.json
+    export OMNISTORE_NATIVE_E2E_POOL_ID="$pool" OMNISTORE_E2E_POOL_ID="$pool"
     cd /workspace/OmniChunkStore/tests/integration/sdk/go
     go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .
     if [[ "$1" == TestNativeWriteOnceCluster ]]; then
@@ -39,7 +48,7 @@ docker compose "${compose_args[@]}" run --rm -T --no-deps \
       go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveImmutableReplicaContents$" .
     fi
   ' \
-  integration "$test_name" \
+  integration "$test_name" "$OMNISTORE_TEST_POOL_MODE" \
   | tee "$result_dir/sdk.log"
 grep -E "^--- PASS: ${test_name} \\(" "$result_dir/sdk.log"
 if [[ "$test_name" == TestNativeWriteOnceCluster ]]; then

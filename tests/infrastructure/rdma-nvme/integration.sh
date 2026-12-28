@@ -4,12 +4,7 @@ export OMNISTORE_NODE_TEST_POOL="$OMNISTORE_E2E_POOL_ID" OMNISTORE_NATIVE_E2E_PO
 export OMNISTORE_NATIVE_E2E_REFERENCES=/lab/native-refs.json OMNISTORE_E2E_REQUIRE_SPLIT=1
 
 verify_shards() {
-    jq -e --arg pool "$OMNISTORE_E2E_POOL_ID" '
-        [.pgs[$pool].pi[] | (.coreindex // 0)] | sort == [0,1]
-    ' /lab/pg.json >/dev/null
-    jq -e '.osds | length == 3 and all(.[].sharded_ports;
-        keys == ["0","1"] and all(.[]; [.endpoints[].transport] == [2])
-    )' /lab/osds.log >/dev/null
+    verify_integration_topology "$OMNISTORE_E2E_POOL_ID" "$pool_mode" 2 /lab/pg.json /lab/osds.log | tee "/lab/integration-topology-$1.json"
 }
 
 run_sdk() {
@@ -18,7 +13,7 @@ run_sdk() {
     grep -qE "^--- PASS: ${test_name} \(" "/lab/$test_name-$phase.log"
 }
 
-verify_shards
+verify_shards baseline
 cp /lab/osds.log /lab/osds-before-reopen.json
 run_sdk native-sdk-test "$OMNISTORE_NVME_TEST_NAME" baseline
 if [[ $pool_mode == immutable ]]; then
@@ -34,7 +29,7 @@ for node in 0 1 2; do
 done
 for node in 0 1 2; do start_osd "$node" reopen; done
 wait_for_pool
-verify_shards
+verify_shards reopen
 jq -es 'map(.osds | sort_by(.osdid) | map([.osdid, .sharded_ports])) | .[0] == .[1]' \
     /lab/osds-before-reopen.json /lab/osds.log >/dev/null
 if [[ $pool_mode == immutable ]]; then
