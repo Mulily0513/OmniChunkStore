@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,8 +26,12 @@ func TestNodeLauncherPersistence(t *testing.T) {
 	if err != nil || pool == 0 {
 		t.Fatalf("invalid persistence test pool %d: %v", pool, err)
 	}
+	monitors := []string{"127.0.0.1:3333"}
+	if configured := os.Getenv("OMNISTORE_E2E_MONITORS"); configured != "" {
+		monitors = strings.Split(configured, ",")
+	}
 	client, err := omnistore.New(omnistore.Config{
-		Monitors: []string{"127.0.0.1:3333"}, MaxRetries: 20,
+		Monitors: monitors, DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"), MaxRetries: 20,
 		DialTimeout: 2 * time.Second, RequestTimeout: 5 * time.Second,
 	})
 	if err != nil {

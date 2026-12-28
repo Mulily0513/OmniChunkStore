@@ -114,7 +114,7 @@ threshold changes, invalid-value rejection, Monitor restart and reconnect,
 pending restart and application after OSD restart, and persistence readback.
 Set `OMNISTORE_NODE_TEST_SHARDS=2` for two Shards per OSD.
 
-The manual `tests/integration/cluster/config-monitor-failover.sh`
+The `tests/robustness/fault/config-monitor-failover.sh` fixture
 harness runs three Monitors, checks atomic batch rejection and validates
 recovery of the desired snapshot after the leader stops. Build Monitor and
 omnistorectl first. The updated default CI still runs protocol, unit and

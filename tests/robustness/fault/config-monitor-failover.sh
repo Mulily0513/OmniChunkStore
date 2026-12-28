@@ -4,7 +4,9 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 project="omnistore-config-failover-$$"
-logs="$(mktemp -d)"
+results="${OMNISTORE_TEST_RESULTS_DIR:-$repo/tests/results}"
+mkdir -p "$results"
+logs="$(mktemp -d "$results/config-monitor-failover.XXXXXX")"
 echo "Monitor failover logs: $logs"
 compose=(docker compose -p "$project"
     -f "$repo/deploy/docker/compose/runtime.yml"

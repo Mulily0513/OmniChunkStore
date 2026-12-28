@@ -107,7 +107,7 @@ Cluster applies the plans and decides PG state and version changes. Immutable
 V1 only uses initial placement and health reconciliation for its fixed members.
 
 Run Monitor Go tests with `go test -race -count=1 ./...` from `src/monitor`.
-The manual `tests/integration/cluster/config-monitor-failover.sh`
+The `tests/robustness/fault/config-monitor-failover.sh` fixture
 script verifies leader failover and config revisions. Set
 `OMNISTORE_TEST_PAUSE_LEADER=1` to test lease expiry, resume the old Monitor
 and verify a subsequent election.

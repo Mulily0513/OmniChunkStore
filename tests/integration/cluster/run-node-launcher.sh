@@ -219,7 +219,7 @@ wait_config 45000 "$initial_revision"
 if [[ "${OMNISTORE_NODE_TEST_STALL_SHARD:-0}" == 1 ]]; then
     [[ "$shards_per_osd" == 2 ]]
     (cd "$repo/src/monitor" && OMNISTORE_OSD_STALLED_SHARD_ENDPOINT=127.0.0.1:19301 \
-        python3 "$repo/tests/integration/cluster/with-stalled-reactor.py" "$p1" "${core1#*,}" \
+        python3 "$repo/tests/robustness/fault/with-stalled-reactor.py" "$p1" "${core1#*,}" \
         go test -count=1 -run '^TestLiveStalledShard$' -v ./service)
     (cd "$repo/src/monitor" && OMNISTORE_OSD_MANAGEMENT_ENDPOINT=127.0.0.1:19301 \
         go test -count=1 -run '^TestLiveOSDManagementInventory$' -v ./service)
