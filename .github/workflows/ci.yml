@@ -113,4 +113,6 @@ jobs:
             OmniChunkStore/tests/results/**/*.txt
             !OmniChunkStore/tests/results/**/native-refs.json
             !OmniChunkStore/tests/results/**/capacity-acks.json
+            !OmniChunkStore/tests/results/**/partial-delete-ref.json
+            !OmniChunkStore/tests/results/**/corruption-ref.json
           retention-days: 7
