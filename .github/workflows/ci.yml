@@ -3,9 +3,7 @@ name: OmniChunkStore CI
 on:
   workflow_dispatch:
   push:
-    branches:
-      - main
-      - master
+    branches: [main, master]
   pull_request:
 
 concurrency:
@@ -15,9 +13,13 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  OMNISTORAGE_PLATFORM: linux/amd64
+  GOPROXY: https://proxy.golang.org,direct
+
 jobs:
-  tests:
-    name: Unit and JuiceFS integration (Soft-RoCE + SPDK NVMe)
+  native-tcp:
+    name: Build, unit tests and native TCP integration
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -25,69 +27,41 @@ jobs:
         with:
           path: OmniChunkStore
           persist-credentials: false
-
-      - name: Build once, run Protocol Check and unit tests, and package JuiceFS
-        shell: bash
-        run: |
-          set -euo pipefail
-          df -h .
-          git init -q juicefs
-          git -C juicefs remote add origin https://github.com/Mulily0513/juicefs.git
-          git -C juicefs fetch --depth 1 origin 25de0a8cde8fdd133827c7ee43cd57699694e01d
-          git -C juicefs checkout --detach FETCH_HEAD
-          mkdir -p "$RUNNER_TEMP/juicefs-nvme/payload"
-          docker build --tag juicefs-nvme-build --file OmniChunkStore/deploy/docker/images/omnistore-build.Dockerfile OmniChunkStore/deploy/docker
-          docker run --rm --volume "$GITHUB_WORKSPACE:/workspace" \
-            --volume "$RUNNER_TEMP/juicefs-nvme/payload:/output" \
-            juicefs-nvme-build bash -lc '
-              git config --global --add safe.directory /workspace/OmniChunkStore
-              git config --global --add safe.directory /workspace/juicefs
-              bash /workspace/OmniChunkStore/.github/juicefs-nvme/build.sh
-            ' > "$RUNNER_TEMP/juicefs-nvme/build.log" 2>&1 || { tail -100 "$RUNNER_TEMP/juicefs-nvme/build.log"; exit 1; }
-          grep -F '[unit] passed' "$RUNNER_TEMP/juicefs-nvme/build.log"
-          cat "$RUNNER_TEMP/juicefs-nvme/payload/versions.txt"
-
-      - name: Boot KVM with three NVMe controllers and run both JuiceFS paths
-        shell: bash
-        run: |
-          set -euo pipefail
-          uname -sr
-          nproc
-          free -mh
-          ls -l /dev/kvm
-          sudo apt-get update -q
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-          make -C OmniChunkStore integration SUITE=juicefs JUICEFS_BACKEND=rdma-nvme \
-            JUICEFS_NVME_WORK_DIR="$RUNNER_TEMP/juicefs-nvme"
-
-      - name: Upload diagnostics
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: juicefs-rdma-nvme-diagnostics
-          path: |
-            ${{ runner.temp }}/juicefs-nvme/build.log
-            ${{ runner.temp }}/juicefs-nvme/guest-console.log
-            ${{ runner.temp }}/juicefs-nvme/payload/versions.txt
-          retention-days: 7
-
-
-  juicefs-tcp-uring:
-    if: github.event_name == 'workflow_dispatch'
-    name: JuiceFS integration (TCP + SPDK io_uring)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 55
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          path: OmniChunkStore
-          persist-credentials: false
-      - name: Prepare FUSE
-        run: sudo modprobe fuse
-      - name: Run FUSE and Gateway
-        run: make -C OmniChunkStore integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring
+      - name: Build and run Protocol Check, C++ and Go unit tests
+        run: make -C OmniChunkStore unit
+      - name: Run native cluster, SDK and LocalStore integration
+        env:
+          OMNISTORE_TEST_BUILD: '0'
+        run: make -C OmniChunkStore integration SUITE=omnistore
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: juicefs-tcp-uring-diagnostics
+          name: native-tcp-diagnostics
           path: OmniChunkStore/tests/results/
+          retention-days: 7
+
+  native-rdma-nvme:
+    name: Native SDK integration (Soft-RoCE + SPDK NVMe)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: OmniChunkStore
+          persist-credentials: false
+      - name: Prepare virtual NVMe and Soft-RoCE guest
+        run: |
+          test -c /dev/kvm
+          printf "OMNISTORE_TEST_RESULTS_DIR=%s/omnistore-rdma-nvme\n" "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
+      - name: Run native Write Once and DMA lease tests
+        run: make -C OmniChunkStore integration SUITE=rdma-nvme
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-rdma-nvme-diagnostics
+          path: |
+            ${{ runner.temp }}/omnistore-rdma-nvme/**/versions.txt
+            ${{ runner.temp }}/omnistore-rdma-nvme/**/*.log
+          retention-days: 7

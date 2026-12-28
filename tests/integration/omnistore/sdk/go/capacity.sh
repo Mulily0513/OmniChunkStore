@@ -42,5 +42,7 @@ if ! rg -q 'Unknown error -28|No space left on device' "$result_dir/capacity-osd
 fi
 "${compose[@]}" kill -s SIGKILL omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
 "${compose[@]}" start omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
+source "$repo_root/tests/lib/readiness.sh"
+OMNISTORE_TEST_OSD_REQUIRE_TCP=1 wait_for_osd_ready 1 2 3
 run_phase restart | tee "$result_dir/capacity-restart.log"
 echo '[capacity] passed: real ENOSPC, safe rejection, all durable ACKs and tombstone survived crash'

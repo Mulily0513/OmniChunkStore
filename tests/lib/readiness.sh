@@ -70,6 +70,7 @@ wait_for_osd_ready() {
     if ! "${compose[@]}" exec -T \
         -e "OMNISTORE_TEST_OSD_TIMEOUT_SEC=$timeout_sec" \
         -e "OMNISTORE_TEST_EXPECTED_OSDS=$expected_osds_csv" \
+        -e "OMNISTORE_TEST_OSD_REQUIRE_TCP=${OMNISTORE_TEST_OSD_REQUIRE_TCP:-0}" \
         -e "OMNISTORE_TEST_MONITOR_HOST=$monitor_host" \
         "$osd_service" bash -c '
             set -euo pipefail
@@ -85,6 +86,18 @@ wait_for_osd_ready() {
                 ready_count=0
                 for osd_id in "${expected_osds[@]}"; do
                     if jq -e --argjson id "$osd_id" ".osds // [] | any(.osdid == \$id and .isup and .isin)" <<<"${output}" >/dev/null 2>&1; then
+                        if [[ "$OMNISTORE_TEST_OSD_REQUIRE_TCP" == 1 ]]; then
+                            endpoints="$(jq -r --argjson id "$osd_id" "[.osds[] | select(.osdid == \$id) | .sharded_ports[] | .endpoints[] | select(.transport == 1) | [.address, .port]] | .[] | @tsv" <<<"$output")"
+                            [[ -n "$endpoints" ]] || continue
+                            reachable=1
+                            while read -r address port; do
+                                if ! nc -z -w 1 "$address" "$port" 2>/dev/null; then
+                                    reachable=0
+                                    break
+                                fi
+                            done <<< "$endpoints"
+                            (( reachable )) || continue
+                        fi
                         ready_count=$((ready_count + 1))
                     fi
                 done
