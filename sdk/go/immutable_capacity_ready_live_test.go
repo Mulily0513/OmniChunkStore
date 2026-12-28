@@ -15,9 +15,9 @@ import (
 	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
 )
 
-func TestLiveNVMeCapacityReplicasReady(t *testing.T) {
-	if os.Getenv("OMNISTORE_TEST_NVME_CAPACITY") != "1" {
-		t.Skip("requires an isolated NVMe capacity lab")
+func TestLiveImmutableRDMAReplicasReady(t *testing.T) {
+	if os.Getenv("OMNISTORE_TEST_RDMA_REPLICA_PROBE") != "1" {
+		t.Skip("requires an isolated two-PG RDMA replication lab")
 	}
 	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_NATIVE_E2E_POOL_ID"), 10, 64)
 	monitor := os.Getenv("OMNISTORE_E2E_MONITORS")

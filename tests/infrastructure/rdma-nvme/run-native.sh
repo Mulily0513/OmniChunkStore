@@ -10,14 +10,14 @@ esac
 scenario=${2:-}
 fault=${3:-}
 case "$scenario:$fault" in
-    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|capacity:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
+    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|capacity:|disk-corruption:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
     *) echo "unsupported RDMA lab combination: $pool_mode:$scenario" >&2; exit 2 ;;
 esac
 if [[ ( "$scenario" == rdma-lifecycle || "$scenario" == majority-loss ) && "$pool_mode" != mutable ]]; then
     echo "$scenario uses the Mutable probe fixture" >&2
     exit 2
 fi
-if [[ ( "$scenario" == write-interrupt || "$scenario" == capacity ) && "$pool_mode" != immutable ]]; then
+if [[ ( "$scenario" == write-interrupt || "$scenario" == capacity || "$scenario" == disk-corruption ) && "$pool_mode" != immutable ]]; then
     echo "$scenario requires Immutable Replication(3,3)" >&2
     exit 2
 fi
@@ -89,6 +89,9 @@ fi
 install -m 644 "$lab"/{prepare-guest,cluster,with-cluster}.sh "$work_dir/payload/"
 if [[ -n "$scenario" ]]; then
     install -m 644 "$repo/tests/robustness/"{replica-smoke-nvme,mutable/leader-failover-scenario,immutable/required-replica-scenario}.sh "$work_dir/payload/"
+    if [[ "$scenario" == disk-corruption ]]; then
+        install -m 644 "$repo/tests/robustness/"{immutable/disk-corruption-scenario.sh,fault/immutable-disk-byte.py} "$work_dir/payload/"
+    fi
     if [[ "$scenario" == rdma-lifecycle ]]; then
         test -x "$work_dir/payload/bin/rdma-lifecycle-test"
         install -m 644 "$repo/tests/robustness/fault/rdma-lifecycle.sh" "$work_dir/payload/"
@@ -104,6 +107,9 @@ if [[ -n "$scenario" ]]; then
     {
         printf '#!/usr/bin/env bash\nset -euo pipefail\nexport OMNISTORE_NVME_POOL_MODE=%s\n' "$pool_mode"
         printf 'export OMNISTORE_ROBUSTNESS_GUEST_FAULT=%s\n' "$fault"
+        if [[ "$scenario" == disk-corruption ]]; then
+            printf 'export OMNISTORE_TEST_REPLICA_CORRUPTION=1\n'
+        fi
         if [[ "$scenario" == majority-loss ]]; then
             printf 'export OMNISTORE_TEST_MUTABLE_MAJORITY_LOSS=1\n'
         fi
@@ -123,6 +129,11 @@ if [[ -n "$scenario" ]]; then
             printf 'bash /lab/cluster.sh replica-smoke\n'
         fi
     } >"$work_dir/payload/guest.sh"
+    if [[ "$scenario" == disk-corruption ]]; then
+        bash "$lab/run.sh" "$work_dir" 1G
+        grep -xF IMMUTABLE_DISK_CORRUPTION_PASS "$work_dir/guest-results.log"
+        exit
+    fi
     if [[ "$scenario" == capacity ]]; then
         bash "$lab/run.sh" "$work_dir" 1G
         grep -xF RDMA_CAPACITY_PASS "$work_dir/guest-results.log"

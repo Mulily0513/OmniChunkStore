@@ -16,6 +16,7 @@ run_replica_case() {
     local test_name=$1
     local log="$result_dir/$test_name-$2.log"
     OMNISTORE_TEST_PARTIAL_DELETE_REF=/lab/partial-delete-ref.json \
+        OMNISTORE_TEST_CORRUPTION_REF=/lab/corruption-ref.json \
         /lab/bin/replica-contents-test -test.v -test.run "^$test_name$" -test.timeout 45s | tee "$log"
     grep -E "^--- PASS: ${test_name} \\(" "$log"
 }
@@ -44,6 +45,9 @@ start_replicas() {
 restart_replicas() {
     start_replicas "$@"
     wait_for_pool
+    if [[ "${OMNISTORE_TEST_REPLICA_CORRUPTION:-0}" == 1 ]]; then
+        OMNISTORE_TEST_RDMA_REPLICA_PROBE=1 run_replica_case TestLiveImmutableRDMAReplicasReady rejoin
+    fi
 }
 
 read_pg_map() {
@@ -101,7 +105,7 @@ if [[ "${OMNISTORE_TEST_NVME_CAPACITY:-0}" == 1 ]]; then
     [[ "$pool_mode" == immutable && "$pool_id" == 1 ]]
     jq -e --arg pool "$pool_id" '.pgs[$pool].replication | .replicas == 3 and .write_acks == 3' /lab/pg.json >/dev/null
     export OMNISTORE_IMMUTABLE_CAPACITY_HISTORY=/lab/capacity-acks.json
-    run_replica_case TestLiveNVMeCapacityReplicasReady before-fill
+    OMNISTORE_TEST_RDMA_REPLICA_PROBE=1 run_replica_case TestLiveImmutableRDMAReplicasReady before-fill
     OMNISTORE_IMMUTABLE_CAPACITY_PHASE=fill run_case TestDockerImmutableCapacityFill fill
     if ! grep -Eq 'Unknown error -28|No space left on device' /lab/osd-{0,1,2}-initial.log; then
         echo '[capacity] failed: no real NVMe OSD ENOSPC evidence' >&2
@@ -109,9 +113,61 @@ if [[ "${OMNISTORE_TEST_NVME_CAPACITY:-0}" == 1 ]]; then
     fi
     kill_replicas 1 2 3
     restart_replicas 1 2 3
-    run_replica_case TestLiveNVMeCapacityReplicasReady after-restart
+    OMNISTORE_TEST_RDMA_REPLICA_PROBE=1 run_replica_case TestLiveImmutableRDMAReplicasReady after-restart
     OMNISTORE_IMMUTABLE_CAPACITY_PHASE=restart run_case TestDockerImmutableCapacityRestart restart
     echo RDMA_CAPACITY_PASS
+    return 0
+fi
+
+if [[ "${OMNISTORE_TEST_REPLICA_CORRUPTION:-0}" == 1 ]]; then
+    [[ "$pool_mode" == immutable && "${osd_pids[2]:-}" != '' ]]
+    mutate_replica_disk() (
+        local bdf device node attempt
+        local -a namespace
+        if [[ -n "${osd_pids[2]:-}" ]]; then
+            echo "OSD 3 is still registered as PID ${osd_pids[2]}" >&2
+            return 1
+        fi
+        read -r bdf </lab/osd-2/disk
+        if [[ "$bdf" != 0000:00:08.0 ]]; then
+            echo "unexpected test disk BDF: $bdf" >&2
+            return 1
+        fi
+        device="/sys/bus/pci/devices/$bdf"
+        if [[ "$(basename "$(readlink "$device/driver")")" != vfio-pci ]]; then
+            echo "expected $bdf to be bound to vfio-pci before the disk fault" >&2
+            lspci -k -s "$bdf" >&2
+            return 1
+        fi
+        modprobe nvme
+        echo "$bdf" >"$device/driver/unbind"
+        trap 'echo vfio-pci >"$device/driver_override"; if [[ -L "$device/driver" ]]; then echo "$bdf" >"$device/driver/unbind"; fi; echo "$bdf" >/sys/bus/pci/drivers_probe; [[ "$(basename "$(readlink "$device/driver")")" == vfio-pci ]]' EXIT
+        echo nvme >"$device/driver_override"
+        echo "$bdf" >/sys/bus/pci/drivers_probe
+        shopt -s nullglob
+        for attempt in {1..40}; do
+            namespace=("$device"/nvme/nvme*/nvme*n1)
+            if (( ${#namespace[@]} == 1 )); then
+                node="/dev/${namespace[0]##*/}"
+                if [[ -b "$node" ]]; then
+                    if [[ "$(xargs <"${namespace[0]%/*}/serial")" != omnilab2 ]] ||
+                        [[ "$(basename "$(readlink "$device/driver")")" != nvme ]]; then
+                        echo "unexpected NVMe driver or serial for $bdf ($node)" >&2
+                        return 1
+                    fi
+                    python3 /lab/immutable-disk-byte.py "$node" "$1"
+                    return
+                fi
+            fi
+            sleep 0.25
+        done
+        echo "NVMe namespace for $bdf did not appear" >&2
+        ls -l "$device/driver" "$device/nvme" >&2
+        return 1
+    )
+    source /lab/disk-corruption-scenario.sh
+    OMNISTORE_TEST_RDMA_REPLICA_PROBE=1 run_replica_case TestLiveImmutableRDMAReplicasReady prepare
+    run_disk_corruption_scenario
     return 0
 fi
 

@@ -19,6 +19,22 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | `tests/performance/immutable/` and SDK performance fixture | Native Immutable benchmark and attached-client mode | Outside this redesign. Keep CLI, sample sizes, dependencies and assertions unchanged. |
 | `.github/workflows/ci.yml` | Build/units/TCP native integration; guest immutable SDK integration | No Robustness jobs, full/smoke matrix, or scheduled run. The TCP integration command did not select standalone Node Launcher or LocalStore smoke. |
 
+## Layout and runner ownership
+
+The top-level directories are unchanged. The principal changes are to the
+fixtures they own and the runner that selects them:
+
+| Before (`ebd5cc41`) | Current runner and ownership |
+| --- | --- |
+| `integration/{cluster,localstore,sdk}` contained healthy and fault lifecycle scripts | Same folders retain healthy entry points and shared test executables; `robustness/{fault,immutable}` owns Monitor failover, stalled reactors, crash/reopen and capacity lifecycles. |
+| `integration/run-nvme.sh` selected a guest SDK test | Removed; `infrastructure/rdma-nvme/run-native.sh` builds and boots the guest for either Integration or Robustness on either pool. Guest and Compose adapters call the same pool scenario scripts. |
+| `robustness/{mutable,immutable}` held separate model, traffic and verification logic | Same pool directories own the model and scenario; shared execution, JSONL history, fault helpers and reports remain in `robustness/`. `run-matrix.sh` selects backend, pool and profile. |
+| `lib/` provided Compose cluster lifecycle and diagnostics | Adds `run-case.sh` for common result metadata and keeps Compose-specific readiness in the Compose runner; guest lifecycle stays outside `lib/`. |
+| `performance/immutable/` and the attached SDK performance test | No diff; not selected by hosted checks. |
+
+See [test commands and dependencies](README.md#make-入口). The full commit list
+can be obtained with `git log --reverse --oneline ebd5cc41..HEAD`.
+
 ## Classification changes
 
 - Healthy TCP SDK execution selects the two explicit test names, forces TCP,
@@ -53,6 +69,7 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | Immutable 3/3 durable ACK suppressed before RDMA SEND | Not run | Opt-in patched server in isolated Soft-RoCE/NVMe guest passed (10.36 s); both server marker records exactly matched the SDK's independently read-back ChunkID/OSD pairs. Normal builds do not include the hook. |
 | ENOSPC after durable writes | Real `ENOSPC` recorded by the OSD; all 252 acknowledged chunks and a tombstone survived same-volume crash/restart | Real `ENOSPC` recorded on all three emulated PCIe NVMe disks. The same SDK fixture verified all 252 acknowledged chunks and a tombstone after crashing all OSDs and restarting without mkfs (fill: 11.22 s; recovery verifier: 3.70 s). Strict RDMA probes require every target of both PGs to serve before each phase. |
 | LocalStore failure and reopen | Passed on real io_uring with two reactors; optional OCF branch not run | No equivalent guest fixture yet |
+| Single Immutable replica corruption and failover | Passed (140 s): one persisted payload byte changed while OSD 3 was stopped; its direct read rejected the checksum, the other two matched, and SDK recorded one initial and one failover attempt with correct data. All three matched after restoring the byte. | Passed with the same checks on an emulated PCIe NVMe namespace; the guest temporarily bound only the test OSD's controller to Linux NVMe while offline, then returned it to VFIO before starting SPDK. |
 | Monitor config leader crash and rejoin | Passed on three Monitors: confirmed SIGKILL (exit 137), successor preserved committed state, and the original container restarted on the same volume and participated in quorum after the successor stopped | No equivalent guest fixture yet |
 
 Results above are from individual WSL runs, not a single green final matrix.
@@ -88,7 +105,8 @@ overwrite histories. Workload tests validate history
 and explicitly require traffic during the observed outage. The phase view omits
 payload bytes; raw history remains available to replay the validator.
 
-Remaining coverage includes delete/repair races, guest device faults, and broader
-QP/slot exhaustion. Server-side ACK suppression for 3/3 writes was validated
+Remaining coverage includes delete/repair races, guest device I/O errors beyond
+ENOSPC and persisted payload corruption, and broader QP/slot exhaustion.
+Restoring the original byte is not evidence of automatic repair. Server-side ACK suppression for 3/3 writes was validated
 locally with an isolated patched binary; default CI uses the SDK-side injection.
 The existing isolated RDMA fault fixtures are not counted as hosted CI passes.

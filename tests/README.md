@@ -88,6 +88,9 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 `capacity` 支持两种后端的 Immutable 池，`localstore-recovery` 仅限 TCP Immutable。
 `SUITE=all` 选择适用池，但后端专属故障需要显式选择相应 `BACKEND`。
 容量用例使用独立的 1 GiB 测试盘，要求 OSD 记录真实 ENOSPC，随后在原盘上重启并校验已确认写入。
+`disk-corruption` 在两种后端的隔离 Immutable 测试盘上仅修改 OSD 3 上一个已知数据字节。
+逐副本确认一个校验失败、两个内容正确，再验证 SDK 确实切换副本；恢复原字节后再次遍历三个副本。
+这不等同于验证自动副本修复。
 `monitor-failover` 仅限 `BACKEND=tcp-uring`，验证三 Monitor 控制面，不计作数据面或 SPDK 验证。
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
@@ -106,6 +109,7 @@ make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=write-interrupt
 make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=pause-resume
 make robustness SUITE=mutable FAULT=majority-loss
 make robustness SUITE=immutable BACKEND=all FAULT=capacity
+make robustness SUITE=immutable BACKEND=all FAULT=disk-corruption
 make robustness BACKEND=tcp-uring FAULT=monitor-failover
 make performance SUITE=immutable
 ```

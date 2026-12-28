@@ -26,9 +26,9 @@ case "$fault" in
         fi ;;
     network-isolate)
         [[ "$backend" == tcp-uring ]] || { echo 'network-isolate requires BACKEND=tcp-uring' >&2; exit 2; } ;;
-    capacity)
+    capacity|disk-corruption)
         if [[ "$suite" == mutable ]]; then
-            echo 'capacity requires SUITE=immutable or all' >&2; exit 2
+            echo "$fault requires SUITE=immutable or all" >&2; exit 2
         fi ;;
     localstore-recovery)
         if [[ "$backend" != tcp-uring || "$suite" == mutable ]]; then
@@ -57,6 +57,8 @@ for pool in mutable immutable; do
             fi
         elif [[ "$fault" == capacity ]]; then
             if [[ "$pool" == immutable ]]; then run tcp-uring/immutable/capacity ./robustness/immutable/capacity.sh; fi
+        elif [[ "$fault" == disk-corruption ]]; then
+            if [[ "$pool" == immutable ]]; then run tcp-uring/immutable/disk-corruption env OMNISTORE_TEST_REPLICA_CORRUPTION=1 ./robustness/replica-smoke.sh immutable; fi
         elif [[ "$fault" == localstore-recovery ]]; then
             if [[ "$pool" == immutable ]]; then run tcp-uring/immutable/localstore-recovery bash ./robustness/fault/localstore-recovery.sh; fi
         elif [[ -n "$fault" && "$fault" != replica-smoke ]]; then
@@ -67,6 +69,7 @@ for pool in mutable immutable; do
             done
             if [[ "$pool" == immutable ]]; then
                 run tcp-uring/immutable/capacity ./robustness/immutable/capacity.sh
+                run tcp-uring/immutable/disk-corruption env OMNISTORE_TEST_REPLICA_CORRUPTION=1 ./robustness/replica-smoke.sh immutable
                 run tcp-uring/immutable/localstore-recovery bash ./robustness/fault/localstore-recovery.sh
             else
                 run tcp-uring/mutable/majority-loss env OMNISTORE_TEST_MUTABLE_MAJORITY_LOSS=1 ./robustness/replica-smoke.sh mutable
@@ -85,6 +88,8 @@ for pool in mutable immutable; do
             if [[ "$pool" == immutable ]]; then run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt; fi
         elif [[ "$fault" == capacity ]]; then
             if [[ "$pool" == immutable ]]; then run rdma-nvme/immutable/capacity bash "$nvme_runner" immutable capacity; fi
+        elif [[ "$fault" == disk-corruption ]]; then
+            if [[ "$pool" == immutable ]]; then run rdma-nvme/immutable/disk-corruption bash "$nvme_runner" immutable disk-corruption; fi
         elif [[ -n "$fault" && "$fault" != replica-smoke ]]; then
             run "rdma-nvme/$pool/$fault" bash "$nvme_runner" "$pool" workload "$fault"
         elif [[ -z "$fault" && "$profile" == full ]]; then
@@ -96,6 +101,7 @@ for pool in mutable immutable; do
             if [[ "$pool" == immutable ]]; then
                 run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt
                 run rdma-nvme/immutable/capacity bash "$nvme_runner" immutable capacity
+                run rdma-nvme/immutable/disk-corruption bash "$nvme_runner" immutable disk-corruption
             fi
         fi
     fi

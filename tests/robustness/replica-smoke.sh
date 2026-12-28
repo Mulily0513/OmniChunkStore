@@ -17,6 +17,9 @@ if [[ -z "${OMNISTORE_REPLICA_SMOKE_EXECUTE:-}" ]]; then
     if [[ "$pool_mode" == mutable ]]; then
         export OMNISTORE_TEST_RAFT_DEFAULT_TIMERS=1
     fi
+    if [[ "${OMNISTORE_TEST_REPLICA_CORRUPTION:-0}" == 1 ]]; then
+        export OMNISTORE_TEST_OSD_DISK_SIZE=1G
+    fi
     exec "$repo_root/tests/lib/orchestrate.sh"
 fi
 
@@ -51,6 +54,9 @@ run_replica_case() {
     local log="$result_dir/$test_name-$2.log"
     "${compose[@]}" run --rm -T --no-deps -v "$result_dir:/test-results" \
         -e OMNISTORE_NATIVE_E2E_REFERENCES=/test-results/native-refs.json \
+        -e "OMNISTORE_NATIVE_E2E_POOL_ID=$pool_id" \
+        -e "OMNISTORE_TEST_CORRUPTION_PHASE=${OMNISTORE_TEST_CORRUPTION_PHASE:-}" \
+        -e OMNISTORE_TEST_CORRUPTION_REF=/test-results/corruption-ref.json \
         -e "OMNISTORE_TEST_PARTIAL_DELETE_PHASE=${OMNISTORE_TEST_PARTIAL_DELETE_PHASE:-}" \
         -e OMNISTORE_TEST_PARTIAL_DELETE_REF=/test-results/partial-delete-ref.json \
         -e "OMNISTORE_E2E_MONITORS=$monitors" -e OMNISTORE_E2E_DATA_TRANSPORT=tcp \
@@ -94,6 +100,20 @@ read_pg_map() {
 }
 
 source "$repo_root/tests/lib/readiness.sh"
+if [[ "${OMNISTORE_TEST_REPLICA_CORRUPTION:-0}" == 1 ]]; then
+    [[ "$pool_mode" == immutable ]]
+    mutate_replica_disk() {
+        local container
+        container=$("${compose[@]}" ps -aq omnistore-osd-3)
+        [[ "$(docker inspect --format '{{.State.Running}}' "$container")" == false ]]
+        docker run --rm --pull never --network none --volumes-from "$container" \
+            -v "$script_dir/fault/immutable-disk-byte.py:/disk-fault.py:ro" --entrypoint python3 \
+            "$(docker inspect --format '{{.Image}}' "$container")" /disk-fault.py /var/lib/omnistore/osd-3/file "$1"
+    }
+    source "$script_dir/immutable/disk-corruption-scenario.sh"
+    run_disk_corruption_scenario
+    exit 0
+fi
 case "$pool_mode" in
     mutable) source "$script_dir/mutable/leader-failover-scenario.sh"; run_leader_failover_scenario ;;
     immutable) source "$script_dir/immutable/required-replica-scenario.sh"; run_required_replica_scenario ;;

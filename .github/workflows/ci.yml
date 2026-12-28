@@ -18,7 +18,7 @@ on:
       fault:
         description: 'Backend and pool constraints: see tests/README.md'
         type: choice
-        options: [all, replica-smoke, process-kill, process-stop, pause-resume, storage-restart, network-isolate, rdma-lifecycle, write-interrupt, majority-loss, capacity, localstore-recovery, monitor-failover]
+        options: [all, replica-smoke, process-kill, process-stop, pause-resume, storage-restart, network-isolate, rdma-lifecycle, write-interrupt, majority-loss, capacity, disk-corruption, localstore-recovery, monitor-failover]
         default: all
   push:
     branches: [main, master]
