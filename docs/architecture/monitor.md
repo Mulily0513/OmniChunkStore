@@ -85,13 +85,13 @@ membership index in the PG map.
 
 The old native OSD management service is removed as well. Test PG creation
 and Raft membership through the Monitor-driven fixture
-`OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/cluster/run-node-launcher.sh`.
+`OMNISTORE_NODE_TEST_SHARDS=2 OMNISTORE_NODE_TEST_MEMBERSHIP=1 bash tests/integration/cluster/run-node-launcher.sh fault`.
 The same fixture disconnects only the third OSD's management link. It checks
 that Monitor marks that OSD Down but In, existing Mutable data remains
 readable, and the same OSD process goes Up and applies a configuration
 revision published during the partition after reconnection.
 For a separate two-Shard run, set `OMNISTORE_NODE_TEST_STALL_SHARD=1` in an
-isolated Linux test container with `SYS_PTRACE` and a seccomp profile that
+isolated Linux test container running the `fault` scenario, with `SYS_PTRACE` and a seccomp profile that
 permits ptrace. The fixture stops only the second SPDK reactor. `GetStatus`
 must remain responsive, show continuing progress on Shard 0 and mark Shard 1
 unready. After detaching, the same OSD must report every Shard ready again.

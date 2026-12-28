@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -38,7 +39,14 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	}
 	defer client.Close()
 
-	ref := omnistore.ChunkRef{PoolID: 1, ChunkID: "go-sdk-e2e-" + time.Now().Format("20060102150405.000000000")}
+	poolID := uint64(1)
+	if configured := os.Getenv("OMNISTORE_E2E_POOL_ID"); configured != "" {
+		poolID, err = strconv.ParseUint(configured, 10, 64)
+		if err != nil || poolID == 0 {
+			t.Fatalf("invalid Mutable E2E pool ID %q: %v", configured, err)
+		}
+	}
+	ref := omnistore.ChunkRef{PoolID: poolID, ChunkID: "go-sdk-e2e-" + time.Now().Format("20060102150405.000000000")}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

@@ -75,16 +75,18 @@ make performance
 
 默认 [GitHub Actions](../.github/workflows/ci.yml) 分别运行 TCP 原生构建、协议检查、C++ / Go 单测及原生集成，以及 Soft-RoCE + SPDK NVMe 的原生 SDK 测试。不需要 JuiceFS 源码或二进制。
 
-`SUITE` 选择场景，不是全局后端开关。单测使用模块自己的夹具；两条集成
-路径的断言并不完全相同。完整健壮性套件使用 TCP/`io_uring`，未接入 QEMU
+集成测试默认验证两条数据路径和两个 Pool。用 `BACKEND` 选择后端和
+`SUITE` 选择 Pool；RDMA 额外验证 Native DMA Lease。单测使用模块自己的夹具。
+完整健壮性套件使用 TCP/`io_uring`，尚未接入 QEMU
 实验环境。压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
 
 ```bash
 make unit SUITE=localstore
-make integration SUITE=omnistore
-make integration SUITE=rdma-nvme
+make integration BACKEND=tcp-uring
+make integration BACKEND=rdma-nvme
+make integration SUITE=immutable BACKEND=rdma-nvme
 make robustness SUITE=immutable
 make performance SUITE=immutable
 ```

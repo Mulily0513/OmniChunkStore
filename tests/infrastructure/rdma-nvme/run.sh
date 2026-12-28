@@ -20,8 +20,14 @@ genisoimage -quiet -R -V OMNISTORE_LAB -o lab.iso payload
 
 image=noble-server-cloudimg-amd64.img
 images=https://cloud-images.ubuntu.com/noble/current
-curl --fail --location --retry 2 -O "$images/SHA256SUMS" -O "$images/$image"
-awk -v file="$image" '$2 == file || $2 == "*" file' SHA256SUMS | sha256sum --check
+curl --fail --location --retry 2 -O "$images/SHA256SUMS"
+checksum=$(awk -v file="$image" '$2 == file || $2 == "*" file {print $1}' SHA256SUMS)
+[[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]]
+if ! printf '%s  %s\n' "$checksum" "$image" | sha256sum --check --status; then
+    curl --fail --location --retry 2 --output "$image.part" "$images/$image"
+    printf '%s  %s\n' "$checksum" "$image.part" | sha256sum --check
+    mv "$image.part" "$image"
+fi
 qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
 disks=()
 for node in 0 1 2; do

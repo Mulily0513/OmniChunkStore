@@ -32,7 +32,7 @@ jobs:
       - name: Run native cluster, SDK and LocalStore integration
         env:
           OMNISTORE_TEST_BUILD: '0'
-        run: make -C OmniChunkStore integration SUITE=omnistore
+        run: make -C OmniChunkStore integration BACKEND=tcp-uring
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -55,8 +55,8 @@ jobs:
           printf "OMNISTORE_TEST_RESULTS_DIR=%s/omnistore-rdma-nvme\n" "$RUNNER_TEMP" >> "$GITHUB_ENV"
           sudo apt-get update -q
           sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils genisoimage
-      - name: Run native Write Once and DMA lease tests
-        run: make -C OmniChunkStore integration SUITE=rdma-nvme
+      - name: Run Mutable and native Immutable SDK integration
+        run: make -C OmniChunkStore integration BACKEND=rdma-nvme
       - uses: actions/upload-artifact@v4
         if: always()
         with:

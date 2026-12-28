@@ -6,6 +6,15 @@ set -euo pipefail
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "$script_dir/../.." && pwd)"
 
-export OMNISTORE_TEST_SUITE=omnistore
+pool_mode=${1:?usage: run.sh mutable|immutable}
+case "$pool_mode" in
+    mutable|immutable) ;;
+    *) echo "invalid integration pool mode: $pool_mode" >&2; exit 2 ;;
+esac
+shift
+export OMNISTORE_TEST_SUITE="integration-tcp-uring-$pool_mode"
+export OMNISTORE_TEST_POOL_MODE="$pool_mode"
+export OMNISTORE_TEST_PG_COUNT=2 OMNISTORE_TEST_PG_SIZE=3
+export OMNISTORE_TEST_OSD_REQUIRE_TCP=1
 export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/execute.sh"
 exec "$repo_root/tests/lib/orchestrate.sh" "$@"

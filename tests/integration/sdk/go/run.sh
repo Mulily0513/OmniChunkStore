@@ -15,16 +15,28 @@ if [[ -n "${OMNISTORE_COMPOSE_EXTRA_FILES:-}" ]]; then
     [[ -n "$extra_file" ]] && compose_args+=( -f "$extra_file" )
   done
 fi
-monitors="${OMNISTORE_E2E_MONITORS:-${OMNISTORE_TEST_MONITOR_HOST:-omnistore-monitor-1}:3333,omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}"
+monitors="${OMNISTORE_E2E_MONITORS:-omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}"
+
+for osd in 1 2 3; do
+  docker compose "${compose_args[@]}" exec -T "omnistore-osd-$osd" \
+    grep -xF uring "/var/lib/omnistore/osd-$osd/bdev_type"
+done
+echo '[integration] data transport=tcp; persisted SPDK bdev type=uring on all OSDs'
 
 result_dir="${OMNISTORE_TEST_RESULT_DIR:?test orchestrator required}"
+case "${OMNISTORE_TEST_POOL_MODE:?}" in
+  mutable) test_name=TestDockerClusterGoSDK ;;
+  immutable) test_name=TestNativeWriteOnceCluster ;;
+  *) echo "unexpected integration pool mode: $OMNISTORE_TEST_POOL_MODE" >&2; exit 2 ;;
+esac
 docker compose "${compose_args[@]}" run --rm -T --no-deps \
   -v "$result_dir:/test-results" \
   -e OMNISTORE_GO_SDK_E2E=1 -e GOMODCACHE=/go/pkg/mod \
   -e "OMNISTORE_E2E_MONITORS=$monitors" -e OMNISTORE_E2E_DATA_TRANSPORT=tcp \
   -e OMNISTORE_NATIVE_E2E_REFERENCES=/test-results/native-refs.json \
+  -e OMNISTORE_NATIVE_E2E_POOL_ID=1 -e OMNISTORE_E2E_POOL_ID=1 \
   omnistore-build \
-  bash -lc 'set -euo pipefail; /workspace/OmniChunkStore/build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS" pool create --name immutable-e2e --mode immutable --pg-count 2 --pg-size 3; cd /workspace/OmniChunkStore/tests/integration/sdk/go; go test -mod=readonly -v -count=1 -tags=integration -run "^Test(DockerClusterGoSDK|NativeWriteOnceCluster)$" .' \
+  bash -lc 'cd /workspace/OmniChunkStore/tests/integration/sdk/go && go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .' \
+  integration "$test_name" \
   | tee "$result_dir/sdk.log"
-grep -E '^--- PASS: TestDockerClusterGoSDK \(' "$result_dir/sdk.log"
-grep -E '^--- PASS: TestNativeWriteOnceCluster \(' "$result_dir/sdk.log"
+grep -E "^--- PASS: ${test_name} \\(" "$result_dir/sdk.log"

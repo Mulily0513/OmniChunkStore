@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MulanPSL-2.0
 # Run in an isolated Linux environment with two free CPU cores and free port 3333.
 set -euo pipefail
+scenario=${1:-healthy}
+case "$scenario" in
+    healthy|fault) ;;
+    *) echo "usage: $0 [healthy|fault]" >&2; exit 2 ;;
+esac
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 bin="${OMNISTORE_TEST_BIN_DIR:-$repo/build/bin}"
 osd="${OMNISTORE_TEST_OSD:-$bin/chunkserver}"
@@ -37,6 +42,10 @@ trap cleanup EXIT
 
 shards_per_osd=${OMNISTORE_NODE_TEST_SHARDS:-1}
 membership=${OMNISTORE_NODE_TEST_MEMBERSHIP:-0}
+if [[ "$scenario" == healthy && ( "$membership" != 0 || "${OMNISTORE_NODE_TEST_STALL_SHARD:-0}" != 0 ) ]]; then
+    echo 'Membership recovery and stalled reactors belong to Robustness' >&2
+    exit 2
+fi
 read -r core1 core2 learner_cores < <(python3 - "$shards_per_osd" "$membership" <<'PY'
 import os
 import sys
@@ -242,25 +251,27 @@ done
 restored_revision="$(ctl config unset osd msg_tcp_max_in_flight | jq -er .revision)"
 wait_config 85000 "$restored_revision"
 
-kill -TERM "$monitor_pid"
-wait "$monitor_pid"
-monitor_pid=""
-sleep 4
-kill -0 "$p1" "$p2"
-start_monitor
-for (( attempt=0; attempt<30; ++attempt )); do
-    if ctl --timeout 1s config dump >"$lab/config-restored.json" 2>/dev/null; then
-        break
-    fi
-    sleep 0.5
-done
-jq -e --argjson rev "$restored_revision" '
-    .revision == $rev and .values["osd/slow_io_warn_us"] == "85000"
-' "$lab/config-restored.json" >/dev/null
-reconnect_revision="$(set_threshold 55000)"
-wait_config 55000 "$reconnect_revision"
-[[ "$(pid_of 1)" == "$p1" && "$(pid_of 2)" == "$p2" ]]
-echo CONFIG_MONITOR_RESTART_PASS
+if [[ "$scenario" == fault ]]; then
+    kill -TERM "$monitor_pid"
+    wait "$monitor_pid"
+    monitor_pid=""
+    sleep 4
+    kill -0 "$p1" "$p2"
+    start_monitor
+    for (( attempt=0; attempt<30; ++attempt )); do
+        if ctl --timeout 1s config dump >"$lab/config-restored.json" 2>/dev/null; then
+            break
+        fi
+        sleep 0.5
+    done
+    jq -e --argjson rev "$restored_revision" '
+        .revision == $rev and .values["osd/slow_io_warn_us"] == "85000"
+    ' "$lab/config-restored.json" >/dev/null
+    reconnect_revision="$(set_threshold 55000)"
+    wait_config 55000 "$reconnect_revision"
+    [[ "$(pid_of 1)" == "$p1" && "$(pid_of 2)" == "$p2" ]]
+    echo CONFIG_MONITOR_RESTART_PASS
+fi
 
 ctl pool create --name node-io --pg-count "$shards_per_osd" --pg-size 2 --failure-domain osd
 # The Monitor can lower effective replica count when there are too few hosts.
@@ -421,6 +432,11 @@ EOF_NODE
     echo NODE_MANAGEMENT_PARTITION_PASS
 fi
 stop_osds
+
+if [[ "$scenario" == healthy ]]; then
+    echo NODE_LAUNCHER_TEST_PASS
+    exit 0
+fi
 
 # One child cannot start its required Metrics listener. Roll back the other child.
 python3 - "$lab/port-ready" <<'PY' &
