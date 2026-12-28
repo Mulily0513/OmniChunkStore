@@ -35,10 +35,14 @@ kill_replicas() {
     done
 }
 
-restart_replicas() {
+start_replicas() {
     local osd
     if (( $# == 0 )); then set -- 1 2 3; fi
     for osd in "$@"; do start_osd "$((osd-1))" restart; done
+}
+
+restart_replicas() {
+    start_replicas "$@"
     wait_for_pool
 }
 

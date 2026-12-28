@@ -61,21 +61,29 @@ run_replica_case() {
 }
 
 kill_replicas() {
-    local osd service
+    local osd service container
     local services=()
     for osd in "$@"; do services+=("omnistore-osd-$osd"); done
     "${compose[@]}" kill -s SIGKILL "${services[@]}"
     for service in "${services[@]}"; do
-        test -z "$("${compose[@]}" ps -q --status running "$service")"
+        container=$("${compose[@]}" ps -aq "$service")
+        [[ -n "$container" ]]
+        test "$(docker inspect --format '{{.State.Running}} {{.State.ExitCode}}' "$container")" = 'false 137'
+    done
+}
+
+start_replicas() {
+    local osd container
+    if (( $# == 0 )); then set -- 1 2 3; fi
+    for osd in "$@"; do
+        container=$("${compose[@]}" ps -aq "omnistore-osd-$osd")
+        [[ -n "$container" ]]
+        docker start "$container"
     done
 }
 
 restart_replicas() {
-    local osd
-    local services=()
-    if (( $# == 0 )); then set -- 1 2 3; fi
-    for osd in "$@"; do services+=("omnistore-osd-$osd"); done
-    "${compose[@]}" start "${services[@]}"
+    start_replicas "$@"
     wait_for_osd_ready 1 2 3
     wait_for_active_pg
 }

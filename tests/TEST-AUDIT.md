@@ -40,7 +40,7 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | Healthy Mutable SDK I/O and concurrent overwrite | SDK passed (0.08 s as the post-recovery probe) | SDK passed (0.38 s), including disjoint and overlapping writers with an independent final-state oracle |
 | Healthy Immutable Write Once / size / lease / intent / reclaim | SDK passed (0.13 s); independent target verification passed (0.02 s) | SDK passed (1.56 s); independent target verification passed (0.12 s) |
 | Mutable Leader SIGKILL and restart | Smoke passed (97.97 s end-to-end), including new leader/term and new I/O after recovery | Passed: different leader and higher term, committed bytes during outage and after restart, then new I/O |
-| Mutable majority loss | Passed: both leaders killed, write not acknowledged, original data recovered and new I/O succeeds after same-volume restart | Passed with the same scenario and assertions on emulated NVMe |
+| Mutable majority loss and follower promotion | Both leaders killed; isolated follower cannot acknowledge a write. The original leader rejoins on the same volume, but the surviving follower must win a higher term and serve the bytes acknowledged while the old leader was offline. | Same scenario and assertions on Soft-RoCE and emulated NVMe. |
 | Immutable required replica unavailable and all-OSD restart | Smoke passed, including independent reads of all three replicas and tombstone checks before/after recovery | Passed: missing required replica rejects new Put success; all three independent replicas verify 4 MiB payload and tombstone before/after same-disk restart |
 | Partial Immutable Delete during an OSD outage | Passed: Delete rejects success, both surviving replicas tombstone the chunk, and restart preserves those tombstones while the third replica retains the original bytes until retry | Passed with the same phase checks: idempotent retry makes the chunk absent on each of the three targets independently |
 | Concurrent traffic through process fault | Compose process kill/stop/restart and network disconnect | Process kill passed: 23,044 Mutable / 1,478 Immutable validated operations; zero mismatches, acknowledged writes before and after outage |
@@ -73,8 +73,11 @@ client-exit, partial-delete and NVMe capacity checks were not in that run.
 
 The Immutable oracle checks Placement and each target OSD independently through
 replica RPC, not SDK fallback. Mutable smoke checks Raft leader/term and client
-data across recovery; it does not independently inspect follower contents or
-prove arbitrary concurrent overwrite histories. Workload tests validate history
+data across recovery. Mutable `majority-loss` additionally overwrites known data
+with only two live replicas, then reads that version before the second leader
+restarts. This proves the surviving follower has the acknowledged state in a
+real election, but does not inspect every replica or prove arbitrary concurrent
+overwrite histories. Workload tests validate history
 and explicitly require traffic during the observed outage. The phase view omits
 payload bytes; raw history remains available to replay the validator.
 
