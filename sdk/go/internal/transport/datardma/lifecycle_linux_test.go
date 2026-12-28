@@ -294,16 +294,21 @@ func TestLivePreparedPayloadCancellation(t *testing.T) {
 	defer client.Close()
 	backend := client.(*backend)
 	const service = "osd.rpc_service_osd"
-	if err := client.CallProto(context.Background(), address, service, "process_stat",
-		&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{}); err != nil {
+	probe := func(ctx context.Context) error {
+		return client.CallProto(ctx, address, service, "process_stat",
+			&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
+	}
+	if err := probe(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	initial := backend.PayloadPoolUsage()
 	prepared, err := backend.AcquirePayload(4*1024*1024, false)
 	if err != nil {
 		t.Fatalf("could not acquire a Native payload slot: %v", err)
 	}
 	defer prepared.Close()
 	data := prepared.Bytes()
+	addressBeforeCancel := &data[0]
 	for index := range data {
 		data[index] = byte(index)
 	}
@@ -336,17 +341,73 @@ func TestLivePreparedPayloadCancellation(t *testing.T) {
 		t.Fatal("prepared call blocked on cancellation")
 	}
 	prepared.Close()
-	for index := 0; index < 6; index++ {
-		slot := backend.PreparePayload([]byte{byte(index)})
-		if slot == nil {
-			t.Fatalf("free slot %d unavailable", index)
+	held := make([]transport.WritablePayload, 6)
+	for index := range held {
+		slot, err := backend.AcquirePayload(1, false)
+		if err != nil {
+			t.Fatalf("free slot %d unavailable: %v", index, err)
 		}
+		held[index] = slot
+		slot.Bytes()[0] = byte(index + 1)
 		defer slot.Close()
 	}
 	if slot := backend.PreparePayload([]byte{0}); slot != nil {
 		slot.Close()
 		t.Fatal("in-flight write slot recycled before completion")
 	}
+	if err := peer.Signal(syscall.SIGCONT); err != nil {
+		t.Fatal(err)
+	}
+	recovery, stopRecovery := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stopRecovery()
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	var recycled transport.WritablePayload
+	for {
+		slot, err := backend.AcquirePayload(1, false)
+		if err == nil {
+			recycled = slot
+			break
+		}
+		if !errors.Is(err, ErrUnavailable) {
+			t.Fatal(err)
+		}
+		select {
+		case <-recovery.Done():
+			t.Fatalf("canceled in-flight slot never returned: %+v", backend.PayloadPoolUsage())
+		case <-ticker.C:
+		}
+	}
+	defer recycled.Close()
+	if &recycled.Bytes()[0] != addressBeforeCancel {
+		t.Fatal("the canceled request's slot was not reused")
+	}
+	recycled.Bytes()[0] = 0x7f
+	prepared.Close()
+	if extra, err := backend.AcquirePayload(1, false); !errors.Is(err, ErrUnavailable) || extra != nil {
+		if extra != nil {
+			extra.Close()
+		}
+		t.Fatalf("closing the old lease released a live slot: %v", err)
+	}
+	if err := probe(recovery); err != nil {
+		t.Fatalf("same client did not resume RDMA RPCs: %v", err)
+	}
+	if recycled.Bytes()[0] != 0x7f {
+		t.Fatal("late completion modified the recycled slot")
+	}
+	for index, slot := range held {
+		if slot.Bytes()[0] != byte(index+1) {
+			t.Fatalf("slot %d changed while retained", index)
+		}
+		slot.Close()
+	}
+	recycled.Close()
+	if usage := backend.PayloadPoolUsage(); usage.Capacity != initial.Capacity || usage.Free != initial.Free ||
+		usage.Reads != initial.Reads || usage.Writes != initial.Writes || usage.WriteFailures <= initial.WriteFailures {
+		t.Fatalf("slot accounting did not recover: initial=%+v final=%+v", initial, usage)
+	}
+	t.Log("native write slots exhausted while canceled work was pending, then the original DMA slot was reused without affecting live leases")
 	if err := client.Close(); err != nil {
 		t.Fatal(err)
 	}
