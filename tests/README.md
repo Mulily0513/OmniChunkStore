@@ -91,6 +91,9 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 `disk-corruption` 在两种后端的隔离 Immutable 测试盘上仅修改 OSD 3 上一个已知数据字节。
 逐副本确认一个校验失败、两个内容正确，再验证 SDK 确实切换副本；恢复原字节后再次遍历三个副本。
 这不等同于验证自动副本修复。
+`rdma-lifecycle` 在隔离的 QEMU guest 内确认对端 OSD 被杀死并同盘重新打开，
+核对同一客户端 PID 的新旧 QP、已确认的数据以及恢复后的新读写。
+这不等同于 RDMA 网络分区测试。
 `monitor-failover` 仅限 `BACKEND=tcp-uring`，验证三 Monitor 控制面，不计作数据面或 SPDK 验证。
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。

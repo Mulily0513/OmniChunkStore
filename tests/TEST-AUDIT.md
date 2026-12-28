@@ -63,6 +63,7 @@ can be obtained with `git log --reverse --oneline ebd5cc41..HEAD`.
 | Concurrent traffic through process fault | Compose process kill/stop/restart and network disconnect | Process kill passed: 23,044 Mutable / 1,478 Immutable validated operations; zero mismatches, acknowledged writes before and after outage |
 | OSD pause and resume under load | Mutable: 27,419 validated operations, 868 started while paused, no mismatches | Immutable: 1,620 validated operations, 4 started while paused, no mismatches |
 | RDMA request/lease lifecycle | Not applicable | Deadline/resume (0.36 s), Close while paused (2.83 s), and prepared payload cancellation (2.13 s) passed |
+| RDMA QP recovery after peer exit | Not applicable | WSL guest run passed (117 s): confirmed OSD SIGKILL, a connection failure on the warm client, and same-disk reopen on the same endpoint. The fixture matched reciprocal QPs to client/OSD threads and asserted QP 39 changed to 210 in the same client process. Baseline bytes and new SDK I/O passed. |
 | Interrupted Immutable write with two durable replicas | Not applicable | Deterministic barrier test passed (16.52 s): kill paused third OSD, require unknown outcome with no ref, restart same disk, retry with new ID, reclaim abandoned attempt |
 | SDK SIGKILL during an Immutable 3/3 write | Not run | After two replicas return the original bytes and the required third OSD is stopped, the writer is killed (exit 137). A new SDK process reads the persisted intent, verifies the same bytes on both surviving replicas, writes under a fresh ID, fences the abandoned attempt and validates the retry on all three replicas (verifier: 0.90 s). |
 | Immutable 3/3 durable response discarded at the SDK transport boundary | Not run | Passed (0.32 s): Unknown Outcome without a reference, fresh-ID retry, direct read of the replica whose reply was discarded, fenced reclaim |
@@ -94,6 +95,9 @@ both process-stop cases checked for exit before graceful shutdown had finished,
 and the capacity script could not inspect the OSD evidence because `rg` was not
 installed on the runner. TCP process-stop now waits for and records the real exit
 status, and capacity uses `grep -E` with the same ENOSPC evidence requirement.
+The [push at `f7da0163`](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52259427761)
+also passed all five checks, including Protocol Check. Its fault profile was
+`smoke`; that is not evidence that hosted Full or scheduled Nightly passed.
 
 The Immutable oracle checks Placement and each target OSD independently through
 replica RPC, not SDK fallback. Mutable smoke checks Raft leader/term and client
@@ -106,7 +110,9 @@ and explicitly require traffic during the observed outage. The phase view omits
 payload bytes; raw history remains available to replay the validator.
 
 Remaining coverage includes delete/repair races, guest device I/O errors beyond
-ENOSPC and persisted payload corruption, and broader QP/slot exhaustion.
+ENOSPC and persisted payload corruption, and QP/slot exhaustion. A guest OUTPUT
+UDP/4791 filter did not block the co-located Soft-RoCE path; peer exit is verified,
+but independent RDMA network partition is not.
 Restoring the original byte is not evidence of automatic repair. Server-side ACK suppression for 3/3 writes was validated
 locally with an isolated patched binary; default CI uses the SDK-side injection.
 The existing isolated RDMA fault fixtures are not counted as hosted CI passes.

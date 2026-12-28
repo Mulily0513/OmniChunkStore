@@ -147,8 +147,8 @@ func TestLiveReconnectSameClient(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer client.Close()
-	call := func() error {
-		return client.CallProto(context.Background(), address, "osd.rpc_service_osd", "process_stat",
+	call := func(ctx context.Context) error {
+		return client.CallProto(ctx, address, "osd.rpc_service_osd", "process_stat",
 			&datapb.StatRequest{PoolId: 1, ObjectName: []byte("rdma-lifecycle-probe")}, &datapb.StatReply{})
 	}
 	waitFor := func(name string) {
@@ -169,18 +169,41 @@ func TestLiveReconnectSameClient(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := call(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := call(ctx); err != nil {
 		t.Fatalf("warm RDMA connection: %v", err)
 	}
 	signal("client-ready")
 	waitFor("peer-stopped")
-	if err := call(); err == nil {
-		t.Fatal("RPC succeeded while peer process was stopped")
+	blocked, stopBlocked := context.WithTimeout(context.Background(), 2*time.Second)
+	err = call(blocked)
+	stopBlocked()
+	if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, transport.ErrConnect) {
+		t.Fatalf("expected a deadline or transport error while the peer was stopped, got %v", err)
 	}
+	t.Logf("stopped RDMA peer blocked a warm client: %v", err)
 	signal("failure-observed")
 	waitFor("peer-restarted")
-	if err := call(); err != nil {
-		t.Fatalf("same client did not reconnect to %s: %v", address, err)
+	recovery, stopRecovery := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stopRecovery()
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		probe, stopProbe := context.WithTimeout(recovery, 2*time.Second)
+		err := call(probe)
+		stopProbe()
+		if err == nil {
+			t.Logf("same RDMA client served an RPC again at %s", address)
+			signal("client-recovered")
+			waitFor("recovery-checked")
+			return
+		}
+		select {
+		case <-recovery.Done():
+			t.Fatalf("same client did not recover at %s: %v", address, err)
+		case <-ticker.C:
+		}
 	}
 }
 
