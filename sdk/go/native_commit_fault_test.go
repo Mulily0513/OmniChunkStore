@@ -23,25 +23,43 @@ import (
 
 type dropCommitACKBackend struct {
 	transport.Backend
-	first   atomic.Uint64
-	commits atomic.Int32
-	armDir  string
-	dropped chan string
+	operation datapb.NativeChunkRequest_Operation
+	first     atomic.Uint64
+	commits   atomic.Int32
+	armDir    string
+	dropped   chan string
 }
 
 func (backend *dropCommitACKBackend) PreparePayload(data []byte) transport.PreparedPayload {
 	if native, ok := backend.Backend.(interface {
 		PreparePayload([]byte) transport.PreparedPayload
 	}); ok {
-		return native.PreparePayload(data)
+		payload := native.PreparePayload(data)
+		if payload != nil {
+			return &dropACKPayload{PreparedPayload: payload, fault: backend}
+		}
 	}
 	return nil
 }
 
 func (backend *dropCommitACKBackend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
-	err := backend.Backend.CallProto(ctx, address, service, method, request, response)
+	return backend.observeACK(address, request, response,
+		backend.Backend.CallProto(ctx, address, service, method, request, response))
+}
+
+type dropACKPayload struct {
+	transport.PreparedPayload
+	fault *dropCommitACKBackend
+}
+
+func (payload *dropACKPayload) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
+	return payload.fault.observeACK(address, request, response,
+		payload.PreparedPayload.CallProto(ctx, address, service, method, request, response))
+}
+
+func (backend *dropCommitACKBackend) observeACK(address string, request, response proto.Message, err error) error {
 	command, ok := request.(*datapb.NativeChunkRequest)
-	if !ok || command.GetOperation() != datapb.NativeChunkRequest_OWNED_COMMIT || command.GetChunkId() != backend.first.Load() {
+	if !ok || command.GetOperation() != backend.operation || command.GetChunkId() != backend.first.Load() {
 		return err
 	}
 	if backend.armDir != "" && errors.Is(err, context.DeadlineExceeded) {
@@ -55,7 +73,7 @@ func (backend *dropCommitACKBackend) CallProto(ctx context.Context, address, ser
 	if ok && reply.GetState() == 0 && backend.commits.Add(1) == 1 && backend.armDir == "" {
 		backend.dropped <- address
 		reply.Reset()
-		return &transport.UnknownOutcomeError{Cause: errors.New("injected loss of successful OWNED_COMMIT response")}
+		return &transport.UnknownOutcomeError{Cause: errors.New("injected loss of a successful durable write response")}
 	}
 	return nil
 }
@@ -75,12 +93,23 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 	if os.Getenv("OMNISTORE_QUORUM_TEST_DROP_COMMIT_ACK") != "1" {
 		t.Skip("requires an isolated RDMA Immutable 3/2 cluster")
 	}
+	testLiveLostRDMAWriteACK(t, 2, datapb.NativeChunkRequest_OWNED_COMMIT, os.Getenv("OMNISTORE_QUORUM_TEST_COMMIT_ACK_MARKERS"))
+}
+
+func TestLiveRequiredReplicaLostRDMAWriteACK(t *testing.T) {
+	if os.Getenv("OMNISTORE_REQUIRED_TEST_DROP_WRITE_ACK") != "1" {
+		t.Skip("requires an isolated RDMA Immutable 3/3 cluster")
+	}
+	testLiveLostRDMAWriteACK(t, 3, datapb.NativeChunkRequest_OWNED_PUT, "")
+}
+
+func testLiveLostRDMAWriteACK(t *testing.T, writeAcks int, operation datapb.NativeChunkRequest_Operation, armDir string) {
+	t.Helper()
 	monitor := os.Getenv("OMNISTORE_IMMUTABLE_TEST_MONITOR")
 	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_IMMUTABLE_TEST_POOL"), 10, 64)
 	if monitor == "" || err != nil || pool == 0 || liveHeavyweightTransport() != "rdma" {
-		t.Fatal("requires an isolated RDMA monitor and 3/2 pool ID")
+		t.Fatalf("requires an isolated RDMA monitor and Replication(3,%d) pool ID", writeAcks)
 	}
-	armDir := os.Getenv("OMNISTORE_QUORUM_TEST_COMMIT_ACK_MARKERS")
 	for retries, name := range []string{"no-retry", "fresh-id-retry"} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
@@ -98,17 +127,20 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			fault := &dropCommitACKBackend{Backend: rdma, dropped: make(chan string, 3), armDir: armDir}
+			fault := &dropCommitACKBackend{Backend: rdma, operation: operation, dropped: make(chan string, 3), armDir: armDir}
 			sdk.base.transport = transport.NewDataRPC(nil, fault)
 			payload := []byte("durable quorum payload with one lost COMMIT response")
+			if operation == datapb.NativeChunkRequest_OWNED_PUT {
+				payload = bytes.Repeat([]byte("durable payload with one lost response"), 32768)
+			}
 			var attempts []NativeWriteAttempt
 			ref, err := sdk.PutChunkWithIntent(ctx, pool, payload, func(ctx context.Context, attempt NativeWriteAttempt) error {
 				targets, err := sdk.place(ctx, attempt.Ref, "native_put")
 				if err != nil {
 					return err
 				}
-				if len(targets) != 3 || targets[0].ImmutableCopies != 3 || targets[0].ImmutableWriteAcks != 2 || targets[0].Erasure.Supported() {
-					t.Fatal("the fault test requires Immutable Replication(3,2)")
+				if len(targets) != 3 || targets[0].ImmutableCopies != 3 || int(targets[0].ImmutableWriteAcks) != writeAcks || targets[0].Erasure.Supported() {
+					t.Fatalf("the fault test requires Immutable Replication(3,%d)", writeAcks)
 				}
 				for _, target := range targets {
 					request := immutable.NativeRequest(target, uint64(attempt.Ref.ChunkID), datapb.NativeChunkRequest_STAT)
@@ -133,12 +165,12 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 				attempts = append(attempts, attempt)
 				return fault.arm(attempt)
 			})
-			expectedReplies := int32(2)
+			expectedReplies := int32(writeAcks)
 			if armDir != "" {
 				expectedReplies = 1
 			}
 			if len(attempts) != retries+1 || fault.commits.Load() != expectedReplies || len(fault.dropped) != 1 {
-				t.Fatalf("expected %d COMMIT replies, one lost ACK and %d intents: replies=%d lost=%d intents=%d write=%v",
+				t.Fatalf("expected %d durable replies, one lost ACK and %d intents: replies=%d lost=%d intents=%d write=%v",
 					expectedReplies, retries+1, fault.commits.Load(), len(fault.dropped), len(attempts), err)
 			}
 			first := attempts[0]
@@ -181,7 +213,7 @@ func TestLiveQuorumLostRDMACommitACK(t *testing.T) {
 					t.Fatal("could not resolve the OSD whose ACK was suppressed")
 				}
 			default:
-				t.Fatal("no successful COMMIT ACK was suppressed")
+				t.Fatal("no successful write ACK was suppressed")
 			}
 			for repeat := 0; repeat < 2; repeat++ {
 				if err := sdk.ReclaimChunkAttempt(ctx, first); err != nil {

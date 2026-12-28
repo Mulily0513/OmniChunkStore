@@ -44,4 +44,9 @@ start_osd 0 write-interrupt-restart
 touch "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS/peer-restarted"
 wait "$sdk_pid"
 grep -E '^--- PASS: TestLiveRDMAWriteInterruptedByOSDExit \(' "$log"
+ack_log=/lab/rdma-write-ack-loss.log
+OMNISTORE_REQUIRED_TEST_DROP_WRITE_ACK=1 \
+    /lab/bin/replica-contents-test -test.v -test.run '^TestLiveRequiredReplicaLostRDMAWriteACK$' \
+    -test.timeout 90s | tee "$ack_log"
+grep -E '^--- PASS: TestLiveRequiredReplicaLostRDMAWriteACK \(' "$ack_log"
 echo RDMA_WRITE_INTERRUPT_PASS

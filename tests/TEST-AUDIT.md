@@ -46,7 +46,10 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | OSD pause and resume under load | Mutable: 27,419 validated operations, 868 started while paused, no mismatches | Immutable: 1,620 validated operations, 4 started while paused, no mismatches |
 | RDMA request/lease lifecycle | Not applicable | Deadline/resume (0.36 s), Close while paused (2.83 s), and prepared payload cancellation (2.13 s) passed |
 | Interrupted Immutable write with two durable replicas | Not applicable | Deterministic barrier test passed (16.52 s): kill paused third OSD, require unknown outcome with no ref, restart same disk, retry with new ID, reclaim abandoned attempt |
-| ENOSPC, LocalStore recovery and Monitor failover | Moved to full Robustness | No equivalent guest fixture yet |
+| Immutable 3/3 durable response discarded at the SDK transport boundary | Not run | Passed (0.32 s): Unknown Outcome without a reference, fresh-ID retry, direct read of the replica whose reply was discarded, fenced reclaim |
+| ENOSPC after durable writes | Real `ENOSPC` recorded by the OSD; all 252 acknowledged chunks and a tombstone survived same-volume crash/restart | No equivalent guest fixture yet |
+| LocalStore failure and reopen | Passed on real io_uring with two reactors; optional OCF branch not run | No equivalent guest fixture yet |
+| Monitor config leader failover | Passed on three Monitors: successor preserved committed values and accepted a new revision | No equivalent guest fixture yet |
 
 Results above are from individual WSL runs, not a single green final matrix.
 The RDMA path validates Soft-RoCE, VFIO and SPDK against virtual PCIe NVMe, not
@@ -61,7 +64,8 @@ The TCP Node Launcher subsequently passed with source-equivalent test binaries
 and real io_uring. A clean offline build using the pinned dependency sources
 passed all 23 C++ unit cases, Go units, Protocol Check and the LocalStore smoke
 and recovery fixtures. For hosted status, see the
-[first run of the redesigned workflow](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52246898107).
+[successful five-job push run at `dce21dbd`](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52246898107).
+That run selected Robustness `smoke`, not the full Nightly matrix.
 
 The Immutable oracle checks Placement and each target OSD independently through
 replica RPC, not SDK fallback. Mutable smoke checks Raft leader/term and client
@@ -70,6 +74,7 @@ prove arbitrary concurrent overwrite histories. Workload tests validate history
 and explicitly require traffic during the observed outage. The phase view omits
 payload bytes; raw history remains available to replay the validator.
 
-Remaining coverage includes deterministic client exit and ACK-loss injection,
-delete/repair race and device faults in the guest, and broader QP/slot exhaustion.
+Remaining coverage includes deterministic client exit, server-side ACK suppression
+for 3/3 writes, delete/repair races, guest device faults, and broader QP/slot
+exhaustion. The 3/3 test discards a real reply after receive, not before SEND.
 The existing isolated RDMA fault fixtures are not removed or counted as CI passes.
