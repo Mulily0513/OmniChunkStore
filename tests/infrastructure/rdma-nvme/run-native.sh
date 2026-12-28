@@ -86,7 +86,7 @@ test -x "$work_dir/payload/bin/native-sdk-test"
 if [[ "$pool_mode" == immutable && "$scenario" != workload ]]; then
     test -x "$work_dir/payload/bin/replica-contents-test"
 fi
-install -m 644 "$lab"/{prepare-guest,cluster,with-cluster}.sh "$work_dir/payload/"
+install -m 644 "$lab"/{prepare-guest,cluster,integration}.sh "$work_dir/payload/"
 if [[ -n "$scenario" ]]; then
     install -m 644 "$repo/tests/robustness/"{replica-smoke-nvme,mutable/leader-failover-scenario,immutable/required-replica-scenario}.sh "$work_dir/payload/"
     if [[ "$scenario" == disk-corruption ]]; then
@@ -165,19 +165,12 @@ fi
     printf '#!/usr/bin/env bash\nset -euo pipefail\nexport OMNISTORE_NVME_POOL_MODE=%s\n' "$pool_mode"
     printf 'export OMNISTORE_NVME_TEST_NAME=%s\n' "$test_name"
     cat <<'GUEST'
-bash /lab/with-cluster.sh bash -ec '
-    export OMNISTORE_E2E_MONITORS=127.0.0.1:3333 OMNISTORE_E2E_DATA_TRANSPORT=rdma
-    export OMNISTORE_GO_SDK_E2E=1 OMNISTORE_E2E_POOL_ID="$(cat /lab/pool-id)"
-    export OMNISTORE_NATIVE_E2E_POOL_ID="$OMNISTORE_E2E_POOL_ID"
-    export OMNISTORE_NATIVE_E2E_REFERENCES=/lab/native-refs.json OMNISTORE_E2E_REQUIRE_SPLIT=1
-    /lab/bin/native-sdk-test -test.v -test.run "^$OMNISTORE_NVME_TEST_NAME$" -test.timeout 150s
-    if [[ "$OMNISTORE_NVME_POOL_MODE" == immutable ]]; then
-        /lab/bin/replica-contents-test -test.v -test.run "^TestLiveImmutableReplicaContents$" -test.timeout 45s
-    fi
-'
+source /lab/prepare-guest.sh
+bash /lab/cluster.sh integration
 GUEST
 } >"$work_dir/payload/guest.sh"
-bash "$lab/run.sh" "$work_dir"
+OMNISTORE_NVME_GUEST_CPUS=6 bash "$lab/run.sh" "$work_dir"
+grep -xF RDMA_NVME_CLEAN_REOPEN_PASS "$work_dir/guest-results.log"
 grep -E -- "^--- PASS: $test_name \\(" "$work_dir/guest-results.log"
 if [[ "$pool_mode" == immutable ]]; then
     grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$work_dir/guest-results.log"

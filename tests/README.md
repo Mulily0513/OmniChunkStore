@@ -99,6 +99,9 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
+RDMA Integration 使用 6 个 guest vCPU，每个 OSD 两个 Shard；两个 PG 分属不同 Shard。
+正常关闭后在原盘、原端点重开，再验证 Mutable 数据和 Immutable 逐副本数据及删除状态。
+该场景不注入异常；Robustness 的 guest 仍使用 4 个 vCPU。
 
 ```bash
 make unit SUITE=localstore

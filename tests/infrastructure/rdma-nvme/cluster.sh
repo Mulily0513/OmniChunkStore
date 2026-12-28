@@ -3,6 +3,8 @@ set -euo pipefail
 cd /lab
 ulimit -c 0
 pool_mode=${OMNISTORE_NVME_POOL_MODE:-immutable}
+shards=1
+if [[ ${1:-} == integration ]]; then shards=2; fi
 case "$pool_mode" in
     mutable) pool_mode_id=0 ;;
     immutable) pool_mode_id=1 ;;
@@ -37,21 +39,23 @@ start_osd() {
     local node=$1 phase=$2 bdf log
     bdf=$(cat "osd-$node/disk")
     log="osd-$node-$phase.log"
-    OMNISTORE_CORE_ID="$node" /lab/bin/chunkserver -A "$bdf" --iova-mode pa -C "/lab/osd-$node.json" -N 0 >"$log" 2>&1 &
+    OMNISTORE_CORE_ID="$((node * shards))" /lab/bin/chunkserver -A "$bdf" --iova-mode pa -C "/lab/osd-$node.json" -N 0 >"$log" 2>&1 &
     osd_pids[$node]=$!
     for attempt in {1..40}; do
         grep -q 'is booted' "$log" && break
         if ! kill -0 "${osd_pids[$node]}"; then tail -40 "$log"; return 1; fi
         sleep 1
     done
-    grep -F 'Started RDMA RPC server' "$log"
+    for ((shard=0; shard<shards; shard++)); do
+        grep -F "Started RDMA RPC server on shard $shard," "$log" || return 1
+    done
     if grep -Fq 'Started TCP RPC server' "$log"; then return 1; fi
     grep -q 'is booted' "$log"
 }
 
 for node in 0 1 2; do
     bdf=$(cat "osd-$node/disk")
-    if ! OMNISTORE_CORE_ID="$node" /lab/bin/chunkserver -A "$bdf" --iova-mode pa -C "/lab/osd-$node.json" --mkfs -S 1 -N 0 >"mkfs-$node.log" 2>&1; then
+    if ! OMNISTORE_CORE_ID="$((node * shards))" /lab/bin/chunkserver -A "$bdf" --iova-mode pa -C "/lab/osd-$node.json" --mkfs -S "$shards" -N 0 >"mkfs-$node.log" 2>&1; then
         tail -40 "mkfs-$node.log"
         exit 1
     fi
@@ -90,7 +94,7 @@ wait_for_pool
 jq -er '.pools | keys[0]' pg.json >/lab/pool-id.tmp
 mv /lab/pool-id.tmp /lab/pool-id
 case "${1:-}" in
-    '') wait "$monitor_pid" ;;
+    integration) source /lab/integration.sh ;;
     replica-smoke) source /lab/replica-smoke-nvme.sh ;;
     rdma-lifecycle) source /lab/rdma-lifecycle.sh ;;
     write-interrupt) source /lab/rdma-write-interrupt.sh ;;

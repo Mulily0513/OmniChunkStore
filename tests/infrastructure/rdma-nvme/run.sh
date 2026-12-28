@@ -3,6 +3,8 @@ set -euo pipefail
 
 work_dir="${1:?usage: run.sh WORK_DIR [1G|8G]}"
 disk_size=${2:-8G}
+guest_cpus=${OMNISTORE_NVME_GUEST_CPUS:-4}
+[[ "$guest_cpus" == 4 || "$guest_cpus" == 6 ]]
 [[ $# -le 2 && -s "$work_dir/payload/guest.sh" ]]
 case "$disk_size" in
     1G|8G) ;;
@@ -79,7 +81,7 @@ printf 'instance-id: omnistore-rdma-nvme\nlocal-hostname: omnistore-rdma-nvme\n'
 cloud-localds seed.img user-data meta-data
 qemu_status=0
 "${qemu_prefix[@]}" timeout 1000 qemu-system-x86_64 \
-  -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
+  -machine pc,accel=kvm -cpu host -smp "$guest_cpus" -m 8192 -display none -serial stdio \
   -serial file:guest-artifacts.b64 \
   -drive file=guest.qcow2,if=virtio,format=qcow2 \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
