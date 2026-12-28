@@ -10,11 +10,11 @@ esac
 scenario=${2:-}
 fault=${3:-}
 case "$scenario:$fault" in
-    :|replica-smoke:|rdma-lifecycle:|write-interrupt:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
+    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
     *) echo "unsupported RDMA lab combination: $pool_mode:$scenario" >&2; exit 2 ;;
 esac
-if [[ "$scenario" == rdma-lifecycle && "$pool_mode" != mutable ]]; then
-    echo 'RDMA transport lifecycle uses the Mutable probe fixture' >&2
+if [[ ( "$scenario" == rdma-lifecycle || "$scenario" == majority-loss ) && "$pool_mode" != mutable ]]; then
+    echo "$scenario uses the Mutable probe fixture" >&2
     exit 2
 fi
 if [[ "$scenario" == write-interrupt && "$pool_mode" != immutable ]]; then
@@ -96,6 +96,9 @@ if [[ -n "$scenario" ]]; then
     {
         printf '#!/usr/bin/env bash\nset -euo pipefail\nexport OMNISTORE_NVME_POOL_MODE=%s\n' "$pool_mode"
         printf 'export OMNISTORE_ROBUSTNESS_GUEST_FAULT=%s\n' "$fault"
+        if [[ "$scenario" == majority-loss ]]; then
+            printf 'export OMNISTORE_TEST_MUTABLE_MAJORITY_LOSS=1\n'
+        fi
         duration=${OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION:-90s}
         [[ "$duration" =~ ^[0-9]+(ms|s|m)$ ]]
         printf 'export OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION=%s\n' "$duration"

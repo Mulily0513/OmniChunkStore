@@ -16,9 +16,9 @@ on:
         options: [smoke, full]
         default: smoke
       fault:
-        description: 'network-isolate: tcp-uring; rdma-lifecycle: RDMA Mutable; write-interrupt: RDMA Immutable'
+        description: 'Backend and pool constraints: see tests/README.md'
         type: choice
-        options: [all, replica-smoke, process-kill, process-stop, pause-resume, storage-restart, network-isolate, rdma-lifecycle, write-interrupt]
+        options: [all, replica-smoke, process-kill, process-stop, pause-resume, storage-restart, network-isolate, rdma-lifecycle, write-interrupt, majority-loss, capacity, localstore-recovery]
         default: all
   push:
     branches: [main, master]

@@ -19,7 +19,7 @@ func TestNodeLauncherPersistence(t *testing.T) {
 	if phase == "" {
 		t.Skip("run the node launcher integration script")
 	}
-	if phase != "write" && phase != "read" {
+	if phase != "write" && phase != "read" && phase != "no-majority" {
 		t.Fatalf("unexpected persistence test phase %q", phase)
 	}
 	pool, err := strconv.ParseUint(os.Getenv("OMNISTORE_NODE_TEST_POOL"), 10, 64)
@@ -40,6 +40,18 @@ func TestNodeLauncherPersistence(t *testing.T) {
 	defer client.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+
+	if phase == "no-majority" {
+		ref := omnistore.ChunkRef{PoolID: pool, ChunkID: "no-majority-" + time.Now().Format("20060102150405.000000000")}
+		probe, stop := context.WithTimeout(ctx, 5*time.Second)
+		defer stop()
+		written, err := client.WriteAt(probe, ref, 0, bytes.Repeat([]byte{0x7e}, 4096))
+		if err == nil || written != 0 {
+			t.Fatalf("write without a majority acknowledged %d bytes: %v", written, err)
+		}
+		t.Logf("write without majority was not acknowledged: %v", err)
+		return
+	}
 
 	for _, chunkID := range []string{"route-b", "route-a"} {
 		ref := omnistore.ChunkRef{PoolID: pool, ChunkID: chunkID}

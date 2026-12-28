@@ -40,6 +40,7 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | Healthy Mutable SDK I/O and concurrent overwrite | SDK passed (0.08 s as the post-recovery probe) | SDK passed (0.38 s), including disjoint and overlapping writers with an independent final-state oracle |
 | Healthy Immutable Write Once / size / lease / intent / reclaim | SDK passed (0.13 s); independent target verification passed (0.02 s) | SDK passed (1.56 s); independent target verification passed (0.12 s) |
 | Mutable Leader SIGKILL and restart | Smoke passed (97.97 s end-to-end), including new leader/term and new I/O after recovery | Passed: different leader and higher term, committed bytes during outage and after restart, then new I/O |
+| Mutable majority loss | Passed: both leaders killed, write not acknowledged, original data recovered and new I/O succeeds after same-volume restart | Passed with the same scenario and assertions on emulated NVMe |
 | Immutable required replica unavailable and all-OSD restart | Smoke passed, including independent reads of all three replicas and tombstone checks before/after recovery | Passed: missing required replica rejects new Put success; all three independent replicas verify 4 MiB payload and tombstone before/after same-disk restart |
 | Concurrent traffic through process fault | Compose process kill/stop/restart and network disconnect | Process kill passed: 23,044 Mutable / 1,478 Immutable validated operations; zero mismatches, acknowledged writes before and after outage |
 | OSD pause and resume under load | Mutable: 27,419 validated operations, 868 started while paused, no mismatches | Immutable: 1,620 validated operations, 4 started while paused, no mismatches |
@@ -57,8 +58,9 @@ Abseil headers and libraries. The initial TCP Mutable smoke used 30–60 s Raft
 elections with a 30 s observation window; the fixture now uses the same default
 Raft timers as the guest, without changing the assertion or deadline.
 The TCP Node Launcher subsequently passed with source-equivalent test binaries
-and real io_uring; LocalStore still requires the separate C++ build. Go unit
-tests and Protocol Check passed locally. For hosted status, see the
+and real io_uring. A clean offline build using the pinned dependency sources
+passed all 23 C++ unit cases, Go units, Protocol Check and the LocalStore smoke
+and recovery fixtures. For hosted status, see the
 [first run of the redesigned workflow](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52246898107).
 
 The Immutable oracle checks Placement and each target OSD independently through

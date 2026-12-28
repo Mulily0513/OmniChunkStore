@@ -33,6 +33,7 @@ func capacityClient(t *testing.T, phase string) (omnistore.NativeClient, context
 	}
 	t.Logf("connections-per-osd=%d (0=SDK default)", connections)
 	client, err := omnistore.NewNative(omnistore.Config{
+		DataTransport: os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		Monitors: immutableMonitors(), DialTimeout: 2 * time.Second,
 		RequestTimeout: 2 * time.Second, MaxRetries: 0,
 		ConnectionsPerOSD: connections,

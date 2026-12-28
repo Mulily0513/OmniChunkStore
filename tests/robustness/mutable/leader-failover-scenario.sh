@@ -24,7 +24,18 @@ run_leader_failover_scenario() {
         return 1
     fi
     OMNISTORE_NODE_TEST_PHASE=read run_case TestNodeLauncherPersistence degraded
-    restart_replicas "$leader"
+    if [[ "${OMNISTORE_TEST_MUTABLE_MAJORITY_LOSS:-0}" == 1 ]]; then
+        local replacement
+        replacement=$(jq -er --arg pool "$pool_id" '
+            .pgs[$pool].pi[] | select((.pgid // 0) == 0) | .observed_leader_id
+        ' "$after")
+        echo "[robustness] kill replacement OSD $replacement while OSD $leader remains down"
+        kill_replicas "$replacement"
+        OMNISTORE_NODE_TEST_PHASE=no-majority run_case TestNodeLauncherPersistence no-majority
+        restart_replicas "$leader" "$replacement"
+    else
+        restart_replicas "$leader"
+    fi
     OMNISTORE_NODE_TEST_PHASE=read run_case TestNodeLauncherPersistence recovered
     run_case TestDockerClusterGoSDK post-recovery
     echo MUTABLE_LEADER_FAILOVER_PASS
