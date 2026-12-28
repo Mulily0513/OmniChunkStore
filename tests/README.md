@@ -101,6 +101,8 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
 双后端的 SDK Integration 默认使用三个 OSD、每 OSD 两个 Shard、每池八个 PG 和三副本。
+TCP 优先为各 OSD 选不重叠的核组；在四 vCPU runner 上，不同容器可复用核组，
+每个 OSD 内的 Shard 仍各占一个独立的核，不缩减拓扑。
 RDMA guest 默认使用六个 vCPU。拓扑断言读取实际 PG/OSD Map，核对各 Shard 至少管理两个 PG、
 各 PG 均可用且拥有正确的副本和后端端点。Mutable 使用 12 GiB 逻辑测试盘，容纳每 PG 的
 1 GiB Raft 日志 Blob 及存储元数据；TCP 文件创建为稀疏文件。
