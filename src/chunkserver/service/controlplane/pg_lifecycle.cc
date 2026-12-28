@@ -3,7 +3,6 @@
 #include "error.h"
 #include "pg/blob_recovery.h"
 #include "pg/blob_types.h"
-#include "pg/immutable/pg.h"
 #include "pg/mutable_runtime.h"
 #include "spdk/env.h"
 #include "spdk/log.h"

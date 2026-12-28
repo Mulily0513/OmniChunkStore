@@ -14,9 +14,16 @@
 #include "localstore/core/blob_types.h"
 
 #include <optional>
+#include <string>
+#include <string_view>
 
 namespace pg {
 inline constexpr auto native_object_namespace_suffix = ".native";
+}
+
+namespace immutable {
+inline constexpr std::string_view staging_epoch_prefix = ".epoch.";
+std::string partition_name(uint64_t pool, uint64_t id, uint64_t staging_epoch = 0);
 }
 
 #pragma GCC diagnostic push

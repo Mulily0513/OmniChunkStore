@@ -20,13 +20,13 @@ start_test_cluster() {
     # Start OSDs one by one so each fresh OSD can format its local store,
     # register its UUID with Monitor, receive its logical OSD ID, and become
     # up/in before the next OSD is introduced.
-    run_logged start-osd-1 "${compose_with_profile[@]}" up -d omnistore-osd-1
+    run_logged start-osd-1 "${compose_with_profile[@]}" up -d --no-deps omnistore-osd-1
     run_logged wait-for-osd-1 wait_for_osd_ready 1
 
-    run_logged start-osd-2 "${compose_with_profile[@]}" up -d omnistore-osd-2
+    run_logged start-osd-2 "${compose_with_profile[@]}" up -d --no-deps omnistore-osd-2
     run_logged wait-for-osd-2 wait_for_osd_ready 1 2
 
-    run_logged start-osd-3 "${compose_with_profile[@]}" up -d omnistore-osd-3
+    run_logged start-osd-3 "${compose_with_profile[@]}" up -d --no-deps omnistore-osd-3
     run_logged wait-for-osd-ready wait_for_osd_ready 1 2 3
 
     verify_osd_disk_size

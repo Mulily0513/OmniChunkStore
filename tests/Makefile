@@ -62,7 +62,7 @@ integration:
 	run_suite() { \
 	    case "$$1" in \
 	        omnistore) ./integration/omnistore/run.sh ;; \
-            rdma-nvme) bash ./integration/omnistore/run-nvme.sh ;;
+            rdma-nvme) bash ./integration/omnistore/run-nvme.sh ;; \
 	        node-launcher|localstore-spdk) \
 	            if [[ -z "$${build_status+x}" ]]; then \
 	                build_status=0; build_project || build_status=$$?; \

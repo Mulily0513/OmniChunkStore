@@ -25,7 +25,6 @@ inline constexpr uint32_t sealed_config_bit = 1U << 31;
 inline constexpr uint32_t staging_config_bit = 1U << 30;
 inline constexpr uint32_t activated_config_bit = 1U << 29;
 inline constexpr uint32_t config_state_bits = sealed_config_bit | staging_config_bit | activated_config_bit;
-inline constexpr std::string_view staging_epoch_prefix = ".epoch.";
 inline constexpr uint32_t native_record_format = 3;
 inline constexpr uint32_t quorum_record_format = 4;
 inline constexpr uint32_t erasure_record_format = 5;
@@ -37,7 +36,6 @@ inline constexpr size_t attempt_id_size = 16;
 inline constexpr size_t reclaim_key_size = sizeof(ChunkID) + attempt_id_size;
 
 bool valid_config(const osd::immutable_config&, int node);
-std::string partition_name(uint64_t pool, uint64_t id, uint64_t staging_epoch = 0);
 int validate_native_record(const osd::immutable_record&, uint64_t epoch, ChunkID id, uint32_t format);
 int decode_native_record(std::string_view data, uint64_t epoch, ChunkID id, osd::immutable_record*,
                          uint32_t format = native_record_format);
