@@ -20,6 +20,7 @@ func main() {
 	poolMode := flag.String("pool-mode", "mutable", "mutable or immutable pool contract")
 	monitorsValue := flag.String("monitors", "omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333", "comma-separated Monitor gRPC addresses")
 	poolID := flag.Uint64("pool-id", 1, "OmniStore pool ID")
+	transport := flag.String("transport", "tcp", "required data transport: tcp or rdma")
 	duration := flag.Duration("duration", 90*time.Second, "workload duration")
 	workers := flag.Int("workers", 4, "number of independent object workers")
 	interval := flag.Duration("interval", 10*time.Millisecond, "minimum delay between worker steps")
@@ -30,6 +31,9 @@ func main() {
 	flag.Parse()
 	if *poolMode != "mutable" && *poolMode != "immutable" {
 		fatal(fmt.Errorf("unknown pool mode %q", *poolMode))
+	}
+	if *transport != "tcp" && *transport != "rdma" {
+		fatal(fmt.Errorf("unknown or non-strict transport %q", *transport))
 	}
 	if *poolID == 0 || *requestTimeout <= 0 || *maxRetries < 0 {
 		fatal(fmt.Errorf("pool ID and timeout must be positive; retries cannot be negative"))
@@ -52,7 +56,7 @@ func main() {
 		if err := runWorkload(context.Background(), workloadConfig{
 			PoolMode: *poolMode, Monitors: monitors, PoolID: *poolID, Duration: *duration,
 			Workers: *workers, Interval: *interval, RequestTimeout: *requestTimeout, MaxRetries: *maxRetries,
-			ConnectionsPerOSD: *connections,
+			ConnectionsPerOSD: *connections, DataTransport: *transport,
 		}, *historyPath); err != nil {
 			fatal(err)
 		}
@@ -62,7 +66,7 @@ func main() {
 			fatal(err)
 		}
 		config := omnistore.Config{
-			Monitors: monitors, DialTimeout: 2 * time.Second,
+			Monitors: monitors, DataTransport: *transport, DialTimeout: 2 * time.Second,
 			RequestTimeout: *requestTimeout, MaxRetries: *maxRetries,
 			ConnectionsPerOSD: *connections,
 		}

@@ -18,6 +18,7 @@ type workloadConfig struct {
 	PoolMode          string
 	Monitors          []string
 	PoolID            uint64
+	DataTransport     string
 	Duration          time.Duration
 	Workers           int
 	Interval          time.Duration
@@ -33,7 +34,7 @@ func runWorkload(ctx context.Context, cfg workloadConfig, historyPath string) er
 	}
 	defer recorder.Close()
 	config := omnistore.Config{
-		Monitors: cfg.Monitors, DialTimeout: 2 * time.Second,
+		Monitors: cfg.Monitors, DataTransport: cfg.DataTransport, DialTimeout: 2 * time.Second,
 		RequestTimeout: cfg.RequestTimeout, MaxRetries: cfg.MaxRetries,
 		ConnectionsPerOSD: cfg.ConnectionsPerOSD,
 	}

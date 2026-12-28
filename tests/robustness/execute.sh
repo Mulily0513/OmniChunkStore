@@ -62,7 +62,7 @@ run_client_go() {
     "${compose[@]}" run --rm -T --no-deps -e GOMODCACHE=/go/pkg/mod \
         --entrypoint bash "$client_service" -lc \
         'cd /workspace/OmniChunkStore/tests/robustness && go run ./traffic "$@"' \
-        robustness "-mode=$mode" "-pool-mode=$pool_mode" "-pool-id=1" \
+        robustness "-mode=$mode" "-pool-mode=$pool_mode" "-pool-id=1" -transport=tcp \
         "-connections-per-osd=${OMNISTORE_SDK_CONNECTIONS_PER_OSD:-0}" \
         "-monitors=$monitors" "-history=$container_history" "$@"
 }
