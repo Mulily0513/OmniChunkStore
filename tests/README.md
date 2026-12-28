@@ -85,6 +85,7 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 `capacity` 支持两种后端的 Immutable 池，`localstore-recovery` 仅限 TCP Immutable。
 `SUITE=all` 选择适用池，但后端专属故障需要显式选择相应 `BACKEND`。
 容量用例使用独立的 1 GiB 测试盘，要求 OSD 记录真实 ENOSPC，随后在原盘上重启并校验已确认写入。
+`monitor-failover` 仅限 `BACKEND=tcp-uring`，验证三 Monitor 控制面，不计作数据面或 SPDK 验证。
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
@@ -102,9 +103,23 @@ make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=write-interrupt
 make robustness SUITE=immutable BACKEND=rdma-nvme FAULT=pause-resume
 make robustness SUITE=mutable FAULT=majority-loss
 make robustness SUITE=immutable BACKEND=all FAULT=capacity
+make robustness BACKEND=tcp-uring FAULT=monitor-failover
 make performance SUITE=immutable
 ```
 
+
+RDMA 服务端 ACK 注入是独立实验模式。先用同一版本的正常 NVMe 测试生成专用 payload，
+再在隔离源码副本应用 `tests/robustness/fault/rdma-commit-ack-drop.patch` 并重编 ChunkServer。
+只替换该测试 payload 的 `bin/chunkserver`，不得部署或发布注入版本。使用以下命令；
+它会拒绝普通二进制，并比对服务端丢弃记录和实际读回的 ChunkID/OSD：
+
+```bash
+OMNISTORE_NVME_SERVER_ACK_FAILPOINT=1 OMNISTORE_NVME_WORK_DIR=/path/to/dedicated-lab \
+  make robustness BACKEND=rdma-nvme SUITE=immutable FAULT=write-interrupt
+```
+
+服务端日志标识为 `TEST_OMNI_RDMA_DROP_WRITE_ACK`，同时用于实验的 3/2 COMMIT 与
+3/3 PUT。未指定实验模式时，`write-interrupt` 使用普通构建，在 SDK 接收边界丢弃响应。
 故障恢复的契约与参数见 [robustness/README.md](robustness/README.md)。
 
 JuiceFS 的 FUSE、Gateway、适配器和基准测试使用 [JuiceFS 入口](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)，复用本仓库的集群环境。覆盖范围和迁移验证见 [迁移清单](OWNERSHIP-MIGRATION.md)。

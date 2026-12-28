@@ -76,7 +76,10 @@ elif [[ "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
     isolated_ip="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$isolated_network\").IPAddress}}" "$isolated_container")"
     docker network disconnect "$isolated_network" "$isolated_container"
 else
-    "${compose[@]}" stop "$leader"
+    killed_container=$("${compose[@]}" ps -q "$leader")
+    test -n "$killed_container"
+    "${compose[@]}" kill -s SIGKILL "$leader"
+    test "$(docker inspect -f '{{.State.Running}} {{.State.ExitCode}}' "$killed_container")" = 'false 137'
 fi
 remaining=()
 for node in "${nodes[@]}"; do
@@ -106,8 +109,11 @@ if [[ -n "${paused_leader:-}" ]]; then
     paused_leader=
 elif [[ -n "${isolated_container:-}" ]]; then
     reconnect_leader
+else
+    "${compose[@]}" start "$leader"
+    test "$("${compose[@]}" ps -q "$leader")" = "$killed_container"
 fi
-if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEADER:-0}" == 1 ]]; then
+verify_rejoined_quorum() {
     restored="$(find_leader "${nodes[@]}")"
     jq -e --argjson revision "$new_revision" '
         .revision == $revision and (.values | has("global/slow_io_warn_us") | not)
@@ -129,4 +135,5 @@ if [[ "${OMNISTORE_TEST_PAUSE_LEADER:-0}" == 1 || "${OMNISTORE_TEST_ISOLATE_LEAD
         .revision == $revision and .values["global/slow_io_warn_us"] == "45000"
     ' "$logs/rejoined.json" >/dev/null
     echo "CONFIG_MONITOR_REJOIN_PASS $rejoined"
-fi
+}
+verify_rejoined_quorum

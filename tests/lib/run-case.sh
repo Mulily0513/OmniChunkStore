@@ -19,7 +19,9 @@ transport=unverified
 storage=unverified
 case "$backend" in
     tcp-uring)
-        if grep -Fq 'data transport=tcp; persisted SPDK bdev type=uring on all OSDs' "$result_dir/case.log"; then
+        if [[ "$test_case" == monitor-failover ]] && grep -q '^CONFIG_MONITOR_REJOIN_PASS ' "$result_dir/case.log"; then
+            transport=tcp-grpc storage=etcd
+        elif grep -Fq 'data transport=tcp; persisted SPDK bdev type=uring on all OSDs' "$result_dir/case.log"; then
             transport=tcp storage=uring
         fi ;;
     rdma-nvme)
