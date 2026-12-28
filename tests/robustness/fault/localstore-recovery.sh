@@ -21,7 +21,7 @@ if [[ "${OMNISTORE_STARTUP_EXECUTE:-0}" != 1 ]]; then
         -e "OMNISTORE_STARTUP_OCF=${OMNISTORE_STARTUP_OCF:-0}" \
         -e "OMNISTORE_STARTUP_BINARY=${OMNISTORE_STARTUP_BINARY:-/workspace/OmniChunkStore/build/bin/chunkserver}" \
         -e "OMNISTORE_STARTUP_RESULT_DIR=/workspace/OmniChunkStore/tests/results/$project" \
-        build bash /workspace/OmniChunkStore/tests/integration/localstore/startup.sh
+        build bash /workspace/OmniChunkStore/tests/robustness/fault/localstore-recovery.sh
     exit
 fi
 

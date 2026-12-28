@@ -77,7 +77,16 @@ robustness:
 	    all|mutable|immutable) ;; \
 	    *) echo "Unknown robustness SUITE: $$SUITE" >&2; exit 2 ;; \
 	esac; \
-	run_suite() { ./robustness/run.sh "$$1"; }; \
+	run_suite() { \
+	    local status=0; \
+	    ./robustness/run.sh "$$1" || status=1; \
+	    if [[ "$$1" == immutable && -z "$${OMNISTORE_ROBUSTNESS_FAULT:-}" ]]; then \
+	        ./robustness/immutable/required-replica.sh || status=1; \
+	        ./robustness/immutable/capacity.sh || status=1; \
+	        bash ./robustness/fault/localstore-recovery.sh || status=1; \
+	    fi; \
+	    return "$$status"; \
+	}; \
 	$(run_suites); \
 	run_suites "$$SUITE" mutable immutable
 

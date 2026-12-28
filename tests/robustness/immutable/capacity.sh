@@ -3,7 +3,7 @@
 set -Eeuo pipefail
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd "$script_dir/../../../../" && pwd)"
+repo_root="$(cd "$script_dir/../../.." && pwd)"
 
 if [[ "${OMNISTORE_IMMUTABLE_CAPACITY_EXECUTE:-0}" != "1" ]]; then
     export OMNISTORE_IMMUTABLE_CAPACITY_EXECUTE=1
