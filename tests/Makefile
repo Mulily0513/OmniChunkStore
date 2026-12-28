@@ -100,14 +100,15 @@ robustness:
 
 performance:
 	@case "$$SUITE" in \
-	    all|jfs-omni|jfs-rados) ;; \
+	    all|immutable|jfs-omni|jfs-rados) ;; \
 	    *) echo "Unknown performance SUITE: $$SUITE" >&2; exit 2 ;; \
 	esac; \
 	run_suite() { \
 	    case "$$1" in \
+	        immutable) bash ./performance/immutable/run.sh ;; \
 	        jfs-omni) ./performance/juicefs/run.sh ;; \
 	        jfs-rados) ./performance/rados/run.sh ;; \
 	    esac; \
 	}; \
 	$(run_suites); \
-	run_suites "$$SUITE" jfs-omni jfs-rados
+	if [[ "$$SUITE" == all ]]; then run_suites all immutable; else run_suites "$$SUITE" immutable jfs-omni jfs-rados; fi

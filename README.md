@@ -169,7 +169,7 @@ docker compose -p omnichunkstore-juicefs-demo \
 make unit          # 协议检查、C++ 和 Go 单测
 make integration   # 全部集成测试
 make robustness    # Mutable 和 Immutable 故障恢复
-make performance   # JuiceFS Omni 和 RADOS 压测
+make performance   # OmniChunkStore 原生 Immutable SDK 压测
 ```
 
 默认运行该类别的全部套件，用 `SUITE` 单跑，例如 `make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring`。套件和环境要求见 [测试指南](tests/README.md)。

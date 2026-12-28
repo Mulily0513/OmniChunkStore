@@ -94,7 +94,7 @@ make performance
 | `unit` | `protocol`、`go`、`runtime`、`transport`、`localstore`、`pg`、`service` | 协议与模块边界检查、C++ 和 Go 单测 |
 | `integration` | `omnistore`、`node-launcher`、`localstore-spdk`、`juicefs`、`juicefs-extended` | 所列全部套件，含 JuiceFS 两套后端 |
 | `robustness` | `mutable`、`immutable` | 两个池的故障恢复，各用独立测试集群 |
-| `performance` | `jfs-omni`、`jfs-rados` | 两个后端的 JuiceFS 压测，使用同一组负载参数 |
+| `performance` | `immutable` | 原生 Immutable SDK 压测；默认启动 TCP + SPDK `io_uring` 集群 |
 
 默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `25de0a8cde8fdd133827c7ee43cd57699694e01d`，链接当前 checkout 的 SDK 和原生 RDMA 库。
 
@@ -451,8 +451,8 @@ Buffer。每次开启备读时要求恰好发出一个备读且该备读获胜�
 
 ### JuiceFS 后端对比
 
-在同一台 AMD64 主机执行 `make performance`，或用 `SUITE=jfs-omni` 和
-`SUITE=jfs-rados` 分开执行。两者固定同一 JuiceFS 提交，并依次用官方
+在 JuiceFS 仓库同一台 AMD64 主机上分别执行 `make benchmark.omnistore` 和
+`make benchmark.rados`。两者使用同一 JuiceFS 工作区，并依次用官方
 `juicefs bench` 测 FUSE、用 `juicefs objbench --storage s3` 测 Gateway。
 FUSE 与 Gateway 各自使用独立 Redis DB，按同一访问路径比较两种后端。
 
@@ -475,7 +475,7 @@ OSD 后端：TCP + SPDK io_uring 文件后端
 OMNISTORE_PERF_PG_COUNT=8 \
 OMNISTORE_PERF_THREADS=4 \
 OMNISTORE_PERF_BIG_FILE_SIZE=256M \
-  make performance
+  make benchmark.omnistore
 ```
 
 性能结果和 Compose 日志默认写入 `tests/results/`，该目录不提交 Git。
