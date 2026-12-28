@@ -80,7 +80,8 @@ integration:
 	                node-launcher) script=integration/cluster/run-node-launcher.sh ;; \
 	                localstore-spdk) script=integration/localstore/smoke.sh ;; \
 	            esac; \
-	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
+	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps \
+	                -e "OMNISTORE_NODE_TEST_SHARDS=$${OMNISTORE_NODE_TEST_SHARDS:-1}" build \
 	                bash "/workspace/OmniChunkStore/tests/$$script" ;; \
 	    esac; \
 	}; \
@@ -103,7 +104,8 @@ robustness:
 	if [[ "$$status" != 2 && "$$PROFILE" == full && "$$BACKEND" != rdma-nvme && "$$SUITE" != immutable && \
 	      -z "$${FAULT:-$${OMNISTORE_ROBUSTNESS_FAULT:-}}" ]]; then \
 	    if [[ "$${OMNISTORE_TEST_BUILD:-auto}" == 0 ]] || build_project; then \
-	        bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
+	        bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps \
+	            -e "OMNISTORE_NODE_TEST_SHARDS=$${OMNISTORE_NODE_TEST_SHARDS:-2}" build \
 	            bash /workspace/OmniChunkStore/tests/integration/cluster/run-node-launcher.sh fault || status=1; \
 	        run_monitor_failover || status=1; \
 	    else status=1; fi; \

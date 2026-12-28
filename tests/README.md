@@ -79,6 +79,9 @@ make performance
 
 Integration 和 Robustness 默认 `BACKEND=all SUITE=all`；可选择 `tcp-uring` 或
 `rdma-nvme`。Integration 只走正常生命周期，RDMA 额外验证 Native DMA Lease。
+TCP CI 的 Node Launcher 每个 OSD 启用两个 Shard，验证正常重开和端点隔离。
+本地可用 `OMNISTORE_NODE_TEST_SHARDS=2` 运行相同夹具，需要至少四个可用 CPU。
+注入过期 Shard 路由的场景只在 TCP Robustness Full 的 Launcher 故障运行中执行。
 Robustness 默认 `PROFILE=full`；`smoke` 只跑两池的副本故障与恢复。
 `FAULT` 可单独指定场景；`network-isolate` 仅限 TCP，`rdma-lifecycle` 仅限 RDMA
 Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutable，

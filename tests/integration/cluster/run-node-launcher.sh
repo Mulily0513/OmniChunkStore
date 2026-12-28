@@ -304,22 +304,23 @@ if [[ "$shards_per_osd" == 2 ]]; then
     ctl -o json pg list >"$lab/pg-map.json"
     ctl -o json osd list >"$lab/osd-map.json"
     for pg in 0 1; do
-        leader=$(jq -er --argjson pg "$pg" '
-            .pgs["1"].pi[] | select((.pgid // 0) == $pg) | .observed_leader_id
+        placement=$(jq -cer --argjson pg "$pg" '
+            .pgs["1"].pi[] | select((.pgid // 0) == $pg) | [.coreindex // 0, .osdid]
         ' "$lab/pg-map.json")
-        endpoints=$(jq -er --argjson leader "$leader" --argjson pg "$pg" '
+        endpoints=$(jq -er --argjson placement "$placement" '
             def tcp_endpoint($shard):
                 .sharded_ports[$shard | tostring].endpoints[] |
                 select(.transport == 1) | "\(.address):\(.port)";
-            .osds[] | select(.osdid == $leader) |
-            [tcp_endpoint($pg), tcp_endpoint(1-$pg)] | select(length == 2) | @tsv
+            [ .osds[] | select(.osdid as $id | $placement[1] | index($id)) |
+                [tcp_endpoint($placement[0]), tcp_endpoint(1-$placement[0])] |
+                select(length == 2) | join(",") ] | select(length == 2) | join(" ")
         ' "$lab/osd-map.json")
-        IFS=$'\t' read -r right_endpoint wrong_endpoint <<< "$endpoints"
         (cd "$repo/sdk/go" && OMNISTORE_TEST_PG="$pg" \
-            OMNISTORE_TEST_RIGHT_SHARD="$right_endpoint" \
-            OMNISTORE_TEST_WRONG_SHARD="$wrong_endpoint" \
+            OMNISTORE_TEST_SHARD_PAIRS="$endpoints" \
             go test -tags integration -run '^TestLiveShardEndpointDoesNotForward$' -count=1 -v ./internal/transport/datatcp)
     done
+fi
+if [[ "$scenario" == fault && "$shards_per_osd" == 2 ]]; then
     (cd "$repo/sdk/go" && OMNISTORE_TEST_STALE_ROUTE_MONITOR=127.0.0.1:3333 \
         go test -tags integration -run '^TestLiveMutableStaleShardRefresh$' -count=1 -v .)
 fi

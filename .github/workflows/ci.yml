@@ -96,6 +96,7 @@ jobs:
           TEST_PROFILE: ${{ github.event_name == 'schedule' && 'full' || inputs.profile || 'smoke' }}
           TEST_FAULT: ${{ inputs.fault }}
           OMNISTORE_TEST_BUILD: '0'
+          OMNISTORE_NODE_TEST_SHARDS: '2'
           OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION: ${{ github.event_name == 'schedule' && '5m' || '90s' }}
         run: |
           if [[ "$TEST_FAULT" == all ]]; then TEST_FAULT=; fi
