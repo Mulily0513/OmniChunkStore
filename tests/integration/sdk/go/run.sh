@@ -37,7 +37,7 @@ run_sdk() {
     set -euo pipefail
     cd /workspace/OmniChunkStore
     source tests/infrastructure/common/integration-topology.sh
-    ctl=(build/bin/omnistorectl --monitor "$OMNISTORE_E2E_MONITORS")
+    ctl=("$PWD/build/bin/omnistorectl" --monitor "$OMNISTORE_E2E_MONITORS")
     phase=$3
     pg_map=/test-results/integration-pg-map-$phase.json
     osd_map=/test-results/integration-osd-map-$phase.json
