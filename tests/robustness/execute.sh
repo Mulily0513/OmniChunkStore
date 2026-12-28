@@ -12,19 +12,21 @@ case "$pool_mode" in
     *) echo "[robustness] unknown pool mode: $pool_mode" >&2; exit 2 ;;
 esac
 
-compose=(docker compose -p "$OMNISTORE_COMPOSE_PROJECT" -f "$OMNISTORE_COMPOSE_FILE")
-if [[ -n "${OMNISTORE_COMPOSE_EXTRA_FILES:-}" ]]; then
-    read -r -a extra_files <<<"$OMNISTORE_COMPOSE_EXTRA_FILES"
-    for file in "${extra_files[@]}"; do
-        [[ -n "$file" ]] && compose+=( -f "$file" )
-    done
+backend=${OMNISTORE_ROBUSTNESS_BACKEND:-tcp-uring}
+if [[ "$backend" == tcp-uring ]]; then
+    compose=(docker compose -p "$OMNISTORE_COMPOSE_PROJECT" -f "$OMNISTORE_COMPOSE_FILE")
+    if [[ -n "${OMNISTORE_COMPOSE_EXTRA_FILES:-}" ]]; then
+        read -r -a extra_files <<<"$OMNISTORE_COMPOSE_EXTRA_FILES"
+        for file in "${extra_files[@]}"; do
+            [[ -n "$file" ]] && compose+=( -f "$file" )
+        done
+    fi
+    source "$script_dir/fault/process.sh"
+    source "$script_dir/fault/network.sh"
+    source "$script_dir/fault/storage.sh"
+    source "$repo_root/tests/lib/readiness.sh"
 fi
-
-source "$script_dir/fault/process.sh"
-source "$script_dir/fault/network.sh"
-source "$script_dir/fault/storage.sh"
 source "$script_dir/report/report.sh"
-source "$repo_root/tests/lib/readiness.sh"
 
 client_service="${OMNISTORE_ROBUSTNESS_CLIENT_SERVICE:-omnistore-client}"
 fault_kind="${OMNISTORE_ROBUSTNESS_FAULT:-process-kill}"
@@ -33,7 +35,7 @@ workload_duration="${OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION:-90s}"
 fault_delay="${OMNISTORE_ROBUSTNESS_FAULT_DELAY:-5}"
 traffic_ready_timeout="${OMNISTORE_ROBUSTNESS_TRAFFIC_READY_TIMEOUT:-60}"
 monitors="${OMNISTORE_ROBUSTNESS_MONITORS:-omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}"
-container_history="/workspace/OmniChunkStore/tests/results/$(basename "$result_dir")/history.jsonl"
+container_history=/test-results/history.jsonl
 workload_pid=""
 
 case "$fault_kind" in
@@ -48,30 +50,41 @@ stop_workload() {
     fi
 }
 finish_suite() {
-    local rc=$?
+    local rc=$1
     stop_workload
     if [[ -f "$history_path" ]]; then
         write_robustness_summary "$history_path" "$result_dir/summary.txt" "$pool_mode" "$rc"
     fi
 }
-trap finish_suite EXIT
+if [[ "$backend" == rdma-nvme ]]; then
+    trap 'status=$?; finish_suite "$status"; print_workload_results; cleanup "$status"' EXIT
+else
+    trap 'finish_suite "$?"' EXIT
+fi
 
 run_client_go() {
     local mode="$1"
     shift
-    "${compose[@]}" run --rm -T --no-deps -e GOMODCACHE=/go/pkg/mod \
-        --entrypoint bash "$client_service" -lc \
-        'cd /workspace/OmniChunkStore/tests/robustness && go run ./traffic "$@"' \
-        robustness "-mode=$mode" "-pool-mode=$pool_mode" "-pool-id=1" -transport=tcp \
+    local command transport client_history pool_id
+    if [[ "$backend" == rdma-nvme ]]; then
+        command=(/lab/bin/robustness-traffic)
+        transport=rdma client_history="$history_path" pool_id=$(cat /lab/pool-id)
+    else
+        command=("${compose[@]}" run --rm -T --no-deps -e GOMODCACHE=/go/pkg/mod
+            -v "$result_dir:/test-results" --entrypoint bash "$client_service" -lc
+            'cd /workspace/OmniChunkStore/tests/robustness && go run ./traffic "$@"' robustness)
+        transport=tcp client_history="$container_history" pool_id=1
+    fi
+    "${command[@]}" "-mode=$mode" "-pool-mode=$pool_mode" "-pool-id=$pool_id" "-transport=$transport" \
         "-connections-per-osd=${OMNISTORE_SDK_CONNECTIONS_PER_OSD:-0}" \
-        "-monitors=$monitors" "-history=$container_history" "$@"
+        "-monitors=$monitors" "-history=$client_history" "$@"
 }
 
 wait_for_traffic_ready() {
     local attempt
     for attempt in $(seq 1 "$traffic_ready_timeout"); do
         if [[ -s "$history_path" ]] &&
-            rg -q "\"type\":\"$mutation\".*\"status\":\"success\"" "$history_path"; then
+            grep -q "\"type\":\"$mutation\".*\"status\":\"success\"" "$history_path"; then
             echo "[robustness-$pool_mode] traffic ready: an acknowledged $mutation exists"
             return 0
         fi
@@ -88,7 +101,16 @@ wait_for_traffic_ready() {
     return 1
 }
 
+mark_phase() {
+    local phase=$1
+    jq -cn --arg phase "$phase" --arg fault "$fault_kind" --arg target "$fault_service" \
+        --arg backend "$backend" --argjson time_ns "$(date +%s%N)" \
+        '{phase:$phase, fault:$fault, target:$target, backend:$backend, time_ns:$time_ns}' \
+        | tee -a "$result_dir/fault-timeline.jsonl"
+}
+
 mkdir -p "$result_dir"
+mark_phase baseline
 echo "[robustness-$pool_mode] fault=$fault_kind service=$fault_service duration=$workload_duration"
 run_client_go workload "-duration=$workload_duration" \
     "-workers=${OMNISTORE_ROBUSTNESS_WORKERS:-4}" \
@@ -101,18 +123,26 @@ wait_for_traffic_ready
 
 # A running process is necessary but not sufficient for traffic during faults;
 # the durable-history gate above prevents empty/vacuous recovery checks.
-case "$fault_kind" in
-    process-kill) fault_process_restart "$fault_service" SIGKILL ;;
-    process-stop) fault_process_restart "$fault_service" SIGTERM ;;
-    network-isolate) fault_network_isolate "$fault_service" "${OMNISTORE_ROBUSTNESS_NETWORK_DURATION:-10}" ;;
-    storage-restart) fault_storage_restart "$fault_service" ;;
-esac
-
-# Immutable writes require all original members. Wait for them before validation.
-wait_for_osd_ready 1 2 3
-wait_for_active_pg
+if [[ "$backend" == rdma-nvme ]]; then
+    guest_restart_during_workload "$fault_kind" "$fault_service"
+    mark_phase fault-ended
+    wait_for_pool
+else
+    case "$fault_kind" in
+        process-kill) fault_process_restart "$fault_service" SIGKILL ;;
+        process-stop) fault_process_restart "$fault_service" SIGTERM ;;
+        network-isolate) fault_network_isolate "$fault_service" "${OMNISTORE_ROBUSTNESS_NETWORK_DURATION:-10}" ;;
+        storage-restart) fault_storage_restart "$fault_service" ;;
+    esac
+    mark_phase fault-ended
+    wait_for_osd_ready 1 2 3
+    wait_for_active_pg
+fi
+mark_phase recovered
 wait "$workload_pid"
 workload_pid=""
+verify_fault_traffic "$history_path" "$result_dir/fault-timeline.jsonl" "$mutation" \
+    | tee "$result_dir/fault-traffic.json"
 run_client_go validate "-request-timeout=${OMNISTORE_ROBUSTNESS_REQUEST_TIMEOUT:-2s}" \
     "-max-retries=${OMNISTORE_ROBUSTNESS_MAX_RETRIES:-2}" | tee "$result_dir/validate.log"
 echo "[robustness-$pool_mode] passed; artifacts: $result_dir"

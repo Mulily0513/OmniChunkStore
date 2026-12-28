@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+suite=${SUITE:-all}
+backend=${BACKEND:-all}
+profile=${PROFILE:-full}
+fault=${FAULT:-${OMNISTORE_ROBUSTNESS_FAULT:-}}
+nvme_runner=./infrastructure/rdma-nvme/run-native.sh
+case "$suite" in all|mutable|immutable) ;; *) echo "invalid robustness SUITE=$suite" >&2; exit 2 ;; esac
+case "$backend" in all|tcp-uring|rdma-nvme) ;; *) echo "invalid robustness BACKEND=$backend" >&2; exit 2 ;; esac
+case "$profile" in smoke|full) ;; *) echo "invalid robustness PROFILE=$profile" >&2; exit 2 ;; esac
+case "$fault" in
+    ''|replica-smoke|process-kill|process-stop|storage-restart) ;;
+    rdma-lifecycle)
+        if [[ "$backend" != rdma-nvme || "$suite" == immutable ]]; then
+            echo 'rdma-lifecycle requires BACKEND=rdma-nvme and SUITE=mutable or all' >&2; exit 2
+        fi ;;
+    write-interrupt)
+        if [[ "$backend" != rdma-nvme || "$suite" == mutable ]]; then
+            echo 'write-interrupt requires BACKEND=rdma-nvme and SUITE=immutable or all' >&2; exit 2
+        fi ;;
+    network-isolate)
+        [[ "$backend" == tcp-uring ]] || { echo 'network-isolate requires BACKEND=tcp-uring' >&2; exit 2; } ;;
+    *) echo "invalid robustness FAULT=$fault" >&2; exit 2 ;;
+esac
+
+failures=()
+run() {
+    local label=$1
+    shift
+    echo "[robustness] $label"
+    local case_backend=${label%%/*} case_name=${label##*/}
+    bash ./lib/run-case.sh robustness "$case_backend" "$pool" "$case_name" "$@" || failures+=("$label")
+}
+for pool in mutable immutable; do
+    [[ "$suite" == all || "$suite" == "$pool" ]] || continue
+    if [[ "$backend" != rdma-nvme ]]; then
+        if [[ -z "$fault" || "$fault" == replica-smoke ]]; then
+            run "tcp-uring/$pool/replica-smoke" ./robustness/replica-smoke.sh "$pool"
+        fi
+        if [[ -n "$fault" && "$fault" != replica-smoke ]]; then
+            run "tcp-uring/$pool/$fault" env OMNISTORE_ROBUSTNESS_FAULT="$fault" ./robustness/run.sh "$pool"
+        elif [[ -z "$fault" && "$profile" == full ]]; then
+            for scenario in process-kill process-stop network-isolate; do
+                run "tcp-uring/$pool/$scenario" env OMNISTORE_ROBUSTNESS_FAULT="$scenario" ./robustness/run.sh "$pool"
+            done
+            if [[ "$pool" == immutable ]]; then
+                run tcp-uring/immutable/capacity ./robustness/immutable/capacity.sh
+                run tcp-uring/immutable/localstore-recovery bash ./robustness/fault/localstore-recovery.sh
+            fi
+        fi
+    fi
+    if [[ "$backend" != tcp-uring ]]; then
+        if [[ -z "$fault" || "$fault" == replica-smoke ]]; then
+            run "rdma-nvme/$pool/replica-smoke" bash "$nvme_runner" "$pool" replica-smoke
+        fi
+        if [[ "$fault" == rdma-lifecycle ]]; then
+            if [[ "$pool" == mutable ]]; then run rdma-nvme/rdma-lifecycle bash "$nvme_runner" mutable rdma-lifecycle; fi
+        elif [[ "$fault" == write-interrupt ]]; then
+            if [[ "$pool" == immutable ]]; then run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt; fi
+        elif [[ -n "$fault" && "$fault" != replica-smoke ]]; then
+            run "rdma-nvme/$pool/$fault" bash "$nvme_runner" "$pool" workload "$fault"
+        elif [[ -z "$fault" && "$profile" == full ]]; then
+            for scenario in process-kill process-stop; do
+                run "rdma-nvme/$pool/$scenario" bash "$nvme_runner" "$pool" workload "$scenario"
+            done
+            if [[ "$pool" == mutable ]]; then run rdma-nvme/rdma-lifecycle bash "$nvme_runner" mutable rdma-lifecycle; fi
+            if [[ "$pool" == immutable ]]; then run rdma-nvme/write-interrupt bash "$nvme_runner" immutable write-interrupt; fi
+        fi
+    fi
+done
+if (( ${#failures[@]} )); then
+    printf '[robustness] failed: %s\n' "${failures[@]}" >&2
+    exit 1
+fi

@@ -11,18 +11,21 @@ import (
 // Operation records the client-visible result, not an inferred server commit.
 // Data is retained for Immutable Put retries with exactly the same bytes.
 type Operation struct {
-	ID         string `json:"id"`
-	Worker     int    `json:"worker"`
-	Type       string `json:"type"`
-	ObjectID   string `json:"object_id"`
-	Offset     uint32 `json:"offset"`
-	Size       int    `json:"size"`
-	SHA256     string `json:"sha256"`
-	Data       []byte `json:"data,omitempty"`
-	StartedAt  int64  `json:"started_at"`
-	FinishedAt int64  `json:"finished_at"`
-	Status     string `json:"status"`
-	Error      string `json:"error,omitempty"`
+	ID             string `json:"id"`
+	Worker         int    `json:"worker"`
+	PoolID         uint64 `json:"pool_id"`
+	Type           string `json:"type"`
+	ObjectID       string `json:"object_id"`
+	Offset         uint32 `json:"offset"`
+	Size           int    `json:"size"`
+	SHA256         string `json:"sha256"`
+	ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+	Data           []byte `json:"data,omitempty"`
+	StartedAt      int64  `json:"started_at"`
+	FinishedAt     int64  `json:"finished_at"`
+	Status         string `json:"status"`
+	ErrorClass     string `json:"error_class,omitempty"`
+	Error          string `json:"error,omitempty"`
 }
 
 func ReadHistory(path string) ([]Operation, error) {

@@ -5,8 +5,10 @@ package sdk_e2e
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"io"
 	"os"
 	"strconv"
@@ -41,7 +43,12 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		}
 	}
 	payload := immutableLargeData()
-	var refs struct{ Live, Deleted omnistore.NativeChunkRef }
+	var refs struct {
+		Live, Deleted omnistore.NativeChunkRef
+		Size          uint32
+		SHA256        [sha256.Size]byte
+		CRC32C        uint32
+	}
 	restart := os.Getenv("OMNISTORE_NATIVE_E2E_RESTART") == "1"
 	if restart {
 		encoded, err := os.ReadFile(file)
@@ -60,6 +67,11 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		if err != nil || refs.Deleted.ChunkID == 0 || refs.Deleted == refs.Live {
 			t.Fatalf("native empty Put: %+v %v", refs.Deleted, err)
 		}
+		if info, err := client.StatChunk(ctx, refs.Deleted); err != nil || info.Size != 0 {
+			t.Fatalf("empty chunk stat: %+v, %v", info, err)
+		}
+		checkImmutableBoundaries(t, ctx, client, poolID, payload)
+		checkImmutableIntentReclaim(t, ctx, client, poolID)
 		if err := client.DeleteChunk(ctx, refs.Deleted); err != nil {
 			t.Fatal(err)
 		}
@@ -67,6 +79,9 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 			t.Fatalf("idempotent Delete: %v", err)
 		}
 		checkConcurrentImmutableWrites(t, ctx, cfg, poolID)
+		refs.Size = uint32(len(payload))
+		refs.SHA256 = sha256.Sum256(payload)
+		refs.CRC32C = crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli))
 		encoded, err := json.Marshal(refs)
 		if err != nil {
 			t.Fatal(err)
@@ -94,6 +109,53 @@ func TestNativeWriteOnceCluster(t *testing.T) {
 		if _, err := client.StatChunk(ctx, refs.Live); !errors.Is(err, omnistore.ErrNotFound) {
 			t.Fatalf("deleted native data remains visible after restart: %v", err)
 		}
+	}
+}
+
+func checkImmutableBoundaries(t *testing.T, ctx context.Context, client omnistore.NativeClient, poolID uint64, payload []byte) {
+	t.Helper()
+	for _, size := range []int{1, 4096, 32767, 32768, 32769, 128 << 10, 1 << 20, len(payload) - 1} {
+		ref, err := client.PutChunk(ctx, poolID, payload[:size])
+		if err != nil || ref.ChunkID == 0 {
+			t.Fatalf("Put %d bytes: %+v, %v", size, ref, err)
+		}
+		read := make([]byte, size)
+		if count, err := client.ReadAt(ctx, ref, 0, read); err != nil || count != size || !bytes.Equal(read, payload[:size]) {
+			t.Fatalf("read %d bytes: count=%d, err=%v", size, count, err)
+		}
+		if err := client.DeleteChunk(ctx, ref); err != nil {
+			t.Fatalf("delete %d-byte chunk: %v", size, err)
+		}
+		if _, err := client.ReadAt(ctx, ref, 0, read[:1]); !errors.Is(err, omnistore.ErrNotFound) {
+			t.Fatalf("read deleted %d-byte chunk: %v", size, err)
+		}
+	}
+	if ref, err := client.PutChunk(ctx, poolID, make([]byte, len(payload)+1)); ref.ChunkID != 0 || !errors.Is(err, omnistore.ErrInvalidArgument) {
+		t.Fatalf("oversize Put: %+v, %v", ref, err)
+	}
+}
+
+func checkImmutableIntentReclaim(t *testing.T, ctx context.Context, client omnistore.NativeClient, poolID uint64) {
+	t.Helper()
+	intent := client.(omnistore.NativeIntentClient)
+	var attempts []omnistore.NativeWriteAttempt
+	payload := []byte("unpublished write intent")
+	ref, err := intent.PutChunkWithIntent(ctx, poolID, payload, func(_ context.Context, attempt omnistore.NativeWriteAttempt) error {
+		attempts = append(attempts, attempt)
+		return nil
+	})
+	if err != nil || len(attempts) != 1 || attempts[0].Ref != ref {
+		t.Fatalf("expected one registered write intent for %+v, got %+v, err=%v", ref, attempts, err)
+	}
+	read := make([]byte, len(payload))
+	if count, err := intent.ReadAt(ctx, ref, 0, read); err != nil || count != len(payload) || !bytes.Equal(read, payload) {
+		t.Fatalf("read data written with intent: count=%d, err=%v", count, err)
+	}
+	if err := intent.ReclaimChunkAttempt(ctx, attempts[0]); err != nil {
+		t.Fatalf("reclaim unpublished write: %v", err)
+	}
+	if _, err := intent.StatChunk(ctx, ref); !errors.Is(err, omnistore.ErrNotFound) {
+		t.Fatalf("reclaimed attempt remains visible: %v", err)
 	}
 }
 

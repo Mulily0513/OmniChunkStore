@@ -13,7 +13,12 @@ fault_network_isolate() {
     [[ -n "$ip" ]] || { echo "[robustness] no IP for $service" >&2; return 1; }
     echo "[robustness] disconnect ${service} from ${network} for ${duration}s"
     docker network disconnect "$network" "$container"
+    local connected
+    connected=$(docker inspect --format "{{with index .NetworkSettings.Networks \"$network\"}}yes{{end}}" "$container")
+    [[ -z "$connected" ]]
+    mark_phase fault-active
     sleep "$duration"
+    mark_phase restart-started
     # OSD endpoints and live peer connections refer to the pre-fault address.
     docker network connect --ip "$ip" --alias "$service" "$network" "$container"
     echo "[robustness] network restored for ${service}"

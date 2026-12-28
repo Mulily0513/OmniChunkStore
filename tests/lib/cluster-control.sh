@@ -75,7 +75,16 @@ verify_osd_disk_size() {
             echo "[test] OSD $osd_id disk is ${actual_bytes:-missing} bytes; expected at least $expected_bytes" >&2
             return 1
         fi
+        if [[ "${OMNISTORE_TEST_OSD_REQUIRE_TCP:-0}" == 1 ]]; then
+            if [[ "$(docker exec "$container" cat "/var/lib/omnistore/osd-$osd_id/bdev_type")" != uring ]]; then
+                echo "[test] OSD $osd_id did not format an SPDK io_uring device" >&2
+                return 1
+            fi
+        fi
     done
+    if [[ "${OMNISTORE_TEST_OSD_REQUIRE_TCP:-0}" == 1 ]]; then
+        echo '[test] data transport=tcp; persisted SPDK bdev type=uring on all OSDs'
+    fi
     echo "[test] OSD disk guard: all OSD files are at least $expected_size"
 }
 

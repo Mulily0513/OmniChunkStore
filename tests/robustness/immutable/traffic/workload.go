@@ -22,7 +22,7 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 		started := time.Now().UnixNano()
 		callErr := call()
 		op := history.Operation{
-			ID: fmt.Sprintf("%s-%d-%d-%d", kind, worker, sequence, started), Worker: worker,
+			ID: fmt.Sprintf("%s-%d-%d-%d", kind, worker, sequence, started), Worker: worker, PoolID: poolID,
 			Type: kind, ObjectID: id, Size: len(data), SHA256: digest(data),
 			StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: "success",
 		}
@@ -37,8 +37,10 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 			}
 		case transient(callErr):
 			op.Status, op.Error = "unknown", callErr.Error()
+			op.ErrorClass = history.ClassifyClientError(callErr)
 		case callErr != nil || expected != nil:
 			op.Status = "mismatch"
+			op.ErrorClass = "data-mismatch"
 			op.Error = fmt.Sprintf("got %v, want %v", callErr, expected)
 		}
 		if err := recorder.Append(op); err != nil {
@@ -67,16 +69,19 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 	buf := make([]byte, len(payload))
 	n, readErr := client.ReadAt(ctx, ref, 0, buf)
 	op := history.Operation{
-		ID: fmt.Sprintf("read-%d-%d", worker, sequence), Worker: worker, Type: "read", ObjectID: id,
-		Size: n, StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: "success",
+		ID: fmt.Sprintf("read-%d-%d", worker, sequence), Worker: worker, PoolID: poolID, Type: "read", ObjectID: id,
+		ExpectedSHA256: digest(payload),
+		Size:           n, StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: "success",
 	}
 	if n >= 0 && n <= len(buf) {
 		op.SHA256 = digest(buf[:n])
 	}
 	if transient(readErr) {
 		op.Status, op.Error = "unknown", readErr.Error()
+		op.ErrorClass = history.ClassifyClientError(readErr)
 	} else if readErr != nil || n != len(payload) || !bytes.Equal(buf, payload) {
 		op.Status = "mismatch"
+		op.ErrorClass = "data-mismatch"
 		op.Error = fmt.Sprintf("read: n=%d err=%v data matches=%v", n, readErr, bytes.Equal(buf, payload))
 	}
 	if err := recorder.Append(op); err != nil {
@@ -100,6 +105,7 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 
 func transient(err error) bool {
 	return errors.Is(err, omnistore.ErrUnavailable) || errors.Is(err, omnistore.ErrNotLeader) ||
+		errors.Is(err, omnistore.ErrUnknownOutcome) ||
 		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
 }
 

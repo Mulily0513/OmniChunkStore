@@ -17,12 +17,6 @@ if [[ -n "${OMNISTORE_COMPOSE_EXTRA_FILES:-}" ]]; then
 fi
 monitors="${OMNISTORE_E2E_MONITORS:-omnistore-monitor-1:3333,omnistore-monitor-2:3333,omnistore-monitor-3:3333}"
 
-for osd in 1 2 3; do
-  docker compose "${compose_args[@]}" exec -T "omnistore-osd-$osd" \
-    grep -xF uring "/var/lib/omnistore/osd-$osd/bdev_type"
-done
-echo '[integration] data transport=tcp; persisted SPDK bdev type=uring on all OSDs'
-
 result_dir="${OMNISTORE_TEST_RESULT_DIR:?test orchestrator required}"
 case "${OMNISTORE_TEST_POOL_MODE:?}" in
   mutable) test_name=TestDockerClusterGoSDK ;;
@@ -36,7 +30,18 @@ docker compose "${compose_args[@]}" run --rm -T --no-deps \
   -e OMNISTORE_NATIVE_E2E_REFERENCES=/test-results/native-refs.json \
   -e OMNISTORE_NATIVE_E2E_POOL_ID=1 -e OMNISTORE_E2E_POOL_ID=1 \
   omnistore-build \
-  bash -lc 'cd /workspace/OmniChunkStore/tests/integration/sdk/go && go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .' \
+  bash -lc '
+    set -euo pipefail
+    cd /workspace/OmniChunkStore/tests/integration/sdk/go
+    go test -mod=readonly -v -count=1 -tags=integration -run "^$1$" .
+    if [[ "$1" == TestNativeWriteOnceCluster ]]; then
+      cd /workspace/OmniChunkStore/sdk/go
+      go test -mod=readonly -v -count=1 -tags=integration -run "^TestLiveImmutableReplicaContents$" .
+    fi
+  ' \
   integration "$test_name" \
   | tee "$result_dir/sdk.log"
 grep -E "^--- PASS: ${test_name} \\(" "$result_dir/sdk.log"
+if [[ "$test_name" == TestNativeWriteOnceCluster ]]; then
+  grep -E '^--- PASS: TestLiveImmutableReplicaContents \(' "$result_dir/sdk.log"
+fi

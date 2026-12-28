@@ -7,6 +7,8 @@ BUILD_IMAGE ?= omnistorage-build:local
 
 export SUITE ?= all
 export BACKEND ?= all
+export PROFILE ?= full
+export FAULT ?=
 
 .PHONY: build unit integration robustness performance
 
@@ -64,13 +66,14 @@ integration:
 	    case "$$1" in \
 	        mutable|immutable) \
 	            local status=0; \
-	            if [[ "$$BACKEND" != rdma-nvme ]]; then ./integration/run.sh "$$1" || status=1; fi; \
-	            if [[ "$$BACKEND" != tcp-uring ]]; then bash ./integration/run-nvme.sh "$$1" || status=1; fi; \
+	            if [[ "$$BACKEND" != rdma-nvme ]]; then bash ./lib/run-case.sh integration tcp-uring "$$1" sdk ./integration/run.sh "$$1" || status=1; fi; \
+	            if [[ "$$BACKEND" != tcp-uring ]]; then bash ./lib/run-case.sh integration rdma-nvme "$$1" sdk bash ./infrastructure/rdma-nvme/run-native.sh "$$1" || status=1; fi; \
 	            return "$$status" ;; \
 	        node-launcher|localstore-spdk) \
 	            if [[ "$$BACKEND" == rdma-nvme ]]; then return 0; fi; \
 	            if [[ -z "$${build_status+x}" ]]; then \
-	                build_status=0; build_project || build_status=$$?; \
+	                build_status=0; \
+	                if [[ "$${OMNISTORE_TEST_BUILD:-auto}" != 0 ]]; then build_project || build_status=$$?; fi; \
 	            fi; \
 	            if (( build_status )); then return "$$build_status"; fi; \
 	            case "$$1" in \
@@ -86,28 +89,16 @@ integration:
 
 robustness:
 	@build_project() { $(build_project); }; \
-	case "$$SUITE" in \
-	    all|mutable|immutable) ;; \
-	    *) echo "Unknown robustness SUITE: $$SUITE" >&2; exit 2 ;; \
-	esac; \
-	run_suite() { \
-	    local status=0; \
-	    ./robustness/run.sh "$$1" || status=1; \
-	    if [[ "$$1" == mutable && -z "$${OMNISTORE_ROBUSTNESS_FAULT:-}" ]]; then \
-	        if build_project; then \
-	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
-	                bash /workspace/OmniChunkStore/tests/integration/cluster/run-node-launcher.sh fault || status=1; \
-	        else status=1; fi; \
-	    fi; \
-	    if [[ "$$1" == immutable && -z "$${OMNISTORE_ROBUSTNESS_FAULT:-}" ]]; then \
-	        ./robustness/immutable/required-replica.sh || status=1; \
-	        ./robustness/immutable/capacity.sh || status=1; \
-	        bash ./robustness/fault/localstore-recovery.sh || status=1; \
-	    fi; \
-	    return "$$status"; \
-	}; \
-	$(run_suites); \
-	run_suites "$$SUITE" mutable immutable
+	status=0; bash ./robustness/run-matrix.sh || status=$$?; \
+	if [[ "$$status" != 2 && "$$PROFILE" == full && "$$BACKEND" != rdma-nvme && "$$SUITE" != immutable && \
+	      -z "$${FAULT:-$${OMNISTORE_ROBUSTNESS_FAULT:-}}" ]]; then \
+	    if [[ "$${OMNISTORE_TEST_BUILD:-auto}" == 0 ]] || build_project; then \
+	        bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
+	            bash /workspace/OmniChunkStore/tests/integration/cluster/run-node-launcher.sh fault || status=1; \
+	        bash ./robustness/fault/config-monitor-failover.sh || status=1; \
+	    else status=1; fi; \
+	fi; \
+	exit "$$status"
 
 performance:
 	@case "$$SUITE" in \

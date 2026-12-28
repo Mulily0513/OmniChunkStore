@@ -46,7 +46,22 @@ write_files:
       set -euo pipefail
       ulimit -c 0
       exec >/dev/console 2>&1
-      trap 'status=$?; echo "Guest exited with status $status"; poweroff' EXIT
+      report_exit() {
+        local status=$?
+        if [[ -d /lab && -c /dev/ttyS1 ]]; then
+          if ! (cd /lab; stty -F /dev/ttyS1 raw -echo; \
+            find . -maxdepth 2 -type f \
+              \( -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) \
+              -not -path './monitor-data/*' -print0 \
+            | tar -czf - --null -T - | base64 >/dev/ttyS1); then
+            echo 'Failed to send guest diagnostics' >&2
+            if (( status == 0 )); then status=1; fi
+          fi
+        fi
+        echo "Guest exited with status $status"
+        poweroff
+      }
+      trap report_exit EXIT
       mkdir /mnt/payload /lab
       mount -o ro /dev/disk/by-label/OMNISTORE_LAB /mnt/payload
       cp -a /mnt/payload/. /lab/
@@ -57,11 +72,24 @@ runcmd:
 CLOUD
 printf 'instance-id: omnistore-rdma-nvme\nlocal-hostname: omnistore-rdma-nvme\n' > meta-data
 cloud-localds seed.img user-data meta-data
+qemu_status=0
 "${qemu_prefix[@]}" timeout 1000 qemu-system-x86_64 \
   -machine pc,accel=kvm -cpu host -smp 4 -m 8192 -display none -serial stdio \
+  -serial file:guest-artifacts.b64 \
   -drive file=guest.qcow2,if=virtio,format=qcow2 \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
   -drive file=lab.iso,if=virtio,format=raw,readonly=on \
-  -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log
+  -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log || qemu_status=$?
 tr -d '\r' < guest-console.log > guest-results.log
+artifacts_status=0
+if [[ -s guest-artifacts.b64 ]]; then
+  mkdir -p guest-artifacts
+  base64 --decode guest-artifacts.b64 | tar -xzf - -C guest-artifacts || artifacts_status=$?
+else
+  echo '[rdma-nvme] guest diagnostics archive was not received' >&2
+  artifacts_status=1
+fi
+(( qemu_status == 0 )) || exit "$qemu_status"
+(( artifacts_status == 0 )) || exit "$artifacts_status"
+grep -xF 'Guest exited with status 0' guest-results.log
 grep -xF OMNISTORE_RDMA_NVME_GUEST_PASS guest-results.log

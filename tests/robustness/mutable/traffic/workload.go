@@ -20,12 +20,13 @@ func Step(ctx context.Context, client omnistore.ChunkStore, recorder *history.Re
 	started := time.Now().UnixNano()
 	n, err := client.WriteAt(ctx, ref, 0, payload)
 	op := history.Operation{
-		ID: fmt.Sprintf("w-%d-%d", worker, version), Worker: worker, Type: "write", ObjectID: objectID,
+		ID: fmt.Sprintf("w-%d-%d", worker, version), Worker: worker, PoolID: poolID, Type: "write", ObjectID: objectID,
 		Size: len(payload), SHA256: digest(payload), StartedAt: started, FinishedAt: time.Now().UnixNano(),
 		Status: "success",
 	}
 	if err != nil || n != len(payload) {
 		op.Status = "error"
+		op.ErrorClass = history.ClassifyClientError(err)
 		op.Error = fmt.Sprintf("write: n=%d, err=%v", n, err)
 		return recorder.Append(op)
 	}
@@ -36,19 +37,22 @@ func Step(ctx context.Context, client omnistore.ChunkStore, recorder *history.Re
 	buf := make([]byte, len(payload))
 	n, err = client.ReadAt(ctx, ref, 0, buf)
 	read := history.Operation{
-		ID: fmt.Sprintf("r-%d-%d", worker, version), Worker: worker, Type: "read", ObjectID: objectID,
-		Size: n, StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: "success",
+		ID: fmt.Sprintf("r-%d-%d", worker, version), Worker: worker, PoolID: poolID, Type: "read", ObjectID: objectID,
+		ExpectedSHA256: digest(payload),
+		Size:           n, StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: "success",
 	}
 	if n >= 0 && n <= len(buf) {
 		read.SHA256 = digest(buf[:n])
 	}
 	if err != nil || n != len(buf) {
 		read.Status = "error"
+		read.ErrorClass = history.ClassifyClientError(err)
 		read.Error = fmt.Sprintf("read: n=%d, err=%v", n, err)
 		return recorder.Append(read)
 	}
 	if string(buf) != string(payload) {
 		read.Status = "mismatch"
+		read.ErrorClass = "data-mismatch"
 		if err := recorder.Append(read); err != nil {
 			return err
 		}

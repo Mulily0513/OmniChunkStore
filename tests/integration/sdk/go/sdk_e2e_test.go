@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -24,7 +25,7 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	if configured := os.Getenv("OMNISTORE_E2E_MONITORS"); configured != "" {
 		monitors = strings.Split(configured, ",")
 	}
-	client, err := omnistore.New(omnistore.Config{
+	config := omnistore.Config{
 		Monitors:       monitors,
 		DataTransport:  os.Getenv("OMNISTORE_E2E_DATA_TRANSPORT"),
 		DialTimeout:    2 * time.Second,
@@ -33,7 +34,8 @@ func TestDockerClusterGoSDK(t *testing.T) {
 		// regression harness observes the PG as active. Keep the E2E check
 		// tolerant of that normal transient leader change.
 		MaxRetries: 20,
-	})
+	}
+	client, err := omnistore.New(config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,10 +95,63 @@ func TestDockerClusterGoSDK(t *testing.T) {
 	checkLarge()
 	t.Log("Mutable full and unaligned read/modify/write across BlobStore clusters verified")
 
+	other, err := omnistore.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	for round, overlap := range []bool{false, true} {
+		offsets := [2]uint32{4079, 12301}
+		if overlap {
+			offsets[1] = 5129
+		}
+		payloads := [2][]byte{bytes.Repeat([]byte{0x12 + byte(round)}, 4097), bytes.Repeat([]byte{0x8e}, 4093)}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for index, writer := range []omnistore.Client{client, other} {
+			go func() {
+				<-start
+				count, err := writer.WriteAt(ctx, ref, offsets[index], payloads[index])
+				if err == nil && count != len(payloads[index]) {
+					err = fmt.Errorf("writer %d: short write (%d bytes)", index, count)
+				}
+				results <- err
+			}()
+		}
+		close(start)
+		for range payloads {
+			if err := <-results; err != nil {
+				t.Fatalf("concurrent overwrite (overlap=%v): %v", overlap, err)
+			}
+		}
+		if expected, valid := validOverwriteOrder(ctx, other, ref, large, offsets, payloads); valid {
+			large = expected
+		} else {
+			t.Fatalf("overlap=%v: readback does not match a legal write order", overlap)
+		}
+	}
+
 	if err := client.Delete(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := client.Stat(ctx, ref); !errors.Is(err, omnistore.ErrNotFound) {
 		t.Fatalf("Stat after Delete = %v, want ErrNotFound", err)
 	}
+}
+
+func validOverwriteOrder(ctx context.Context, reader omnistore.Client, ref omnistore.ChunkRef, initial []byte, offsets [2]uint32, payloads [2][]byte) ([]byte, bool) {
+	actual := make([]byte, len(initial))
+	if count, err := reader.ReadAt(ctx, ref, 0, actual); err != nil || count != len(actual) {
+		return nil, false
+	}
+	for _, order := range [][2]int{{0, 1}, {1, 0}} {
+		expected := bytes.Clone(initial)
+		for _, index := range order {
+			copy(expected[offsets[index]:], payloads[index])
+		}
+		if bytes.Equal(actual, expected) {
+			return actual, true
+		}
+	}
+	return nil, false
 }

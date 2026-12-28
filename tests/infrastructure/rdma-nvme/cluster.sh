@@ -11,9 +11,9 @@ esac
 
 declare -a osd_pids=()
 cleanup() {
-    local status=$?
+    local status="${1:-$?}"
     if (( status != 0 )); then
-        for log in monitor-console.log osds.log pg.json mkfs-*.log osd-*-initial.log; do
+        for log in monitor-console.log monitor.log osds.log pg.json mkfs-*.log osd-*.log; do
             [[ ! -f "$log" ]] || { echo "=== $log ==="; tail -50 "$log"; }
         done
     fi
@@ -30,6 +30,7 @@ for attempt in {1..30}; do
     kill -0 "$monitor_pid"
     sleep 1
 done
+"${ctl[@]}" cluster set noout
 
 start_osd() {
     local node=$1 phase=$2 bdf log
@@ -69,15 +70,28 @@ jq -e '[.osds[] | select(.isup and .isin)] | length == 3' osds.log >/dev/null
 
 "${ctl[@]}" pool create --name rxe-nvme --mode "$pool_mode" --failure-domain osd --pg-count 2 --pg-size 3
 pg_check='(.pools | to_entries) as $pools | (.pgs[$pools[0].key].pi // []) as $pgs | ($pools | length) == 1 and $pools[0].value == "rxe-nvme" and ($pgs | length) == 2 and all($pgs[]; (.mode // 0) == $mode and .state == 2 and (.osdid|sort) == [1,2,3])'
-for attempt in {1..60}; do
-    "${ctl[@]}" pg list --output json >pg.json
-    if jq -e --argjson mode "$pool_mode_id" "$pg_check" pg.json >/dev/null; then break; fi
-    sleep 1
-done
-jq -e --argjson mode "$pool_mode_id" "$pg_check" pg.json
-cat pg.json
-"${ctl[@]}" osd list
+wait_for_pool() {
+    local attempt
+    for attempt in {1..60}; do
+        if "${ctl[@]}" pg list --output json >pg.json &&
+            "${ctl[@]}" osd list --output json >osds.log &&
+            jq -e --argjson mode "$pool_mode_id" "$pg_check" pg.json >/dev/null &&
+            jq -e '[.osds[] | select(.isup and .isin) | .osdid] | sort == [1,2,3]' osds.log >/dev/null; then
+            cat pg.json osds.log
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+wait_for_pool
 
 jq -er '.pools | keys[0]' pg.json >/lab/pool-id.tmp
 mv /lab/pool-id.tmp /lab/pool-id
-wait "$monitor_pid"
+case "${1:-}" in
+    '') wait "$monitor_pid" ;;
+    replica-smoke) source /lab/replica-smoke-nvme.sh ;;
+    rdma-lifecycle) source /lab/rdma-lifecycle.sh ;;
+    write-interrupt) source /lab/rdma-write-interrupt.sh ;;
+    *) echo "invalid RDMA lab scenario: $1" >&2; exit 2 ;;
+esac

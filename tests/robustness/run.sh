@@ -20,6 +20,7 @@ esac
 
 export OMNISTORE_ROBUSTNESS_POOL_MODE="$pool_mode"
 export OMNISTORE_TEST_POOL_MODE="$pool_mode"
+export OMNISTORE_TEST_OSD_REQUIRE_TCP=1
 export OMNISTORE_TEST_SUITE="robustness-$pool_mode"
 export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/execute.sh"
 export OMNISTORE_TEST_PG_COUNT="${OMNISTORE_ROBUSTNESS_PG_COUNT:-8}"

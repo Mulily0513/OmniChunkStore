@@ -7,5 +7,5 @@ set -Eeuo pipefail
 fault_storage_restart() {
     local service="${1:-omnistore-osd-1}"
     echo "[robustness] graceful restart of ${service}; retaining its data volume"
-    "${compose[@]}" restart "$service"
+    fault_process_restart "$service" SIGTERM
 }
