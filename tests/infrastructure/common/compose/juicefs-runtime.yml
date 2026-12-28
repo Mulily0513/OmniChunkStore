@@ -26,3 +26,9 @@ services:
 
 volumes:
   juicefs-meta-data:
+  juicefs-go-mod-cache:
+    name: ${OMNISTORE_TEST_JUICEFS_GO_MOD_CACHE_VOLUME:-omnistore-test-juicefs-go-mod-cache}
+    external: true
+  juicefs-go-build-cache:
+    name: ${OMNISTORE_TEST_JUICEFS_GO_BUILD_CACHE_VOLUME:-omnistore-test-juicefs-go-build-cache}
+    external: true
