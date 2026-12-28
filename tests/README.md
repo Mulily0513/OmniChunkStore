@@ -9,9 +9,10 @@ Robustness    故障恢复与数据正确性测试
 Performance   性能测试
 ```
 
-所有跨进程测试默认在 Docker 中执行，并使用 `deploy/docker/compose/runtime.yml`
-启动真实的 OmniStore Monitor/OSD 集群。测试基础设施可以叠加 JuiceFS、E2E 和
-性能测试服务，但 Deploy 本身不依赖测试目录。
+TCP 集群测试使用 Docker 和 `deploy/docker/compose/runtime.yml` 启动真实的
+OmniStore Monitor/OSD。RDMA/NVMe 集成使用独立的 QEMU/KVM 来宾环境。
+JuiceFS 可以复用这两套实验环境，但本仓库不依赖 JuiceFS 构建和运行原生测试。
+基础部署不依赖测试目录。
 
 ## 目录结构
 
@@ -73,6 +74,10 @@ make performance
 | `performance` | `immutable` | 原生 Immutable SDK 压测；默认启动 TCP + SPDK `io_uring` 集群 |
 
 默认 [GitHub Actions](../.github/workflows/ci.yml) 分别运行 TCP 原生构建、协议检查、C++ / Go 单测及原生集成，以及 Soft-RoCE + SPDK NVMe 的原生 SDK 测试。不需要 JuiceFS 源码或二进制。
+
+`SUITE` 选择场景，不是全局后端开关。单测使用模块自己的夹具；两条集成
+路径的断言并不完全相同。完整健壮性套件使用 TCP/`io_uring`，未接入 QEMU
+实验环境。压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
 
