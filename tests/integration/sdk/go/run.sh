@@ -76,7 +76,15 @@ run_sdk() {
   fi
 }
 
+scrape_raft_metrics() {
+  "${compose[@]}" exec -T "omnistore-osd-$1" curl -fsS --max-time 3 http://127.0.0.1:9100/metrics
+}
+
 run_sdk baseline
+if [[ "$OMNISTORE_TEST_POOL_MODE" == mutable ]]; then
+  source "$repo_root/tests/infrastructure/common/integration-topology.sh"
+  verify_mutable_apply "$result_dir/integration-topology-baseline.json" "$result_dir/mutable-apply-baseline" scrape_raft_metrics
+fi
 source "$repo_root/tests/lib/readiness.sh"
 services=(omnistore-osd-{1,2,3})
 containers=()

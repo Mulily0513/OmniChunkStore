@@ -33,6 +33,34 @@ verify_integration_topology() {
         else error("unexpected live PG/OSD topology") end'
 }
 
+verify_mutable_apply() {
+    local topology=$1 output=$2 scrape=$3
+    local pool osd deadline sample
+    pool=$(jq -er '.pool_id' "$topology") || return
+    for osd in $(jq -er '.osds[].id' "$topology"); do
+        sample="$output-$osd.prom.log"
+        deadline=$((SECONDS+30))
+        until "$scrape" "$osd" >"$sample" && awk -v pool="$pool" -v count="$integration_pgs" -v osd="$osd" '
+            $1 == "omnistore_chunkserver_raft_latency_seconds_count{result=\"ok\",stage=\"apply\"}" {
+                applied = $2
+            }
+            $1 ~ /^omnistore_chunkserver_raft_pg_apply_lag\{/ && index($1, "pool_id=\"" pool "\"") {
+                if ($2 == 0 && match($1, /pg_id="[0-9]+"/)) ready[substr($1, RSTART+7, RLENGTH-8)] = 1
+            }
+            END {
+                if (applied < count) exit 1
+                for (pg = 0; pg < count; pg++) if (!(pg in ready)) exit 1
+                printf "[integration] Mutable OSD %s pool %s: %d/%d PGs applied through their local commit, successful applies=%d\n", osd, pool, count, count, applied
+            }' "$sample"; do
+            if (( SECONDS >= deadline )); then
+                echo "[integration] Mutable OSD $osd did not converge; last metrics: $sample" >&2
+                return 1
+            fi
+            sleep 1
+        done
+    done
+}
+
 create_integration_isolation_pool() {
     local pg_map=$1 attempt pool
     shift

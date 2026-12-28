@@ -14,6 +14,10 @@ run_sdk() {
     grep -qE "^--- PASS: ${test_name} \(" "/lab/$test_name-$phase.log"
 }
 
+scrape_raft_metrics() {
+    curl -fsS --max-time 3 "http://127.0.0.1:$((19109+$1))/metrics"
+}
+
 verify_shards baseline
 OMNISTORE_MULTI_PG_PHASE=baseline OMNISTORE_MULTI_PG_TOPOLOGY=/lab/integration-topology-baseline.json \
     run_sdk replica-contents-test TestLiveMultiPG baseline
@@ -22,6 +26,7 @@ run_sdk native-sdk-test "$OMNISTORE_NVME_TEST_NAME" baseline
 if [[ $pool_mode == immutable ]]; then
     run_sdk replica-contents-test TestLiveImmutableReplicaContents baseline
 else
+    verify_mutable_apply /lab/integration-topology-baseline.json /lab/mutable-apply-baseline scrape_raft_metrics
     OMNISTORE_NODE_TEST_PHASE=write run_sdk native-sdk-test TestNodeLauncherPersistence baseline
 fi
 
