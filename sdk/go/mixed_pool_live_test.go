@@ -12,7 +12,45 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"omnistorage/sdk/go/internal/immutable"
+	datapb "omnistorage/sdk/go/internal/protocol/chunkserverpb"
+	"omnistorage/sdk/go/internal/transport"
 )
+
+func waitForLiveIsolationPool(t *testing.T, ctx context.Context, client *nativeClient, pool uint64) {
+	t.Helper()
+	placements, err := client.base.routing.ListPGs(ctx, pool)
+	if err != nil || len(placements) == 0 {
+		t.Fatalf("load isolation pool placement: %d PGs, %v", len(placements), err)
+	}
+	checked := 0
+	for _, placement := range placements {
+		targets := placement.Replicas()
+		if !placement.Immutable() || len(targets) != 3 {
+			t.Fatalf("unexpected isolation pool placement: %+v", targets)
+		}
+		for _, target := range targets {
+			request := immutable.NativeRequest(target, 1, datapb.NativeChunkRequest_STAT)
+			for {
+				err := client.call(ctx, target, request, &datapb.NativeChunkReply{}, "isolation_ready", "stat")
+				if errors.Is(mapWireError(err), ErrNotFound) {
+					checked++
+					break
+				}
+				if !transport.ShouldRetry(err) {
+					t.Fatalf("isolation pool PG %d OSD %d: expected NotFound on a fresh replica, got %v", target.PGID, target.OSDID, err)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatalf("isolation pool PG %d OSD %d not ready: %v (%v)", target.PGID, target.OSDID, ctx.Err(), err)
+				case <-time.After(200 * time.Millisecond):
+				}
+			}
+		}
+	}
+	t.Logf("fresh isolation pool PGs=%d ready replicas=%d", len(placements), checked)
+}
 
 func TestLiveMixedPoolIsolation(t *testing.T) {
 	immutablePool := os.Getenv("OMNISTORE_TEST_ISOLATION_POOL_ID")
@@ -42,6 +80,10 @@ func TestLiveMixedPoolIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer native.Close()
+	readyCtx, readyCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer readyCancel()
+	waitForLiveIsolationPool(t, readyCtx, native.(*nativeClient), immutableID)
+
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	immutableData, mutableData := []byte("immutable pool data"), []byte("different mutable pool data")
