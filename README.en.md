@@ -169,10 +169,10 @@ docker compose -p omnichunkstore-juicefs-demo \
 make unit          # Protocol checks and C++ and Go unit tests
 make integration   # All integration suites
 make robustness    # Mutable and Immutable fault recovery
-make performance   # JuiceFS Omni and RADOS benchmarks
+make performance   # Native Immutable SDK benchmark
 ```
 
-Each command runs all suites in its category by default. Select one with `SUITE`, for example `make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring`. See the [test guide](tests/README.md) for suites and prerequisites.
+Each command runs all suites in its category by default. Select one with `SUITE`, for example `make integration SUITE=rdma-nvme`. See the [test guide](tests/README.md) for prerequisites. Run JuiceFS integration and benchmarks from the [JuiceFS repository](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore).
 
 ## Repository Layout
 

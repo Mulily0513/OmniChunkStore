@@ -6,7 +6,6 @@ COMPOSE := docker compose -p $(PROJECT_NAME) -f $(COMPOSE_FILE)
 BUILD_IMAGE ?= omnistorage-build:local
 
 export SUITE ?= all
-export JUICEFS_BACKEND ?= both
 
 .PHONY: build unit integration robustness performance
 
@@ -50,15 +49,9 @@ unit:
 integration:
 	@build_project() { $(build_project); }; \
 	case "$$SUITE" in \
-	    all|omnistore|node-launcher|localstore-spdk|rdma-nvme|juicefs|juicefs-extended) ;; \
+	    all|omnistore|node-launcher|localstore-spdk|rdma-nvme) ;; \
 	    *) echo "Unknown integration SUITE: $$SUITE" >&2; exit 2 ;; \
 	esac; \
-	if [[ "$$SUITE" == all || "$$SUITE" == juicefs ]]; then \
-	    case "$$JUICEFS_BACKEND" in \
-	        both|tcp-uring|rdma-nvme) ;; \
-	        *) echo "Unknown JUICEFS_BACKEND: $$JUICEFS_BACKEND" >&2; exit 2 ;; \
-	    esac; \
-	fi; \
 	run_suite() { \
 	    case "$$1" in \
 	        omnistore) ./integration/run.sh ;; \
@@ -74,20 +67,10 @@ integration:
 	            esac; \
 	            bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps build \
 	                bash "/workspace/OmniChunkStore/tests/$$script" ;; \
-	        juicefs-tcp-uring) bash ./integration/juicefs/run.sh ;; \
-	        juicefs-rdma-nvme) bash ./integration/juicefs/run-nvme.sh ;; \
-	        juicefs-extended) bash ./integration/juicefs/run.sh --extended ;; \
 	    esac; \
 	}; \
-	juicefs_suites=(); \
-	if [[ "$$JUICEFS_BACKEND" != rdma-nvme ]]; then juicefs_suites+=(juicefs-tcp-uring); fi; \
-	if [[ "$$JUICEFS_BACKEND" != tcp-uring ]]; then juicefs_suites+=(juicefs-rdma-nvme); fi; \
 	$(run_suites); \
-	if [[ "$$SUITE" == juicefs ]]; then \
-	    run_suites all "$${juicefs_suites[@]}"; \
-	else \
-	    run_suites "$$SUITE" omnistore node-launcher localstore-spdk rdma-nvme "$${juicefs_suites[@]}" juicefs-extended; \
-	fi
+	run_suites "$$SUITE" omnistore node-launcher localstore-spdk rdma-nvme
 
 robustness:
 	@case "$$SUITE" in \
@@ -100,15 +83,13 @@ robustness:
 
 performance:
 	@case "$$SUITE" in \
-	    all|immutable|jfs-omni|jfs-rados) ;; \
+	    all|immutable) ;; \
 	    *) echo "Unknown performance SUITE: $$SUITE" >&2; exit 2 ;; \
 	esac; \
 	run_suite() { \
 	    case "$$1" in \
 	        immutable) bash ./performance/immutable/run.sh ;; \
-	        jfs-omni) ./performance/juicefs/run.sh ;; \
-	        jfs-rados) ./performance/rados/run.sh ;; \
 	    esac; \
 	}; \
 	$(run_suites); \
-	if [[ "$$SUITE" == all ]]; then run_suites all immutable; else run_suites "$$SUITE" immutable jfs-omni jfs-rados; fi
+	run_suites "$$SUITE" immutable

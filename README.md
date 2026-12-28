@@ -172,7 +172,7 @@ make robustness    # Mutable 和 Immutable 故障恢复
 make performance   # OmniChunkStore 原生 Immutable SDK 压测
 ```
 
-默认运行该类别的全部套件，用 `SUITE` 单跑，例如 `make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring`。套件和环境要求见 [测试指南](tests/README.md)。
+默认运行该类别的全部套件，用 `SUITE` 单跑，例如 `make integration SUITE=rdma-nvme`。套件和环境要求见 [测试指南](tests/README.md)。JuiceFS 集成测试和基准测试使用 [JuiceFS 仓库的入口](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)。
 
 ## 代码结构
 

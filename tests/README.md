@@ -92,59 +92,28 @@ make performance
 | 入口 | `SUITE` 可选值 | 默认覆盖 |
 | --- | --- | --- |
 | `unit` | `protocol`、`go`、`runtime`、`transport`、`localstore`、`pg`、`service` | 协议与模块边界检查、C++ 和 Go 单测 |
-| `integration` | `omnistore`、`node-launcher`、`localstore-spdk`、`juicefs`、`juicefs-extended` | 所列全部套件，含 JuiceFS 两套后端 |
+| `integration` | `omnistore`、`node-launcher`、`localstore-spdk`、`rdma-nvme` | 原生 SDK、节点启动、LocalStore 和 RDMA/NVMe 集成 |
 | `robustness` | `mutable`、`immutable` | 两个池的故障恢复，各用独立测试集群 |
 | `performance` | `immutable` | 原生 Immutable SDK 压测；默认启动 TCP + SPDK `io_uring` 集群 |
 
-默认 [GitHub Actions](../.github/workflows/ci.yml) 只运行两类测试：Protocol Check 与 C++／Monitor／CLI／SDK 单元测试，以及 JuiceFS FUSE 与 S3 Gateway 端到端测试。单测与端到端测试共用一次 OmniChunkStore 构建；JuiceFS 固定为 `25de0a8cde8fdd133827c7ee43cd57699694e01d`，链接当前 checkout 的 SDK 和原生 RDMA 库。
+默认 [GitHub Actions](../.github/workflows/ci.yml) 分别运行 TCP 原生构建、协议检查、C++ / Go 单测及原生集成，以及 Soft-RoCE + SPDK NVMe 的原生 SDK 测试。不需要 JuiceFS 源码或二进制。
 
-两项端到端测试共用一个 QEMU/KVM 来宾中的三 OSD 集群。控制面使用 TCP/gRPC，数据面强制 Soft-RoCE（`rdma_rxe`），每个 OSD 通过 SPDK/VFIO 独占一块仿真 PCIe NVMe。唯一的 Pool 是 Immutable，写入要求三个副本都持久化；不回退到 TCP 数据面、Mutable、io_uring 或 AIO。FUSE 与 Gateway 使用不同的 Redis DB，并由 SDK 为两者分配互不复用的物理 ChunkID，并验证重挂载／重启后的逐字节读回。这是功能验证，不是物理 RDMA/NVMe 性能测试。
-
-富客户端升级的 WSL 复验使用 SDK `d4d7cb49` 和 JuiceFS `bd3b4a6b`。
-`make integration SUITE=juicefs JUICEFS_BACKEND=rdma-nvme` 使用预构建 payload 正常退出，
-来宾控制台同时出现 FUSE、Gateway 和全局通过标记。该 payload 复用了 `e9c05b28`
-的 ChunkServer、Monitor、CLI 二进制，两次提交间这三个组件的生产源码未变。
-来宾日志与构建版本保存在 WSL 实验目录 `jfs-verified-launcher.Wc5kqn`；不是 GitHub Actions 结果。
-
-后续在 WSL 从 `1ba4591d` 的 SDK 重建 JuiceFS `bd3b4a6b`，复用宽条带 EC
-验证的 ChunkServer、RDMA native、Monitor 和 CLI 二进制。使用独立 QEMU/KVM
-来宾和同样的三块仿真 NVMe，运行仓库的 guest 脚本；FUSE、Gateway 和全局
-通过标记均出现，来宾正常退出。此轮不包含随后提出的 RDMA receive-repost 修改。
-版本、二进制摘要和来宾输出位于 WSL 实验目录 `jfs-current-qemu.zvCoAz`。
-
-`48ad34ce` 的 SDK、ChunkServer 和 RDMA native 库也在同一配置的全新来宾通过了
-FUSE、Gateway 和全局检查，来宾退出码为 0；Monitor/CLI 源码未变，继续复用。
-版本、摘要和来宾日志位于 `jfs-rdma-repost.gYSntp`。这仍是仿真 NVMe 验证，不是
-物理硬件或 GitHub Actions 结果。
-
-固定的 JuiceFS 版本使用数值 ChunkID 和 BlockMap v2；本地可用 `JUICEFS_COMMIT` 指定其他兼容提交。
-
-本地 Docker 集成、扩展测试、故障恢复和性能测试仍可手动执行：
+NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
 
 ```bash
 make unit SUITE=localstore
 make integration SUITE=omnistore
-make integration SUITE=juicefs JUICEFS_BACKEND=tcp-uring
-make integration SUITE=juicefs-extended
+make integration SUITE=rdma-nvme
 make robustness SUITE=immutable
-make performance SUITE=jfs-rados
+make performance SUITE=immutable
 ```
 
 故障恢复的契约与参数见 [robustness/README.md](robustness/README.md)。
 
-`make integration SUITE=juicefs` 默认使用 JuiceFS 提交 `25de0a8cde8fdd133827c7ee43cd57699694e01d`，
-使用当前 OmniChunkStore checkout 的 `sdk/go`（`go.mod` 的本地替换），不会下载另一版 SDK。
-如果 `../juicefs` 不存在，会拉取固定提交；已有 checkout 不符合时直接失败，不自动切换或覆盖。
-`make integration SUITE=juicefs-extended` 使用 TCP + SPDK io_uring 跑分层测试、Compact、WebDAV 和 ioctl，可用 `JUICEFS_REPOSITORY`、`JUICEFS_REF` 指定手动版本。
-
-`make integration SUITE=juicefs` 默认 `JUICEFS_BACKEND=both`，依次运行 TCP + SPDK io_uring 和 Soft-RoCE + SPDK NVMe，两套都覆盖 FUSE 和 Gateway。CI 用同一入口指定 `JUICEFS_BACKEND=tcp-uring` 或 `JUICEFS_BACKEND=rdma-nvme`，不运行其他集成套件。NVMe 路径需要 KVM、QEMU、cloud-localds、genisoimage 和 AWS CLI v2；CI 可以通过 `JUICEFS_NVME_WORK_DIR` 传入预构建的 payload 目录的父目录。
-
-Docker 的 `JUICEFS_BACKEND=tcp-uring` 路径中，两项 E2E 共用一个 TCP + SPDK `io_uring` 测试集群、同一个固定三副本 Immutable Pool，
-分别使用 Redis DB 1、2，由 SDK 分配互不复用的物理 ChunkID。FUSE 实际挂载并在卸载重挂后逐字节比对；
-两项测试均确认使用 BlockMap v2。Gateway 通过 S3 客户端写入、重启后做 HEAD/List/下载比对、跨 4 MiB 边界的 Range GET 和删除。不允许回退到 Mutable 或 AIO。
+JuiceFS 的 FUSE、Gateway、适配器和基准测试使用 [JuiceFS 入口](https://github.com/Mulily0513/juicefs/tree/omnistore-integration/integration/omnistore)，复用本仓库的集群环境。覆盖范围和迁移验证见 [迁移清单](OWNERSHIP-MIGRATION.md)。
 默认 Docker seccomp 会拦截 `io_uring`，导致 OSD 在 mkfs 阶段退出，Monitor 只能返回 `noOsdsExist`。
 测试入口从固定且校验过的 Moby 默认 profile 放行三个 `io_uring` 系统调用，只应用到执行存储测试的临时容器。
-运行主机需要 `curl`、`jq`、`shasum`、`/dev/fuse`，并且 Linux 内核允许 `io_uring`。
+原生测试主机需要 `curl`、`jq`、`shasum`，并且 Linux 内核允许 `io_uring`；不需要 `/dev/fuse`。
 
 ## 独立 LogStore 测试
 
