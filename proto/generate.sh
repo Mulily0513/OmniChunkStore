@@ -26,7 +26,10 @@ case "$mode" in
     fi
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT
-    GOBIN="$tmp" go install github.com/gogo/protobuf/protoc-gen-gogo@v1.3.2 github.com/gogo/protobuf/protoc-gen-gogofast@v1.3.2
+    (
+      cd "$repo/sdk/go"
+      go build -mod=readonly -o "$tmp/" github.com/gogo/protobuf/protoc-gen-gogo github.com/gogo/protobuf/protoc-gen-gogofast
+    )
     export PATH="$tmp:$PATH"
     cd "$here"
     protoc --gogo_out="plugins=grpc:$tmp" monitor.proto
