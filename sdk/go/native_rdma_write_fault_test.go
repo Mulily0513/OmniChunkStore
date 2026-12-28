@@ -3,9 +3,11 @@ package omnistore
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"syscall"
 	"testing"
@@ -62,8 +64,40 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 			}
 		}
 	}
-	waitReady()
 	payload := bytes.Repeat([]byte{0x92, 0x76, 0x34, 0x11}, 1<<20)
+	phase := os.Getenv("OMNISTORE_RDMA_WRITE_TEST_PHASE")
+	intentPath := filepath.Join(string(barriers), "abandoned-intent.json")
+	if phase == "verify-client-exit" {
+		waitReady()
+		var first NativeWriteAttempt
+		encoded, err := os.ReadFile(intentPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := json.Unmarshal(encoded, &first); err != nil {
+			t.Fatal(err)
+		}
+		if first.Ref.PoolID != pool || first.Ref.ChunkID == 0 || first.AttemptID == ([16]byte{}) {
+			t.Fatalf("invalid persisted intent: %+v", first)
+		}
+		targets, err := sdk.place(ctx, first.Ref, "native_read")
+		if err != nil || len(targets) != 3 {
+			t.Fatalf("abandoned write placement has %d targets: %v", len(targets), err)
+		}
+		for _, target := range targets {
+			if target.OSDID != 1 {
+				if err := readLiveRDMAWriteReplica(ctx, sdk, first.Ref, target, payload); err != nil {
+					t.Fatalf("surviving replica %d after client exit: %v", target.OSDID, err)
+				}
+			}
+		}
+		verifyLiveRDMAWriteRecovery(t, ctx, sdk, first, payload)
+		return
+	}
+	if phase != "" && phase != "client-exit" {
+		t.Fatalf("unexpected write fault phase %q", phase)
+	}
+	waitReady()
 	warm, err := client.PutChunk(ctx, pool, payload)
 	if err != nil {
 		t.Fatalf("warm all replica connections: %v", err)
@@ -81,6 +115,15 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 	finished := make(chan writeResult, 1)
 	go func() {
 		ref, err := sdk.PutChunkWithIntent(ctx, pool, payload, func(_ context.Context, intent NativeWriteAttempt) error {
+			if phase == "client-exit" {
+				encoded, err := json.Marshal(intent)
+				if err != nil {
+					return err
+				}
+				if err := os.WriteFile(intentPath, encoded, 0600); err != nil {
+					return err
+				}
+			}
 			registered <- intent
 			return nil
 		})
@@ -98,18 +141,6 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 	if err != nil || len(targets) != 3 || targets[0].ImmutableCopies != 3 || targets[0].ImmutableWriteAcks != 3 || targets[0].Erasure.Supported() {
 		t.Fatalf("expected Replication(3,3), placement=%v error=%v", targets, err)
 	}
-	read := func(ctx context.Context, ref NativeChunkRef, target routing.Target) error {
-		request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
-		request.Length = uint64(len(payload))
-		var reply datapb.NativeChunkReply
-		if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil {
-			return err
-		}
-		if !bytes.Equal(reply.Data, payload) {
-			return fmt.Errorf("OSD %d: payload differs (%d bytes)", target.OSDID, len(reply.Data))
-		}
-		return nil
-	}
 	var survivors []routing.Target
 	for _, target := range targets {
 		if target.OSDID != 1 {
@@ -121,7 +152,7 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 	}
 	for _, target := range survivors {
 		for {
-			err = read(ctx, first.Ref, target)
+			err = readLiveRDMAWriteReplica(ctx, sdk, first.Ref, target, payload)
 			if err == nil {
 				break
 			}
@@ -140,6 +171,14 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 	default:
 	}
 	barriers.signal(t, "survivors-persisted")
+	if phase == "client-exit" {
+		select {
+		case result := <-finished:
+			t.Fatalf("write returned before writer SIGKILL: %+v", result)
+		case <-ctx.Done():
+			t.Fatal("writer was not killed while the write was in progress")
+		}
+	}
 	barriers.wait(t, ctx, "peer-killed")
 	select {
 	case result := <-finished:
@@ -153,6 +192,12 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 	barriers.signal(t, "failure-observed")
 	barriers.wait(t, ctx, "peer-restarted")
 	waitReady()
+	verifyLiveRDMAWriteRecovery(t, ctx, sdk, first, payload)
+}
+
+func verifyLiveRDMAWriteRecovery(t *testing.T, ctx context.Context, sdk *nativeClient, first NativeWriteAttempt, payload []byte) {
+	t.Helper()
+	pool := first.Ref.PoolID
 	var retry NativeWriteAttempt
 	ref, err := sdk.PutChunkWithIntent(ctx, pool, payload, func(_ context.Context, intent NativeWriteAttempt) error {
 		retry = intent
@@ -165,16 +210,29 @@ func TestLiveRDMAWriteInterruptedByOSDExit(t *testing.T) {
 		t.Fatal(err)
 	}
 	verifyLiveReclaimFence(t, ctx, sdk, first, payload)
-	targets, err = sdk.place(ctx, ref, "native_read")
+	targets, err := sdk.place(ctx, ref, "native_read")
 	if err != nil || len(targets) != 3 {
 		t.Fatalf("retry placement has %d targets: %v", len(targets), err)
 	}
 	for _, target := range targets {
-		if err := read(ctx, ref, target); err != nil {
+		if err := readLiveRDMAWriteReplica(ctx, sdk, ref, target, payload); err != nil {
 			t.Fatalf("retry on OSD %d: %v", target.OSDID, err)
 		}
 	}
-	if err := client.DeleteChunk(ctx, ref); err != nil {
+	if err := sdk.DeleteChunk(ctx, ref); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func readLiveRDMAWriteReplica(ctx context.Context, sdk *nativeClient, ref NativeChunkRef, target routing.Target, payload []byte) error {
+	request := immutable.NativeRequest(target, uint64(ref.ChunkID), datapb.NativeChunkRequest_READ)
+	request.Length = uint64(len(payload))
+	var reply datapb.NativeChunkReply
+	if err := sdk.call(ctx, target, request, &reply, "native_read", "read"); err != nil {
+		return err
+	}
+	if !bytes.Equal(reply.Data, payload) {
+		return fmt.Errorf("OSD %d: payload differs (%d bytes)", target.OSDID, len(reply.Data))
+	}
+	return nil
 }

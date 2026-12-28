@@ -28,11 +28,14 @@ wait_barrier() {
     echo "RDMA write interrupt: missing barrier $marker" >&2
     return 1
 }
-wait_barrier client-ready
-kill -STOP "$peer_pid"
-timeout 3 bash -c 'until awk '\''$1 == "State:" && $2 == "T" { stopped=1 } END { exit !stopped }'\'' "/proc/$1/status"; do sleep 0.05; done' verify-peer "$peer_pid"
-touch "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS/peer-paused"
-wait_barrier survivors-persisted
+pause_peer_during_write() {
+    wait_barrier client-ready
+    kill -STOP "$peer_pid"
+    timeout 3 bash -c 'until awk '\''$1 == "State:" && $2 == "T" { stopped=1 } END { exit !stopped }'\'' "/proc/$1/status"; do sleep 0.05; done' verify-peer "$peer_pid"
+    touch "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS/peer-paused"
+    wait_barrier survivors-persisted
+}
+pause_peer_during_write
 kill -KILL "$peer_pid"
 wait_status=0
 wait "$peer_pid" || wait_status=$?
@@ -44,6 +47,30 @@ start_osd 0 write-interrupt-restart
 touch "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS/peer-restarted"
 wait "$sdk_pid"
 grep -E '^--- PASS: TestLiveRDMAWriteInterruptedByOSDExit \(' "$log"
+cat "$log"
+
+export OMNISTORE_RDMA_WRITE_TEST_BARRIERS=/lab/client-exit-barriers
+mkdir "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS"
+log=/lab/rdma-write-client-exit.log
+peer_pid=${osd_pids[0]}
+OMNISTORE_RDMA_WRITE_TEST_PHASE=client-exit \
+    /lab/bin/replica-contents-test -test.v -test.run '^TestLiveRDMAWriteInterruptedByOSDExit$' \
+    -test.timeout 90s >"$log" 2>&1 &
+sdk_pid=$!
+pause_peer_during_write
+test -s "$OMNISTORE_RDMA_WRITE_TEST_BARRIERS/abandoned-intent.json"
+kill -KILL "$sdk_pid"
+wait_status=0
+wait "$sdk_pid" || wait_status=$?
+[[ "$wait_status" == 137 ]]
+kill -CONT "$peer_pid"
+verify_log=/lab/rdma-write-client-exit-verify.log
+OMNISTORE_RDMA_WRITE_TEST_PHASE=verify-client-exit \
+    /lab/bin/replica-contents-test -test.v -test.run '^TestLiveRDMAWriteInterruptedByOSDExit$' \
+    -test.timeout 90s | tee "$verify_log"
+grep -E '^--- PASS: TestLiveRDMAWriteInterruptedByOSDExit \(' "$verify_log"
+echo RDMA_WRITE_CLIENT_EXIT_PASS
+
 ack_log=/lab/rdma-write-ack-loss.log
 OMNISTORE_REQUIRED_TEST_DROP_WRITE_ACK=1 \
     /lab/bin/replica-contents-test -test.v -test.run '^TestLiveRequiredReplicaLostRDMAWriteACK$' \

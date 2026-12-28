@@ -46,6 +46,7 @@ This records observed coverage and gaps, not a claim that the new matrix passes.
 | OSD pause and resume under load | Mutable: 27,419 validated operations, 868 started while paused, no mismatches | Immutable: 1,620 validated operations, 4 started while paused, no mismatches |
 | RDMA request/lease lifecycle | Not applicable | Deadline/resume (0.36 s), Close while paused (2.83 s), and prepared payload cancellation (2.13 s) passed |
 | Interrupted Immutable write with two durable replicas | Not applicable | Deterministic barrier test passed (16.52 s): kill paused third OSD, require unknown outcome with no ref, restart same disk, retry with new ID, reclaim abandoned attempt |
+| SDK SIGKILL during an Immutable 3/3 write | Not run | After two replicas return the original bytes and the required third OSD is stopped, the writer is killed (exit 137). A new SDK process reads the persisted intent, verifies the same bytes on both surviving replicas, writes under a fresh ID, fences the abandoned attempt and validates the retry on all three replicas (verifier: 0.90 s). |
 | Immutable 3/3 durable response discarded at the SDK transport boundary | Not run | Passed (0.32 s): Unknown Outcome without a reference, fresh-ID retry, direct read of the replica whose reply was discarded, fenced reclaim |
 | ENOSPC after durable writes | Real `ENOSPC` recorded by the OSD; all 252 acknowledged chunks and a tombstone survived same-volume crash/restart | No equivalent guest fixture yet |
 | LocalStore failure and reopen | Passed on real io_uring with two reactors; optional OCF branch not run | No equivalent guest fixture yet |
@@ -74,7 +75,7 @@ prove arbitrary concurrent overwrite histories. Workload tests validate history
 and explicitly require traffic during the observed outage. The phase view omits
 payload bytes; raw history remains available to replay the validator.
 
-Remaining coverage includes deterministic client exit, server-side ACK suppression
+Remaining coverage includes server-side ACK suppression
 for 3/3 writes, delete/repair races, guest device faults, and broader QP/slot
 exhaustion. The 3/3 test discards a real reply after receive, not before SEND.
 The existing isolated RDMA fault fixtures are not removed or counted as CI passes.
