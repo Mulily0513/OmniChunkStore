@@ -103,6 +103,7 @@ if [[ "${OMNISTORE_STARTUP_OCF:-0}" == 1 ]]; then
 fi
 
 # Run native LogStore and KV recovery against a separate, disposable io_uring bdev.
+bash "$repo_root/tests/integration/localstore/smoke.sh" fault > "$result_dir/localstore-smoke-fault.log" 2>&1
 truncate -s 256M "$scratch/logstore"
 jq -n --arg path "$scratch/logstore" '{subsystems:[{subsystem:"bdev",config:[
     {method:"bdev_uring_create",params:{name:"LogTest",filename:$path,block_size:512}},

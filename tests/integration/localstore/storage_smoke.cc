@@ -55,6 +55,7 @@ namespace {
 struct smoke {
     std::string bdev{"LocalStoreSmoke"};
     int result{};
+    bool inject_faults{};
     std::unique_ptr<object_store> objects;
     std::unique_ptr<localstore::log_store> log;
     spdk_buffer page;
@@ -140,20 +141,24 @@ struct smoke {
         });
     }
 
+    void close_log(std::function<void()> next) {
+        log->close([this, next = std::move(next)](void*, int rc) {
+            if (rc) return fail("close log", rc);
+            log->remove_blob(0, [this, next](void*, int rc) {
+                if (rc) return fail("remove log", rc);
+                log.reset();
+                next();
+            }, nullptr);
+        }, nullptr);
+    }
+
     void check_failed_flush() {
         reject_next_flush = true;
         log->flush(0, [this](void*, int rc) {
             if (rc != -EIO || reject_next_flush) return fail("injected flush", rc ? rc : -EIO);
             log->flush(0, [this](void*, int rc) {
                 if (rc != -EIO) return fail("flush after failure", rc ? rc : -EIO);
-                log->close([this](void*, int rc) {
-                    if (rc) return fail("close log", rc);
-                    log->remove_blob(0, [this](void*, int rc) {
-                        if (rc) return fail("remove log", rc);
-                        log.reset();
-                        check_partial_write();
-                    }, nullptr);
-                }, nullptr);
+                close_log([this] { check_partial_write(); });
             }, nullptr);
         }, nullptr);
     }
@@ -165,12 +170,14 @@ struct smoke {
             log = std::move(created);
             buffer_list payload;
             payload.append_buffer(page);
-            std::vector<buffer_list> oversized(log->size() / page.size() + 1, payload);
-            int rejected = 0;
-            log->append_records(oversized, [](void* arg, rblob_rw_result, int rc) {
-                *static_cast<int*>(arg) = rc;
-            }, &rejected);
-            if (rejected != -ENOSPC || log->used()) return fail("log capacity", rejected ? rejected : -EIO);
+            if (inject_faults) {
+                std::vector<buffer_list> oversized(log->size() / page.size() + 1, payload);
+                int rejected = 0;
+                log->append_records(oversized, [](void* arg, rblob_rw_result, int rc) {
+                    *static_cast<int*>(arg) = rc;
+                }, &rejected);
+                if (rejected != -ENOSPC || log->used()) return fail("log capacity", rejected ? rejected : -EIO);
+            }
             log->append_record(payload, [this](void*, rblob_rw_result position, int rc) {
                 if (rc) return fail("append log record", rc);
                 log->flush(0, [this, position](void*, int rc) {
@@ -183,7 +190,11 @@ struct smoke {
                             if (rc) return fail("trim log", rc);
                             log->read_record(position.start_pos, [this](localstore::log_store::record, int rc) {
                                 if (rc != -ENOENT) return fail("read trimmed log", rc ? rc : -EIO);
-                                check_failed_flush();
+                                if (inject_faults) return check_failed_flush();
+                                close_log([this] {
+                                    buffer_pool_put(page);
+                                    check_kv();
+                                });
                             });
                         }, nullptr);
                     });
@@ -237,6 +248,8 @@ int main(int argc, char** argv) {
         rc != SPDK_APP_PARSE_ARGS_SUCCESS) return rc;
 
     smoke test;
+    const char* fault = std::getenv("OMNISTORE_LOCALSTORE_SMOKE_FAULT");
+    test.inject_faults = fault && std::strcmp(fault, "1") == 0;
     const int rc = spdk_app_start(&options, [](void* arg) {
         auto& test = *static_cast<smoke*>(arg);
         core_sharded::construct(core_sharded::system::begin(), core_sharded::system::capacity(),
