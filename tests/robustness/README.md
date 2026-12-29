@@ -210,6 +210,21 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveMonitorRestartPreserve
 （`delete-repair-order.s1VNVk/verified.log`）；它验证目标端互斥和重放，不代表
 跨节点删除原子性或同时跨多个分片的并发覆盖。
 
+### RDMA 共享读槽耗尽
+
+准备独占的 Immutable 3/3 单 PG Pool 和 RDMA 数据端点，设置
+`OMNISTORE_IMMUTABLE_TEST_MONITOR`、`OMNISTORE_IMMUTABLE_TEST_POOL` 和
+`OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma`，在 `sdk/go` 执行：
+
+```bash
+go test -tags omnistore_rdma -count=5 -v . -run '^TestLiveRDMASharedReadSlotFallback$' -timeout 90s
+```
+
+读取客户端配置三个注册槽，保留一个专用读槽和一个专用写槽。用 1 MiB 范围
+读取占住唯一共享槽，验证后续页读取通过同一 RDMA 路径返回非注册缓冲区并标记
+槽位不足。释放共享槽后，下一次页读取恢复注册缓冲区；同时逐字节验证仍持有的
+回退数据没有被覆盖。该用例不验证所有注册读写槽同时耗尽。
+
 ### 可选：EC 双分片故障与低于 K 的读取
 
 使用独占的 `4+2` 或 `8+2` 单 PG Pool。设置
