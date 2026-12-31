@@ -21,28 +21,45 @@ type replicaExpectation struct {
 }
 
 func immutableReplicaManifest(pool uint64, datasets [][2]string) ([]replicaExpectation, error) {
+	return immutableReplicaManifestOps(pool, datasets, nil)
+}
+
+func immutableReplicaManifestOps(pool uint64, datasets [][2]string, extra map[string][]history.Operation) ([]replicaExpectation, error) {
 	var result []replicaExpectation
+	process := func(name string, ops []history.Operation) error {
+		for _, op := range ops {
+			if op.PoolID != pool {
+				return fmt.Errorf("%s operation %s belongs to wrong pool %d", name, op.ID, op.PoolID)
+			}
+		}
+		objects, err := model.BuildExpected(ops)
+		if err != nil {
+			return fmt.Errorf("%s replica manifest: %w", name, err)
+		}
+		for _, object := range model.SortedExpected(objects) {
+			ref, err := nativeRef(history.Operation{PoolID: pool, ObjectID: object.ObjectID})
+			if err != nil {
+				return err
+			}
+			result = append(result, replicaExpectation{Dataset: name, Ref: ref, Size: object.Size, SHA256: object.SHA256,
+				Deleted: object.Deleted, MayBeDeleted: object.MayBeDeleted})
+		}
+		return nil
+	}
 	for _, dataset := range datasets {
 		ops, err := history.ReadHistory(dataset[1])
 		if err != nil {
 			return nil, err
 		}
-		for _, op := range ops {
-			if op.PoolID != pool {
-				return nil, fmt.Errorf("%s operation %s belongs to wrong pool %d", dataset[0], op.ID, op.PoolID)
-			}
+		if err := process(dataset[0], ops); err != nil {
+			return nil, err
 		}
-		objects, err := model.BuildExpected(ops)
-		if err != nil {
-			return nil, fmt.Errorf("%s replica manifest: %w", dataset[0], err)
-		}
-		for _, object := range model.SortedExpected(objects) {
-			ref, err := nativeRef(history.Operation{PoolID: pool, ObjectID: object.ObjectID})
-			if err != nil {
+	}
+	for _, name := range []string{"delete-target", "delete"} {
+		if ops, ok := extra[name]; ok {
+			if err := process(name, ops); err != nil {
 				return nil, err
 			}
-			result = append(result, replicaExpectation{Dataset: dataset[0], Ref: ref, Size: object.Size, SHA256: object.SHA256,
-				Deleted: object.Deleted, MayBeDeleted: object.MayBeDeleted})
 		}
 	}
 	return result, nil

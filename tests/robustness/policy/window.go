@@ -42,8 +42,9 @@ func ReadTimeline(reader io.Reader) (Timeline, error) {
 }
 
 type Limits struct {
-	MinSamples      int
-	RecoveryTimeout time.Duration
+	MinSamples       int
+	MinDeleteSamples int
+	RecoveryTimeout  time.Duration
 	ReadOnlyFault   bool
 	ReadWriteFault  bool
 	ElectionGrace   time.Duration
@@ -107,6 +108,10 @@ func phase(op history.Operation, timing Timeline) string {
 }
 
 func Evaluate(active, baseline, recovery []history.Operation, timeline Timeline, mutation string, limits Limits) Report {
+	return EvaluateWithDelete(active, baseline, recovery, nil, timeline, mutation, limits)
+}
+
+func EvaluateWithDelete(active, baseline, recovery, deleteOps []history.Operation, timeline Timeline, mutation string, limits Limits) Report {
 	report := Report{ByDataset: make(map[string]map[string]map[string]*Counts),
 		Availability:   make(map[string]Availability),
 		FaultActiveNS:  timeline.Active,
@@ -126,7 +131,11 @@ func Evaluate(active, baseline, recovery []history.Operation, timeline Timeline,
 		steadyStart += int64(limits.ElectionGrace)
 	}
 	successes := map[string][]int64{}
-	for dataset, operations := range map[string][]history.Operation{"active": active, "baseline": baseline, "recovery": recovery} {
+	datasets := map[string][]history.Operation{"active": active, "baseline": baseline, "recovery": recovery}
+	if len(deleteOps) > 0 || limits.ReadOnlyFault || limits.MinDeleteSamples > 0 {
+		datasets["delete"] = deleteOps
+	}
+	for dataset, operations := range datasets {
 		var unavailable Availability
 		phases := make(map[string]map[string]*Counts)
 		report.ByDataset[dataset] = phases
@@ -225,6 +234,22 @@ func Evaluate(active, baseline, recovery []history.Operation, timeline Timeline,
 		for _, operation := range []string{mutation, "delete"} {
 			if counts("active", "fault-active", operation).Success > 0 {
 				report.Failures = append(report.Failures, fmt.Sprintf("fault window violates required-replica policy: %s acknowledged without all replicas", operation))
+			}
+		}
+		requiredDeletes := limits.MinDeleteSamples
+		if requiredDeletes < 1 {
+			requiredDeletes = 1
+		}
+		deleteFault := counts("delete", "fault-active", "delete")
+		if deleteFault.Attempted < requiredDeletes {
+			report.Failures = append(report.Failures, "insufficient independent delete requests completed wholly inside the fault window")
+		}
+		if deleteFault.Success > 0 {
+			report.Failures = append(report.Failures, "fault window violates required-replica policy: delete acknowledged without all replicas")
+		}
+		if timeline.Validating > 0 {
+			if counts("delete", "validating", "delete").Success == 0 || counts("delete", "validating", "stat-deleted").Rejected == 0 {
+				report.Failures = append(report.Failures, "delete dataset did not confirm idempotent retry and absence during validation")
 			}
 		}
 		if baselineFault.Success < limits.MinFaultSuccess {

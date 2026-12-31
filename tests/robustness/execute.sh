@@ -92,9 +92,10 @@ verify_immutable_replicas() {
     local args=("-baseline=$baseline_history")
     if [[ "$phase" == baseline ]]; then
         test_name=TestLiveImmutableBaselineReplicas manifest_file=baseline-manifest.json
+        args+=("-delete-targets=$delete_targets")
     else
         test_name=TestLiveImmutableWorkloadReplicas manifest_file=replica-manifest.json
-        args+=("-recovery=$recovery_history")
+        args+=("-recovery=$recovery_history" "-delete-targets=$delete_targets" "-delete-history=$delete_history")
     fi
     local manifest="$client_results/$manifest_file" log="$result_dir/$phase-replica-validate.log"
     run_client_go "${manifest_file%.json}" "${args[@]}" >"$result_dir/$manifest_file" || return
@@ -135,21 +136,34 @@ wait_for_traffic_ready() {
 }
 
 wait_for_fault_mutation_samples() {
-    local active_start active_end count required=${OMNISTORE_ROBUSTNESS_MIN_FAULT_SAMPLES:-1}
+    local active_start active_end count=0 del_count=0 required=${OMNISTORE_ROBUSTNESS_MIN_FAULT_SAMPLES:-1}
+    local required_deletes=${OMNISTORE_ROBUSTNESS_MIN_DELETE_SAMPLES:-2}
     [[ "$required" =~ ^[1-9][0-9]*$ ]] || return 1
+    if [[ "$pool_mode" == immutable ]]; then
+        [[ "$required_deletes" =~ ^[1-9][0-9]*$ ]] || return 1
+    fi
     active_start=$(jq -er 'select(.phase == "fault-active") | .time_ns' "$result_dir/fault-timeline.jsonl") || return
     local deadline=$((SECONDS + traffic_ready_timeout))
     while true; do
         active_end=$(jq -r 'select(.phase == "restart-started") | .time_ns' "$result_dir/fault-timeline.jsonl") || return
         : "${active_end:=$(date +%s%N)}"
-        if count=$(jq -n --arg kind "$mutation" --argjson start "$active_start" --argjson end "$active_end" '
+        count=$(jq -n --arg kind "$mutation" --argjson start "$active_start" --argjson end "$active_end" '
             reduce inputs as $op (0; . + (if $op.type == $kind and $op.started_at >= $start and $op.finished_at < $end then 1 else 0 end))
-        ' "$history_path" 2>/dev/null) && (( count >= required )); then
+        ' "$history_path" 2>/dev/null || echo 0)
+        if [[ "$pool_mode" == immutable ]]; then
+            del_count=$(jq -n --argjson start "$active_start" --argjson end "$active_end" '
+                reduce inputs as $op (0; . + (if $op.type == "delete" and $op.started_at >= $start and $op.finished_at < $end then 1 else 0 end))
+            ' "$delete_history_host" 2>/dev/null || echo 0)
+            if (( count >= required && del_count >= required_deletes )); then
+                echo "[robustness] observed $count completed $mutation and $del_count completed delete requests while fault was active"
+                return 0
+            fi
+        elif (( count >= required )); then
             echo "[robustness] observed $count completed $mutation requests while fault was active"
             return 0
         fi
         if (( SECONDS >= deadline )) || ! kill -0 "$workload_pid" 2>/dev/null; then
-            echo "[robustness] no sufficient completed $mutation samples while fault was active" >&2
+            echo "[robustness] no sufficient completed $mutation ($count/$required) or delete ($del_count/$required_deletes) samples while fault was active" >&2
             return 1
         fi
         sleep 0.2
@@ -169,6 +183,9 @@ mkdir -p "$result_dir"
 client_results=$(dirname "$container_history")
 if [[ "$backend" == rdma-nvme ]]; then client_results=$result_dir; fi
 baseline_history="$client_results/baseline-history.jsonl"
+delete_targets="$client_results/delete-targets.jsonl"
+delete_history="$client_results/delete-history.jsonl"
+delete_history_host="$result_dir/delete-history.jsonl"
 recovery_history="$client_results/recovery-history.jsonl"
 [[ "$fault_service" =~ ^omnistore-osd-([1-3])$ ]]
 target_osd=${BASH_REMATCH[1]}
@@ -228,11 +245,20 @@ if [[ "$pool_mode" == mutable ]]; then
 fi
 run_client_go seed -dataset=baseline "${baseline_args[@]}" "-history=$baseline_history" | tee "$result_dir/baseline-seed.log"
 run_client_go validate "-history=$baseline_history" | tee "$result_dir/baseline-before.log"
-if [[ "$pool_mode" == immutable ]]; then verify_immutable_replicas baseline; fi
+if [[ "$pool_mode" == immutable ]]; then
+    run_client_go seed -dataset=delete "-workers=${OMNISTORE_ROBUSTNESS_DELETE_TARGETS:-16}" "-history=$delete_targets" | tee "$result_dir/delete-seed.log"
+    run_client_go validate "-history=$delete_targets" | tee "$result_dir/delete-before.log"
+    verify_immutable_replicas baseline
+fi
 failure_phase=workload_not_effective
 echo "[robustness-$pool_mode] fault=$fault_kind service=$fault_service duration=$workload_duration"
+workload_extra_args=()
+if [[ "$pool_mode" == immutable ]]; then
+    workload_extra_args+=("-delete-targets=$delete_targets" "-delete-history=$delete_history" "-timeline=$client_results/fault-timeline.jsonl" "-delete-interval=${OMNISTORE_ROBUSTNESS_DELETE_INTERVAL:-200ms}")
+fi
 run_client_go workload "-duration=$workload_duration" \
     "-baseline=$baseline_history" \
+    "${workload_extra_args[@]}" \
     "-seed=${SEED:-1}" \
     "-workers=${OMNISTORE_ROBUSTNESS_WORKERS:-4}" \
     "-interval=${OMNISTORE_ROBUSTNESS_INTERVAL:-$default_interval}" \
@@ -281,8 +307,18 @@ if run_client_go seed -dataset=recovery "-history=$recovery_history" | tee "$res
 else
     validation_status=1
 fi
+report_extra_args=()
+if [[ "$pool_mode" == immutable ]]; then
+    if run_client_go delete-recover "-delete-targets=$delete_targets" "-delete-history=$delete_history" | tee "$result_dir/delete-recover.log"; then
+        run_client_go validate "-delete-targets=$delete_targets" "-history=$delete_history" | tee "$result_dir/delete-validate.log" || validation_status=1
+    else
+        validation_status=1
+    fi
+    report_extra_args+=("-delete-history=$delete_history" "-fault-min-delete-samples=${OMNISTORE_ROBUSTNESS_MIN_DELETE_SAMPLES:-2}")
+fi
 run_client_go report "-timeline=$client_results/fault-timeline.jsonl" \
     "-baseline=$client_results/baseline-reads.jsonl" "-recovery=$recovery_history" "-fault-read-only=$read_only_fault" \
+    "${report_extra_args[@]}" \
     "-fault-rw=$rw_fault" \
     "-election-grace=${OMNISTORE_ROBUSTNESS_ELECTION_GRACE:-6s}" \
     "-fault-min-samples=${OMNISTORE_ROBUSTNESS_MIN_FAULT_SAMPLES:-1}" \

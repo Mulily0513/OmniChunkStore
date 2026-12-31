@@ -32,6 +32,15 @@ write_robustness_summary() {
                     echo "${kind}_${status}=$count"
                 done
             done
+            local delete_history="$(dirname "$history")/delete-history.jsonl"
+            if [[ -f "$delete_history" ]]; then
+                for kind in delete stat-deleted; do
+                    for status in success unknown rejected mismatch; do
+                        count="$(grep -c "\"type\":\"$kind\".*\"status\":\"$status\"" "$delete_history" || true)"
+                        echo "delete_worker_${kind}_${status}=$count"
+                    done
+                done
+            fi
         fi
     } >"$output"
 }

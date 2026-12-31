@@ -1,6 +1,10 @@
 add_executable(test_raft_core ../pg/mutable/raftgroup/core/test_raft_core.cc)
 target_link_libraries(test_raft_core PRIVATE omnistore_raft_core)
 
+add_executable(test_snapshot_size test_snapshot_size.cc)
+target_include_directories(test_snapshot_size PRIVATE ${COMMON_INCLUDE_DIRS})
+target_link_libraries(test_snapshot_size PRIVATE raft_msg)
+
 find_package(absl REQUIRED)
 find_package(OpenSSL REQUIRED)
 

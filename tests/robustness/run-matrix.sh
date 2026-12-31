@@ -9,7 +9,15 @@ fault=${FAULT:-${OMNISTORE_ROBUSTNESS_FAULT:-}}
 nvme_runner=./infrastructure/rdma-nvme/run-native.sh
 case "$suite" in all|mutable|immutable) ;; *) echo "invalid robustness SUITE=$suite" >&2; exit 2 ;; esac
 case "$backend" in all|tcp-uring|rdma-nvme) ;; *) echo "invalid robustness BACKEND=$backend" >&2; exit 2 ;; esac
-case "$profile" in smoke|full) ;; *) echo "invalid robustness PROFILE=$profile" >&2; exit 2 ;; esac
+case "$profile" in smoke|full|hardware) ;; *) echo "invalid robustness PROFILE=$profile" >&2; exit 2 ;; esac
+if [[ "$profile" == hardware && "$backend" == tcp-uring ]]; then
+    echo "PROFILE=hardware requires BACKEND=rdma-nvme or all" >&2
+    exit 2
+fi
+if [[ "$profile" == hardware && -n "$fault" && "$fault" != network-isolate ]]; then
+    echo "PROFILE=hardware currently supports FAULT=network-isolate or empty FAULT" >&2
+    exit 2
+fi
 case "$fault" in
     ''|replica-smoke|process-kill|process-stop|pause-resume|storage-restart|network-isolate) ;;
     node-launcher|monitor-failover)
@@ -49,12 +57,15 @@ expected="$matrix_dir/expected.jsonl"
 : >"$expected"
 not_applicable="$matrix_dir/not-applicable.jsonl"
 : >"$not_applicable"
+hardware_deferred="$matrix_dir/hardware-deferred.jsonl"
+: >"$hardware_deferred"
 write_matrix_report() {
     local status=$?
     trap - EXIT
     if ! jq -s --arg commit "$(git rev-parse HEAD)" --arg backend "$backend" \
         --arg suite "$suite" --arg profile "$profile" --arg fault "$fault" --arg seed "${SEED:-1}" \
-        --slurpfile expected "$expected" --slurpfile not_applicable "$not_applicable" --argjson status "$status" '
+        --slurpfile expected "$expected" --slurpfile not_applicable "$not_applicable" \
+        --slurpfile hardware_deferred "$hardware_deferred" --argjson status "$status" '
         def key: [.backend, .pool, .case];
         . as $cases | (map(.source_fingerprint_start // empty) | unique) as $sources |
         ((map(key) | sort) == ($expected | sort) and ($expected | length) > 0) as $inventory_ok |
@@ -70,6 +81,7 @@ write_matrix_report() {
                 then "BLOCKED" else "FAIL" end),
          planned:($expected | length), recorded:length, source_fingerprints:$sources,
          not_applicable:$not_applicable,
+         hardware_deferred:$hardware_deferred,
          failures:([if $inventory_ok | not then "Missing, unexpected, or duplicate case results" else empty end,
                     if $source_ok | not then "Missing or inconsistent source, commit, or seed evidence" else empty end]),
          counts:(reduce .[] as $case ({}; .[$case.status|ascii_upcase] += 1)), cases:$cases}' \
@@ -94,6 +106,13 @@ record_not_applicable() {
     jq -cn --arg backend "$case_backend" --arg pool "$pool" --arg name "$name" --arg reason "$reason" \
         '{backend:$backend, pool:$pool, case:$name, status:"NOT_APPLICABLE", reason:$reason}' \
         >>"$not_applicable"
+}
+record_hardware_deferred() {
+    local case_backend=$1 name=$2 reason=$3
+    [[ -z "$fault" && "$profile" == full ]] || return 0
+    jq -cn --arg backend "$case_backend" --arg pool "$pool" --arg name "$name" --arg reason "$reason" \
+        '{backend:$backend, pool:$pool, case:$name, status:"HARDWARE_DEFERRED", reason:$reason}' \
+        >>"$hardware_deferred"
 }
 run() {
     local label=$1 rc=0
@@ -126,7 +145,7 @@ if [[ "$fault" == node-launcher || "$fault" == monitor-failover ]]; then
 fi
 for pool in mutable immutable; do
     [[ "$suite" == all || "$suite" == "$pool" ]] || continue
-    if [[ "$backend" != rdma-nvme ]]; then
+    if [[ "$backend" != rdma-nvme && "$profile" != hardware ]]; then
         if [[ "$pool" == mutable ]]; then
             record_not_applicable tcp-uring rdma-lifecycle 'requires RDMA transport'
         else
@@ -168,6 +187,10 @@ for pool in mutable immutable; do
         else
             record_not_applicable rdma-nvme majority-loss 'Immutable 3/3 uses all-replica ACK, not Raft majority; single-replica loss is tested'
         fi
+        if [[ "$profile" == hardware ]]; then
+            rdma_network_isolation
+            continue
+        fi
         if [[ -z "$fault" || "$fault" == replica-smoke ]]; then
             run "rdma-nvme/$pool/replica-smoke" bash "$nvme_runner" "$pool" replica-smoke
         fi
@@ -189,7 +212,7 @@ for pool in mutable immutable; do
             for scenario in process-kill process-stop pause-resume; do
                 run "rdma-nvme/$pool/$scenario" bash "$nvme_runner" "$pool" workload "$scenario"
             done
-            rdma_network_isolation
+            record_hardware_deferred rdma-nvme network-isolate 'requires isolated RDMA peers and an independently verified data-path partition; run PROFILE=hardware BACKEND=rdma-nvme on capable hardware'
             if [[ "$pool" == mutable ]]; then run rdma-nvme/rdma-lifecycle bash "$nvme_runner" mutable rdma-lifecycle; fi
             if [[ "$pool" == mutable ]]; then run rdma-nvme/majority-loss bash "$nvme_runner" mutable majority-loss; fi
             if [[ "$pool" == immutable ]]; then

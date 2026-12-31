@@ -43,6 +43,9 @@ func seedDataset(ctx context.Context, config omnistore.Config, poolMode, dataset
 		return err
 	}
 	defer recorder.Close()
+	if poolMode != "immutable" && dataset == "delete" {
+		return fmt.Errorf("delete target dataset is only supported for Immutable pools")
+	}
 	if poolMode == "immutable" {
 		client, err := omnistore.NewNative(config)
 		if err != nil {
@@ -50,12 +53,16 @@ func seedDataset(ctx context.Context, config omnistore.Config, poolMode, dataset
 		}
 		defer client.Close()
 		for worker := 0; worker < count; worker++ {
-			if dataset == "baseline" {
+			if dataset == "baseline" || dataset == "delete" {
+				seedBase := int64(1)
+				if dataset == "delete" {
+					seedBase = 10001
+				}
 				payload := make([]byte, 64*1024)
-				_, _ = rand.New(rand.NewSource(int64(worker) + 1)).Read(payload)
+				_, _ = rand.New(rand.NewSource(int64(worker) + seedBase)).Read(payload)
 				started := time.Now().UnixNano()
 				ref, putErr := client.PutChunk(ctx, pool, payload)
-				op := history.Operation{ID: fmt.Sprintf("baseline-put-%d", worker), Worker: worker, PoolID: pool,
+				op := history.Operation{ID: fmt.Sprintf("%s-put-%d", dataset, worker), Worker: worker, PoolID: pool,
 					Type: "put", Size: len(payload), SHA256: datasetDigest(payload), Data: payload,
 					StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: history.Success}
 				if ref.ChunkID != 0 {

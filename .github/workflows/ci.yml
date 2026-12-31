@@ -17,7 +17,7 @@ on:
         default: all
       profile:
         type: choice
-        options: [smoke, full]
+        options: [smoke, full, hardware]
         default: smoke
       fault:
         description: 'Backend and pool constraints: see tests/README.md'
@@ -48,7 +48,7 @@ env:
 jobs:
   unit:
     name: Unit and Protocol Check
-    if: github.event_name != 'schedule' && !inputs.integration_only && (inputs.fault == '' || inputs.fault == 'all')
+    if: github.event_name != 'schedule' && !inputs.integration_only && inputs.profile != 'hardware' && (inputs.fault == '' || inputs.fault == 'all')
     runs-on: ubuntu-24.04
     timeout-minutes: 55
     steps:
@@ -75,8 +75,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        check: ${{ fromJSON(inputs.integration_only && '["integration"]' || (inputs.fault != '' && inputs.fault != 'all' && '["robustness"]') || '["integration","robustness"]') }}
-        backend: ${{ fromJSON(inputs.backend == 'tcp-uring' && '["tcp-uring"]' || inputs.backend == 'rdma-nvme' && '["rdma-nvme"]' || '["tcp-uring","rdma-nvme"]') }}
+        check: ${{ fromJSON(inputs.integration_only && '["integration"]' || ((inputs.profile == 'hardware' || (inputs.fault != '' && inputs.fault != 'all')) && '["robustness"]') || '["integration","robustness"]') }}
+        backend: ${{ fromJSON(inputs.backend == 'tcp-uring' && '["tcp-uring"]' || ((inputs.backend == 'rdma-nvme' || inputs.profile == 'hardware') && '["rdma-nvme"]') || '["tcp-uring","rdma-nvme"]') }}
     steps:
       - uses: actions/checkout@v4
         with:

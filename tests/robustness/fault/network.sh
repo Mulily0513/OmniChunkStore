@@ -60,6 +60,10 @@ fault_network_isolate() {
     if probe_tcp_fault_endpoints "$observer" unreachable "$endpoints"; then
         mark_phase fault-active "target detached from $network and advertised TCP data endpoints unreachable from $monitor_host" || status=1
         sleep "$duration" || status=1
+        if ! wait_for_fault_mutation_samples; then
+            failure_phase=workload_not_effective
+            status=1
+        fi
         mark_phase restart-started || status=1
     else
         status=1

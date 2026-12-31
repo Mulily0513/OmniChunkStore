@@ -6,8 +6,9 @@
 #include "runtime/md5.h"
 #include "spdk/log.h"
 #include "localstore/core/blob_manager.h"
+#include "snapshot_metadata.h"
 
-static constexpr uint32_t object_unit_size = 4 * 1024 * 1024;
+static constexpr uint32_t object_unit_size = omnistore::raft_snapshot::object_unit_size;
 
 class write_ctx;
 static void write_snapshot(write_ctx *wc);
@@ -54,11 +55,14 @@ public:
 
     int add_object(const object_data_info& object) {
         const auto& data = object.data();
-        const bool has_size = object.size_metadata_case() == object_data_info::kLogicalSize;
-        if (data.size() != object_unit_size ||
-            (has_size && object.logical_size() > object_unit_size))
-            return -EINVAL;
-        const auto size = has_size ? object.logical_size() : object_unit_size;
+        uint32_t size = 0;
+        if (const int rc = omnistore::raft_snapshot::decode_object_size(object, &size); rc) {
+            if (rc == -EPROTO) {
+                SPDK_ERRLOG("snapshot object %s missing logical_size metadata; mixed-version rolling upgrades are not supported\n",
+                    object.obj_name().c_str());
+            }
+            return rc;
+        }
         auto* buf = static_cast<char*>(spdk_zmalloc(data.size(), 0x1000, nullptr,
             SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA));
         if (!buf)
@@ -650,13 +654,21 @@ public:
 
     state_machine& machine() { return *_raft->_machine; }
 
-    void add_object(const object_check_info& object) {
+    int add_object(const object_check_info& object) {
+        std::optional<uint32_t> size;
+        if (const int rc = omnistore::raft_snapshot::decode_check_size(object, &size); rc) {
+            if (rc == -EPROTO) {
+                SPDK_ERRLOG("snapshot check reply for %s missing logical_size metadata; mixed-version rolling upgrades are not supported\n",
+                    object.obj_name().c_str());
+            }
+            return rc;
+        }
         auto& info = objects[object.obj_name()];
         if (object.exist()) {
             info.follower_data_hash = object.data_hash();
-            if (object.size_metadata_case() == object_check_info::kLogicalSize)
-                info.follower_size = object.logical_size();
+            info.follower_size = size;
         }
+        return 0;
     }
 
     bool set_object(const std::string& obj_name, char* buf, uint32_t logical_size){
@@ -753,8 +765,13 @@ int raft_server_t::raft_process_snapshot_check_reply(snapshot_check_response *rs
 
     auto object_size = rsp->objects_size();
     read_ctx *rc = new read_ctx(object_size, this, rsp->node_id());
-    for (const auto& object : rsp->objects())
-        rc->add_object(object);
+    for (const auto& object : rsp->objects()) {
+        if (const int err = rc->add_object(object); err) {
+            delete rc;
+            handle_error();
+            return err;
+        }
+    }
 
     if (object_size == 0)
         rc->complete(0);

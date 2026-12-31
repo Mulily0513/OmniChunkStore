@@ -100,6 +100,50 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 	return err
 }
 
+func recordImmutableOp(recorder *history.Recorder, poolID uint64, worker int, sequence uint64, kind, id string, data []byte, expected error, call func() error) (bool, error) {
+	started := time.Now().UnixNano()
+	callErr := call()
+	op := history.Operation{
+		ID: fmt.Sprintf("%s-%d-%d-%d", kind, worker, sequence, started), Worker: worker, PoolID: poolID,
+		Type: kind, ObjectID: id, Size: len(data), SHA256: digest(data),
+		StartedAt: started, FinishedAt: time.Now().UnixNano(), Status: history.Success,
+	}
+	switch {
+	case expected != nil && errors.Is(callErr, expected):
+		history.RecordError(&op, callErr, false)
+		op.ErrorClass = "not-found"
+		op.ExpectedError = true
+	case transient(callErr):
+		history.RecordError(&op, callErr, kind == "put" || kind == "delete")
+	case callErr != nil || expected != nil:
+		op.Status = history.Mismatch
+		op.ErrorClass = "data-mismatch"
+		op.Error = fmt.Sprintf("got %v, want %v", callErr, expected)
+	}
+	if err := recorder.Append(op); err != nil {
+		return false, err
+	}
+	if op.Status == history.Mismatch {
+		return false, fmt.Errorf("%s %s: %s", kind, id, op.Error)
+	}
+	return op.Status == history.Success, nil
+}
+
+// DeleteStep runs against a pre-seeded dedicated delete target without depending on Put succeeding.
+func DeleteStep(ctx context.Context, client omnistore.NativeClient, recorder *history.Recorder, poolID uint64, worker int, sequence uint64, ref omnistore.NativeChunkRef, id string) (bool, error) {
+	return recordImmutableOp(recorder, poolID, worker, sequence, "delete", id, nil, nil, func() error {
+		return client.DeleteChunk(ctx, ref)
+	})
+}
+
+func StatDeletedStep(ctx context.Context, client omnistore.NativeClient, recorder *history.Recorder, poolID uint64, worker int, sequence uint64, ref omnistore.NativeChunkRef, id string) error {
+	_, err := recordImmutableOp(recorder, poolID, worker, sequence, "stat-deleted", id, nil, omnistore.ErrNotFound, func() error {
+		_, err := client.StatChunk(ctx, ref)
+		return err
+	})
+	return err
+}
+
 func transient(err error) bool {
 	return errors.Is(err, omnistore.ErrUnavailable) || errors.Is(err, omnistore.ErrNotLeader) ||
 		errors.Is(err, omnistore.ErrUnknownOutcome) ||

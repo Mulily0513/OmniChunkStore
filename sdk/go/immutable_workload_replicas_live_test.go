@@ -5,9 +5,11 @@ package omnistore
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"os"
 	"strconv"
 	"strings"
@@ -29,11 +31,11 @@ type workloadReplicaExpectation struct {
 }
 
 func TestLiveImmutableWorkloadReplicas(t *testing.T) {
-	testImmutableWorkloadReplicas(t, "baseline", "active", "recovery")
+	testImmutableWorkloadReplicas(t, "baseline", "active", "recovery", "delete")
 }
 
 func TestLiveImmutableBaselineReplicas(t *testing.T) {
-	testImmutableWorkloadReplicas(t, "baseline")
+	testImmutableWorkloadReplicas(t, "baseline", "delete-target")
 }
 
 func testImmutableWorkloadReplicas(t *testing.T, requiredDatasets ...string) {
@@ -101,11 +103,23 @@ func testImmutableWorkloadReplicas(t *testing.T, requiredDatasets ...string) {
 			}
 			datasets[obj.Dataset]++
 		}
-		if obj.Dataset == "baseline" {
+		if obj.Dataset == "baseline" || obj.Dataset == "delete-target" {
 			if obj.Deleted || obj.MayBeDeleted || !seen[int32(faultOSD)] {
-				t.Fatalf("baseline chunk %d PG %d is not protected on faulted OSD %d", ref.ChunkID, targets[0].PGID, faultOSD)
+				t.Fatalf("%s chunk %d PG %d is not protected on faulted OSD %d", obj.Dataset, ref.ChunkID, targets[0].PGID, faultOSD)
 			}
-			baselinePGs[targets[0].PGID]++
+			if obj.Dataset == "baseline" {
+				baselinePGs[targets[0].PGID]++
+			}
+		}
+		if obj.Dataset == "delete" {
+			if !obj.Deleted || obj.MayBeDeleted {
+				t.Fatalf("delete dataset chunk %d must be definitively deleted: %+v", ref.ChunkID, obj)
+			}
+			for _, target := range targets {
+				if err := checkDeletedReplicaNoResurrection(ctx, sdk, obj, target); err != nil {
+					t.Fatalf("delete pool=%d pg=%d chunk=%d OSD=%d replay: %v", ref.PoolID, target.PGID, ref.ChunkID, target.OSDID, err)
+				}
+			}
 		}
 	}
 	for _, dataset := range requiredDatasets {
@@ -144,6 +158,25 @@ func checkWorkloadReplica(obj workloadReplicaExpectation, size uint32, statErr e
 	return nil
 }
 
+func checkDeletedReplicaNoResurrection(ctx context.Context, sdk *nativeClient, obj workloadReplicaExpectation, target routing.Target) error {
+	payload := []byte("late-put-resurrection-check")
+	var crc [4]byte
+	binary.LittleEndian.PutUint32(crc[:], crc32.Checksum(payload, crc32.MakeTable(crc32.Castagnoli)))
+	put := immutable.NativeRequest(target, uint64(obj.Ref.ChunkID), datapb.NativeChunkRequest_PUT)
+	put.Data = payload
+	put.Crc32CLe = crc[:]
+	var reply datapb.NativeChunkReply
+	err := mapWireError(sdk.call(ctx, target, put, &reply, "native_put", "put"))
+	return checkDeletedReplayError(err)
+}
+
+func checkDeletedReplayError(err error) error {
+	if !errors.Is(err, ErrDeleted) {
+		return fmt.Errorf("deleted tombstone did not reject late PUT replay with ErrDeleted: %v", err)
+	}
+	return nil
+}
+
 func TestWorkloadReplicaOracleRejectsCorruption(t *testing.T) {
 	data := []byte("intact")
 	obj := workloadReplicaExpectation{Size: uint32(len(data)), SHA256: fmt.Sprintf("%x", sha256.Sum256(data))}
@@ -156,5 +189,16 @@ func TestWorkloadReplicaOracleRejectsCorruption(t *testing.T) {
 	obj.Deleted = true
 	if err := checkWorkloadReplica(obj, obj.Size, nil, data, nil); err == nil {
 		t.Fatal("secondary resurrected deleted data")
+	}
+	if err := checkWorkloadReplica(obj, 0, ErrNotFound, nil, ErrNotFound); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDeletedReplayError(ErrDeleted); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []error{nil, ErrNotFound, ErrConflict, ErrUnavailable} {
+		if err := checkDeletedReplayError(bad); err == nil {
+			t.Fatalf("accepted non-tombstone replay result: %v", bad)
+		}
 	}
 }

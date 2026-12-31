@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -27,6 +29,10 @@ type workloadConfig struct {
 	MaxRetries        int
 	ConnectionsPerOSD int
 	BaselinePath      string
+	DeleteTargetsPath string
+	DeleteHistoryPath string
+	TimelinePath      string
+	DeleteInterval    time.Duration
 	Seed              int64
 }
 
@@ -43,6 +49,7 @@ func runWorkload(ctx context.Context, cfg workloadConfig, historyPath string) er
 	}
 	var step func(context.Context, int, uint64) error
 	var baselineRead datasetReader
+	var immutableClient omnistore.NativeClient
 	switch cfg.PoolMode {
 	case "immutable":
 		client, err := omnistore.NewNative(config)
@@ -50,6 +57,7 @@ func runWorkload(ctx context.Context, cfg workloadConfig, historyPath string) er
 			return err
 		}
 		defer client.Close()
+		immutableClient = client
 		baselineRead = func(ctx context.Context, op history.Operation, offset uint32, dst []byte) (int, error) {
 			ref, err := nativeRef(op)
 			if err != nil {
@@ -122,6 +130,70 @@ func runWorkload(ctx context.Context, cfg workloadConfig, historyPath string) er
 				case <-deadlineCtx.Done():
 					return
 				case <-ticker.C:
+				}
+			}
+		}()
+	}
+	if cfg.PoolMode == "immutable" && cfg.DeleteTargetsPath != "" {
+		if cfg.DeleteHistoryPath == "" {
+			return fmt.Errorf("delete history path is required when delete targets are configured")
+		}
+		targetOps, err := history.ReadHistory(cfg.DeleteTargetsPath)
+		if err != nil {
+			return fmt.Errorf("read delete targets: %w", err)
+		}
+		targetRefs, err := datasetRefs(targetOps, cfg.PoolID)
+		if err != nil {
+			return fmt.Errorf("resolve delete targets: %w", err)
+		}
+		deleteRecorder, err := history.NewRecorder(cfg.DeleteHistoryPath)
+		if err != nil {
+			return err
+		}
+		defer deleteRecorder.Close()
+		deleteInterval := cfg.DeleteInterval
+		if deleteInterval <= 0 {
+			deleteInterval = 200 * time.Millisecond
+		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			if cfg.TimelinePath != "" {
+				for deadlineCtx.Err() == nil {
+					if raw, err := os.ReadFile(cfg.TimelinePath); err == nil && strings.Contains(string(raw), `"phase":"fault-active"`) {
+						break
+					}
+					timer := time.NewTimer(50 * time.Millisecond)
+					select {
+					case <-deadlineCtx.Done():
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+			count := uint64(len(targetRefs))
+			deleteWorkerID := cfg.Workers
+			for seq := uint64(0); deadlineCtx.Err() == nil; seq++ {
+				target := targetRefs[seq%count]
+				ref, err := nativeRef(target)
+				if err != nil {
+					stop(err)
+					return
+				}
+				_, err = immutabletraffic.DeleteStep(deadlineCtx, immutableClient, deleteRecorder, cfg.PoolID, deleteWorkerID, seq+1, ref, target.ObjectID)
+				if err != nil {
+					if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+						stop(err)
+					}
+					return
+				}
+				timer := time.NewTimer(deleteInterval)
+				select {
+				case <-deadlineCtx.Done():
+					timer.Stop()
+					return
+				case <-timer.C:
 				}
 			}
 		}()

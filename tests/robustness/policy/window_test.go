@@ -32,8 +32,9 @@ func TestFaultWindowRequiresCompletedOperations(t *testing.T) {
 				operation("put", history.Success, 80, 90), test.mutation, operation("put", history.Success, 410, 420),
 			}
 			reads := []history.Operation{test.historicalRead, operation("read", history.Success, 410, 415)}
-			report := Evaluate(active, reads, nil, timeline, "put", Limits{
-				MinSamples: 1, RecoveryTimeout: test.timeout, ReadOnlyFault: true,
+			deletes := []history.Operation{operation("delete", history.Unknown, 115, 125)}
+			report := EvaluateWithDelete(active, reads, nil, deletes, timeline, "put", Limits{
+				MinSamples: 1, MinDeleteSamples: 1, RecoveryTimeout: test.timeout, ReadOnlyFault: true,
 			})
 			if report.Pass != test.pass {
 				t.Fatalf("unexpected report: %+v", report)
@@ -85,16 +86,17 @@ func TestRequiredReplicaPolicyRejectsDeleteACK(t *testing.T) {
 		{Type: "read", Status: history.Success, StartedAt: 150, FinishedAt: 160},
 		{Type: "read", Status: history.Success, StartedAt: 410, FinishedAt: 415},
 	}
-	limits := Limits{MinSamples: 1, RecoveryTimeout: time.Second, ReadOnlyFault: true}
-	if report := Evaluate(active, baseline, nil, timeline, "put", limits); !report.Pass {
+	deletes := []history.Operation{{Type: "delete", Status: history.Unknown, StartedAt: 135, FinishedAt: 145}}
+	limits := Limits{MinSamples: 1, MinDeleteSamples: 1, RecoveryTimeout: time.Second, ReadOnlyFault: true}
+	if report := EvaluateWithDelete(active, baseline, nil, deletes, timeline, "put", limits); !report.Pass {
 		t.Fatalf("unexpected rejection of uncertain delete: %+v", report)
 	}
 	active[2].Status = history.Success
-	if report := Evaluate(active, baseline, nil, timeline, "put", limits); report.Pass || len(report.Failures) != 1 || !strings.Contains(report.Failures[0], "delete acknowledged") {
+	if report := EvaluateWithDelete(active, baseline, nil, deletes, timeline, "put", limits); report.Pass || len(report.Failures) != 1 || !strings.Contains(report.Failures[0], "delete acknowledged") {
 		t.Fatalf("unexpected report for unsafe delete ACK: %+v", report)
 	}
 	active[2].FinishedAt = 410
-	if report := Evaluate(active, baseline, nil, timeline, "put", limits); !report.Pass {
+	if report := EvaluateWithDelete(active, baseline, nil, deletes, timeline, "put", limits); !report.Pass {
 		t.Fatalf("delete spanning recovery is not an in-fault ACK: %+v", report)
 	}
 }
@@ -126,7 +128,8 @@ func TestRecoveryDeadlineIncludesCompletedDataRequests(t *testing.T) {
 	op := func(kind, status string, start, finish int64) history.Operation {
 		return history.Operation{Type: kind, StartedAt: start * unit, FinishedAt: finish * unit, Status: status}
 	}
-	limits := Limits{MinSamples: 1, RecoveryTimeout: 150 * time.Millisecond, ReadOnlyFault: true}
+	limits := Limits{MinSamples: 1, MinDeleteSamples: 1, RecoveryTimeout: 150 * time.Millisecond, ReadOnlyFault: true}
+	deletes := []history.Operation{op("delete", history.Unknown, 115, 125)}
 	for _, test := range []struct {
 		name      string
 		read, put history.Operation
@@ -141,7 +144,7 @@ func TestRecoveryDeadlineIncludesCompletedDataRequests(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			active := []history.Operation{op("put", history.Success, 50, 60), op("put", history.Unknown, 110, 120), test.put}
 			baseline := []history.Operation{op("read", history.Success, 150, 160), test.read}
-			report := Evaluate(active, baseline, nil, timeline, "put", limits)
+			report := EvaluateWithDelete(active, baseline, nil, deletes, timeline, "put", limits)
 			if report.ClusterReadyMS != 100 || report.Pass != (test.failure == "") {
 				t.Fatalf("unexpected recovery report: %+v", report)
 			}
@@ -172,5 +175,83 @@ func TestRejectMissingFaultPhase(t *testing.T) {
 		if _, err := ReadTimeline(strings.NewReader(invalid)); err == nil {
 			t.Fatalf("accepted invalid timeline %q", invalid)
 		}
+	}
+}
+
+func TestIndependentDeleteSamplesRequiredForReadOnlyFault(t *testing.T) {
+	timeline := Timeline{Active: 100, Restart: 200, Ended: 300, Recovered: 400, Validating: 500}
+	op := func(kind, status string, start, finish int64) history.Operation {
+		return history.Operation{Type: kind, StartedAt: start, FinishedAt: finish, Status: status}
+	}
+	active := []history.Operation{
+		op("put", history.Success, 50, 60),
+		op("put", history.Unknown, 110, 120),
+		op("put", history.Success, 410, 420),
+	}
+	baseline := []history.Operation{
+		op("read", history.Success, 130, 140),
+		op("read", history.Success, 410, 420),
+	}
+	recovery := []history.Operation{
+		op("put", history.Success, 510, 520),
+		op("read", history.Success, 520, 530),
+		op("delete", history.Success, 530, 540),
+	}
+	limits := Limits{MinSamples: 1, MinDeleteSamples: 2, RecoveryTimeout: time.Second, ReadOnlyFault: true}
+	for _, tc := range []struct {
+		name    string
+		deletes []history.Operation
+		want    string
+	}{
+		{"missing delete ops", nil, "insufficient independent delete requests"},
+		{"insufficient delete ops", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Success, 510, 520),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, "insufficient independent delete requests"},
+		{"overlapping fault removal", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Unknown, 190, 200),
+			op("delete", history.Success, 510, 520),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, "insufficient independent delete requests"},
+		{"false delete ACK", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Success, 130, 140),
+			op("delete", history.Success, 510, 520),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, "delete acknowledged without all replicas"},
+		{"delete mismatch", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Mismatch, 130, 140),
+			op("delete", history.Success, 510, 520),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, "mismatch"},
+		{"missing recovery retry", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Rejected, 130, 140),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, "did not confirm idempotent retry and absence"},
+		{"missing stat deleted", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Rejected, 130, 140),
+			op("delete", history.Success, 510, 520),
+		}, "did not confirm idempotent retry and absence"},
+		{"valid pass", []history.Operation{
+			op("delete", history.Unknown, 110, 120),
+			op("delete", history.Rejected, 130, 140),
+			op("delete", history.Success, 510, 520),
+			op("stat-deleted", history.Rejected, 520, 530),
+		}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := EvaluateWithDelete(active, baseline, recovery, tc.deletes, timeline, "put", limits)
+			if report.Pass != (tc.want == "") {
+				t.Fatalf("unexpected pass=%v report=%+v", report.Pass, report)
+			}
+			if tc.want != "" && !strings.Contains(strings.Join(report.Failures, ";"), tc.want) {
+				t.Fatalf("missing failure %q in %+v", tc.want, report.Failures)
+			}
+		})
 	}
 }

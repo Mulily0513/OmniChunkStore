@@ -54,7 +54,19 @@ extern "C" void __wrap_spdk_blob_io_writev(spdk_blob* blob, spdk_io_channel* cha
 
 namespace {
 struct smoke {
+    struct snapshot_case {
+        const char* name;
+        uint32_t offset;
+        uint32_t logical_size;
+        char fill;
+    };
     static constexpr uint32_t snapshot_size = 64 * 1024;
+    static constexpr snapshot_case snapshot_cases[4] = {
+        {"snapshot-empty", 0, 0, 0x00},
+        {"snapshot-object", 0, snapshot_size, 0x43},
+        {"snapshot-unaligned", 313, 2090, 0x6b},
+        {"snapshot-full", 0, object_store::blob_size, 0x55},
+    };
     std::string bdev{"LocalStoreSmoke"};
     int result{};
     bool inject_faults{};
@@ -102,17 +114,8 @@ struct smoke {
         }, nullptr, nullptr, std::move(handlers));
     }
 
-    void check_reopened_snapshot() {
-        uint32_t size{};
-        if (!objects->stat_size("snapshot-object", &size) || size != snapshot_size)
-            return fail("reopened snapshot object logical size", -EIO);
-        auto image = std::shared_ptr<char>(static_cast<char*>(spdk_zmalloc(
-            snapshot_size, 4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA)), spdk_free);
-        if (!image) return fail("allocate reopened snapshot DMA buffer", -ENOMEM);
-        objects->read("snapshot-object", 0, image.get(), snapshot_size, [this, image](void*, int rc) {
-            if (rc || !std::all_of(image.get(), image.get() + snapshot_size,
-                                   [](char byte) { return byte == 0x43; }))
-                return fail("reopened snapshot object payload", rc ? rc : -EIO);
+    void check_reopened_snapshot(size_t index = 0) {
+        if (index == std::size(snapshot_cases)) {
             objects->stop([this](void*, int rc) {
                 if (rc) return fail("close reopened snapshot object store", rc);
                 objects.reset();
@@ -121,6 +124,26 @@ struct smoke {
                     finish(rc);
                 });
             }, nullptr);
+            return;
+        }
+        const auto& spec = snapshot_cases[index];
+        uint32_t size{};
+        if (!objects->stat_size(spec.name, &size) || size != spec.logical_size)
+            return fail("reopened snapshot object logical size", -EIO);
+        if (spec.logical_size == 0) {
+            return check_reopened_snapshot(index + 1);
+        }
+        auto image = std::shared_ptr<char>(static_cast<char*>(spdk_zmalloc(
+            object_store::blob_size, 4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA)), spdk_free);
+        if (!image) return fail("allocate reopened snapshot DMA buffer", -ENOMEM);
+        objects->read(spec.name, 0, image.get(), spec.logical_size, [this, image, index, spec](void*, int rc) {
+            const bool prefix_zero = std::all_of(image.get(), image.get() + spec.offset,
+                                                 [](char byte) { return byte == 0; });
+            const bool payload_match = std::all_of(image.get() + spec.offset, image.get() + spec.logical_size,
+                                                   [spec](char byte) { return byte == spec.fill; });
+            if (rc || !prefix_zero || !payload_match)
+                return fail("reopened snapshot object payload", rc ? rc : -EIO);
+            check_reopened_snapshot(index + 1);
         }, nullptr);
     }
 
@@ -238,6 +261,44 @@ struct smoke {
         });
     }
 
+    void verify_installed_snapshot(size_t index, std::shared_ptr<char> image) {
+        if (index == std::size(snapshot_cases)) {
+            objects->stop([this](void*, int rc) {
+                if (rc) return fail("close object store", rc);
+                objects.reset();
+                std::puts("LOCALSTORE_SNAPSHOT_LOGICAL_SIZE_PASS");
+                check_log();
+            }, nullptr);
+            return;
+        }
+        const auto& spec = snapshot_cases[index];
+        std::memset(image.get(), 0, object_store::blob_size);
+        if (spec.logical_size > spec.offset) {
+            std::memset(image.get() + spec.offset, spec.fill, spec.logical_size - spec.offset);
+        }
+        objects->install_snapshot(spec.name, image.get(), spec.logical_size, [this, image, index, spec](void*, int rc) {
+            uint32_t size{};
+            std::string_view metadata;
+            if (rc || !objects->stat_size(spec.name, &size) || size != spec.logical_size ||
+                objects->get_xattr(spec.name, "size", metadata) || metadata.size() != sizeof(size) ||
+                std::memcmp(metadata.data(), &size, sizeof(size)) != 0)
+                return fail("install snapshot object logical size", rc ? rc : -EIO);
+            if (spec.logical_size == 0) {
+                return verify_installed_snapshot(index + 1, image);
+            }
+            std::memset(image.get(), 0, object_store::blob_size);
+            objects->read(spec.name, 0, image.get(), spec.logical_size, [this, image, index, spec](void*, int rc) {
+                const bool prefix_zero = std::all_of(image.get(), image.get() + spec.offset,
+                                                     [](char byte) { return byte == 0; });
+                const bool payload_match = std::all_of(image.get() + spec.offset, image.get() + spec.logical_size,
+                                                       [spec](char byte) { return byte == spec.fill; });
+                if (rc || !prefix_zero || !payload_match)
+                    return fail("read restored snapshot bytes", rc ? rc : -EIO);
+                verify_installed_snapshot(index + 1, image);
+            }, nullptr);
+        }, nullptr);
+    }
+
     void check_snapshot_install() {
         constexpr uint32_t initial_size = 128 * 1024;
         auto image = std::shared_ptr<char>(static_cast<char*>(spdk_zmalloc(
@@ -248,28 +309,7 @@ struct smoke {
             uint32_t size{};
             if (rc || !objects->stat_size("snapshot-object", &size) || size != initial_size)
                 return fail("install new snapshot object size", rc ? rc : -EIO);
-            std::memset(image.get(), 0, object_store::blob_size);
-            std::memset(image.get(), 0x43, snapshot_size);
-            objects->install_snapshot("snapshot-object", image.get(), snapshot_size, [this, image](void*, int rc) {
-                uint32_t size{};
-                std::string_view metadata;
-                if (rc || !objects->stat_size("snapshot-object", &size) || size != snapshot_size ||
-                    objects->get_xattr("snapshot-object", "size", metadata) || metadata.size() != sizeof(size) ||
-                    std::memcmp(metadata.data(), &size, sizeof(size)) != 0)
-                    return fail("overwrite snapshot object logical size", rc ? rc : -EIO);
-                std::memset(image.get(), 0, snapshot_size);
-                objects->read("snapshot-object", 0, image.get(), snapshot_size, [this, image](void*, int rc) {
-                    if (rc || !std::all_of(image.get(), image.get() + snapshot_size,
-                                           [](char byte) { return byte == 0x43; }))
-                        return fail("read restored snapshot bytes", rc ? rc : -EIO);
-                    objects->stop([this](void*, int rc) {
-                        if (rc) return fail("close object store", rc);
-                        objects.reset();
-                        std::puts("LOCALSTORE_SNAPSHOT_LOGICAL_SIZE_PASS");
-                        check_log();
-                    }, nullptr);
-                }, nullptr);
-            }, nullptr);
+            verify_installed_snapshot(0, image);
         }, nullptr);
     }
 

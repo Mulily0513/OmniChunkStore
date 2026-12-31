@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	omnistore "omnistorage/sdk/go"
 	"omnistorage/tests/robustness/history"
+	immutabletraffic "omnistorage/tests/robustness/immutable/traffic"
 	immutablevalidate "omnistorage/tests/robustness/immutable/validate"
 	mutabletraffic "omnistorage/tests/robustness/mutable/traffic"
 	mutablevalidate "omnistorage/tests/robustness/mutable/validate"
@@ -32,15 +34,19 @@ func main() {
 	maxRetries := flag.Int("max-retries", 2, "SDK retries after the first request")
 	connections := flag.Int("connections-per-osd", 0, "bounded SDK connection limit per OSD; zero uses SDK default")
 	historyPath := flag.String("history", "history.jsonl", "JSONL operation history")
-	dataset := flag.String("dataset", "baseline", "baseline or recovery seed dataset")
+	dataset := flag.String("dataset", "baseline", "baseline, delete, or recovery seed dataset")
 	baselinePath := flag.String("baseline", "", "optional protected dataset to read during the workload")
 	baselineKeys := flag.String("baseline-keys", "", "Mutable baseline keys selected by the SDK for every PG")
+	deleteTargets := flag.String("delete-targets", "", "dedicated Immutable delete target seed history (read-only)")
+	deleteHistory := flag.String("delete-history", "", "independent Immutable delete worker and recovery retry history")
+	deleteInterval := flag.Duration("delete-interval", 200*time.Millisecond, "minimum delay between independent Immutable delete attempts")
 	recoveryPath := flag.String("recovery", "", "recovery history for the report and replica manifest")
-	timelinePath := flag.String("timeline", "", "fault timeline for report mode")
+	timelinePath := flag.String("timeline", "", "fault timeline for workload delete trigger and report mode")
 	readOnlyFault := flag.Bool("fault-read-only", false, "require historical reads and prohibit mutations during fault")
 	rwFault := flag.Bool("fault-rw", false, "require reads and writes after election grace while fault is still active")
 	electionGrace := flag.Duration("election-grace", 6*time.Second, "Mutable leader election and route recovery grace period")
 	minSamples := flag.Int("fault-min-samples", 1, "minimum requests of each workload fully inside the fault window")
+	minDeleteSamples := flag.Int("fault-min-delete-samples", 0, "minimum independent delete requests wholly inside the fault window")
 	minSuccess := flag.Int("fault-min-success", 1, "minimum successes for operations expected to be available")
 	maxGap := flag.Duration("max-success-gap", 4*time.Second, "maximum interval without verified successes where availability is required")
 	recoveryTimeout := flag.Duration("recovery-timeout", 90*time.Second, "maximum elapsed time from fault removal to observed recovery")
@@ -81,10 +87,24 @@ func main() {
 			fatal(fmt.Errorf("replica manifest requires Immutable pool"))
 		}
 		datasets := [][2]string{{"baseline", *baselinePath}}
+		extra := map[string][]history.Operation{}
 		if *mode == "replica-manifest" {
 			datasets = append(datasets, [2]string{"active", *historyPath}, [2]string{"recovery", *recoveryPath})
+			if *deleteTargets != "" && *deleteHistory != "" {
+				combined, err := readCombinedHistory(*deleteTargets, *deleteHistory)
+				if err != nil {
+					fatal(err)
+				}
+				extra["delete"] = combined
+			}
+		} else if *deleteTargets != "" {
+			ops, err := history.ReadHistory(*deleteTargets)
+			if err != nil {
+				fatal(err)
+			}
+			extra["delete-target"] = ops
 		}
-		manifest, err := immutableReplicaManifest(*poolID, datasets)
+		manifest, err := immutableReplicaManifestOps(*poolID, datasets, extra)
 		if err != nil {
 			fatal(err)
 		}
@@ -132,8 +152,15 @@ func main() {
 		if *poolMode == "immutable" {
 			mutation = "put"
 		}
-		report := policy.Evaluate(active, baseline, recovery, timeline, mutation,
-			policy.Limits{MinSamples: *minSamples, RecoveryTimeout: *recoveryTimeout, ReadOnlyFault: *readOnlyFault,
+		var deleteOps []history.Operation
+		if *deleteHistory != "" {
+			deleteOps, err = history.ReadHistory(*deleteHistory)
+			if err != nil {
+				fatal(err)
+			}
+		}
+		report := policy.EvaluateWithDelete(active, baseline, recovery, deleteOps, timeline, mutation,
+			policy.Limits{MinSamples: *minSamples, MinDeleteSamples: *minDeleteSamples, RecoveryTimeout: *recoveryTimeout, ReadOnlyFault: *readOnlyFault,
 				ReadWriteFault: *rwFault, ElectionGrace: *electionGrace, MinFaultSuccess: *minSuccess, MaxSuccessGap: *maxGap})
 		if err := json.NewEncoder(os.Stdout).Encode(report); err != nil {
 			fatal(err)
@@ -149,13 +176,27 @@ func main() {
 			PoolMode: *poolMode, Monitors: monitors, PoolID: *poolID, Duration: *duration,
 			Workers: *workers, Interval: *interval, RequestTimeout: *requestTimeout, MaxRetries: *maxRetries,
 			ConnectionsPerOSD: *connections, DataTransport: *transport,
-			BaselinePath: *baselinePath,
-			Seed:         *seed,
+			BaselinePath:      *baselinePath,
+			DeleteTargetsPath: *deleteTargets,
+			DeleteHistoryPath: *deleteHistory,
+			TimelinePath:      *timelinePath,
+			DeleteInterval:    *deleteInterval,
+			Seed:              *seed,
 		}, *historyPath); err != nil {
 			fatal(err)
 		}
+	case "delete-recover":
+		if *poolMode != "immutable" || *deleteTargets == "" || *deleteHistory == "" {
+			fatal(fmt.Errorf("delete-recover requires immutable pool, -delete-targets, and -delete-history"))
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), *duration)
+		defer cancel()
+		if err := recoverDeletedTargets(ctx, config, *poolID, *deleteTargets, *deleteHistory); err != nil {
+			fatal(err)
+		}
+		fmt.Printf("[robustness-immutable] idempotent delete recovery verified for %s\n", *deleteTargets)
 	case "seed":
-		if (*dataset != "baseline" && *dataset != "recovery") || *workers < 1 {
+		if (*dataset != "baseline" && *dataset != "delete" && *dataset != "recovery") || *workers < 1 {
 			fatal(fmt.Errorf("invalid dataset %q or object count %d", *dataset, *workers))
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), *duration)
@@ -164,7 +205,16 @@ func main() {
 			fatal(err)
 		}
 	case "validate":
-		operations, err := history.ReadHistory(*historyPath)
+		var operations []history.Operation
+		var err error
+		if *deleteTargets != "" {
+			if *poolMode != "immutable" {
+				fatal(fmt.Errorf("-delete-targets is only supported for Immutable validation"))
+			}
+			operations, err = readCombinedHistory(*deleteTargets, *historyPath)
+		} else {
+			operations, err = history.ReadHistory(*historyPath)
+		}
 		if err != nil {
 			fatal(err)
 		}
@@ -190,6 +240,62 @@ func main() {
 	default:
 		fatal(fmt.Errorf("unknown mode %q", *mode))
 	}
+}
+
+func readCombinedHistory(seedPath, opsPath string) ([]history.Operation, error) {
+	seedOps, err := history.ReadHistory(seedPath)
+	if err != nil {
+		return nil, err
+	}
+	workerOps, err := history.ReadHistory(opsPath)
+	if err != nil {
+		return nil, err
+	}
+	return append(seedOps, workerOps...), nil
+}
+
+func recoverDeletedTargets(ctx context.Context, config omnistore.Config, poolID uint64, targetsPath, deleteHistoryPath string) error {
+	seedOps, err := history.ReadHistory(targetsPath)
+	if err != nil {
+		return err
+	}
+	refs, err := datasetRefs(seedOps, poolID)
+	if err != nil {
+		return err
+	}
+	client, err := omnistore.NewNative(config)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	appender, err := history.NewAppender(deleteHistoryPath)
+	if err != nil {
+		return err
+	}
+	defer appender.Close()
+	for idx, target := range refs {
+		ref, err := nativeRef(target)
+		if err != nil {
+			return err
+		}
+		for attempt := 0; attempt < 2; attempt++ {
+			seq := uint64(idx*10 + attempt + 1)
+			ok, err := immutabletraffic.DeleteStep(ctx, client, appender, poolID, 900, seq, ref, target.ObjectID)
+			if err != nil {
+				return fmt.Errorf("recover delete %s attempt %d: %w", target.ObjectID, attempt+1, err)
+			}
+			if !ok {
+				return fmt.Errorf("recover delete %s attempt %d did not succeed after cluster recovery", target.ObjectID, attempt+1)
+			}
+		}
+		if err := immutabletraffic.StatDeletedStep(ctx, client, appender, poolID, 900, uint64(idx*10+3), ref, target.ObjectID); err != nil {
+			return fmt.Errorf("stat deleted %s: %w", target.ObjectID, err)
+		}
+		if n, err := client.ReadAt(ctx, ref, 0, make([]byte, 1)); n != 0 || !errors.Is(err, omnistore.ErrNotFound) {
+			return fmt.Errorf("read deleted %s must return ErrNotFound: n=%d err=%v", target.ObjectID, n, err)
+		}
+	}
+	return nil
 }
 
 func fatal(err error) {
