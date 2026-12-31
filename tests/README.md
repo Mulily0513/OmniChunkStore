@@ -106,8 +106,10 @@ RDMA 夹具要求 runner 提供 `/dev/kvm`；虚拟 NVMe 和 Soft-RoCE 不等同
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
 
 Robustness Full 的 Immutable RDMA 共享读槽场景要求在真实 RXE 数据路径上执行具名
-测试并输出 `PASS`。当前默认 QEMU 夹具的 RDMA 网络隔离不可验证：Full 继续执行其他
-场景，但在 `case.json` 记录 `blocked` 并返回非零，不将未覆盖的链路故障算作通过。
+测试并输出 `PASS`。默认 QEMU 夹具不能验证 RDMA 网络隔离：Full 将 Mutable 和
+Immutable 两项网络隔离分别列入 `matrix.json` 的 `hardware_deferred`，不计作通过。
+显式选择 `PROFILE=hardware BACKEND=rdma-nvme` 或指定 RDMA `FAULT=network-isolate`
+时，当前夹具返回 `BLOCKED` 和非零退出码。
 需要能独立隔离对端的 RDMA 拓扑，且必须证实实际数据请求受阻、恢复后重新可达。
 `matrix.json` 分开列出不适用项；它们不属于要求执行的用例数，不能用于抵消 `BLOCKED`。
 缺失、重复和错配的结果，以及不同提交、种子或起止源码指纹不一致的结果，都不能通过矩阵。

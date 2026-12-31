@@ -1,5 +1,46 @@
 # Native test redesign audit
 
+## Robustness closeout (`e001d76e`)
+
+The frozen-tree acceptance ran in WSL2 (`6.18.54.1-microsoft-rdma-WSL2`,
+x86_64), using Docker TCP + SPDK io_uring and a QEMU/KVM guest with Soft-RoCE
+and emulated PCIe NVMe. All matrices used seed `1` and source fingerprint
+`138a92d225b1efcf3c29c46d3dd1d751c0e345251ae5517905f699fb0a29e184`.
+The result root on WSL is `/mnt/c/Users/10958/omni-robustness-final-e001d76e/`.
+These are local results, not hosted CI or physical RDMA/NVMe results.
+
+| Execution | Result | Evidence (relative to result root) |
+| --- | --- | --- |
+| TCP Smoke | 2/2 PASS | `robustness-matrix.Lyj1pQ/matrix.json` |
+| RDMA Smoke | 2/2 PASS | `robustness-matrix.VpFb3E/matrix.json` |
+| TCP Full | 16/16 PASS | `robustness-matrix.uY81Gj/matrix.json` |
+| RDMA Full | 14/14 PASS; 2 hardware-deferred | `robustness-matrix.9PKrCU/matrix.json` |
+| RDMA Hardware | 2 BLOCKED; no passes | `robustness-matrix.RZlbBB/matrix.json` |
+| TCP Hardware (invalid selection) | Rejected, driver exit 2 | `hardware-verify/tcp-uring.log` |
+
+RDMA Hardware requires independent peer isolation and proof of an actual data-path
+partition for both pools. The current fixture returns driver exit 1 (Make exit 2)
+instead of treating co-located RXE as isolated. The deferred cases are not passes.
+
+Independent Immutable Delete attempts completed within each verified required-replica
+outage (TCP: 2–6 in each of four workload cases; RDMA: 2–6 in each of three).
+There were no forbidden Delete ACKs. The cases verified idempotent retries and
+directly checked each replica, including rejection of late writes after deletion.
+Negative policy tests cover missing, insufficient and overlapping samples, false
+ACKs, and missing recovery evidence.
+
+Unit and Protocol Check passed (`unit.log`). The io_uring LocalStore fixture
+checked exact size and bytes for empty, partial, unaligned and full 4 MiB
+snapshots on install and after same-device reopen. The metadata decoder rejects
+a missing `logical_size` with `EPROTO` for existing objects; an explicit zero is
+valid. Mixed-version snapshot exchange and rolling upgrades are not supported.
+The decoder test was rerun with assertions enabled (`snapshot-size-assertions.log`);
+the test target now retains those assertions in Release builds.
+
+Robustness and SDK Go race tests and Robustness vet passed (`final-race-vet.log`).
+Default SDK vet still reports four pre-existing unkeyed `Endpoint` literals in
+routing tests; rerunning with just the composites analyzer disabled passed.
+
 ## Robustness follow-up (`f527452d` baseline)
 
 The previous push passed Smoke on both backends. The scheduled Full at
