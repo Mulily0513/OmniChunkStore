@@ -30,22 +30,14 @@ func Validate(ctx context.Context, client reader, operations []history.Operation
 		}
 		ref := omnistore.NativeChunkRef{PoolID: poolID, ChunkID: omnistore.ChunkID(id)}
 		info, err := client.StatChunk(ctx, ref)
-		if object.Deleted {
-			if !errors.Is(err, omnistore.ErrNotFound) {
-				return fmt.Errorf("deleted Chunk %s must be absent: %v", object.ObjectID, err)
-			}
-			if _, err := client.ReadAt(ctx, ref, 0, make([]byte, 1)); !errors.Is(err, omnistore.ErrNotFound) {
-				return fmt.Errorf("deleted Chunk %s remains readable: %v", object.ObjectID, err)
+		if object.Deleted && !errors.Is(err, omnistore.ErrNotFound) {
+			return fmt.Errorf("deleted Chunk %s must be absent: %v", object.ObjectID, err)
+		}
+		if (object.Deleted || object.MayBeDeleted) && errors.Is(err, omnistore.ErrNotFound) {
+			if n, err := client.ReadAt(ctx, ref, 0, make([]byte, 1)); n != 0 || !errors.Is(err, omnistore.ErrNotFound) {
+				return fmt.Errorf("stat and read disagree on absence of Chunk %s: n=%d err=%v", object.ObjectID, n, err)
 			}
 			continue
-		}
-		if object.MayBeDeleted {
-			// A timed-out Delete may have completed. Do not retry Put and
-			// accidentally create new data when deletion has an unknown result.
-			if errors.Is(err, omnistore.ErrNotFound) {
-				continue
-			}
-
 		}
 		if err != nil {
 			return fmt.Errorf("required Chunk %s missing/unavailable: %w", object.ObjectID, err)

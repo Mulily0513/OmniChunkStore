@@ -42,10 +42,11 @@ public:
     virtual void delete_snapshot(stm_complete, void*) = 0;
     virtual std::vector<std::string> snapshot_names(size_t limit) const = 0;
     virtual const std::string* next_snapshot_name() const = 0;
+    virtual uint32_t next_snapshot_size() const = 0;
     virtual void read_snapshot_next(char*, stm_complete, void*) = 0;
-    virtual void read_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
+    virtual void read_snapshot_object(const std::string&, char*, size_t, uint32_t*, stm_complete, void*) = 0;
     virtual int prepare_snapshot_install(raft_index_t, raft_term_t) { return 0; }
-    virtual void install_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) = 0;
+    virtual void install_snapshot_object(const std::string&, char*, uint32_t, stm_complete, void*) = 0;
     virtual void finish_snapshot_install(raft_index_t, raft_term_t, stm_complete done, void* arg) {
         done(arg, 0);
     }

@@ -84,6 +84,21 @@ int main() {
     if (put_calls[1] != 1 || put_calls[2] != 1 || !buffer_pool_fini()) return 1;
     if (frees != 3) return 1;
 
+    next_pool = 0;
+    current_core = 0;
+    get_calls[0] = 0;
+    put_calls[0] = 0;
+    if (!buffer_pool_init({0})) return 1;
+    const auto full_capacity = fake_pools[0].capacity;
+    fake_pools[0].available = 1;
+    auto partial = make_buffer_list(2);
+    if (partial.bytes() != 0 || !partial.to_iovec().empty() || fake_pools[0].available != 1 ||
+        get_calls[0] != 1 || put_calls[0] != 1)
+        return 1;
+    fake_pools[0].available = full_capacity;
+    if (!buffer_pool_fini()) return 1;
+    if (frees != 4) return 1;
+
     std::puts("per-Shard buffer pool reservation, routing and cleanup passed");
     return 0;
 }

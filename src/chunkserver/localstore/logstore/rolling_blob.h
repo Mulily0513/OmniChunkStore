@@ -151,6 +151,12 @@ public:
             return;
         }
 
+        if (bl.bytes() < length) {
+            SPDK_ERRLOG("blob append buffer too short. bytes:%lu < length:%lu\n", bl.bytes(), length);
+            cb_fn(arg, {front.pos, length}, -ENOMEM);
+            return;
+        }
+
         ctx = new rblob_rw_ctx();
         ctx->is_read = false;
         ctx->blob = blob;
@@ -163,6 +169,11 @@ public:
             uint64_t start_pos = front.pos;
 
             ctx->iov = std::move(bl.to_iovec());
+            if (ctx->iov.empty()) {
+                delete ctx;
+                cb_fn(arg, {start_pos, length}, -EINVAL);
+                return;
+            }
             ctx->start_pos = start_pos;
             ctx->lba = pos_to_lba(start_pos);
             ctx->len = length;
@@ -196,6 +207,12 @@ public:
         ctx->len = first_len;
 
         next->iov = std::move(bl.to_iovec(first_len, second_len));
+        if (ctx->iov.empty() || next->iov.empty()) {
+            delete next;
+            delete ctx;
+            cb_fn(arg, {front.pos, length}, -EINVAL);
+            return;
+        }
         next->start_pos = front.pos + first_len;    // 从第一次写结束位置开始写
         next->lba = pos_to_lba(next->start_pos);
         next->len = second_len;
@@ -246,6 +263,16 @@ public:
             }
         }
 
+        if (bl.bytes() < length) {
+            SPDK_ERRLOG("blob read buffer too short. bytes:%lu < length:%lu\n", bl.bytes(), length);
+            cb_fn(arg, {start, length}, -ENOMEM);
+            return;
+        }
+        if (length == 0) {
+            cb_fn(arg, {start, 0}, 0);
+            return;
+        }
+
         ctx = new rblob_rw_ctx();
         ctx->is_read = true;
         ctx->blob = blob;
@@ -273,6 +300,12 @@ public:
             ctx->len = first_len;
 
             next->iov = std::move(bl.to_iovec(first_len, second_len));
+            if (ctx->iov.empty() || next->iov.empty()) {
+                delete next;
+                delete ctx;
+                cb_fn(arg, {start, length}, -EINVAL);
+                return;
+            }
             next->start_pos = start + first_len;    // 从第一次写结束位置开始写
             next->lba = pos_to_lba(next->start_pos);
             next->len = second_len;
@@ -288,6 +321,11 @@ public:
         // 除了需要分两次读写的情况，到这里就是可以一次性读取
         //虽然iovec数组本身在ctx结束后就析构了，但是外部传进来的bl，其每片地址指向的内存是一直存在的
         ctx->iov = bl.to_iovec(0, length);
+        if (ctx->iov.empty()) {
+            delete ctx;
+            cb_fn(arg, {start, length}, -EINVAL);
+            return;
+        }
         ctx->start_pos = start;
         ctx->lba = pos_to_lba(start);
         ctx->len = length;
@@ -513,7 +551,20 @@ public:
         const auto remaining = blob->size() - (ctx->pos - blob->back_pos());
         if (more && remaining && (consumed || (request > res.len && request <= remaining))) {
             ctx->length = std::min(remaining, std::max(ctx->length, request));
+            if (ctx->length == 0 || ctx->length % 4096 != 0) {
+                SPDK_ERRLOG("load (rblob pos:%lu len:%lu) invalid length\n", ctx->pos, ctx->length);
+                ctx->cb_fn(ctx->arg, -EINVAL);
+                delete ctx;
+                return;
+            }
             ctx->bl = make_buffer_list(ctx->length / 4096);
+            if (ctx->bl.bytes() < ctx->length) {
+                SPDK_ERRLOG("load (rblob pos:%lu len:%lu) buffer pool exhausted\n", ctx->pos, ctx->length);
+                free_buffer_list(ctx->bl);
+                ctx->cb_fn(ctx->arg, -ENOMEM);
+                delete ctx;
+                return;
+            }
             blob->read(ctx->pos, ctx->length, ctx->bl, load_read_done, ctx, true);
             return;
         }
@@ -536,9 +587,20 @@ public:
 
             SPDK_INFOLOG(blob_log, "load rblob: after load md back_pos %lu front_pos %lu\n", back_pos(), front_pos());
             uint64_t start = back_pos();
+            if (read_unit == 0 || read_unit % 4096 != 0) {
+                cb_fn(arg, -EINVAL);
+                return;
+            }
+            auto bl = make_buffer_list(read_unit / 4096);
+            if (bl.bytes() < read_unit) {
+                SPDK_ERRLOG("load rblob (pos:%lu len:%lu) buffer pool exhausted\n", start, read_unit);
+                free_buffer_list(bl);
+                cb_fn(arg, -ENOMEM);
+                return;
+            }
             load_rblob_ctx* ctx = new load_rblob_ctx{.rblob = this, .cb_fn = std::move(cb_fn), .arg = arg,
                                         .check = std::move(check), .pos = start, .length = read_unit};
-            ctx->bl = std::move(make_buffer_list(read_unit / 4096));
+            ctx->bl = std::move(bl);
             read(start, read_unit, ctx->bl, load_read_done, ctx, true);
         };
 

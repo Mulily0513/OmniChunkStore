@@ -101,6 +101,15 @@ public:
         uint64_t pos = _rblob->front_pos();
         for (auto& entry : entries) {
             auto sbuf = buffer_pool_get();
+            if (!sbuf.get_buf()) {
+                SPDK_ERRLOG("log append buffer pool exhausted. index:%lu\n", entry.index);
+                for (auto header : ctx->headers) {
+                    buffer_pool_put(header);
+                }
+                delete ctx;
+                cb_fn(arg, -ENOMEM);
+                return;
+            }
             EncodeLogHeader(sbuf, entry);
 
             // 注意：append时，entry.data是从外面传进来的，而header是在本函数中申请的。
@@ -167,10 +176,24 @@ public:
             size += it->second.size;
         }
 
+        if (size == 0 || size % 4096 != 0) {
+            SPDK_ERRLOG("invalid log read size:%lu start:%lu end:%lu\n", size, start_index, end_index);
+            cb_fn(arg, {}, -EINVAL);
+            return;
+        }
+
         ctx = new log_read_ctx{ .cb_fn = cb_fn, .arg = arg};
         ctx->start_index = start_index;
         ctx->end_index = end_index;
         ctx->bl = std::move(make_buffer_list(size / 4096));
+        if (ctx->bl.bytes() < size) {
+            SPDK_ERRLOG("log read buffer pool exhausted. start:%lu end:%lu size:%lu got:%lu\n",
+                        start_index, end_index, size, ctx->bl.bytes());
+            free_buffer_list(ctx->bl);
+            delete ctx;
+            cb_fn(arg, {}, -ENOMEM);
+            return;
+        }
         // 注意:read的时候，buffer_list整体都是在这里申请的。
         //     其中header部分在decode后马上就free了，而data部分会放在log_entry.data中返回给调用者
         _rblob->read(pos, size, ctx->bl, log_read_done, ctx);

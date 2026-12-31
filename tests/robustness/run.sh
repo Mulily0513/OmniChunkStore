@@ -21,6 +21,12 @@ esac
 export OMNISTORE_ROBUSTNESS_POOL_MODE="$pool_mode"
 export OMNISTORE_TEST_POOL_MODE="$pool_mode"
 export OMNISTORE_TEST_OSD_REQUIRE_TCP=1
+if [[ "$pool_mode" == mutable ]]; then
+    export OMNISTORE_TEST_RAFT_DEFAULT_TIMERS=1
+    if [[ "${OMNISTORE_TEST_BUILD:-auto}" == auto && ! -x "$repo_root/build/tests/mutable_replica_check" ]]; then
+        export OMNISTORE_TEST_BUILD=1
+    fi
+fi
 export OMNISTORE_TEST_SUITE="robustness-$pool_mode"
 export OMNISTORE_TEST_EXECUTE_SCRIPT="$script_dir/execute.sh"
 export OMNISTORE_TEST_PG_COUNT="${OMNISTORE_ROBUSTNESS_PG_COUNT:-8}"

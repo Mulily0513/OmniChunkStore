@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	omnistore "omnistorage/sdk/go"
@@ -16,13 +17,25 @@ import (
 // outcome, so its payload is accepted only when it was actually present in
 // the recorded request history; arbitrary or corrupted data still fails.
 func Validate(ctx context.Context, client omnistore.ChunkAccess, operations []history.Operation, poolID uint64) error {
-	expected := model.BuildExpected(operations)
-	if len(expected) == 0 {
-		return fmt.Errorf("history contains no successful writes")
+	for _, op := range operations {
+		if op.PoolID != poolID {
+			return fmt.Errorf("operation %s belongs to pool %d, expected %d", op.ID, op.PoolID, poolID)
+		}
+	}
+	expected, err := model.BuildExpected(operations)
+	if err != nil {
+		return err
 	}
 	for _, object := range model.SortedExpected(expected) {
 		ref := omnistore.ChunkRef{PoolID: poolID, ChunkID: object.ObjectID}
 		info, err := client.Stat(ctx, ref)
+		if object.MayBeAbsent && errors.Is(err, omnistore.ErrNotFound) {
+			n, err := client.ReadAt(ctx, ref, 0, make([]byte, 1))
+			if n != 0 || !errors.Is(err, omnistore.ErrNotFound) {
+				return fmt.Errorf("stat and read disagree on absence of %s: n=%d err=%v", object.ObjectID, n, err)
+			}
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("stat %s: %w", object.ObjectID, err)
 		}

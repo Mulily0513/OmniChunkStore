@@ -322,8 +322,14 @@ if [[ "$shards_per_osd" == 2 ]]; then
     done
 fi
 if [[ "$scenario" == fault && "$shards_per_osd" == 2 ]]; then
-    (cd "$repo/sdk/go" && OMNISTORE_TEST_STALE_ROUTE_MONITOR=127.0.0.1:3333 \
-        go test -tags integration -run '^TestLiveMutableStaleShardRefresh$' -count=1 -v .)
+    if ! (cd "$repo/sdk/go" && OMNISTORE_TEST_STALE_ROUTE_MONITOR=127.0.0.1:3333 \
+        go test -tags integration -run '^TestLiveMutableStaleShardRefresh$' -count=1 -v .); then
+        printf 'Stale-route fixture PG placement before probe:\n' >&2
+        cat "$lab/pg-map.json" >&2
+        printf 'Stale-route fixture PG placement after failure:\n' >&2
+        ctl -o json pg list >&2 || true
+        exit 1
+    fi
 fi
 if [[ "$membership" == 1 ]]; then
     ctl pool create --name expand --pg-count "$shards_per_osd" --pg-size 3 --failure-domain osd

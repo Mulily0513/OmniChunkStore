@@ -89,27 +89,38 @@ integration:
 	run_suites "$$SUITE" mutable immutable node-launcher localstore-spdk
 
 robustness:
+	+@bash ./robustness/run-matrix.sh
+
+.PHONY: robustness-control-cases
+robustness-control-cases:
 	@build_project() { $(build_project); }; \
-	run_monitor_failover() { \
-	    bash ./lib/run-case.sh robustness tcp-uring mutable monitor-failover bash ./robustness/fault/config-monitor-failover.sh; \
-	}; \
-	if [[ "$${FAULT:-$${OMNISTORE_ROBUSTNESS_FAULT:-}}" == monitor-failover ]]; then \
-	    if [[ "$$BACKEND" != tcp-uring || ( "$$SUITE" != all && "$$SUITE" != mutable ) || ( "$$PROFILE" != full && "$$PROFILE" != smoke ) ]]; then \
-	        echo 'monitor-failover requires BACKEND=tcp-uring, SUITE=all or mutable, and PROFILE=smoke or full' >&2; exit 2; \
+	status=0; build_status=0; \
+	if [[ "$${OMNISTORE_TEST_BUILD:-auto}" != 0 ]]; then \
+	    results="$${OMNISTORE_TEST_RESULTS_DIR:-$(CURDIR)/results}"; \
+	    mkdir -p "$$results" || exit $$?; \
+	    build_log=$$(mktemp "$$results/robustness-control-build.XXXXXX.log") || exit $$?; \
+	    build_project >"$$build_log" 2>&1 || build_status=$$?; \
+	    cat "$$build_log"; \
+	fi; \
+	for scenario in $$OMNISTORE_CONTROL_CASES; do \
+	    if (( build_status != 0 )); then \
+	        bash ./lib/run-case.sh robustness tcp-uring mutable "$$scenario" \
+	            bash -c 'printf "ROBUSTNESS_CONTROL_BUILD_FAILED: exit %s; see %s\n" "$$1" "$$2"; exit 1' \
+	            _ "$$build_status" "$$build_log" || status=1; \
+	        continue; \
 	    fi; \
-	    if [[ "$${OMNISTORE_TEST_BUILD:-auto}" != 0 ]]; then build_project || exit $$?; fi; \
-	    run_monitor_failover; exit $$?; \
-	fi; \
-	status=0; bash ./robustness/run-matrix.sh || status=$$?; \
-	if [[ "$$status" != 2 && "$$PROFILE" == full && "$$BACKEND" != rdma-nvme && "$$SUITE" != immutable && \
-	      -z "$${FAULT:-$${OMNISTORE_ROBUSTNESS_FAULT:-}}" ]]; then \
-	    if [[ "$${OMNISTORE_TEST_BUILD:-auto}" == 0 ]] || build_project; then \
-	        bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps \
-	            -e "OMNISTORE_NODE_TEST_SHARDS=$${OMNISTORE_NODE_TEST_SHARDS:-2}" build \
-	            bash /workspace/OmniChunkStore/tests/integration/cluster/run-node-launcher.sh fault || status=1; \
-	        run_monitor_failover || status=1; \
-	    else status=1; fi; \
-	fi; \
+	    case "$$scenario" in \
+	        node-launcher) \
+	            bash ./lib/run-case.sh robustness tcp-uring mutable "$$scenario" \
+	                bash ./lib/with-uring.sh $(COMPOSE) -f infrastructure/common/compose/uring-build.yml run --rm --no-deps \
+	                -e "OMNISTORE_NODE_TEST_SHARDS=$${OMNISTORE_NODE_TEST_SHARDS:-2}" build \
+	                bash /workspace/OmniChunkStore/tests/integration/cluster/run-node-launcher.sh fault || status=1 ;; \
+	        monitor-failover) \
+	            bash ./lib/run-case.sh robustness tcp-uring mutable "$$scenario" \
+	                bash ./robustness/fault/config-monitor-failover.sh || status=1 ;; \
+	        *) echo "unknown robustness control case: $$scenario" >&2; exit 2 ;; \
+	    esac; \
+	done; \
 	exit "$$status"
 
 performance:

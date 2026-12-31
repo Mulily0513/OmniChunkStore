@@ -7,6 +7,8 @@
 #include "spdk/log.h"
 #include "localstore/core/blob_manager.h"
 
+static constexpr uint32_t object_unit_size = 4 * 1024 * 1024;
+
 class write_ctx;
 static void write_snapshot(write_ctx *wc);
 
@@ -16,7 +18,7 @@ public:
     struct object_info{
         std::string object_name;
         char *buf;
-        std::size_t size;
+        uint32_t logical_size;
     };
     write_ctx(int count, state_machine& machine, write_complete cb_fn)
     : utils::context(false)
@@ -50,17 +52,20 @@ public:
 
     void finish(int) override {}
 
-    bool add_object(const std::string& object_name, const std::string& data) {
-        char* buf = nullptr;
-        if (!data.empty()) {
-            buf = static_cast<char*>(spdk_zmalloc(data.size(), 0x1000, nullptr,
-                SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA));
-            if (!buf)
-                return false;
-            memcpy(buf, data.data(), data.size());
-        }
-        _objects.emplace_back(object_info{object_name, buf, data.size()});
-        return true;
+    int add_object(const object_data_info& object) {
+        const auto& data = object.data();
+        const bool has_size = object.size_metadata_case() == object_data_info::kLogicalSize;
+        if (data.size() != object_unit_size ||
+            (has_size && object.logical_size() > object_unit_size))
+            return -EINVAL;
+        const auto size = has_size ? object.logical_size() : object_unit_size;
+        auto* buf = static_cast<char*>(spdk_zmalloc(data.size(), 0x1000, nullptr,
+            SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA));
+        if (!buf)
+            return -ENOMEM;
+        memcpy(buf, data.data(), data.size());
+        _objects.emplace_back(object_info{object.obj_name(), buf, size});
+        return 0;
     }
 
     void abort(int rc) {
@@ -92,7 +97,7 @@ static void write_snapshot(write_ctx *wc){
 
     for(int i = 0; i < num; i++){
         const auto& object = wc->_objects[start + i];
-        wc->_machine.install_snapshot_object(object.object_name, object.buf, object.size, write_done, wc);
+        wc->_machine.install_snapshot_object(object.object_name, object.buf, object.logical_size, write_done, wc);
     }
 }
 
@@ -211,10 +216,9 @@ int raft_server_t::raft_recv_installsnapshot(raft_node_id_t node_id,
     write_ctx *wc = new write_ctx(object_size, *_machine, std::move(write_fn));
 
     for(int i = 0; i < object_size; i++){
-        const object_data_info& object = request->objects(i);
-        if (!wc->add_object(object.obj_name(), object.data())) {
-            wc->abort(-ENOMEM);
-            return -ENOMEM;
+        if (const int rc = wc->add_object(request->objects(i)); rc) {
+            wc->abort(rc);
+            return rc;
         }
     }
 
@@ -362,11 +366,10 @@ using objects_read_complete = std::function<void (int rerrno)>;
 struct read_object_ctx{
     size_t idx;
     char* buf;
+    uint32_t logical_size{};
     objects_read *obr;
     objects_read_complete cb_fn;
 };
-
-static constexpr uint32_t object_unit_size = 4 * 1024 * 1024;
 
 class objects_read {
 public:
@@ -388,7 +391,7 @@ public:
         ctx->idx = get_iter_idx();
         auto obj_name = iter_next_name();
 
-        _machine.read_snapshot_object(obj_name, ctx->buf, object_unit_size, read_continue, ctx);
+        _machine.read_snapshot_object(obj_name, ctx->buf, object_unit_size, &ctx->logical_size, read_continue, ctx);
     }
 
     void first_read(objects_read_complete cb_fn){
@@ -420,6 +423,7 @@ public:
         if (objerrno == 0) {
             auto hash_val = utils::md5(ctx->buf, object_unit_size);
             object->set_data_hash(hash_val);
+            object->set_logical_size(ctx->logical_size);
 
             memset(ctx->buf, 0, object_unit_size);
         }
@@ -530,28 +534,10 @@ static void read_snapshot(read_ctx* rc);
 class read_ctx : public utils::context{
 public:
     struct object_info{
-        object_info() = default;
-
-        object_info(const std::string &_obj_name, const std::string &_follower_data_hash)
-        : obj_name(_obj_name)
-        , buf(nullptr)
-        , follower_data_hash(_follower_data_hash) {}
-
-        object_info(const object_info& obj)
-        : obj_name(obj.obj_name)
-        , buf(obj.buf)
-        , follower_data_hash(obj.follower_data_hash) {}
-
-        object_info& operator=(const object_info& obj) {
-            obj_name = obj.obj_name;
-            buf = obj.buf;
-            follower_data_hash = obj.follower_data_hash;
-            return *this;
-        }
-
-        std::string obj_name;
-        char *buf;
+        char *buf{nullptr};
+        uint32_t logical_size{};
         std::string follower_data_hash;
+        std::optional<uint32_t> follower_size;
     };
 
     read_ctx(int count, raft_server_t* raft, raft_node_id_t node_id)
@@ -596,25 +582,16 @@ public:
         snapshot->set_done(!_raft->_machine->next_snapshot_name());
         int obj_num = 0;
         for(auto &[obj_name, obj] : objects){
-            if(obj.follower_data_hash.size() == 0){
-                auto object = snapshot->add_objects();
-                object->set_obj_name(obj_name);
-                object->set_data(obj.buf, object_unit_size);
-                obj_num++;
-                SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, obj name %s , data size %lu\n", _raft->raft_get_pool_id(),
-                        _raft->raft_get_pg_id(), obj_name.c_str(), object->data().size());
-            }else{
-                auto hash_val = utils::md5(obj.buf, object_unit_size);
-                if(hash_val != obj.follower_data_hash){
-                    auto object = snapshot->add_objects();
-                    object->set_obj_name(obj_name);
-                    object->set_data(obj.buf, object_unit_size);
-                    obj_num++;
-                    SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, obj name %s , data size %lu\n",
-                        _raft->raft_get_pool_id(), _raft->raft_get_pg_id(), obj_name.c_str(),
-                        object->data().size());
-                }
-            }
+            if (obj.follower_size == obj.logical_size &&
+                obj.follower_data_hash == utils::md5(obj.buf, object_unit_size))
+                continue;
+            auto object = snapshot->add_objects();
+            object->set_obj_name(obj_name);
+            object->set_data(obj.buf, object_unit_size);
+            object->set_logical_size(obj.logical_size);
+            obj_num++;
+            SPDK_DEBUGLOG(pg_group, "pg: %lu.%lu, obj name %s, data size %lu\n", _raft->raft_get_pool_id(),
+                          _raft->raft_get_pg_id(), obj_name.c_str(), object->data().size());
         }
         SPDK_NOTICELOG(
           "pg: %lu.%lu, send_snapshot to node %d obj_num=%d done=%d\n",
@@ -673,15 +650,21 @@ public:
 
     state_machine& machine() { return *_raft->_machine; }
 
-    void add_object(const std::string &obj_name, const std::string &follower_data_hash){
-        objects[obj_name] = object_info(obj_name, follower_data_hash);
+    void add_object(const object_check_info& object) {
+        auto& info = objects[object.obj_name()];
+        if (object.exist()) {
+            info.follower_data_hash = object.data_hash();
+            if (object.size_metadata_case() == object_check_info::kLogicalSize)
+                info.follower_size = object.logical_size();
+        }
     }
 
-    bool set_object(const std::string& obj_name, char* buf){
+    bool set_object(const std::string& obj_name, char* buf, uint32_t logical_size){
         auto it = objects.find(obj_name);
         if (it == objects.end() || it->second.buf)
             return false;
         it->second.buf = buf;
+        it->second.logical_size = logical_size;
         return true;
     }
 
@@ -710,7 +693,7 @@ static void read_snapshot(read_ctx* rc){
             continue;
         }
         char* buf = (char*)spdk_zmalloc(object_unit_size, 0x1000, NULL, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA);
-        if (!buf || !rc->set_object(*object_name, buf)) {
+        if (!buf || !rc->set_object(*object_name, buf, machine.next_snapshot_size())) {
             spdk_free(buf);
             rc->complete(buf ? -EINVAL : -ENOMEM);
             continue;
@@ -770,14 +753,8 @@ int raft_server_t::raft_process_snapshot_check_reply(snapshot_check_response *rs
 
     auto object_size = rsp->objects_size();
     read_ctx *rc = new read_ctx(object_size, this, rsp->node_id());
-    for(int i = 0; i < object_size; i++){
-        const object_check_info& object = rsp->objects(i);
-        if(object.exist()){
-            rc->add_object(object.obj_name(), object.data_hash());
-        }else{
-            rc->add_object(object.obj_name(), std::string(""));
-        }
-    }
+    for (const auto& object : rsp->objects())
+        rc->add_object(object);
 
     if (object_size == 0)
         rc->complete(0);

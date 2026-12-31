@@ -40,3 +40,6 @@ add_executable(localstore_smoke integration/localstore/storage_smoke.cc)
 target_link_libraries(localstore_smoke PRIVATE omnistore_localstore)
 target_link_options(localstore_smoke PRIVATE
   LINKER:--wrap=spdk_bdev_flush LINKER:--wrap=spdk_blob_io_writev)
+
+add_executable(mutable_replica_check robustness/mutable/replica_check.cc)
+target_link_libraries(mutable_replica_check PRIVATE omnistore_localstore)

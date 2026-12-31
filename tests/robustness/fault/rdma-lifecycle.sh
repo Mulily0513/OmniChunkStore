@@ -4,7 +4,7 @@ OMNISTORE_RDMA_TEST_ENDPOINT=$(jq -er '
     .sharded_ports["0"].endpoints[] | select(.transport == 2) | "\(.address):\(.port)"
 ' /lab/osds.log)
 export OMNISTORE_RDMA_TEST_ENDPOINT OMNISTORE_RDMA_TEST_PEER_PID="${osd_pids[0]}"
-tests=(TestLiveDeadlineThenResume TestLiveCloseWhilePeerPaused TestLivePreparedPayloadCancellation)
+tests=(TestDeadlineAfterNativeHandoffDoesNotRetry TestLiveDeadlineThenResume TestLiveCloseWhilePeerPaused TestLivePreparedPayloadCancellation)
 selection=$(IFS='|'; echo "${tests[*]}")
 /lab/bin/rdma-lifecycle-test -test.v -test.run "^($selection)$" -test.timeout 90s | tee /lab/rdma-lifecycle.log
 for test_name in "${tests[@]}"; do

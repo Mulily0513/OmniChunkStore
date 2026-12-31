@@ -36,7 +36,16 @@ void raft_log::disk_append(raft_index_t start_idx, raft_index_t end_idx, std::fu
     std::vector<log_entry_t> log_entries;
     log_entries.reserve(raft_entries.size());
     for (auto& raft_entry : raft_entries) {
-        log_entries.emplace_back(raft_entry_to_log_entry(*raft_entry));
+        auto log_entry = raft_entry_to_log_entry(*raft_entry);
+        if (log_entry.size > 0 && log_entry.data.bytes() < log_entry.size) {
+            free_buffer_list(log_entry.data);
+            for (auto& allocated : log_entries) {
+                free_buffer_list(allocated.data);
+            }
+            done(-ENOMEM);
+            return;
+        }
+        log_entries.emplace_back(std::move(log_entry));
     }
     observability::observe_stage(
       "raft", "log_encode",

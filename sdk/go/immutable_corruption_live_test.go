@@ -5,6 +5,8 @@ package omnistore
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
@@ -16,6 +18,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"omnistorage/sdk/go/internal/health"
+	"omnistorage/sdk/go/internal/routing"
+	"omnistorage/sdk/go/internal/transport"
 )
 
 func TestLiveImmutableCorruptReplica(t *testing.T) {
@@ -65,25 +69,51 @@ func TestLiveImmutableCorruptReplica(t *testing.T) {
 	if phase != "prepare" && phase != "damaged" && phase != "restored" {
 		t.Fatalf("invalid disk phase %q", phase)
 	}
-	targets, err := client.place(ctx, ref, "native_read")
-	if err != nil || len(targets) != 3 {
-		t.Fatalf("placement=%v error=%v", targets, err)
+	protocol := transport.TCP
+	if mode == "rdma" {
+		protocol = transport.RDMA
+	}
+	var targets []routing.Target
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		targets, err = client.place(ctx, ref, "native_read")
+		if err != nil || len(targets) != 3 {
+			t.Fatalf("placement=%v error=%v", targets, err)
+		}
+		available := 0
+		for _, target := range targets {
+			for _, endpoint := range target.Endpoints {
+				if endpoint.Transport == protocol && endpoint.Address != "" && endpoint.Port != 0 {
+					available++
+					break
+				}
+			}
+		}
+		if available == len(targets) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("phase %s: target Chunk %d lacks ready %s endpoints: %+v", phase, ref.ChunkID, mode, targets)
+		case <-ticker.C:
+			client.base.routing.Invalidate(pool)
+		}
 	}
 	seen := map[int32]bool{}
+	var damagedTarget routing.Target
+	digest := sha256.Sum256(payload)
+	expected := workloadReplicaExpectation{Dataset: "baseline", Ref: ref, Size: uint32(len(payload)), SHA256: hex.EncodeToString(digest[:])}
 	for _, target := range targets {
 		if target.OSDID < 1 || target.OSDID > 3 || seen[target.OSDID] || target.ImmutableCopies != 3 || target.ImmutableWriteAcks != 3 || target.Erasure.Supported() {
 			t.Fatalf("unexpected replica: %+v", target)
 		}
 		seen[target.OSDID] = true
-		err := readLiveRDMAWriteReplica(ctx, client, ref, target, payload)
 		if phase == "damaged" && target.OSDID == 3 {
-			if !errors.Is(mapWireError(err), ErrCorrupt) {
-				t.Fatalf("damaged OSD %d: expected checksum rejection, got %v", target.OSDID, err)
-			}
-			t.Logf("OSD %d rejected damaged bytes for chunk %d", target.OSDID, ref.ChunkID)
+			damagedTarget = target
 			continue
 		}
-		if err != nil {
+		if err := readWorkloadReplica(ctx, client, expected, target); err != nil {
 			t.Fatalf("healthy OSD %d: %v", target.OSDID, err)
 		}
 		if phase == "damaged" {
@@ -100,5 +130,12 @@ func TestLiveImmutableCorruptReplica(t *testing.T) {
 			t.Fatalf("failover read: n=%d err=%v matches=%t", count, err, bytes.Equal(got, payload))
 		}
 		assertReplicaReadAttempts(t, registry, map[string]float64{"initial": 1, "backup": 0, "failover": 1})
+		if damagedTarget.OSDID != 3 {
+			t.Fatal("missing isolated corrupted replica")
+		}
+		if err := readWorkloadReplica(ctx, client, expected, damagedTarget); !errors.Is(err, ErrCorrupt) {
+			t.Fatalf("SDK fallback succeeded; replica verifier should still reject damaged OSD 3 with ErrCorrupt, got %v", err)
+		}
+		t.Log("WORKLOAD_REPLICA_VERIFIER_REJECTED_CORRUPTION_AFTER_SDK_FALLBACK")
 	}
 }

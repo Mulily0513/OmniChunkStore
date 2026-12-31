@@ -1,5 +1,299 @@
 # Native test redesign audit
 
+## Robustness follow-up (`f527452d` baseline)
+
+The previous push passed Smoke on both backends. The scheduled Full at
+[`b8cdd7fa`](https://github.com/Mulily0513/OmniChunkStore/actions/runs/52429728974)
+passed TCP Robustness but failed RDMA Robustness: in the disk-corruption case,
+`TestLiveImmutableCorruptReplica` reported `healthy OSD 3: no compatible data endpoint`
+after a successful rejoin probe. This remains a failure, not evidence of data loss or repair.
+
+The follow-up rejects malformed/empty histories and separates a mutation's
+commit outcome from its error category. The fixed-size Mutable model rejects
+concurrent ownership and does not accept definitely rejected writes as data.
+Three independent datasets now separate pre-fault data from active writes and
+fresh post-recovery I/O. The window report accounts for overlapping requests
+separately and asserts Immutable 3/3 write safety and baseline read availability
+when the fixture proves those membership/policy assumptions. The Mutable workload
+now has a seeded byte-level range oracle and a bounded concurrent case that
+checks legal orders subject to real-time precedence. Immutable has direct
+per-replica checks; ordinary SDK fallback alone cannot satisfy those checks.
+
+### Open findings from TCP process-kill
+
+- **Data correctness:** run `20261229-121439-3468273` wrote and verified
+  65,536 bytes for `robustness/active-000-000001`, but recovered `Stat`
+  returned 4,194,304 bytes. Snapshot installation transferred a fixed 4 MiB
+  image without the logical length. The sender now includes the logical
+  length, and the receiver preserves it on disk even if the padded bytes
+  match. Isolated io_uring with a close/reopen verified the exact length and
+  contents; the final live snapshot/rejoin regression is separate evidence.
+- **Availability:** the same run recorded `ErrUnknownOutcome: EOF` in the
+  concurrent case. The WSL kernel recorded a `reactor_2` segmentation fault
+  on the same timestamp. Queued lock grants are now removed before calling
+  their completion, with a regression for synchronous release on rejection.
+- **Replica verification:** the Mutable workload now prepares deterministic
+  expectations from actual workload histories and requires independent
+  LocalStore inspection of the three stopped test OSDs. The inspector rejected
+  wrong size and digest in an isolated io_uring test. Manifest race tests
+  reject inconsistent datasets and ambiguous baseline expectations. Full
+  three-OSD evidence must come from the real TCP and RDMA workload cases.
+- **Diagnostics:** a mixed-tree RDMA run completed Mutable process-kill,
+  but the UART archive transfer stalled for minutes and logged guest RCU
+  warnings before eventually completing. An independent guest successfully
+  transferred and verified a 4 MiB archive via virtio-serial. This is not a
+  full RDMA rerun and does not establish that the kernel stalls are fixed.
+
+### Frozen-tree acceptance on WSL
+
+The acceptance batch used `f527452d` with source fingerprint
+`108c511edfecdf4b707374280a58df9990641103627d5be9bcf8767b13e5c9aa` and seed `1`.
+Each profile and backend was invoked as `make robustness PROFILE=<profile>
+BACKEND=<backend> SEED=1`. These are local WSL results, not GitHub Actions results.
+
+| Backend and profile | Result | Evidence in the run's results directory |
+| --- | --- | --- |
+| TCP + io_uring Smoke | 2/2 PASS | `robustness-matrix.XP4GOY/matrix.json` |
+| Soft-RoCE + emulated NVMe Smoke | 2/2 PASS | `robustness-matrix.G5t7cI/matrix.json` |
+| TCP + io_uring Full | 16/16 PASS | `robustness-matrix.Qkst7U/matrix.json` records 14 passes; `NODE_LAUNCHER_TEST_PASS`, `CONFIG_MONITOR_REJOIN_PASS`, and command exit 0 cover the two controls outside that version's matrix |
+
+TCP capacity validation observed real ENOSPC, verified exit 137 for all three
+OSDs, and checked all 252 acknowledged chunks and a tombstone after reopening
+their original volumes. In TCP Immutable network isolation the target's
+advertised data endpoints were unreachable; 55 protected reads succeeded and
+none of 11 fully contained Put operations returned success. For disk corruption,
+`WORKLOAD_REPLICA_VERIFIER_REJECTED_CORRUPTION_AFTER_SDK_FALLBACK` proves the
+same per-replica verifier detected a bad replica even when ordinary SDK reads
+returned the correct bytes. Restoring the original byte is not automatic repair.
+The source used by the acceptance batch predates the report and Recovery checks;
+the two must not be reported as the same run.
+
+### Readiness and report follow-up on WSL
+
+The follow-up used the same base commit and seed, with source fingerprint
+`552e56945851495b6d48f1986c01f1e6df2d45f2f8906da59b884d3f326ba36f`.
+The WSL artifact root for this batch is
+`/mnt/c/Users/10958/omni-robustness-audit.0cQPXW/readiness-acceptance.zKsgOf/`.
+These are local results, not GitHub Actions or physical RDMA/NVMe results.
+
+| Execution | Result | Matrix directory |
+| --- | --- | --- |
+| TCP + io_uring Smoke | 2 PASS | `robustness-matrix.2YuinJ` |
+| Soft-RoCE + emulated NVMe Smoke | 2 PASS | `robustness-matrix.16MuZr` |
+| TCP + io_uring Full | 15 PASS, 1 FAIL | `robustness-matrix.Aw16Ha` |
+| Soft-RoCE + emulated NVMe Full | 12 PASS, 2 FAIL, 2 BLOCKED | `robustness-matrix.k1eR7C` |
+| Soft-RoCE + emulated NVMe Immutable pause, two targeted replays | Both PASS | `robustness-matrix.IjtPGP`, `robustness-matrix.1v8hzg` |
+
+The TCP Full failure was the Launcher fixture's stale Shard refresh: the
+read and write returned `NotLeader` within the original retry budget.
+Monitor failover and rejoin passed. In the two Immutable RDMA pause replays,
+`/proc` confirmed the target stopped, the protected history reads passed 31/31
+and 42/42, and neither window acknowledged any of its four Put calls. There
+was no fully contained Delete sample in either pause window; independent
+recovery writes, reads, deletes and per-replica validation passed.
+
+In RDMA Full, all three capacity-test OSDs reported SPDK `-ENOSPC`.
+After three process kills and reopening the original NVMe images, the
+fixture checked the bytes of all 252 acknowledged chunks and the tombstone.
+The corruption fixture verified correct SDK fallback and independently
+rejected the damaged replica before restoring the changed byte in the test
+image. This is not automatic repair. Both RDMA network-isolation cases
+were BLOCKED: the co-located RXE fixture did not demonstrate a partition.
+
+The Ubuntu 6.8.0-155 QEMU guest in `rxe-netns-trace.xsajse` registered
+an RXE device in the root namespace even when created from a child with
+exclusive RDMA namespace mode. `rxe-netns-move.umaq6l` returned
+`Operation not supported` when explicitly moving the device. Neither
+probe reached RDMA traffic. An independent guest per RDMA peer or another
+supported topology must demonstrate target path loss, survivor reachability
+and target path restoration with the target OSD still running.
+
+The targeted replays in `serial-diagnostics-resume.giJS4I` passed the
+TCP Launcher stale-Shard case (`robustness-matrix.JCkgXy`) and Mutable RDMA
+pause and process kill (`robustness-matrix.rrqpeF`, `robustness-matrix.yRjufm`).
+The two RDMA replays used source fingerprint
+`2e4b86f21efe9a1c6011f97dbbc743fe48435f32a32fb19aa8eed2161cc024af`.
+The pause replay recorded 69 successful Active writes and 69 successful
+Active reads wholly inside the fault window. These targeted results do not
+replace the failed Full results or establish the cause of either intermittent
+failure.
+
+`go-protocol-unit.log`, `robustness-race-vet.log`, `static-validation.log` and
+`model-policy-negative-controls.log` record the Go, Protocol, shell and model
+checks. Negative controls reject unavailable fault windows, unsafe ACKs, missing
+fault evidence, late recovery, missing protected data, rejected-write data,
+resurrection, corrupt/short reads and malformed histories. The case reporter
+also rejects missing execution evidence and distinguishes required Skip,
+unsupported environment, setup failure and injection failure.
+
+### RDMA Mutable pause availability failure
+
+In `readiness-acceptance.zKsgOf`, `robustness-rdma-nvme-mutable-pause-resume.UKkTlo`
+confirmed that OSD 1 entered process state `T`. In the 10.029 s verified
+fault window, the original leaders of PGs 1.1 and 1.0 lost their majority
+leases after 4.498 s and 9.154 s. After the existing 6 s election grace,
+seven writes were rejected and one was unknown; no Active read or write
+succeeded wholly within that interval. One protected read succeeded. New
+leadership was logged only after the fault window. See `pause-election-correlation.log`
+beside `rdma-nvme-workload-mutable.pz47Sq/guest-artifacts` and its machine-readable
+`workload-results/fault-traffic.json`. This is a failed availability assertion,
+not proof of data loss. The process-kill timeout in the same batch occurred
+during guest dependency installation, before fault injection, and is unrelated.
+
+The paired comparison `mutable-rdma-pause-paired.HOkA0x` shows that the
+older passing run stopped a leader of one PG. The failed follow-up stopped
+a follower of both PGs; both surviving leaders subsequently lost leases.
+The two source fingerprints and placements differ, so the pass does not
+invalidate the failure. The transport cause is not yet established.
+
+### Recovery deadline negative control
+
+The new report distinguishes cluster readiness from recovery of data I/O.
+The deadline covers both a successful read of a protected object and a new
+Active write/Put, started after cluster readiness and completed before the
+recovery deadline. The independent Recovery dataset still checks fresh
+write, read and delete after this workload.
+
+The isolated `recovery-policy-selfcheck.Lzu6ey/validation.log` records policy
+unit tests, race and vet. A late read, late write, failed read and a read
+that started before cluster readiness were all rejected in negative tests.
+Offline replay of eight TCP workload histories and five Immutable RDMA
+workload histories preserved all passes; the failed Mutable RDMA pause
+still failed the in-fault availability assertion. These are report replays,
+not fresh cluster runs with the strengthened validator.
+
+### Recovery-gated matrix and process-stop follow-up
+
+The WSL batch `recovery-gated-acceptance.S53OWV` ran at fingerprint
+`e553c1ea512017a77512b70abad370fd59c9fab573762542e7018edb94f85cc1`.
+Both Smoke runs passed 2/2. TCP Full (`robustness-matrix.EWwP8h`) had 15 PASS
+and 1 FAIL: Immutable process-stop had no Put fully contained in its
+fault window. The baseline reads and post-fault replica checks passed,
+but neither proves write safety during the window. The cleanup audit
+found no remaining containers, networks or volumes for the 13 logged
+temporary Compose projects.
+
+RDMA Full (`robustness-matrix.rIqgCv`) had 13 PASS, 1 FAIL and 2 BLOCKED.
+Mutable pause again failed in-fault availability after election grace.
+In `rdma-nvme-workload-mutable.9NKVo0`, the paused OSD was initially leader
+for both PGs. A surviving OSD became leader for both, then lost the PG 1.1
+lease while the other live voter's heartbeat was suppressed. This confirms
+the symptom, not the cause of the pending append or missed renewal.
+Recovery checks passed after resume. The shared namespace capability probe
+(`rxe-netns-shared.frP419`) exposed devices but did not complete even the
+pre-fault target RDMA exchange; neither network-isolation case passed.
+
+The process-stop fixture now waits for the existing minimum mutation
+sample count before restarting; absent samples still fail and release the
+fault. Targeted reruns in `process-fault-sampling.btbqT3` passed on both
+backends at fingerprint
+`62b7d2464ab61e9cda04f8511c0d24fbbe4562b5d89337cbdf7ea752575e7a20`.
+TCP recorded 4 in-window Put attempts and 16 successful baseline reads;
+RDMA recorded 12 in-window Put attempts and 20 successful baseline reads.
+Neither backend acknowledged any Put in that window. These two replays
+do not turn either earlier Full result into a pass.
+
+### RDMA mutation outcome on request deadline
+
+At fingerprint `103e3da69d58c5df78fd25c4374f750632cf1d0de6fc7258a70a8260ab4c2bfc`,
+TCP Full recorded 16/16 PASS in `post-docker-recovery-tcp-full.6h2Nao`.
+Mutable RDMA pause passed the availability window but failed history validation
+in `post-docker-recovery-rdma-pause.WMA5gv`. The bytes of rejected `w-0-602`
+explain the exact digest of `r-0-839`; the successful `w-0-839` does not cover
+the entire read. See `rdma-byte-range-forensics.w8K2Am`.
+
+The RDMA Go adapter now preserves native outcomes and returns an unknown
+outcome when a deadline or cancellation wins after native handoff. Otherwise,
+the retry loop could replay an uncertain mutation and return a later definitive
+rejection. Before native handoff cancellation still proves no submission;
+explicit server rejections retain their existing semantics. The history oracle
+was not changed. At fingerprint
+`8621c48f9be79216a977f5dcd257c1ee8c8cb95669a6d54e704f0d470f2f7301`, the tagged
+SDK regression and the seed-1 Mutable pause replay in `rdma-handoff-fix.vqQOJg`
+passed, including recovery and direct replica validation. The replay recorded
+one write deadline as unknown and 14 other unknown writes. This does not prove
+the intermittent leader-lease availability failure is resolved.
+
+`control-build-negative.2Vc3Rx` uses a nonexistent Docker socket. Launcher and
+Monitor prebuild failures each produce a planned case record with a link to
+the shared build log; the TCP smoke setup failure also records infrastructure
+failure. None of the three is counted as PASS or BLOCKED.
+
+### RDMA transport/recovery fixes and single-fingerprint acceptance
+
+Subsequent root-cause fixes resolved the crashes and exhaustion paths exposed by
+repeated `rdma-nvme/mutable/pause-resume` runs:
+
+- `transport/rdma/memory_pool.h`, `transport_data.h`, `client.h`: capped
+  per-connection in-flight RDMA payload blocks (`test_rdma_memory_pool`).
+- `transport/rdma/client.h`: cleaned stale busy-list/priority-busy-list entries,
+  guarded reentrant `shutdown_now()`, and fixed missing `break;`/`default:` in
+  `set_failed_msg()` (`test_rdma_client_busy_list`).
+- `raft_server.cc`: added diagnostic logging on majority-lease `step_down`.
+- `raft_node.h`, `raft_server.cc`, `spdk_buffer.cc`, `rolling_blob.h`,
+  `disk_log.h`, `raft_log.cc`, `kv_store.h`: deduplicated `do_recovery`
+  in-flight reads (`_recovery_read_in_flight`) and added buffer exhaustion and
+  alignment guards (`test_buffer_pool`, `test_log_buffer_exhaustion`,
+  `test_pg_boundary`).
+
+In `/mnt/c/Users/10958/omni-robustness-audit.0cQPXW/fix2-coredump-verify/`,
+three consecutive `rdma-nvme/mutable/pause-resume` runs (`SEED=1`, `90s`) passed
+(`driver.exit=0`, `recovery_ms` = `128`, `119`, `5220`) with zero core dumps,
+zero `SIGSEGV`, zero `disk_log::read` errors, and zero `step_down` entries.
+
+All four matrices below ran on WSL at `HEAD=f527452d808b7eaef9401b2fd8f53d02dfbc64ea`,
+`SEED=1`, and identical source fingerprint
+`59163eb9a0274a545b1142a9e1d5b9476ea8b03351136f863c436843798ba2c1`
+(before this post-acceptance edit to `tests/TEST-AUDIT.md`). Artifact root:
+`/mnt/c/Users/10958/omni-robustness-audit.0cQPXW/final-acceptance-fix2/`.
+These are local WSL results, not GitHub Actions or physical RDMA/NVMe results.
+
+| Execution | Result | Matrix directory |
+| --- | --- | --- |
+| TCP + io_uring Smoke | 2 PASS | `tcp-smoke-rerun/robustness-matrix.1Jo8Q6` |
+| Soft-RoCE + emulated NVMe Smoke | 2 PASS | `rdma-smoke/robustness-matrix.PoR9b4` |
+| TCP + io_uring Full | 16 PASS | `tcp-full/robustness-matrix.8UzS12` |
+| Soft-RoCE + emulated NVMe Full | 14 PASS, 2 BLOCKED | `rdma-full/robustness-matrix.jPwRbp` |
+
+The initial `tcp-smoke` invocation in `final-acceptance-fix2/tcp-smoke/`
+exited `129` (`SIGHUP`) during `configure-noout` of `tcp-uring/mutable/replica-smoke`
+before any OSD started (`immutable/replica-smoke` passed in the same batch).
+Both `tcp-full`'s `mutable/replica-smoke` and the detached `tcp-smoke-rerun`
+(`setsid -f`, same source fingerprint) passed cleanly.
+
+Across all 14 workload cases in `tcp-full` and `rdma-full`:
+
+- All 7 Mutable workloads passed `concurrent-validate.log` and per-OSD
+  `MUTABLE_REPLICA_CONVERGENCE_PASS`, served 27–57 successful baseline reads
+  and 439–2,258 Active reads / 439–2,255 Active writes wholly inside the fault
+  window, and passed fresh Recovery write/read/delete validation.
+- All 7 Immutable workloads served 20–54 successful baseline reads during the
+  fault window, attempted 1–14 in-window Puts with zero false acknowledgments
+  (all `unknown`), reported zero mismatches, and passed fresh Recovery
+  put/read/delete validation.
+- `tcp-full` recorded `PASS` for `capacity`, `disk-corruption`,
+  `localstore-recovery`, `node-launcher`, and `monitor-failover`.
+- `rdma-full` recorded `PASS` for `rdma-lifecycle`, `majority-loss`,
+  `write-interrupt`, `shared-read-slot-fallback`, `capacity`, and
+  `disk-corruption`. Only `rdma-nvme/{mutable,immutable}/network-isolate`
+  recorded `BLOCKED` (exit `78`: co-located RXE cannot be isolated by TCP/UDP
+  filters).
+- Zero core dumps, zero `SIGSEGV`, zero `disk_log::read` errors, and zero
+  `step_down` entries appeared across `rdma-smoke`, `tcp-full`, and `rdma-full`.
+  (The single `ENOMEM` string in `tcp-full` is the expected
+  `localstore-recovery` log confirming clean `ENOMEM` exit under forced iobuf
+  exhaustion.)
+
+Full `make -C tests unit`, `go test -race -count=1 ./...` and `go vet ./...`
+in `tests/robustness`, `bash -n` across `tests/**/*.sh`, and `git diff --check`
+passed. `shellcheck` is not installed in the WSL environment. Negative controls
+remain preserved under `/mnt/c/Users/10958/omni-robustness-audit.0cQPXW/`
+(`matrix-negative-controls.lGFV7r`, `mutable-real-history-negative.A6jX5l`,
+`immutable-real-history-negative.PEH3n2`, `report-infra-negative-control.x20Uot`,
+`control-build-negative.2Vc3Rx`, and `recovery-policy-selfcheck.Lzu6ey`).
+
+## Original redesign baseline
+
 Baseline: `ebd5cc41`, matching GitHub `main` at the start of the redesign.
 This records observed coverage and gaps, not a claim that the new matrix passes.
 

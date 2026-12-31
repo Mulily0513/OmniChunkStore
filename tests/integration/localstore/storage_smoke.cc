@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MulanPSL-2.0
 #include "localstore/storage_manager.h"
+#include "localstore/objectstore/blob_recovery.h"
 #include "localstore/objectstore/object_store.h"
 #include "localstore/logstore/log_store.h"
 
@@ -53,6 +54,7 @@ extern "C" void __wrap_spdk_blob_io_writev(spdk_blob* blob, spdk_io_channel* cha
 
 namespace {
 struct smoke {
+    static constexpr uint32_t snapshot_size = 64 * 1024;
     std::string bdev{"LocalStoreSmoke"};
     int result{};
     bool inject_faults{};
@@ -77,15 +79,48 @@ struct smoke {
     }
 
     void reopen() {
-        storage_load(bdev, [this](void*, int rc) {
+        auto indexes = std::make_shared<std::vector<localstore::object_blob_index>>(
+            core_sharded::get_core_sharded().count());
+        blob_scan_handlers handlers;
+        localstore::register_object_blob_recovery(handlers, *indexes);
+        storage_load(bdev, [this, indexes](void*, int rc) {
             if (rc) return finish(rc);
             auto& shards = core_sharded::get_core_sharded();
-            const int dispatch = shards.invoke_on(0, [this] {
+            const int dispatch = shards.invoke_on(0, [this, indexes] {
                 auto* kv = global_storage(0).kvs();
-                const bool recovered = kv->get("kept") == "value" && !kv->get("removed");
-                close([this, recovered](int rc) { finish(rc ? rc : recovered ? 0 : -EIO); });
+                if (kv->get("kept") != "value" || kv->get("removed"))
+                    return fail("reopen snapshot fixture KV store", -EIO);
+                auto entry = indexes->at(0).extract("smoke");
+                if (entry.empty()) return fail("reopen snapshot object namespace", -ENOENT);
+                localstore::take_recovered_objects(0, entry.mapped());
+                objects.reset(new object_store(storage_manager::open_object_store(0)));
+                objects->set_pg("smoke");
+                objects->load(std::move(entry.mapped()));
+                check_reopened_snapshot();
             });
             if (dispatch) finish(dispatch);
+        }, nullptr, nullptr, std::move(handlers));
+    }
+
+    void check_reopened_snapshot() {
+        uint32_t size{};
+        if (!objects->stat_size("snapshot-object", &size) || size != snapshot_size)
+            return fail("reopened snapshot object logical size", -EIO);
+        auto image = std::shared_ptr<char>(static_cast<char*>(spdk_zmalloc(
+            snapshot_size, 4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA)), spdk_free);
+        if (!image) return fail("allocate reopened snapshot DMA buffer", -ENOMEM);
+        objects->read("snapshot-object", 0, image.get(), snapshot_size, [this, image](void*, int rc) {
+            if (rc || !std::all_of(image.get(), image.get() + snapshot_size,
+                                   [](char byte) { return byte == 0x43; }))
+                return fail("reopened snapshot object payload", rc ? rc : -EIO);
+            objects->stop([this](void*, int rc) {
+                if (rc) return fail("close reopened snapshot object store", rc);
+                objects.reset();
+                close([this](int rc) {
+                    if (!rc) std::puts("LOCALSTORE_SNAPSHOT_REOPEN_PASS");
+                    finish(rc);
+                });
+            }, nullptr);
         }, nullptr);
     }
 
@@ -203,6 +238,41 @@ struct smoke {
         });
     }
 
+    void check_snapshot_install() {
+        constexpr uint32_t initial_size = 128 * 1024;
+        auto image = std::shared_ptr<char>(static_cast<char*>(spdk_zmalloc(
+            object_store::blob_size, 4096, nullptr, SPDK_ENV_LCORE_ID_ANY, SPDK_MALLOC_DMA)), spdk_free);
+        if (!image) return fail("allocate snapshot DMA image", -ENOMEM);
+        std::memset(image.get(), 0x2a, initial_size);
+        objects->install_snapshot("snapshot-object", image.get(), initial_size, [this, image](void*, int rc) {
+            uint32_t size{};
+            if (rc || !objects->stat_size("snapshot-object", &size) || size != initial_size)
+                return fail("install new snapshot object size", rc ? rc : -EIO);
+            std::memset(image.get(), 0, object_store::blob_size);
+            std::memset(image.get(), 0x43, snapshot_size);
+            objects->install_snapshot("snapshot-object", image.get(), snapshot_size, [this, image](void*, int rc) {
+                uint32_t size{};
+                std::string_view metadata;
+                if (rc || !objects->stat_size("snapshot-object", &size) || size != snapshot_size ||
+                    objects->get_xattr("snapshot-object", "size", metadata) || metadata.size() != sizeof(size) ||
+                    std::memcmp(metadata.data(), &size, sizeof(size)) != 0)
+                    return fail("overwrite snapshot object logical size", rc ? rc : -EIO);
+                std::memset(image.get(), 0, snapshot_size);
+                objects->read("snapshot-object", 0, image.get(), snapshot_size, [this, image](void*, int rc) {
+                    if (rc || !std::all_of(image.get(), image.get() + snapshot_size,
+                                           [](char byte) { return byte == 0x43; }))
+                        return fail("read restored snapshot bytes", rc ? rc : -EIO);
+                    objects->stop([this](void*, int rc) {
+                        if (rc) return fail("close object store", rc);
+                        objects.reset();
+                        std::puts("LOCALSTORE_SNAPSHOT_LOGICAL_SIZE_PASS");
+                        check_log();
+                    }, nullptr);
+                }, nullptr);
+            }, nullptr);
+        }, nullptr);
+    }
+
     void check_object() {
         objects.reset(new object_store(storage_manager::open_object_store(0)));
         objects->set_pg("smoke");
@@ -218,11 +288,7 @@ struct smoke {
                     return fail("read object", rc ? rc : -EIO);
                 objects->delete_object("object", [this](void*, int rc) {
                     if (rc) return fail("delete object", rc);
-                    objects->stop([this](void*, int rc) {
-                        if (rc) return fail("close object store", rc);
-                        objects.reset();
-                        check_log();
-                    }, nullptr);
+                    check_snapshot_install();
                 }, nullptr);
             }, nullptr);
         }, nullptr);

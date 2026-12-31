@@ -65,11 +65,16 @@ guest_restart_during_workload() {
         pause-resume)
             kill -STOP "$pid"
             timeout 3 bash -c 'until awk '\''$1 == "State:" && $2 == "T" { stopped=1 } END { exit !stopped }'\'' "/proc/$1/status"; do sleep 0.05; done' verify-peer "$pid"
-            mark_phase fault-active
+            mark_phase fault-active "verified PID $pid in /proc state T"
             sleep "${OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC:-3}"
+            if ! wait_for_fault_mutation_samples; then
+                kill -CONT "$pid"
+                return 1
+            fi
             mark_phase restart-started
             kill -CONT "$pid"
             kill -0 "$pid"
+            timeout 3 bash -c 'until awk '\''$1 == "State:" && $2 !~ /^[TtZ]/ { resumed=1 } END { exit !resumed }'\'' "/proc/$1/status"; do sleep 0.05; done' verify-peer "$pid"
             return 0 ;;
         *) echo "unsupported RDMA workload fault: $fault" >&2; return 2 ;;
     esac
@@ -77,8 +82,13 @@ guest_restart_during_workload() {
     if [[ "$fault" == process-kill ]]; then test "$wait_status" -eq 137; fi
     if [[ "$fault" != process-kill ]]; then test "$wait_status" -eq 0 || test "$wait_status" -eq 143; fi
     unset 'osd_pids[node]'
-    mark_phase fault-active
+    mark_phase fault-active "wait confirmed PID $pid exited with status $wait_status"
     sleep "${OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC:-3}"
+    if ! wait_for_fault_mutation_samples; then
+        failure_phase=workload_not_effective
+        start_osd "$node" workload-restart
+        return 1
+    fi
     mark_phase restart-started
     start_osd "$node" workload-restart
 }
@@ -90,14 +100,35 @@ print_workload_results() {
     done
 }
 
+probe_workload_replicas() {
+    if [[ "$pool_mode" == immutable ]]; then
+        OMNISTORE_TEST_RDMA_REPLICA_PROBE=1 run_replica_case TestLiveImmutableRDMAReplicasReady "$1"
+    fi
+}
+
 if [[ -n "${OMNISTORE_ROBUSTNESS_GUEST_FAULT:-}" ]]; then
     export OMNISTORE_TEST_RESULT_DIR=/lab/workload-results
     export OMNISTORE_ROBUSTNESS_BACKEND=rdma-nvme
     export OMNISTORE_ROBUSTNESS_MONITORS=127.0.0.1:3333
     export OMNISTORE_ROBUSTNESS_POOL_MODE="$pool_mode"
     export OMNISTORE_ROBUSTNESS_FAULT="$OMNISTORE_ROBUSTNESS_GUEST_FAULT"
+    probe_workload_replicas before-workload
     source /lab/robustness/execute.sh
     echo RDMA_ROBUSTNESS_WORKLOAD_PASS
+    return 0
+fi
+
+if [[ "${OMNISTORE_TEST_RDMA_SHARED_READ_SLOT_FALLBACK:-0}" == 1 ]]; then
+    [[ "$pool_mode" == immutable && "$pool_id" == 1 ]]
+    jq -e --arg pool "$pool_id" '.pgs[$pool] | (.pi | length == 1) and
+        (.replication | .replicas == 3 and .write_acks == 3)' /lab/pg.json >/dev/null
+    test_name=TestLiveRDMASharedReadSlotFallback
+    log="$result_dir/$test_name.log"
+    OMNISTORE_IMMUTABLE_TEST_MONITOR=127.0.0.1:3333 \
+        OMNISTORE_IMMUTABLE_TEST_POOL="$pool_id" OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma \
+        /lab/bin/replica-contents-test -test.v -test.run "^$test_name$" -test.timeout 90s | tee "$log"
+    grep -E "^--- PASS: ${test_name} \\(" "$log"
+    echo RDMA_SHARED_READ_SLOT_FALLBACK_PASS
     return 0
 fi
 

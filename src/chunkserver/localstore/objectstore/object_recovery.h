@@ -40,11 +40,15 @@ public:
    * 创建所有对象的recovery snapshot。
    */
   void recovery_create(std::map<std::string, xattr_val_type>&& xattr, recovery_op_complete cb_fn, void* arg) {
-      _obs->visit_names([this](const std::string& name) {
-          _obj_names.push_back(name);
+      const auto rc = _obs->visit_names([this](const std::string& name) {
+          uint32_t logical_size = 0;
+          if (!_obs->stat_size(name, &logical_size) || logical_size > object_store::blob_size)
+              return -EILSEQ;
+          _objects.push_back({name, logical_size});
           return 0;
       });
-      if (_obj_names.empty()) { cb_fn(arg, 0); return; }
+      if (rc) _objects.clear();
+      if (_objects.empty()) { cb_fn(arg, rc); return; }
       recovery_op_ctx* ctx = new recovery_op_ctx{.recv = this, .obs = _obs, 
                                     .cb_fn = std::move(cb_fn), .arg = arg, .xattr = std::move(xattr)};
       iter_start();
@@ -113,7 +117,7 @@ public:
    * 删除所有对象的recovery snapshot。
    */
   void recovery_delete(recovery_op_complete cb_fn, void* arg) {
-      if (_obj_names.empty()) {
+      if (_objects.empty()) {
           cb_fn(arg, 0);
           return;
       }
@@ -147,16 +151,21 @@ public:
 
   void iter_start() { idx = 0; }
 
-  std::string& iter_next_name() { return _obj_names[idx++]; }
+  const std::string& iter_next_name() { return _objects[idx++].name; }
 
-  bool iter_is_end() { return idx == _obj_names.size(); }
+  bool iter_is_end() const { return idx == _objects.size(); }
 
-  bool iter_is_end(size_t index) { return index == _obj_names.size(); }
-  std::string& get_iter_name(size_t index)  { return _obj_names[index]; }
+  bool iter_is_end(size_t index) const { return index == _objects.size(); }
+  const std::string& get_iter_name(size_t index) const { return _objects[index].name; }
+  uint32_t get_iter_size(size_t index) const { return _objects[index].size; }
   size_t get_iter_idx() { return idx; }
 
 private:
+  struct snapshot_object {
+      std::string name;
+      uint32_t size;
+  };
   object_store *_obs;
-  std::vector<std::string> _obj_names;
+  std::vector<snapshot_object> _objects;
   size_t idx = 0;
 };

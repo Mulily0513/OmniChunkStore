@@ -31,13 +31,11 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 		}
 		switch {
 		case expected != nil && errors.Is(callErr, expected):
-			switch kind {
-			case "stat-deleted":
-				op.Status = "not-found"
-			}
+			history.RecordError(&op, callErr, false)
+			op.ErrorClass = "not-found"
+			op.ExpectedError = true
 		case transient(callErr):
-			op.Status, op.Error = "unknown", callErr.Error()
-			op.ErrorClass = history.ClassifyClientError(callErr)
+			history.RecordError(&op, callErr, kind == "put" || kind == "delete")
 		case callErr != nil || expected != nil:
 			op.Status = "mismatch"
 			op.ErrorClass = "data-mismatch"
@@ -49,7 +47,7 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 		if op.Status == "mismatch" {
 			return false, fmt.Errorf("%s %s: %s", kind, id, op.Error)
 		}
-		return op.Status != "unknown", nil
+		return op.Status == history.Success, nil
 	}
 	ok, err := record("put", payload, nil, func() error {
 		var err error
@@ -77,8 +75,7 @@ func Step(ctx context.Context, client omnistore.NativeClient, recorder *history.
 		op.SHA256 = digest(buf[:n])
 	}
 	if transient(readErr) {
-		op.Status, op.Error = "unknown", readErr.Error()
-		op.ErrorClass = history.ClassifyClientError(readErr)
+		history.RecordCount(&op, n, len(buf), readErr, false)
 	} else if readErr != nil || n != len(payload) || !bytes.Equal(buf, payload) {
 		op.Status = "mismatch"
 		op.ErrorClass = "data-mismatch"

@@ -252,7 +252,7 @@ static int call_with_payload(omni_rdma_client* client, const char* address, uint
             client->wake.notify_one();
         }
         task.reset();
-        if (response.wait_until(deadline) != std::future_status::ready) return OMNI_RDMA_UNKNOWN;
+        if (response.wait_until(deadline) != std::future_status::ready) return OMNI_RDMA_DEADLINE_EXCEEDED;
         auto reply = response.get();
         if (reply.status != OMNI_RDMA_OK) return reply.status;
         std::unique_ptr<omni_rdma_payload> received;

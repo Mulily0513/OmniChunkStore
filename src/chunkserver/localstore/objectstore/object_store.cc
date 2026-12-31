@@ -37,6 +37,7 @@ struct blob_rw_ctx {
   spdk_blob_id blobid{0};
   uint32_t persisted_size{0};
   uint32_t pending_size{0};
+  std::optional<uint32_t> snapshot_size;
   int original_error{0};
 
   // 读写参数列表
@@ -74,6 +75,7 @@ struct blob_create_ctx {
   blob_type type;
   omnistore_blob blob;
   object_xattr xattr;
+  std::optional<uint32_t> snapshot_size;
   uint64_t create_submit_tick{0};
   uint64_t create_done_tick{0};
   uint64_t initial_metadata_submit_tick{0};
@@ -168,6 +170,22 @@ void object_store::write(std::string object_name,
                       object_rw_complete cb_fn, void* arg)
 {
     readwrite(std::move(object_name), offset, buf, len, cb_fn, arg, 0);
+}
+
+void object_store::install_snapshot(std::string object_name, char* buf, uint32_t logical_size,
+                                    object_rw_complete cb_fn, void* arg) {
+  if (!buf || logical_size > blob_size) {
+    cb_fn(arg, -EINVAL);
+    return;
+  }
+  auto it = table.find(object_name);
+  if (it == table.end() || !it->second.origin.blob || !it->second.origin.blobid) {
+    create_blob(std::move(object_name), 0, buf, blob_size, std::move(cb_fn), arg,
+                false, false, {}, logical_size);
+    return;
+  }
+  blob_readwrite(this, it->second.origin.blob, channel, std::move(object_name), 0, buf, blob_size,
+                 std::move(cb_fn), arg, false, false, 0, false, false, logical_size);
 }
 
 void object_store::write_staged(std::string object_name, char* buf, uint64_t len,
@@ -696,9 +714,11 @@ void object_store::readwrite(std::string object_name,
 
 void object_store::create_blob(std::string object_name,
                      uint64_t offset, char* buf, uint64_t len,
-                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write, std::string_view staging_id)
+                     object_rw_complete cb_fn, void* arg, bool is_read, bool padded_write,
+                     std::string_view staging_id, std::optional<uint32_t> snapshot_size)
 {
   struct blob_create_ctx *ctx = new blob_create_ctx();
+  ctx->snapshot_size = snapshot_size;
   ctx->is_read = is_read;
   ctx->padded_write = padded_write;
   ctx->mgr = this;
@@ -713,7 +733,7 @@ void object_store::create_blob(std::string object_name,
   ctx->xattr = object_xattr{.shard_id = shard_id, .pg = pg, .obj_name = object_name, .staging_id = std::string(staging_id)};
   if (!is_read) {
       const auto end_offset = std::min<uint64_t>(offset + len, object_store::blob_size);
-      ctx->xattr.logical_size = static_cast<uint32_t>(end_offset);
+      ctx->xattr.logical_size = snapshot_size.value_or(static_cast<uint32_t>(end_offset));
   }
 
   // Reuse a precreated 4 MiB blob when one is available. The blob pool is
@@ -780,7 +800,7 @@ void object_store::sync_md_done(void *arg, int bserrno) {
     // not issue a second metadata sync for every newly allocated object.
     blob_readwrite(ctx->mgr, ctx->blob.blob, ctx->mgr->channel, ctx->object_name, ctx->offset, ctx->buf, ctx->len,
                   ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read,
-                  ctx->xattr.logical_size, false, ctx->padded_write);
+                  ctx->xattr.logical_size, false, ctx->padded_write, ctx->snapshot_size);
     delete ctx;
 }
 
@@ -792,7 +812,8 @@ void object_store::blob_readwrite(object_store* mgr,
                        struct spdk_blob *blob, struct spdk_io_channel * channel,
                        std::string object_name, uint64_t offset, char* buf, uint64_t len,
                        object_rw_complete cb_fn, void* arg, bool is_read,
-                       bool size_persisted, uint32_t persisted_size, bool created, bool padded_write)
+                       bool size_persisted, uint32_t persisted_size, bool created, bool padded_write,
+                       std::optional<uint32_t> snapshot_size)
 {
   struct blob_rw_ctx* ctx;
   uint64_t start_lba, num_lba, pin_buf_length;
@@ -808,6 +829,7 @@ void object_store::blob_readwrite(object_store* mgr,
   ctx->bs = mgr ? mgr->bs : nullptr;
   ctx->blobid = blob ? spdk_blob_get_id(blob) : 0;
   ctx->persisted_size = persisted_size;
+  ctx->snapshot_size = snapshot_size;
 
   ctx->object_name = std::move(object_name);
   ctx->offset = offset;
@@ -1012,7 +1034,8 @@ void object_store::sync_object_size_done(void *arg, int objerrno) {
   if (!objerrno && ctx->mgr != nullptr) {
     auto it = ctx->mgr->table.find(ctx->object_name);
     if (it != ctx->mgr->table.end() && it->second.origin.blob == ctx->blob) {
-      it->second.logical_size = std::max(it->second.logical_size, ctx->pending_size);
+      it->second.logical_size = ctx->snapshot_size ? ctx->pending_size
+        : std::max(it->second.logical_size, ctx->pending_size);
     }
   }
   complete_blob_rw(ctx, objerrno);
@@ -1041,13 +1064,13 @@ void object_store::rw_done(void *arg, int objerrno) {
         it->second.origin.blob != nullptr) {
       const auto bounded_size = std::min<uint64_t>(ctx->offset + ctx->len, object_store::blob_size);
       const auto previous_size = it->second.logical_size;
-      const auto new_size = std::max<uint32_t>(
-        it->second.logical_size, static_cast<uint32_t>(bounded_size));
+      const auto new_size = ctx->snapshot_size.value_or(std::max<uint32_t>(
+        previous_size, static_cast<uint32_t>(bounded_size)));
 
       // The data write has already completed.  If this write stays within the
       // published logical size, the size xattr is unchanged and another
       // metadata flush only adds a full blobstore sync to the hot path.
-      if (new_size == previous_size) {
+      if (!ctx->snapshot_size && new_size == previous_size) {
         complete_blob_rw(ctx, 0);
         return;
       }
@@ -1172,7 +1195,8 @@ void object_store::open_done(void *arg, struct spdk_blob *blob, int objerrno) {
   ctx->mgr->table.emplace(ctx->object_name, std::move(obj));
 
   blob_readwrite(ctx->mgr, blob, ctx->mgr->channel, ctx->object_name, ctx->offset, ctx->buf, ctx->len,
-                 ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read, persisted_size, !ctx->is_read, ctx->padded_write);
+                 ctx->cb_fn, ctx->arg, ctx->is_read, !ctx->is_read, persisted_size, !ctx->is_read,
+                 ctx->padded_write, ctx->snapshot_size);
   delete ctx;
 }
 

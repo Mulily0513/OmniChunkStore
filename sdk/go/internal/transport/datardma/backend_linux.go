@@ -173,6 +173,24 @@ type callResult struct {
 	slotUnavailable bool
 }
 
+func awaitCall(ctx context.Context, completed <-chan callResult, handedOff, drained <-chan struct{}) callResult {
+	select {
+	case result := <-completed:
+		return result
+	case <-ctx.Done():
+		if drained != nil {
+			<-drained
+		}
+		err := ctx.Err()
+		select {
+		case <-handedOff:
+			err = &transport.UnknownOutcomeError{Cause: err}
+		default:
+		}
+		return callResult{err: err}
+	}
+}
+
 func (b *backend) CallProto(ctx context.Context, address, service, method string, request, response proto.Message) error {
 	return b.callProto(ctx, address, service, method, request, response, nil)
 }
@@ -231,6 +249,7 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 	shared, _ := receiver.(transport.SharedPayloadReceiver)
 	sharedReply := shared != nil && shared.SharedPayloadSlot()
 	completed := make(chan callResult)
+	handedOff := make(chan struct{})
 	var drained chan struct{}
 	if waiter, ok := receiver.(interface{ DrainCanceledCompletion() bool }); ok && waiter.DrainCanceledCompletion() {
 		drained = make(chan struct{})
@@ -250,6 +269,10 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 			return
 		}
 		millis := uint32(math.Min(math.Ceil(float64(remaining)/float64(time.Millisecond)), math.MaxUint32))
+		close(handedOff)
+		if ctx.Err() != nil {
+			return
+		}
 		result := b.call(host, uint16(port), service, method, payload, external, millis, zeroCopy, sharedReply)
 		select {
 		case completed <- result:
@@ -259,39 +282,26 @@ func (b *backend) callProto(ctx context.Context, address, service, method string
 			}
 		}
 	}()
-	select {
-	case <-ctx.Done():
-		if drained != nil {
-			<-drained
+	result := awaitCall(ctx, completed, handedOff, drained)
+	if result.err != nil {
+		return result.err
+	}
+	if err := proto.Unmarshal(result.data, response); err != nil {
+		if result.payload != nil {
+			result.payload.Close()
 		}
-		return ctx.Err()
-	case result := <-completed:
-		if result.err != nil {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
-				return context.DeadlineExceeded
-			}
-			return result.err
-		}
-		if err := proto.Unmarshal(result.data, response); err != nil {
-			if result.payload != nil {
-				result.payload.Close()
-			}
+		return &transport.UnknownOutcomeError{Cause: err}
+	}
+	if result.payload != nil {
+		if err := receiver.AcceptPayload(result.payload); err != nil {
+			result.payload.Close()
 			return err
 		}
-		if result.payload != nil {
-			if err := receiver.AcceptPayload(result.payload); err != nil {
-				result.payload.Close()
-				return err
-			}
-		}
-		if sharedReply && result.slotUnavailable {
-			shared.MarkPayloadSlotUnavailable()
-		}
-		return nil
 	}
+	if sharedReply && result.slotUnavailable {
+		shared.MarkPayloadSlotUnavailable()
+	}
+	return nil
 }
 
 func (b *backend) call(host string, port uint16, service, method string, payload []byte, external *C.omni_rdma_payload, millis uint32, zeroCopy, sharedReply bool) callResult {
@@ -341,6 +351,8 @@ func (b *backend) call(host string, port uint16, service, method string, payload
 		return callResult{err: ErrUnavailable}
 	case C.OMNI_RDMA_UNKNOWN:
 		return callResult{err: ErrUnknown}
+	case C.OMNI_RDMA_DEADLINE_EXCEEDED:
+		return callResult{err: &transport.UnknownOutcomeError{Cause: context.DeadlineExceeded}}
 	default:
 		return callResult{err: fmt.Errorf("invalid native RDMA RPC: status %d", int(status))}
 	}

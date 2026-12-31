@@ -58,6 +58,8 @@ static_assert(!owns_replication_service<pg_manager>);
 
 const void* core_registry_peer_address();
 bool restored_joint_configuration_uses_shared_progress();
+bool rejected_queued_requests_release_object_lock_once();
+bool recovery_read_flag_defaults_false_and_toggles();
 
 int main() {
     if (&g_core_sharded != core_registry_peer_address()) {
@@ -66,6 +68,14 @@ int main() {
     }
     if (!restored_joint_configuration_uses_shared_progress()) {
         std::fputs("restored joint quorum must use one replication progress per peer and send once\n", stderr);
+        return 1;
+    }
+    if (!rejected_queued_requests_release_object_lock_once()) {
+        std::fputs("queued request released synchronously must not be woken twice\n", stderr);
+        return 1;
+    }
+    if (!recovery_read_flag_defaults_false_and_toggles()) {
+        std::fputs("raft_node recovery_read_in_flight state broken\n", stderr);
         return 1;
     }
     return 0;

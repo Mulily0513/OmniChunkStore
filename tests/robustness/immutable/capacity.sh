@@ -49,8 +49,20 @@ if ! grep -Eq 'Unknown error -28|No space left on device' "$result_dir/capacity-
     echo '[capacity] failed: no real OSD ENOSPC evidence' >&2
     exit 1
 fi
-"${compose[@]}" kill -s SIGKILL omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
-"${compose[@]}" start omnistore-osd-1 omnistore-osd-2 omnistore-osd-3
+source "$repo_root/tests/robustness/fault/process.sh"
+services=(omnistore-osd-1 omnistore-osd-2 omnistore-osd-3)
+containers=()
+for service in "${services[@]}"; do
+    container=$("${compose[@]}" ps -q "$service")
+    [[ -n "$container" ]]
+    containers+=("$container")
+done
+"${compose[@]}" kill -s SIGKILL "${services[@]}"
+for index in "${!services[@]}"; do
+    exit_code=$(wait_for_fault_process_exit "${services[$index]}" SIGKILL "${containers[$index]}")
+    printf '[capacity] %s exited with %s after SIGKILL\n' "${services[$index]}" "$exit_code"
+done
+docker start "${containers[@]}"
 source "$repo_root/tests/lib/readiness.sh"
 OMNISTORE_TEST_OSD_REQUIRE_TCP=1 wait_for_osd_ready 1 2 3
 run_phase restart

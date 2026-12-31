@@ -244,21 +244,26 @@ const std::string* chunk_state_machine::next_snapshot_name() const
     return _snapshot && !_snapshot->iter_is_end() ? &_snapshot->get_iter_name(_snapshot->get_iter_idx()) : nullptr;
 }
 
+uint32_t chunk_state_machine::next_snapshot_size() const
+{
+    return _snapshot->get_iter_size(_snapshot->get_iter_idx());
+}
+
 void chunk_state_machine::read_snapshot_next(char* buffer, stm_complete done, void* arg)
 {
     _snapshot->recovery_read_iter_next(std::move(done), buffer, arg);
 }
 
 void chunk_state_machine::read_snapshot_object(const std::string& name, char* buffer, size_t size,
-                                               stm_complete done, void* arg)
+                                               uint32_t* logical_size, stm_complete done, void* arg)
 {
-    if (!_store.is_exist(name))
+    if (!_store.stat_size(name, logical_size))
         return done(arg, -ENOENT);
     _store.read(name, 0, buffer, size, std::move(done), arg);
 }
 
-void chunk_state_machine::install_snapshot_object(const std::string& name, char* buffer, size_t size,
+void chunk_state_machine::install_snapshot_object(const std::string& name, char* buffer, uint32_t logical_size,
                                                   stm_complete done, void* arg)
 {
-    _store.write(name, 0, buffer, size, std::move(done), arg);
+    _store.install_snapshot(name, buffer, logical_size, std::move(done), arg);
 }

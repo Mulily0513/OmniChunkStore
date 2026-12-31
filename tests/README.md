@@ -84,9 +84,10 @@ TCP Node Launcher 是独立的小型夹具，本地和 CI 均默认每 OSD 两�
 可用 `OMNISTORE_NODE_TEST_SHARDS` 显式覆盖；单 Shard 时不具备 Wrong-Shard 验证条件。
 注入过期 Shard 路由的场景只在 TCP Robustness Full 的 Launcher 故障运行中执行。
 Robustness 默认 `PROFILE=full`；`smoke` 只跑两池的副本故障与恢复。
-`FAULT` 可单独指定场景；`network-isolate` 仅限 TCP，`rdma-lifecycle` 仅限 RDMA
-Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutable，
-`capacity` 支持两种后端的 Immutable 池，`localstore-recovery` 仅限 TCP Immutable。
+`FAULT` 可单独指定场景；`network-isolate` 在 TCP 下执行真实隔离验证，在默认同机 RDMA
+夹具下记录 `BLOCKED`（退出码 `78`）；`rdma-lifecycle` 仅限 RDMA Mutable，`write-interrupt`
+与 `shared-read-slot-fallback` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutable，
+`capacity` 与 `disk-corruption` 支持两种后端的 Immutable 池，`localstore-recovery` 仅限 TCP Immutable。
 `SUITE=all` 选择适用池，但后端专属故障需要显式选择相应 `BACKEND`。
 容量用例使用独立的 1 GiB 测试盘，要求 OSD 记录真实 ENOSPC，随后在原盘上重启并校验已确认写入。
 `disk-corruption` 在两种后端的隔离 Immutable 测试盘上仅修改 OSD 3 上一个已知数据字节。
@@ -96,10 +97,28 @@ Mutable，`write-interrupt` 仅限 RDMA Immutable，`majority-loss` 仅限 Mutab
 核对同一客户端 PID 的新旧 QP、已确认的数据以及恢复后的新读写。
 这不等同于 RDMA 网络分区测试。
 `monitor-failover` 仅限 `BACKEND=tcp-uring`，验证三 Monitor 控制面，不计作数据面或 SPDK 验证。
+`node-launcher` 同样只使用 TCP 夹具，可通过 `FAULT=node-launcher` 独立复跑。
+常规 TCP Full 将两项控制夹具都写入统一的 `matrix.json`，每项必须有自己的完成证据。
+GitHub Actions 的 PR 和 push 默认跑 Robustness Smoke；定时任务选 Full。
+手动 `workflow_dispatch` 可指定 `backend`、`suite`、`profile`、`fault` 和 `seed`。
+单跑 `node-launcher` 或 `monitor-failover` 时，选择 `tcp-uring` 和 `mutable`（或 `all`）。
+RDMA 夹具要求 runner 提供 `/dev/kvm`；虚拟 NVMe 和 Soft-RoCE 不等同于物理硬件验收。
 当前覆盖边界和实际验证见 [测试审计](TEST-AUDIT.md)。
+
+Robustness Full 的 Immutable RDMA 共享读槽场景要求在真实 RXE 数据路径上执行具名
+测试并输出 `PASS`。当前默认 QEMU 夹具的 RDMA 网络隔离不可验证：Full 继续执行其他
+场景，但在 `case.json` 记录 `blocked` 并返回非零，不将未覆盖的链路故障算作通过。
+需要能独立隔离对端的 RDMA 拓扑，且必须证实实际数据请求受阻、恢复后重新可达。
+`matrix.json` 分开列出不适用项；它们不属于要求执行的用例数，不能用于抵消 `BLOCKED`。
+缺失、重复和错配的结果，以及不同提交、种子或起止源码指纹不一致的结果，都不能通过矩阵。
+日常集群 Smoke 不选这两项；Unit 在 PR 和推送时运行 Robustness 历史、模型、
+Validator 和窗口策略单测。
 压测默认启动 TCP 集群，手动挂接 RDMA 集群时须另行配置客户端。
 
 NVMe 路径需要 KVM、QEMU、`cloud-localds` 和 `genisoimage`。控制面走 TCP/gRPC，数据面强制 Soft-RoCE，三个 OSD 通过 SPDK/VFIO 各使用一块 QEMU 模拟的 PCIe NVMe。这验证功能，不代表物理硬件性能。
+Ubuntu 来宾基础镜像按官方 SHA-256 存于 `OMNISTORE_NVME_IMAGE_CACHE_DIR`
+（默认 `~/.cache/omnistore/rdma-nvme`，遵循 `XDG_CACHE_HOME`）。仅复用基础镜像；每个
+用例仍使用独立来宾写层和 NVMe 测试盘，使用的基础镜像摘要保存在 `cloud-image-sha256.txt`。
 双后端的 SDK Integration 默认使用三个 OSD、每 OSD 两个 Shard、每池八个 PG 和三副本。
 TCP 优先为各 OSD 选不重叠的核组；在四 vCPU runner 上，不同容器可复用核组，
 每个 OSD 内的 Shard 仍各占一个独立的核，不缩减拓扑。

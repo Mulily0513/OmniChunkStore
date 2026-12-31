@@ -11,7 +11,10 @@
 #include "runtime/core_sharded.h"
 #include "pg/mutable/raftgroup/configuration_manager.h"
 
+#include "pg/mutable/chunk_state_machine.h"
 #include <array>
+
+SPDK_LOG_REGISTER_COMPONENT(osd)
 
 // A separate translation unit catches accidental per-file runtime registries.
 const void* core_registry_peer_address() {
@@ -52,4 +55,50 @@ bool restored_joint_configuration_uses_shared_progress() {
     peers.update_with_node_configuration(final_config);
     return peers.get_node(1) == shared_peer && shared_peer->raft_node_get_match_idx() == 8 &&
            peers.new_node_size() == 0;
+}
+
+bool rejected_queued_requests_release_object_lock_once() {
+    struct completion final : utils::context {
+        explicit completion(std::function<void()> action) : action(std::move(action)) {}
+        void complete(int) override { action(); }
+        void finish(int) override {}
+        std::function<void()> action;
+    };
+
+    lock_manager<op_type_excl_lock<object_operation>> locks;
+    const std::string object = "object";
+    std::vector<int> completed;
+    completion reader([&] { completed.push_back(0); });
+    completion writer([&] {
+        completed.push_back(1);
+        if (completed.size() == 2)
+            locks.unlock(object, object_operation::WRITE);
+    });
+    completion queued_reader([&] {
+        completed.push_back(2);
+        locks.unlock(object, object_operation::READ);
+    });
+    locks.lock(object, object_operation::READ, &reader);
+    locks.lock(object, object_operation::WRITE, &writer);
+    locks.lock(object, object_operation::READ, &queued_reader);
+    if (completed != std::vector<int>{0})
+        return false;
+    locks.unlock(object, object_operation::READ);
+    completion next([&] { completed.push_back(3); });
+    locks.lock(object, object_operation::WRITE, &next);
+    locks.unlock(object, object_operation::WRITE);
+    return completed == std::vector<int>{0, 1, 2, 3};
+}
+
+bool recovery_read_flag_defaults_false_and_toggles() {
+    raft_node_info info;
+    info.set_node_id(2);
+    raft_node node(info);
+    if (node.recovery_read_in_flight())
+        return false;
+    node.set_recovery_read_in_flight(true);
+    if (!node.recovery_read_in_flight())
+        return false;
+    node.set_recovery_read_in_flight(false);
+    return !node.recovery_read_in_flight();
 }

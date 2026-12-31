@@ -10,19 +10,21 @@ esac
 scenario=${2:-}
 fault=${3:-}
 case "$scenario:$fault" in
-    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|capacity:|disk-corruption:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
+    :|replica-smoke:|majority-loss:|rdma-lifecycle:|write-interrupt:|shared-read-slot-fallback:|capacity:|disk-corruption:|workload:process-kill|workload:process-stop|workload:pause-resume|workload:storage-restart) ;;
     *) echo "unsupported RDMA lab combination: $pool_mode:$scenario" >&2; exit 2 ;;
 esac
 if [[ ( "$scenario" == rdma-lifecycle || "$scenario" == majority-loss ) && "$pool_mode" != mutable ]]; then
     echo "$scenario uses the Mutable probe fixture" >&2
     exit 2
 fi
-if [[ ( "$scenario" == write-interrupt || "$scenario" == capacity || "$scenario" == disk-corruption ) && "$pool_mode" != immutable ]]; then
+if [[ ( "$scenario" == write-interrupt || "$scenario" == shared-read-slot-fallback || "$scenario" == capacity || "$scenario" == disk-corruption ) && "$pool_mode" != immutable ]]; then
     echo "$scenario requires Immutable Replication(3,3)" >&2
     exit 2
 fi
 lab="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="$(cd "$lab/../../.." && pwd)"
+repo_root=$repo
+source "$repo/tests/lib/diagnostics.sh"
 work_dir="${OMNISTORE_NVME_WORK_DIR:-}"
 server_ack_failpoint=${OMNISTORE_NVME_SERVER_ACK_FAILPOINT:-0}
 if [[ "$server_ack_failpoint" == 1 ]]; then
@@ -32,6 +34,7 @@ if [[ "$server_ack_failpoint" == 1 ]]; then
         exit 2
     fi
 fi
+check_disk_space
 if [[ -z "$work_dir" ]]; then
     results="${OMNISTORE_TEST_RESULTS_DIR:-$repo/tests/results}"
     mkdir -p "$results"
@@ -39,14 +42,18 @@ if [[ -z "$work_dir" ]]; then
     mkdir "$work_dir/payload"
     if [[ "${OMNISTORE_NVME_KEEP_DISKS:-0}" != 1 ]]; then
         remove_guest_disks() {
-            rm -f -- "$work_dir/guest.qcow2" "$work_dir/nvme-0.raw" "$work_dir/nvme-1.raw" \
-                "$work_dir/nvme-2.raw" "$work_dir/lab.iso" "$work_dir/seed.img"
+            rm -f -- "$work_dir/guest.qcow2" "$work_dir/nvme-0.qcow2" "$work_dir/nvme-1.qcow2" \
+                "$work_dir/nvme-2.qcow2" "$work_dir/lab.iso" "$work_dir/seed.img"
         }
         trap remove_guest_disks EXIT
     fi
     echo "[rdma-nvme] build and guest logs: $work_dir"
-    docker build --tag omnistore-nvme-test \
-        --file "$repo/deploy/docker/images/omnistore-build.Dockerfile" "$repo/deploy/docker"
+    if docker image inspect omnistore-nvme-test >/dev/null 2>&1; then
+        echo "[rdma-nvme] reusing omnistore-nvme-test"
+    else
+        docker build --tag omnistore-nvme-test \
+            --file "$repo/deploy/docker/images/omnistore-build.Dockerfile" "$repo/deploy/docker"
+    fi
     docker run --rm \
         -e "GOPROXY=${GOPROXY:-https://proxy.golang.org,direct}" \
         -e GOMODCACHE=/go/pkg/mod \
@@ -64,7 +71,7 @@ if [[ -z "$work_dir" ]]; then
             cd tests/integration/sdk/go
             CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib LD_LIBRARY_PATH=/output/lib \
                 go test -mod=readonly -c -tags "integration omnistore_rdma" -o /output/bin/native-sdk-test .
-            if [[ -z "$OMNISTORE_NVME_SCENARIO" || ( "$OMNISTORE_NVME_POOL_MODE" == immutable && "$OMNISTORE_NVME_SCENARIO" != workload ) ]]; then
+            if [[ -z "$OMNISTORE_NVME_SCENARIO" || "$OMNISTORE_NVME_POOL_MODE" == immutable || "$OMNISTORE_NVME_SCENARIO" == workload ]]; then
                 cd /workspace/OmniChunkStore/sdk/go
                 CGO_ENABLED=1 CGO_LDFLAGS=-L/output/lib LD_LIBRARY_PATH=/output/lib \
                     go test -mod=readonly -c -tags "integration omnistore_rdma" -o /output/bin/replica-contents-test .
@@ -83,7 +90,7 @@ if [[ -z "$work_dir" ]]; then
 fi
 
 test -x "$work_dir/payload/bin/native-sdk-test"
-if [[ -z "$scenario" || ( "$pool_mode" == immutable && "$scenario" != workload ) ]]; then
+if [[ -z "$scenario" || "$pool_mode" == immutable || "$scenario" == workload ]]; then
     test -x "$work_dir/payload/bin/replica-contents-test"
 fi
 install -m 644 "$lab"/{prepare-guest,cluster,integration}.sh "$work_dir/payload/"
@@ -101,6 +108,10 @@ if [[ -n "$scenario" ]]; then
     fi
     if [[ "$scenario" == workload ]]; then
         test -x "$work_dir/payload/bin/robustness-traffic"
+        if [[ "$pool_mode" == mutable ]]; then
+            test -x "$work_dir/payload/bin/mutable_replica_check"
+            install -D -m 644 "$repo/tests/robustness/mutable/replica-check.sh" "$work_dir/payload/robustness/mutable/replica-check.sh"
+        fi
         install -D -m 644 "$repo/tests/robustness/execute.sh" "$work_dir/payload/robustness/execute.sh"
         install -D -m 644 "$repo/tests/robustness/report/report.sh" "$work_dir/payload/robustness/report/report.sh"
     fi
@@ -116,12 +127,18 @@ if [[ -n "$scenario" ]]; then
         if [[ "$scenario" == capacity ]]; then
             printf 'export OMNISTORE_TEST_NVME_CAPACITY=1\n'
         fi
+        if [[ "$scenario" == shared-read-slot-fallback ]]; then
+            printf 'export OMNISTORE_TEST_RDMA_SHARED_READ_SLOT_FALLBACK=1\n'
+        fi
         if [[ "$server_ack_failpoint" == 1 ]]; then
             printf 'export OMNISTORE_NVME_SERVER_ACK_FAILPOINT=1\n'
         fi
         duration=${OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION:-90s}
         [[ "$duration" =~ ^[0-9]+(ms|s|m)$ ]]
         printf 'export OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION=%s\n' "$duration"
+        seed=${SEED:-1}
+        [[ "$seed" =~ ^-?[0-9]+$ ]]
+        printf 'export SEED=%s\n' "$seed"
         printf 'source /lab/prepare-guest.sh\n'
         if [[ "$scenario" == rdma-lifecycle || "$scenario" == write-interrupt ]]; then
             printf 'bash /lab/cluster.sh %s\n' "$scenario"
@@ -142,6 +159,14 @@ if [[ -n "$scenario" ]]; then
     bash "$lab/run.sh" "$work_dir"
     if [[ "$scenario" == workload ]]; then
         grep -xF RDMA_ROBUSTNESS_WORKLOAD_PASS "$work_dir/guest-results.log"
+        if [[ "$pool_mode" == mutable ]]; then
+            grep -xF MUTABLE_REPLICA_CONVERGENCE_PASS \
+                "$work_dir/guest-artifacts/workload-results/mutable-replica-validation.log"
+        fi
+        exit
+    fi
+    if [[ "$scenario" == shared-read-slot-fallback ]]; then
+        grep -xF RDMA_SHARED_READ_SLOT_FALLBACK_PASS "$work_dir/guest-results.log"
         exit
     fi
     if [[ "$scenario" == rdma-lifecycle ]]; then

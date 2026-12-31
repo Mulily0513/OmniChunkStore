@@ -30,14 +30,14 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 		}
 		switch op.Type {
 		case "put":
-			if op.Status != "success" && op.Status != "unknown" {
+			if op.Status != history.Success && op.Status != history.Unknown && op.Status != history.Rejected {
 				return nil, fmt.Errorf("unexpected Put status %q: %s", op.Status, op.ID)
 			}
 			sum := sha256.Sum256(op.Data)
 			if op.Size < 0 || op.Size > 4*1024*1024 || len(op.Data) != op.Size || hex.EncodeToString(sum[:]) != op.SHA256 {
 				return nil, fmt.Errorf("invalid Put payload history: %s", op.ID)
 			}
-			if op.Status == "unknown" {
+			if op.Status != history.Success {
 				if op.ObjectID != "" {
 					return nil, fmt.Errorf("unacknowledged Put published an ID: %s", op.ID)
 				}
@@ -62,6 +62,7 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 				if !object.Deleted {
 					object.MayBeDeleted = true
 				}
+			case history.Rejected:
 			default:
 				return nil, fmt.Errorf("unexpected Delete status %q", op.Status)
 			}
@@ -75,7 +76,7 @@ func BuildExpected(operations []history.Operation) (map[string]ExpectedObject, e
 				return nil, fmt.Errorf("invalid successful read: %s", op.ID)
 			}
 		case "stat-deleted":
-			if op.Status != "not-found" && op.Status != "unknown" {
+			if op.Status != history.Rejected {
 				return nil, fmt.Errorf("deleted object remains visible: %s", op.ID)
 			}
 		default:

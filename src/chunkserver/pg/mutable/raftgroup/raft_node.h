@@ -102,6 +102,14 @@ public:
         _is_recovering = recovering;
     }
 
+    bool recovery_read_in_flight() const {
+        return _recovery_read_in_flight;
+    }
+
+    void set_recovery_read_in_flight(bool in_flight) {
+        _recovery_read_in_flight = in_flight;
+    }
+
     raft_index_t raft_get_end_idx(){
         return _end_idx;
     }
@@ -132,6 +140,7 @@ private:
     bool _suppress_heartbeats;
     raft_time_t _append_time;
     bool _is_recovering;
+    bool _recovery_read_in_flight = false;
 
     raft_index_t _end_idx;  //leader发给此node的append entry request中最后一个log
 };

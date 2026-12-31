@@ -4,8 +4,25 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l
 sed -i -e 's|http://archive.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' -e 's|http://security.ubuntu.com/ubuntu|https://archive.ubuntu.com/ubuntu|' /etc/apt/sources.list.d/ubuntu.sources
 apt=(apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 -o Acquire::https::Timeout=25 -o Acquire::Languages=none -o Dpkg::Use-Pty=0)
+echo RDMA_GUEST_DEPENDENCY_INSTALL_BEGIN
 "${apt[@]}" update -q
-"${apt[@]}" install -y --no-install-recommends "linux-modules-extra-$(uname -r)" iproute2 ibverbs-utils ibverbs-providers rdmacm-utils pciutils jq curl
+module_package="linux-modules-extra-$(uname -r)"
+module_cache=/lab/cached-linux-modules-extra.deb
+if [[ -s "$module_cache" ]]; then
+    if read -r digest archive < <(apt-cache show --no-all-versions "$module_package" | awk '
+        /^Filename:/ { filename=$2 }
+        /^SHA256:/ { digest=$2 }
+        END { if (digest && filename) print digest, filename }
+    ') && [[ "$digest" =~ ^[[:xdigit:]]{64}$ && "${archive##*/}" =~ ^linux-modules-extra-[A-Za-z0-9._+~-]+_amd64\.deb$ ]] &&
+       printf '%s  %s\n' "$digest" "$module_cache" | sha256sum --check --status; then
+        install -m 644 "$module_cache" "/var/cache/apt/archives/${archive##*/}"
+        echo '[rdma-nvme] kernel module cache verified against Ubuntu APT metadata'
+    else
+        echo '[rdma-nvme] ignoring cached kernel modules that do not match Ubuntu APT metadata' >&2
+    fi
+fi
+"${apt[@]}" install -y --no-install-recommends "$module_package" iproute2 ibverbs-utils ibverbs-providers rdmacm-utils pciutils jq curl
+echo RDMA_GUEST_DEPENDENCY_INSTALL_DONE
 
 interface=$(ip -4 route show default | awk 'NR == 1 {print $5}')
 ip_address=$(ip -o -4 addr show dev "$interface" scope global | awk 'NR == 1 {split($4, address, "/"); print address[1]}')

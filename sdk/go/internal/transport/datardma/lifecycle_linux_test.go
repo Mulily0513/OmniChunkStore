@@ -20,6 +20,24 @@ import (
 	"omnistorage/sdk/go/internal/transport/datatcp"
 )
 
+func TestDeadlineAfterNativeHandoffDoesNotRetry(t *testing.T) {
+	for _, handedOff := range []bool{false, true} {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		submitted := make(chan struct{})
+		if handedOff {
+			close(submitted)
+		}
+		err := awaitCall(ctx, nil, submitted, nil).err
+		cancel()
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, transport.ErrUnknownOutcome) != handedOff {
+			t.Fatalf("handoff=%t: unexpected deadline outcome %v", handedOff, err)
+		}
+		if handedOff && transport.ShouldRetry(err) {
+			t.Fatalf("in-flight mutation deadline is retryable: %v", err)
+		}
+	}
+}
+
 func TestLiveConcurrentEndpoints(t *testing.T) {
 	addresses := strings.Fields(os.Getenv("OMNISTORE_RDMA_TEST_ENDPOINTS"))
 	if len(addresses) == 0 {
@@ -125,7 +143,7 @@ func TestLiveDeadlineThenResume(t *testing.T) {
 	defer peer.Signal(syscall.SIGCONT)
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
-	if err := call(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := call(ctx); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, transport.ErrUnknownOutcome) || transport.ShouldRetry(err) {
 		t.Fatalf("paused peer call: %v", err)
 	}
 	if err := peer.Signal(syscall.SIGCONT); err != nil {

@@ -327,6 +327,25 @@ int main() {
             if (pending.is_ready(true) || dma->available_blocks() != 1) return 1;
             if (!pending.is_ready() || dma->available_blocks() != 0) return 1;
         }
+        {
+            using msg::rdma::can_reserve_connection_payload_blocks;
+            using msg::rdma::max_connection_payload_blocks;
+            if (max_connection_payload_blocks(0) != 0 || max_connection_payload_blocks(3) != 1 ||
+                max_connection_payload_blocks(4) != 1 || max_connection_payload_blocks(31) != 4 ||
+                max_connection_payload_blocks(64) != 4) return 1;
+            if (!can_reserve_connection_payload_blocks(0, 1, 31) ||
+                !can_reserve_connection_payload_blocks(3, 1, 31) ||
+                can_reserve_connection_payload_blocks(4, 1, 31) ||
+                !can_reserve_connection_payload_blocks(0, 5, 31) ||
+                can_reserve_connection_payload_blocks(5, 1, 31) ||
+                can_reserve_connection_payload_blocks(0, 32, 31) ||
+                !can_reserve_connection_payload_blocks(10, 0, 31)) return 1;
+            if (data->payload_block_count() != 4) return 1;
+            transport_data inlined(4, 32, meta, data);
+            if (inlined.payload_blocks_required() != 0) return 1;
+            transport_data small_non_inlined(5, 4096, meta, data);
+            if (small_non_inlined.payload_blocks_required() != 1) return 1;
+        }
         for (const size_t payload_size : {4U * 1024 * 1024, 8U * 1024 * 1024}) {
         input.set_value(std::string(payload_size, char(0x5a)));
         const auto owned = std::make_shared<const std::string>(input.value());

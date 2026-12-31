@@ -15,7 +15,12 @@
 buffer_list make_buffer_list(size_t n) {
   buffer_list bl;
   for (size_t i = 0; i < n; i++) {
-    bl.append_buffer(buffer_pool_get());
+    auto sbuf = buffer_pool_get();
+    if (!sbuf.get_buf()) {
+      free_buffer_list(bl);
+      return {};
+    }
+    bl.append_buffer(sbuf);
   }
   return bl;
 };

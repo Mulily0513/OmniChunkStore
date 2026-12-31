@@ -493,7 +493,20 @@ public:
         }
 
         auto size = ctx->kv_ckpt->checkpoint_size();
+        if (size % 4096 != 0) {
+            SPDK_ERRLOG("checkpoint invalid size:%lu\n", size);
+            ctx->cb_fn(ctx->arg, -EINVAL);
+            delete ctx;
+            return;
+        }
         ctx->bl = make_buffer_list(size / 4096);
+        if (size > 0 && ctx->bl.bytes() < size) {
+            SPDK_ERRLOG("checkpoint buffer pool exhausted. size:%lu got:%lu\n", size, ctx->bl.bytes());
+            free_buffer_list(ctx->bl);
+            ctx->cb_fn(ctx->arg, -ENOMEM);
+            delete ctx;
+            return;
+        }
         // SPDK_WARNLOG("checkpoint_open_complete, size:%lu.\n", size);
         ctx->kv_ckpt->read_checkpoint(ctx->bl, checkpoint_read_complete, ctx);
     }

@@ -223,6 +223,11 @@ public:
         return _is_inlined || _data_pool->has_payload_capacity(_transport_size);
     }
 
+    size_t payload_blocks_required() const noexcept {
+        if (_is_inlined || _split_source || _native_read_bytes || !_data_pool) return 0;
+        return _data_pool->required_payload_blocks(_transport_size);
+    }
+
     bool is_ready(bool preserve_receive_slot = false) noexcept {
         if (_split_source) {
             if (!_metas.empty()) return true;

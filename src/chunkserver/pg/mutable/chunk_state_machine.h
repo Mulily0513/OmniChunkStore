@@ -72,13 +72,14 @@ public:
 
     // holders includes all the running and waiting workers.
     uint64_t holders() const {
-        return _runners + _waiters.size();
+        return _runners + _waiters.size() + _waking;
     }
 
 private:
     // TODO: range lock
     op_type   _lock_type;   // Current lock type. Each type is exclusive. NONE is compatible with either type.
     uint64_t  _runners;
+    bool _waking{false};
 
     struct waiter {
         waiter(op_type _type, utils::context *_complete)
@@ -124,20 +125,25 @@ private:
 
     void wake() {
         SPDK_DEBUGLOG(osd, "enter lock wake, current type %u\n", static_cast<uint32_t>(_lock_type));
+        if (_waking) {
+            return;
+        }
+        _waking = true;
 
         // Try to wake front waiters.
         while (!_waiters.empty()) {
-            auto& w = _waiters.front();
+            const auto next = _waiters.front();
 
-            if (try_lock(w.type)) {
+            if (try_lock(next.type)) {
                 _runners++;
-                w.complete->complete(0);
                 _waiters.pop_front();
+                next.complete->complete(0);
             } else {
-                SPDK_DEBUGLOG(osd, "lock wake->break type %u, current type %u\n", static_cast<uint32_t>(w.type), static_cast<uint32_t>(_lock_type));
+                SPDK_DEBUGLOG(osd, "lock wake->break type %u, current type %u\n", static_cast<uint32_t>(next.type), static_cast<uint32_t>(_lock_type));
                 break;
             }
         }
+        _waking = false;
 
         SPDK_DEBUGLOG(osd, "leave lock wake, current type %u, runners %lu, _waiters size %lu\n",
                             static_cast<uint32_t>(_lock_type), _runners, _waiters.size());
@@ -229,9 +235,10 @@ public:
     void delete_snapshot(stm_complete, void*) override;
     std::vector<std::string> snapshot_names(size_t limit) const override;
     const std::string* next_snapshot_name() const override;
+    uint32_t next_snapshot_size() const override;
     void read_snapshot_next(char*, stm_complete, void*) override;
-    void read_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) override;
-    void install_snapshot_object(const std::string&, char*, size_t, stm_complete, void*) override;
+    void read_snapshot_object(const std::string&, char*, size_t, uint32_t*, stm_complete, void*) override;
+    void install_snapshot_object(const std::string&, char*, uint32_t, stm_complete, void*) override;
 
     std::string& get_pg_name() { return _pg_name; }
     void set_pg(std::string pg_name) {

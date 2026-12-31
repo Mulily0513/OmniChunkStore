@@ -313,7 +313,20 @@ int raft_server_t::raft_periodic()
     case raft::tick_action::none:
         break;
     case raft::tick_action::step_down:
-        SPDK_WARNLOG("pg: %lu.%lu unable to maintain majority leases\n", _pool_id, _pg_id);
+        SPDK_WARNLOG("pg: %lu.%lu unable to maintain majority leases: term=%ld now_ms=%ld append_error=%d\n",
+                     _pool_id, _pg_id, raft_get_current_term(), now, _log->append_error());
+        _nodes_stat.for_all_node([this, now](const std::shared_ptr<raft_node>& peer) {
+            const auto peer_id = peer->raft_node_get_id();
+            if (raft_is_self(peer) || !_core.is_voter(peer_id))
+                return;
+            SPDK_WARNLOG("pg: %lu.%lu voter=%d lease_ms=%ld effective_ms=%ld last_append_ms=%ld "
+                         "lease_valid=%d grace_valid=%d heartbeat_suppressed=%d recovering=%d matched=%ld next=%ld\n",
+                         _pool_id, _pg_id, peer_id, peer->raft_node_get_lease(),
+                         peer->raft_node_get_effective_time(), peer->raft_get_append_time(),
+                         _has_lease(peer, now, 0), _has_lease(peer, now, 1),
+                         peer->raft_get_suppress_heartbeats(), peer->raft_node_is_recovering(),
+                         peer->raft_node_get_match_idx(), peer->raft_node_get_next_idx());
+        });
         raft_become_follower();
         break;
     case raft::tick_action::start_prevote:
@@ -1625,30 +1638,42 @@ void raft_server_t::do_recovery(std::shared_ptr<raft_node> node){
         return;
     }
 
+    if (node->recovery_read_in_flight()) {
+        return;
+    }
+
     const auto request_term = raft_get_current_term();
+    const auto peer = node->raft_node_get_id();
+    node->set_recovery_read_in_flight(true);
     _driver_work.begin();
     raft_get_log()->disk_read(next_idx, next_idx + entry_num - 1,
-      [this, node = std::move(node), next_idx, request_term]
+      [this, node = std::move(node), peer, next_idx, request_term]
       (std::vector<raft::entry>&& entries, int rc) {
+        node->set_recovery_read_in_flight(false);
         if (owns_leader_completion(request_term) &&
-            raft_get_cfg_node(node->raft_node_get_id()) == node &&
-            node->raft_node_get_next_idx() == next_idx) {
-            if (rc || entries.empty()) {
-                node->raft_node_set_recovering(false);
-                node->raft_set_suppress_heartbeats(false);
-            } else {
-                auto* request = create_appendentries(node, next_idx);
-                if (!request) {
+            raft_get_cfg_node(peer) == node) {
+            if (node->raft_node_get_next_idx() == next_idx) {
+                if (rc || entries.empty()) {
                     node->raft_node_set_recovering(false);
                     node->raft_set_suppress_heartbeats(false);
                 } else {
-                    for (auto& entry : entries)
-                        encode_entry(std::move(entry), *request->add_entries());
-                    if (_client.send_appendentries(this, node->raft_node_get_id(), request) != err::E_SUCCESS) {
-                        delete request;
+                    auto* request = create_appendentries(node, next_idx);
+                    if (!request) {
+                        node->raft_node_set_recovering(false);
                         node->raft_set_suppress_heartbeats(false);
+                    } else {
+                        for (auto& entry : entries)
+                            encode_entry(std::move(entry), *request->add_entries());
+                        if (_client.send_appendentries(this, peer, request) != err::E_SUCCESS) {
+                            delete request;
+                            node->raft_set_suppress_heartbeats(false);
+                        }
                     }
                 }
+            } else if (!rc && node->raft_node_is_recovering() &&
+                       !_core.sending_snapshot_to(peer) &&
+                       !node->raft_get_suppress_heartbeats()) {
+                do_recovery(node);
             }
         }
         _driver_work.finish();

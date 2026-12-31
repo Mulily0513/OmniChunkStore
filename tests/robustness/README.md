@@ -1,6 +1,6 @@
 # OmniStore 故障恢复测试
 
-使用真实 Docker 集群，分别验证 Mutable 和 Immutable Pool 的数据正确性。
+使用独立 Compose 或 QEMU 测试集群，验证 Mutable 和 Immutable Pool 的故障行为与数据正确性。
 测试共用故障注入、历史记录和集群编排，不共用存储语义模型。
 
 ## 入口
@@ -8,14 +8,15 @@
 在仓库根目录执行：
 
 ```bash
-make robustness SUITE=mutable
-make robustness SUITE=immutable
-make robustness                 # Mutable 清理完成后，再启动 Immutable
+make robustness PROFILE=smoke
+make robustness PROFILE=full BACKEND=tcp-uring
+make robustness PROFILE=full BACKEND=rdma-nvme SUITE=mutable FAULT=process-kill SEED=1
 ```
 
-每套使用独立的新集群和数据卷。任何阶段失败都会返回非零状态，组合入口
-在第一套失败时停止。日志保留在 `tests/results/<run-id>/`，临时容器、网络和
-数据卷由 `tests/lib/orchestrate.sh` 清理；已有开发集群和共享构建缓存不删除。
+各用例串行使用独立的新集群及测试盘。矩阵继续收集用例结果，并在存在失败或
+受阻场景时返回非零状态。Compose 用例由 `tests/lib/orchestrate.sh` 清理，
+RDMA 用例由 QEMU 入口清理临时盘；日志默认保留在 `tests/results/`，已有开发
+集群和共享构建缓存不删除。
 
 ## 职责与目录
 
@@ -24,27 +25,31 @@ robustness/
 ├── mutable/
 │   ├── traffic/workload.go     # WriteAt 覆盖与读取
 │   ├── model/                  # 确认写入及未知结果候选值
-│   └── validate/               # 恢复后大小和内容校验
+│   ├── validate/               # SDK 恢复后大小和内容校验
+│   ├── replica-check.sh        # 收敛、干净停机、逐盘校验编排
+│   └── replica_check.cc        # 测试盘上的实际 LocalStore 恢复读取
 ├── immutable/
 │   ├── traffic/workload.go     # SDK 分配 ID、读取、删除及不可见验证
 │   ├── model/                  # 唯一内容、发布结果和永久删除
 │   └── validate/               # 校验确认数据和删除结果；不重放未知 Put
-├── history/                    # 共用 JSONL 格式和持久化记录器
-├── traffic/                    # 共用 CLI、并发调度与模型分发
+├── history/                    # 严格 JSONL 解析、操作结果与错误分类
+├── traffic/                    # CLI、独立数据集、并发调度与模型分发
 ├── fault/                      # 共用进程、网络及保留数据卷重启
+├── policy/                     # 故障窗口划分、最低采样和读写门槛
 ├── report/report.sh            # 分类型操作计数
 ├── execute.sh                  # 流量 → 故障 → 恢复 → 验证
 ├── run.sh                      # 选择 Pool 类型，调用公共集群编排
+├── run-matrix.sh               # Backend / Pool / Fault 编排及验收
 ├── go.mod
 └── go.sum
 ```
 
 ```mermaid
 flowchart LR
-    A[全新集群与指定类型 Pool] --> B[产生已确认写入]
-    B --> C[持续流量期间注入故障]
+    A[全新集群与指定类型 Pool] --> B[写入并校验 Baseline]
+    B --> C[Active 与独立 Baseline 读流量期间注入故障]
     C --> D[原节点恢复与就绪检查]
-    D --> E[对应模型验证与报告]
+    D --> E[分别验证 Baseline、Active 以及独立的 Recovery]
     E --> F[收集诊断并清理本次集群]
 ```
 
@@ -52,11 +57,11 @@ flowchart LR
 
 | 项目 | Mutable | Immutable |
 | --- | --- | --- |
-| 写入 | 每个 worker 连续覆盖自己拥有的同一 Chunk | 每步由 SDK 分配新 ChunkID 并记录确认的引用 |
+| 写入 | 单 worker 同一对象，确定性全块及范围覆盖；有未知写入后冻结该对象并换新对象 | 每步由 SDK 分配新 ChunkID 并记录确认的引用 |
 | 成功写入 | 恢复后保留最终确认内容，允许后续超时写入的已记录候选值 | 确认创建必须仍可读取，内容不能改变 |
-| 未知结果 | 超时写入可能已提交，不等于未写入 | 不发布未知结果，不重用旧 ID |
-| 删除 | 当前流量不生成删除 | 每四步删除一个 ID，验证不可见 |
-| 冲突 | 当前模型为单 worker 拥有一个 ID | 同一 ID 的重复 PUT 和 tombstone 防复活由 RPC 测试验证 |
+| 未知结果 | 写入可能已提交；只有未被确认覆盖的候选保留，明确拒绝不会进入候选 | 不发布未知结果，不重用旧 ID |
+| 删除 | Active 每个对象完成 128 次确认写入后删除；Recovery 另用独立对象验证删除 | 每四步删除一个 ID，验证不可见 |
+| 冲突 | 通用流量由单 worker 独占对象；独立夹具验证多客户端并发读写 | 同一 ID 的重复 PUT 和 tombstone 防复活由 RPC 测试验证 |
 | 恢复 | 原有 Mutable/Raft 恢复路径 | 固定三副本成员全部回来后验证 |
 
 Immutable 验证器不会通过重新 Put 来修复“已经确认、后来丢失”的数据。
@@ -74,8 +79,9 @@ OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness SUITE=mutable
 | --- | --- |
 | `OMNISTORE_ROBUSTNESS_FAULT` | `process-kill`；另有 `process-stop`、`network-isolate`、`storage-restart` |
 | `OMNISTORE_ROBUSTNESS_FAULT_SERVICE` | `omnistore-osd-1` |
-| `OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC` | 进程停止后等待 3 秒再启动 |
-| `OMNISTORE_ROBUSTNESS_NETWORK_DURATION` | 隔离 10 秒；恢复原 IP 和服务别名 |
+| `OMNISTORE_ROBUSTNESS_PROCESS_DOWN_SEC` | Immutable 3 秒；Mutable 10 秒，以覆盖选主和实际读写窗口 |
+| `OMNISTORE_ROBUSTNESS_ELECTION_GRACE` | Mutable 6 秒；仅统计选主宽限期之后开始且故障解除前结束的成功读写 |
+| `OMNISTORE_ROBUSTNESS_NETWORK_DURATION` | 隔离 10 秒；恢复原 IP 和服务别名；从 Monitor 容器验证目标已公布 TCP 数据端口的可达→不可达→可达 |
 | `OMNISTORE_ROBUSTNESS_PG_COUNT` | 8 PG |
 | `OMNISTORE_ROBUSTNESS_PG_SIZE` | 3 副本 |
 | `OMNISTORE_ROBUSTNESS_WORKLOAD_DURATION` | 90 秒流量 |
@@ -85,19 +91,71 @@ OMNISTORE_ROBUSTNESS_FAULT=storage-restart make robustness SUITE=mutable
 | `OMNISTORE_ROBUSTNESS_FAULT_DELAY` | 流量启动 5 秒后检查确认写入，再注入故障 |
 | `OMNISTORE_ROBUSTNESS_REQUEST_TIMEOUT` | 2s |
 | `OMNISTORE_ROBUSTNESS_MAX_RETRIES` | 2 次 SDK 重试 |
+| `SEED` | 默认 `1`；控制 Mutable 每 worker 的数据和偏移序列，写入种子保存在历史中 |
 | `OMNISTORE_SDK_CONNECTIONS_PER_OSD` | 不设置时使用 SDK 默认值 4；显式值 1–64，同时作用于流量与恢复验证 |
 
 默认 Immutable 流量使用小 payload，但本地 Blob 分配仍有粒度开销；
 降低 interval 或延长运行时间时，应同步规划容量。不要用填满 Docker Desktop
 整体磁盘的方式测试 ENOSPC。
 
+`pause-resume` 先核实目标确实暂停，达到最短故障时长后还会等到窗口内
+已经完成的变更请求达到采样门槛。采样等待有界，不要求这些请求成功；
+可用性和错误 ACK 仍由策略独立判定。未采到足够请求时恢复目标并判失败。
+
 ## 结果与边界
 
-主要结果为 `history.jsonl`、`workload.log`、`validate.log`、
-`summary.txt` 以及公共编排器收集的状态、日志和指标。
+每个 `case.json` 包含提交号、起止源码指纹、种子及单用例复跑命令。
+用例执行期间若源码发生变化，即使脚本退出为 0 也不计为通过。
+`matrix.json` 按 Backend、Pool 和故障名称核对全部预期用例，拒绝错配、重复、缺失和
+跨版本结果。`NOT_APPLICABLE` 单列，不计入要求执行的用例数；适用但环境不足的用例
+为 `BLOCKED`，整个命令返回非零。TCP Full 的 Launcher 和 Monitor 控制面用例也在矩阵中。
+`fault-traffic.json` 按数据集、阶段和操作分类；独立 Recovery 对象的写入、内容读回和
+删除必须出现在 `validating` 阶段，不能用 Active 恢复流量替代。
+`cluster_ready_ms` 从故障解除计到拓扑就绪；`recovery_ms` 还包括拓扑就绪之后
+发起并完成的首个成功 Baseline 读和首个成功 Active 写，以两者中较晚完成的为准。
+超过恢复期限，或缺少任一成功，都不算恢复。跨就绪时刻的旧请求和稍后独立运行的
+Recovery 夹具不能替代这两项证据。
+本地实测、原始产物和环境限制见 [测试审计](../TEST-AUDIT.md)。
 
-这是受控单故障 smoke 测试，不是完整线性一致性、掉电持久性或生产可用性认证。
-已有 Mutable 模型也不等于多客户端并发覆盖的线性一致性检查。
+Mutable 连续流量用例在 SDK 校验之后，等待每个 PG 恢复到一个 Leader、两个
+Follower，并检查三个 OSD 的本地 Commit/Apply Lag。随后干净停止这三个测试
+OSD；使用同一测试盘的 LocalStore 重开路径，分别检查确切存在且内容唯一的
+Baseline、Active 和 Recovery 对象的逻辑长度与 SHA-256。三个 OSD 的实际
+PG、对象、大小和摘要记录必须一致。`mutable-replica-manifest.txt` 是模型
+期望，`mutable-raft-*.prom.txt` 是状态采样，`mutable-replica-*.log` 是
+逐盘结果。这不是用本地 Lag 证明全局 Raft 索引相等，也不把有多种合法
+结果的对象选成“确定版本”；这些对象仍由 SDK 正确性模型验证。检查器会走
+正常的 BlobStore 重开流程，只允许用于已停止的隔离测试盘，不是生产诊断工具。
+
+通用故障流量保留 `topology-before.json`、`baseline-history.jsonl`、
+`baseline-reads.jsonl`、`history.jsonl`、`recovery-history.jsonl`、
+`fault-timeline.jsonl`、`fault-traffic.json` 和三个数据集各自的校验日志。
+Baseline 不被 Active 或 Recovery 覆盖。针对本测试固定成员配置，注入前确认每个
+PG 都包含目标 OSD，并拒绝不符合测试既定写入策略的拓扑。Immutable 预先写入
+16 个 Chunk；注入前后直读每个基线块的三个副本，并在 `*-replica-validate.log`
+记录实际覆盖的 PG。对象未强制分布到每个 PG，日志只报告真实覆盖。
+只有开始和结束都在活动窗口内的请求才计入故障期。已确认的三副本全确认
+配置在单副本离线时不得确认新 Put，并必须有历史数据读取成功。
+`OMNISTORE_ROBUSTNESS_MIN_FAULT_SAMPLES` 默认 1，
+`OMNISTORE_ROBUSTNESS_RECOVERY_TIMEOUT` 默认 90s；
+`OMNISTORE_ROBUSTNESS_MIN_FAULT_SUCCESS` 默认 1，
+`OMNISTORE_ROBUSTNESS_MAX_SUCCESS_GAP` 默认 4s（要求可用的数据集的最长无成功间隔）。
+这些是正确性和可用性门槛，不是性能目标。
+Mutable 三副本单节点故障要求宽限期后仍有真实读、写成功，
+但通用窗口不代替专门的 Leader/多数派切换测试。Immutable 基线读取轮换全块、
+头尾范围及跨 32 KiB 校验边界的范围，预期摘要来自故障前数据。
+`storage-restart` 是同盘优雅重启入口，等同常规 `process-stop`；Full 无需重复跑，
+独立的 LocalStore 重开用例覆盖另外的存储层故障。
+RDMA 网络隔离在当前同机 RXE 夹具中为 `blocked`，不是通过或跳过；需要能独立
+隔离 RDMA peers 的拓扑，并用实际数据请求验证链路受阻和恢复。
+
+Mutable 恢复验证还运行独立的同对象并发夹具：两个客户端写不相交或重叠的
+范围，第三个客户端并发读取，随后完整读回。夹具要求实际观测到重叠的写入
+区间；独立字节模型枚举两写一读的可能顺序，只接受既符合实际请求先后约束、
+又同时解释中间读和最终读的顺序。它不根据请求开始顺序推导提交顺序，也不
+声称覆盖任意长度、多对象事务或带未知结果的并发历史。
+
+这是受控单故障验证，不是完整线性一致性、掉电持久性或生产可用性认证。
 
 ### 可选：RDMA 同地址 OSD 重启
 
@@ -212,6 +270,14 @@ go test -tags omnistore_rdma -count=1 -v . -run '^TestLiveMonitorRestartPreserve
 
 ### RDMA 共享读槽耗尽
 
+该用例纳入 Immutable RDMA Full，也可独立执行：
+
+```bash
+make robustness BACKEND=rdma-nvme SUITE=immutable FAULT=shared-read-slot-fallback
+```
+
+QEMU 实验室要求具名 Go 测试输出 `PASS`，仅编译成功或测试 `Skip` 不算通过。
+
 准备独占的 Immutable 3/3 单 PG Pool 和 RDMA 数据端点，设置
 `OMNISTORE_IMMUTABLE_TEST_MONITOR`、`OMNISTORE_IMMUTABLE_TEST_POOL` 和
 `OMNISTORE_IMMUTABLE_TEST_TRANSPORT=rdma`，在 `sdk/go` 执行：
@@ -249,20 +315,10 @@ Immutable V1 不设 Primary，也不支持永久丢盘替换或在线成员变�
 `storage-restart` 只是保留磁盘的进程重启，不注入真实 I/O 错误。
 此入口不覆盖精确的本地数据/元数据刷盘崩溃窗口、Flush 失败、受控 ENOSPC 或反复随机故障。
 
-## 本轮验证记录
+## 验证记录与入口
 
-模型／验证器／历史记录单测、`go test -race ./...`、`go vet ./...`、容器内
-Go 测试和 Shell 语法检查通过。这些模型测试也已接入 `make unit`。
+模型／验证器／历史记录单测、`go test -race ./...`、`go vet ./...` 和 Shell
+语法检查通过，并已接入 `make unit`。
 
-真实短测使用 8 PG、3 副本、2 workers、20 秒流量、2 秒 PG 稳定窗口，
-复用现有镜像与二进制，没有重新构建镜像。注意默认稳定窗口仍为 30 秒；
-下列短测不是默认 90 秒流程全部通过的证明。
-
-| 类型 | 结果 | 日志目录 |
-| --- | --- | --- |
-| Mutable | SIGKILL 后恢复，最终 Stat 返回 RetryLater，未通过 | `tests/results/20261005-234411-8075/` |
-| Immutable | SIGKILL 后恢复，未知 Put 的原字节重试返回 RetryLater，未通过 | `tests/results/20261006-000252-10722/` |
-
-以上尚不能定性为数据丢失，也没有证明完整恢复；没有放宽校验、增加 SDK 重试
-或修改存储实现来掩盖结果。首次短测的验证阶段依赖下载失败已通过显式使用
-挂载的 `/go/pkg/mod` 共享缓存修正。所有本轮临时集群及其数据卷已经清理。
+最新冻结树验收矩阵、单用例产物路径、负向自检结果、修复记录及已知限制统一维护在
+[测试审计](../TEST-AUDIT.md)；本文件不再重复保存早期短测失败快照。

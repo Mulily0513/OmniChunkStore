@@ -5,6 +5,9 @@ ulimit -c 0
 pool_mode=${OMNISTORE_NVME_POOL_MODE:-immutable}
 shards=1
 pg_count=2
+if [[ "${OMNISTORE_TEST_RDMA_SHARED_READ_SLOT_FALLBACK:-0}" == 1 ]]; then
+    pg_count=1
+fi
 if [[ ${1:-} == integration ]]; then
     source /lab/integration-topology.sh
     shards=$integration_shards

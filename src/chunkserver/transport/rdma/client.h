@@ -171,6 +171,7 @@ public:
             std::unique_ptr<char[]> meta{nullptr};
             std::unique_ptr<rpc_payload> bytes;
             size_t body_size{};
+            size_t reserved_payload_blocks{0};
             std::unique_ptr<transport_data> request_data{nullptr};
             std::unique_ptr<transport_data> reply_data{nullptr};
             std::chrono::system_clock::time_point start_at{std::chrono::system_clock::now()};
@@ -256,19 +257,27 @@ public:
             return _unsignaled_posted_wr + send_count >= _sock->max_slient_wr() - 1;
         }
 
-        void set_failed_msg(google::protobuf::RpcController* ctrlr) {
-            switch (_state) {
+        bool can_process_requests() const noexcept {
+            return _state == state::running && !_resources_freed.load(std::memory_order_acquire);
+        }
+
+        void set_failed_msg(google::protobuf::RpcController* ctrlr, state failure_state) {
+            switch (failure_state) {
             case state::peer_terminate:
                 ctrlr->SetFailed("peer terminating");
                 break;
-            case state::shutdown:
-                ctrlr->SetFailed("connection terminated");
-                break;
             case state::bad_event:
                 ctrlr->SetFailed("bad ib/cm event");
+                break;
+            case state::shutdown:
             default:
+                ctrlr->SetFailed("connection terminated");
                 break;
             }
+        }
+
+        void set_failed_msg(google::protobuf::RpcController* ctrlr) {
+            set_failed_msg(ctrlr, _state);
         }
 
         void process_terminating_request(rpc_request* stack_ptr) {
@@ -353,6 +362,14 @@ public:
                 return -EAGAIN;
             }
 
+            if (!can_reserve_payload_blocks(*req)) {
+                SPDK_DEBUGLOG(
+                  msg,
+                  "per-connection payload cap reached for request %d (inflight=%zu demand=%zu)\n",
+                  req->request_key, _inflight_payload_blocks, req->request_data->payload_blocks_required());
+                return -EAGAIN;
+            }
+
             if (not req->request_data->is_ready(true)) {
                 SPDK_DEBUGLOG(
                   msg,
@@ -360,6 +377,7 @@ public:
                   req->request_key, req->request_data->serilaized_size());
                 return -EAGAIN;
             }
+            note_payload_blocks_reserved(*req);
 
             SPDK_DEBUGLOG(
               msg,
@@ -451,8 +469,34 @@ public:
                 }
                 _priority_onflight_requests.push_back(std::move(req));
             } else {
-                _busy_list->push_back(shared_from_this());
+                if (_onflight_requests.empty()) {
+                    _busy_list->push_back(shared_from_this());
+                }
                 _onflight_requests.push_back(std::move(req));
+            }
+        }
+
+        bool can_reserve_payload_blocks(const rpc_request& req) const noexcept {
+            if (req.reserved_payload_blocks || !req.request_data || !_data_pool) return true;
+            return can_reserve_connection_payload_blocks(
+                _inflight_payload_blocks,
+                req.request_data->payload_blocks_required(),
+                _data_pool->payload_block_count());
+        }
+
+        void note_payload_blocks_reserved(rpc_request& req) noexcept {
+            if (req.reserved_payload_blocks || !req.request_data) return;
+            const auto demand = req.request_data->payload_blocks_required();
+            req.reserved_payload_blocks = demand;
+            _inflight_payload_blocks += demand;
+        }
+
+        void release_request_data(rpc_request& req) noexcept {
+            req.request_data.reset(nullptr);
+            if (req.reserved_payload_blocks) {
+                _inflight_payload_blocks = req.reserved_payload_blocks <= _inflight_payload_blocks
+                    ? _inflight_payload_blocks - req.reserved_payload_blocks : 0;
+                req.reserved_payload_blocks = 0;
             }
         }
 
@@ -527,24 +571,32 @@ public:
             }
 
             if (_onflight_rpc_task_size <= _opts->rpc_batch_size) {
-                if (not _busy_priority_list->empty()) {
+                if (_busy_priority_list && not _busy_priority_list->empty()) {
                     auto it = _busy_priority_list->begin();
-                    if (it->expired()) {
+                    auto conn = it->lock();
+                    if (!conn || !conn->can_process_requests()) {
                         SPDK_NOTICELOG("Got a priority RPC task on closed connection\n");
                         _busy_priority_list->pop_front();
                     } else {
-                        is_busy = it->lock()->process_priority_rpc_request(it);
+                        is_busy |= conn->process_priority_rpc_request(it);
                     }
                 }
+                if (_resources_freed.load(std::memory_order_acquire) || _state == state::termianted) {
+                    return SPDK_POLLER_IDLE;
+                }
 
-                if (not _busy_list->empty()) {
+                if (_busy_list && not _busy_list->empty()) {
                     auto it = _busy_list->begin();
-                    if (it->expired()) {
+                    auto conn = it->lock();
+                    if (!conn || !conn->can_process_requests()) {
                         SPDK_NOTICELOG("Got the rpc task on closed connection\n");
                         _busy_list->pop_front();
                     } else {
-                        is_busy |= it->lock()->process_rpc_request(it);
+                        is_busy |= conn->process_rpc_request(it);
                     }
+                }
+                if (_resources_freed.load(std::memory_order_acquire) || _state == state::termianted) {
+                    return SPDK_POLLER_IDLE;
                 }
             }
 
@@ -665,7 +717,12 @@ public:
         }
 
         bool process_rpc_request(std::list<std::weak_ptr<connection>>::iterator busy_it) {
-            if (_state != state::running || _onflight_requests.empty()) {
+            auto keep_alive = shared_from_this();
+            auto busy_list = _busy_list;
+            if (!can_process_requests() || _onflight_requests.empty()) {
+                if (busy_list) {
+                    busy_list->erase(busy_it);
+                }
                 return false;
             }
 
@@ -675,7 +732,9 @@ public:
             auto rc = process_request_once(*it);
 
             if (rc == -EAGAIN) {
-                _busy_list->splice(_busy_list->end(), *_busy_list, busy_it);
+                if (busy_list) {
+                    busy_list->splice(busy_list->end(), *busy_list, busy_it);
+                }
                 return false;
             }
 
@@ -686,30 +745,48 @@ public:
               _onflight_rpc_task_size,
               _priority_onflight_requests.size() + _onflight_requests.size(), rc);
 
-            auto* stack_ptr = it->get();
-            if (rc == -EINVAL) {
-                SPDK_ERRLOG(
-                  "ERROR: Timeout occurred of rpc request key %d\n",
-                  stack_ptr->request_key);
-                stack_ptr->ctrlr->SetFailed("timeout");
-                stack_ptr->closure->Run();
-            } else if (rc == -ENOLINK) {
-                process_terminating_request(stack_ptr);
-                stack_ptr->closure->Run();
-            } else if (rc != 0) {
-                SPDK_ERRLOG("ERROR: Sending rpc request failed, rc is %d\n", rc);
-                stack_ptr->ctrlr->SetFailed(OMNISTORE_FMT_1("error, rc %1%", rc));
-                stack_ptr->closure->Run();
+            std::unique_ptr<rpc_request> failed_task{};
+            if (rc != 0) {
+                failed_task = std::move(*it);
+                release_request_data(*failed_task);
+                if (rc == -EINVAL) {
+                    SPDK_ERRLOG(
+                      "ERROR: Timeout occurred of rpc request key %d\n",
+                      failed_task->request_key);
+                    failed_task->ctrlr->SetFailed("timeout");
+                } else if (rc == -ENOLINK) {
+                    process_terminating_request(failed_task.get());
+                } else {
+                    SPDK_ERRLOG("ERROR: Sending rpc request failed, rc is %d\n", rc);
+                    failed_task->ctrlr->SetFailed(OMNISTORE_FMT_1("error, rc %1%", rc));
+                }
             }
 
             OMNISTORE_DUR_MAP_EMPLACE_END_LAST(_proc_rpc_map);
             _onflight_requests.erase(it);
-            _busy_list->erase(busy_it);
+            if (busy_list) {
+                if (failed_task || _onflight_requests.empty() || !can_process_requests()) {
+                    busy_list->erase(busy_it);
+                } else {
+                    busy_list->splice(busy_list->end(), *busy_list, busy_it);
+                }
+            }
+            if (failed_task) {
+                failed_task->closure->Run();
+                if (busy_list && can_process_requests() && !_onflight_requests.empty()) {
+                    busy_list->push_back(keep_alive);
+                }
+            }
             return true;
         }
 
         bool process_priority_rpc_request(std::list<std::weak_ptr<connection>>::iterator busy_it) {
-            if (_state != state::running || _priority_onflight_requests.empty()) {
+            auto keep_alive = shared_from_this();
+            auto busy_priority_list = _busy_priority_list;
+            if (!can_process_requests() || _priority_onflight_requests.empty()) {
+                if (busy_priority_list) {
+                    busy_priority_list->erase(busy_it);
+                }
                 return false;
             }
 
@@ -718,13 +795,14 @@ public:
               "process %ld priority RPC calls\n",
               _priority_onflight_requests.size());
 
-            int rc{0};
-            auto erase_it_end = _priority_onflight_requests.begin();
-            rpc_request* stack_ptr;
-            for (auto it = _priority_onflight_requests.begin(); it != _priority_onflight_requests.end(); ++it) {
-                rc = process_request_once(*it);
+            bool progressed = false;
+            bool requeue = false;
+            std::deque<std::unique_ptr<rpc_request>> failed_tasks{};
+            while (can_process_requests() && !_priority_onflight_requests.empty()) {
+                auto it = _priority_onflight_requests.begin();
+                const int rc = process_request_once(*it);
                 if (rc == -EAGAIN) {
-                    erase_it_end = it;
+                    requeue = true;
                     break;
                 }
 
@@ -735,35 +813,34 @@ public:
                   _onflight_rpc_task_size,
                   _priority_onflight_requests.size() + _onflight_requests.size());
 
-                stack_ptr = it->get();
-                if (rc == -EINVAL) {
-                    stack_ptr->ctrlr->SetFailed("timeout");
-                    stack_ptr->closure->Run();
-                } else if (rc == -ENOLINK) {
-                    process_terminating_request(stack_ptr);
-                    stack_ptr->closure->Run();
-                } else if (rc != 0) {
-                    SPDK_ERRLOG("ERROR: Sending rpc request failed, rc is %d\n", rc);
-                    stack_ptr->ctrlr->SetFailed(OMNISTORE_FMT_1("error, rc %1%", rc));
-                    stack_ptr->closure->Run();
+                progressed = true;
+                auto task = std::move(*it);
+                _priority_onflight_requests.erase(it);
+                if (rc != 0) {
+                    release_request_data(*task);
+                    if (rc == -EINVAL) {
+                        task->ctrlr->SetFailed("timeout");
+                    } else if (rc == -ENOLINK) {
+                        process_terminating_request(task.get());
+                    } else {
+                        SPDK_ERRLOG("ERROR: Sending rpc request failed, rc is %d\n", rc);
+                        task->ctrlr->SetFailed(OMNISTORE_FMT_1("error, rc %1%", rc));
+                    }
+                    failed_tasks.push_back(std::move(task));
                 }
-
-                erase_it_end = it;
             }
 
-            if (rc == -EAGAIN) {
-                const bool progressed = erase_it_end != _priority_onflight_requests.begin();
-                _priority_onflight_requests.erase(
-                  _priority_onflight_requests.begin(),
-                  erase_it_end);
-                _busy_priority_list->splice(_busy_priority_list->end(), *_busy_priority_list, busy_it);
-                return progressed;
+            if (busy_priority_list) {
+                if (requeue && can_process_requests() && !_priority_onflight_requests.empty()) {
+                    busy_priority_list->splice(busy_priority_list->end(), *busy_priority_list, busy_it);
+                } else {
+                    busy_priority_list->erase(busy_it);
+                }
             }
-
-            _priority_onflight_requests.clear();
-            _busy_priority_list->erase(busy_it);
-
-            return true;
+            for (auto& task : failed_tasks) {
+                task->closure->Run();
+            }
+            return progressed;
         }
 
         bool process_free_server() {
@@ -956,7 +1033,7 @@ public:
                     return true;
                 }
 
-                req_it->second->request_data.reset(nullptr);
+                release_request_data(*req_it->second);
                 auto reply_m = frame ? status::success : transport_data::read_reply_meta(it->second);
                 SPDK_INFOLOG(
                   msg,
@@ -1191,40 +1268,43 @@ public:
 
         void free_resources() {
             if (_resources_freed.exchange(true, std::memory_order_acq_rel)) return;
+            const auto failure_state = _state;
+            _state = state::termianted;
 
             // Destroy the QP before returning registered blocks or running callbacks.
             if (_sock) _sock->close();
 
             for (auto& task : _onflight_requests) {
-                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr, failure_state);
                 task->closure->Run();
             }
             _onflight_requests.clear();
 
             for (auto& task : _priority_onflight_requests) {
-                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr, failure_state);
                 task->closure->Run();
             }
             _priority_onflight_requests.clear();
 
             _split_reads.clear();
             for (auto& task : _wait_read_requests) {
-                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr, failure_state);
                 task->closure->Run();
             }
             _wait_read_requests.clear();
 
             for (auto& task : _send_read_requests) {
-                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr);
+                if (!task->ctrlr->Failed()) set_failed_msg(task->ctrlr, failure_state);
                 task->closure->Run();
             }
             _send_read_requests.clear();
 
             for (auto& task_pair : _unresponsed_requests) {
-                if (!task_pair.second->ctrlr->Failed()) set_failed_msg(task_pair.second->ctrlr);
+                if (!task_pair.second->ctrlr->Failed()) set_failed_msg(task_pair.second->ctrlr, failure_state);
                 task_pair.second->closure->Run();
             }
             _unresponsed_requests.clear();
+            _inflight_payload_blocks = 0;
 
             if (_recv_ctx and _recv_pool) {
                 _recv_pool->put_bulk(std::move(_recv_ctx), _opts->per_post_recv_num);
@@ -1350,6 +1430,7 @@ public:
         bool _should_signal{false};
         int32_t _unsignaled_posted_wr{0};
         int64_t _onflight_rpc_task_size{0};
+        size_t _inflight_payload_blocks{0};
         int _sock_id{SPDK_ENV_SOCKET_ID_ANY};
         memory_backend _memory_backend;
         std::chrono::system_clock::time_point _shutdown_timeout{};

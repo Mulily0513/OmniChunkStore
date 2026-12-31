@@ -14,6 +14,10 @@ cmake --build build --target omnistore-chunkserver omnistore_rdma_native
 export LD_LIBRARY_PATH="$deps_dir/lib:$deps_dir/lib64"
 make monitor omnistorectl
 install -m 755 build/bin/{chunkserver,monitor,omnistorectl} /output/bin/
+if [[ "${OMNISTORE_NVME_SCENARIO:-}:${OMNISTORE_NVME_POOL_MODE:-}" == workload:mutable ]]; then
+    cmake --build build --target mutable_replica_check
+    install -m 755 build/tests/mutable_replica_check /output/bin/
+fi
 native="$PWD/build/src/chunkserver/transport/rdma"
 install -m 755 "$native/libomnistore_rdma_native.so" /output/lib/
 export LD_LIBRARY_PATH="/output/lib:$LD_LIBRARY_PATH"

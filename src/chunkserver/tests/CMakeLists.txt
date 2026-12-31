@@ -33,9 +33,20 @@ target_include_directories(test_blob_read PRIVATE
   ${OMNISTORE_SPDK_BUILD_DIR}/include
 )
 
-add_executable(test_buffer_pool test_buffer_pool.cc ../runtime/memory/buffer_pool.cc)
+add_executable(test_buffer_pool test_buffer_pool.cc ../runtime/memory/buffer_pool.cc ../runtime/memory/spdk_buffer.cc)
 add_executable(test_dma_buffer_pool test_dma_buffer_pool.cc ../runtime/memory/dma_buffer_pool.cc)
 target_include_directories(test_dma_buffer_pool PRIVATE
+  ${COMMON_INCLUDE_DIRS}
+  ${OMNISTORE_DEPS_INSTALL_DIR}/include
+  ${OMNISTORE_SPDK_BUILD_DIR}/include
+)
+
+add_executable(test_rdma_client_busy_list
+  test_rdma_client_busy_list.cc
+  ../runtime/memory/dma_buffer_pool.cc
+)
+target_link_libraries(test_rdma_client_busy_list PRIVATE protobuf::libprotobuf)
+target_include_directories(test_rdma_client_busy_list PRIVATE
   ${COMMON_INCLUDE_DIRS}
   ${OMNISTORE_DEPS_INSTALL_DIR}/include
   ${OMNISTORE_SPDK_BUILD_DIR}/include
@@ -108,6 +119,17 @@ target_include_directories(test_varint PRIVATE
 add_executable(test_raft_log_trim test_raft_log_trim.cc)
 target_include_directories(test_raft_log_trim PRIVATE ${COMMON_INCLUDE_DIRS})
 target_link_libraries(test_raft_log_trim PRIVATE spdk::spdk absl::flat_hash_map)
+
+add_executable(test_log_buffer_exhaustion
+  test_log_buffer_exhaustion.cc
+  ../pg/mutable/raftgroup/raft_log.cc
+  ../runtime/memory/spdk_buffer.cc
+)
+target_include_directories(test_log_buffer_exhaustion PRIVATE ${COMMON_INCLUDE_DIRS})
+target_link_libraries(test_log_buffer_exhaustion PRIVATE spdk::spdk absl::flat_hash_map)
+target_link_options(test_log_buffer_exhaustion PRIVATE
+  LINKER:--wrap=spdk_blob_io_readv LINKER:--wrap=spdk_blob_io_writev
+  LINKER:--wrap=spdk_blob_io_read LINKER:--wrap=spdk_blob_get_id)
 
 add_executable(test_runtime_lifecycle test_runtime_lifecycle.cc)
 target_link_libraries(test_runtime_lifecycle PRIVATE omnistore_runtime chunkserver_config)

@@ -23,24 +23,37 @@ fi
 
 cd "$work_dir"
 df -h .
-genisoimage -quiet -R -V OMNISTORE_LAB -o lab.iso payload
 
 image=noble-server-cloudimg-amd64.img
 images=https://cloud-images.ubuntu.com/noble/current
+image_cache=${OMNISTORE_NVME_IMAGE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/omnistore/rdma-nvme}
+mkdir -p "$image_cache"
+image_cache=$(cd "$image_cache" && pwd -P)
 curl --fail --location --retry 2 -O "$images/SHA256SUMS"
 checksum=$(awk -v file="$image" '$2 == file || $2 == "*" file {print $1}' SHA256SUMS)
 [[ "$checksum" =~ ^[[:xdigit:]]{64}$ ]]
-if ! printf '%s  %s\n' "$checksum" "$image" | sha256sum --check --status; then
-    curl --fail --location --retry 2 --output "$image.part" "$images/$image"
-    printf '%s  %s\n' "$checksum" "$image.part" | sha256sum --check
-    mv "$image.part" "$image"
+cached_image="$image_cache/$checksum-$image"
+if [[ ! -f "$cached_image" ]] || ! printf '%s  %s\n' "$checksum" "$cached_image" | sha256sum --check --status; then
+    (
+        download=$(mktemp "$image_cache/.download.XXXXXX")
+        trap 'rm -f -- "$download"' EXIT
+        curl --fail --location --retry 2 --output "$download" "$images/$image"
+        printf '%s  %s\n' "$checksum" "$download" | sha256sum --check
+        mv -f -- "$download" "$cached_image"
+    )
 fi
-qemu-img create -f qcow2 -F qcow2 -b "$image" guest.qcow2 12G
+printf '%s  %s\n' "$checksum" "$image" >cloud-image-sha256.txt
+payload=(-graft-points payload)
+if [[ -f "$image_cache/$checksum-linux-modules-extra.deb" ]]; then
+    payload+=("cached-linux-modules-extra.deb=$image_cache/$checksum-linux-modules-extra.deb")
+fi
+genisoimage -quiet -R -V OMNISTORE_LAB -o lab.iso "${payload[@]}"
+qemu-img create -f qcow2 -F qcow2 -b "$cached_image" guest.qcow2 12G
 disks=()
 for node in 0 1 2; do
-  disk="nvme-$node.raw"
-  truncate -s "$disk_size" "$disk"
-  disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=raw,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
+  disk="nvme-$node.qcow2"
+  qemu-img create -f qcow2 "$disk" "$disk_size"
+  disks+=( -drive "file=$disk,if=none,id=labnvme$node,format=qcow2,cache=none" -device "nvme,drive=labnvme$node,serial=omnilab$node,addr=0$((node+6))" )
 done
 
 cat > user-data <<'CLOUD'
@@ -55,12 +68,13 @@ write_files:
       exec >/dev/console 2>&1
       report_exit() {
         local status=$?
-        if [[ -d /lab && -c /dev/ttyS1 ]]; then
-          if ! (cd /lab; stty -F /dev/ttyS1 raw -echo; \
+        local diagnostics=/dev/virtio-ports/omnistore.diagnostics
+        if [[ -d /lab ]]; then
+          if ! [[ -c "$diagnostics" ]] || ! (cd /lab; \
             find . -maxdepth 2 -type f \
               \( -name '*.log' -o -name '*.json' -o -name '*.jsonl' -o -name '*.txt' \) \
               -not -path './monitor-data/*' -print0 \
-            | tar -czf - --null -T - | base64 >/dev/ttyS1); then
+            | tar -czf - --null -T - >"$diagnostics"); then
             echo 'Failed to send guest diagnostics' >&2
             if (( status == 0 )); then status=1; fi
           fi
@@ -80,21 +94,29 @@ CLOUD
 printf 'instance-id: omnistore-rdma-nvme\nlocal-hostname: omnistore-rdma-nvme\n' > meta-data
 cloud-localds seed.img user-data meta-data
 qemu_status=0
+rm -f -- guest-artifacts.tar.gz
 "${qemu_prefix[@]}" timeout 1000 qemu-system-x86_64 \
   -machine pc,accel=kvm -cpu host -smp "$guest_cpus" -m 8192 -display none -serial stdio \
-  -serial file:guest-artifacts.b64 \
+  -device virtio-serial-pci \
+  -chardev file,id=diag,path=guest-artifacts.tar.gz \
+  -device virtserialport,chardev=diag,name=omnistore.diagnostics \
   -drive file=guest.qcow2,if=virtio,format=qcow2 \
   -drive file=seed.img,if=virtio,format=raw,readonly=on \
   -drive file=lab.iso,if=virtio,format=raw,readonly=on \
   -nic user,model=e1000 "${disks[@]}" </dev/null 2>&1 | tee guest-console.log || qemu_status=$?
 tr -d '\r' < guest-console.log > guest-results.log
 artifacts_status=0
-if [[ -s guest-artifacts.b64 ]]; then
+if [[ -s guest-artifacts.tar.gz ]]; then
   mkdir -p guest-artifacts
-  base64 --decode guest-artifacts.b64 | tar -xzf - -C guest-artifacts || artifacts_status=$?
+  gzip -t guest-artifacts.tar.gz && tar -xzf guest-artifacts.tar.gz -C guest-artifacts || artifacts_status=$?
 else
   echo '[rdma-nvme] guest diagnostics archive was not received' >&2
   artifacts_status=1
+fi
+if (( qemu_status == 124 )) &&
+   grep -qxF RDMA_GUEST_DEPENDENCY_INSTALL_BEGIN guest-results.log &&
+   ! grep -qxF RDMA_GUEST_DEPENDENCY_INSTALL_DONE guest-results.log; then
+    echo '[rdma-nvme] guest deadline expired while installing dependencies' >&2
 fi
 (( qemu_status == 0 )) || exit "$qemu_status"
 (( artifacts_status == 0 )) || exit "$artifacts_status"

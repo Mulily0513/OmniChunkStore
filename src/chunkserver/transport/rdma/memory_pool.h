@@ -27,6 +27,19 @@ inline std::atomic<size_t> shared_payload_mr_count{0};
 
 enum class memory_backend { spdk_dma, registered_heap };
 
+inline size_t max_connection_payload_blocks(size_t pool_blocks) noexcept {
+    return pool_blocks ? std::max<size_t>(1, std::min<size_t>(4, pool_blocks / 4)) : 0;
+}
+
+inline bool can_reserve_connection_payload_blocks(
+    size_t inflight_blocks, size_t demand_blocks, size_t pool_blocks) noexcept {
+    if (!demand_blocks || !pool_blocks) return true;
+    const auto cap = max_connection_payload_blocks(pool_blocks);
+    return inflight_blocks == 0
+        ? demand_blocks <= pool_blocks
+        : (demand_blocks <= cap && inflight_blocks <= cap - demand_blocks);
+}
+
 
 template<typename work_request_type>
 class memory_pool {
@@ -248,6 +261,13 @@ public:
             required_payload_blocks(bytes) <= _payload_pool->block_count());
     }
     size_t element_size() const noexcept { return _element_size; }
+    size_t payload_block_count() const noexcept { return _payload_pool ? _payload_pool->block_count() : 0; }
+    size_t required_payload_blocks(size_t bytes) const noexcept {
+        if (!_payload_pool) return 0;
+        const auto block = _payload_pool->block_size();
+        const auto span = block - block % _element_size;
+        return bytes <= block ? 1 : 2 + (bytes - block - 1) / span;
+    }
     bool has_payload_capacity(size_t bytes, bool preserve_receive_slot = false) const noexcept {
         if (_closing) return false;
         if (!_payload_pool) return true;
@@ -285,12 +305,6 @@ private:
     void free_storage(void* storage) const noexcept {
         if (_backend == memory_backend::spdk_dma) ::spdk_free(storage);
         else std::free(storage);
-    }
-
-    size_t required_payload_blocks(size_t bytes) const noexcept {
-        const auto block = _payload_pool->block_size();
-        const auto span = block - block % _element_size;
-        return bytes <= block ? 1 : 2 + (bytes - block - 1) / span;
     }
 
 public:
